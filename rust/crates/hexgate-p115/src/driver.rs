@@ -707,19 +707,21 @@ impl Driver115 {
     }
 
     /// Recursively browse a 115 share link with depth, directory-visit, and page-count guards,
-    /// pacing and budgeting every page through the Wave 5 per-UID limiter.
-    pub async fn list_share_files_recursive(
+    /// pacing and budgeting every page through the Wave 5 per-UID limiter, and returning
+    /// `(share_title, files)`.
+    pub async fn list_share_files_recursive_with_title(
         &self,
         share_code: &str,
         receive_code: &str,
         max_depth: usize,
-    ) -> Result<Vec<VfsFile>> {
+    ) -> Result<(String, Vec<VfsFile>)> {
         let eff_max_depth = if max_depth == 0 { 4 } else { max_depth.min(8) };
         const MAX_DIRS_VISITED: usize = 40;
 
         let fetch_dir = |cid: String| async move {
             let mut all = Vec::new();
             let mut active_cid = cid;
+            let mut title = String::new();
             for page_idx in 0..SHARE_SNAP_MAX_PAGES {
                 let offset = page_idx * SHARE_SNAP_PAGE_LIMIT;
                 self.pace_and_charge(RequestPriority::Background).await?;
@@ -741,6 +743,9 @@ impl Driver115 {
                             page.forbid_reason
                         )));
                     }
+                    if title.is_empty() && !page.share_title.trim().is_empty() {
+                        title = page.share_title.trim().to_owned();
+                    }
                     if page.items.is_empty() && active_cid == "0" {
                         active_cid = String::new();
                         self.pace_and_charge(RequestPriority::Background).await?;
@@ -755,6 +760,15 @@ impl Driver115 {
                                 )
                                 .await,
                         )?;
+                        if !page.forbid_reason.is_empty() || page.have_vio_file > 0 {
+                            return Err(HexError::RiskBlocked(format!(
+                                "share content forbidden or violated: {}",
+                                page.forbid_reason
+                            )));
+                        }
+                        if title.is_empty() && !page.share_title.trim().is_empty() {
+                            title = page.share_title.trim().to_owned();
+                        }
                     }
                 }
                 let got = page.items.len();
@@ -764,10 +778,10 @@ impl Driver115 {
                     break;
                 }
             }
-            Ok::<Vec<crate::sdk::ShareSnapItem>, HexError>(all)
+            Ok::<(String, Vec<crate::sdk::ShareSnapItem>), HexError>((title, all))
         };
 
-        let root_items = fetch_dir("0".to_owned()).await?;
+        let (mut share_title, root_items) = fetch_dir("0".to_owned()).await?;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
@@ -789,15 +803,20 @@ impl Driver115 {
             }
             visited_dirs += 1;
             match fetch_dir(cid).await {
-                Ok(items) => crate::sdk::append_share_snap_items(
-                    items,
-                    &prefix,
-                    depth,
-                    eff_max_depth,
-                    &mut seen,
-                    &mut queue,
-                    &mut out,
-                ),
+                Ok((dir_title, items)) => {
+                    if share_title.is_empty() && !dir_title.is_empty() {
+                        share_title = dir_title;
+                    }
+                    crate::sdk::append_share_snap_items(
+                        items,
+                        &prefix,
+                        depth,
+                        eff_max_depth,
+                        &mut seen,
+                        &mut queue,
+                        &mut out,
+                    );
+                }
                 Err(e)
                     if e.is_rate_limited_or_risk()
                         || e.is_auth()
@@ -813,7 +832,20 @@ impl Driver115 {
             }
         }
 
-        Ok(out)
+        Ok((share_title, out))
+    }
+
+    /// Recursively browse a 115 share link with depth, directory-visit, and page-count guards,
+    /// pacing and budgeting every page through the Wave 5 per-UID limiter.
+    pub async fn list_share_files_recursive(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        max_depth: usize,
+    ) -> Result<Vec<VfsFile>> {
+        self.list_share_files_recursive_with_title(share_code, receive_code, max_depth)
+            .await
+            .map(|(_title, files)| files)
     }
 
     /// Minimal-request flat descendant file listing (`show_dir=0&limit=1150`) without `downfolders`.
@@ -1992,5 +2024,48 @@ mod tests {
         assert_eq!(snap["dir_cache"]["hits"], 1);
         assert_eq!(snap["dir_cache"]["misses"], 1);
         assert_eq!(snap["budget"]["used"], 4);
+    }
+
+    #[tokio::test]
+    async fn list_share_files_recursive_with_title_preserves_share_title() {
+        use crate::sdk::ApiEndpoints;
+        use axum::Router;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/share/snap",
+            get(|| async {
+                r#"{"state":true,"data":{"shareinfo":{"share_title":"Dune Collection 4K"},"count":1,"list":[{"fid":"sf9","cid":"0","n":"Dune.2021.mkv","s":1024,"sha":"BB"}]}}"#
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let drv = Driver115::new(
+            "drv-share-title",
+            "UID=8888_A1_1; CID=c1; SEID=s1",
+            None,
+            AccountBudgetRegistry::new(),
+            100.0,
+            100.0,
+            500,
+        )
+        .unwrap();
+        drv.client().set_api_endpoints(ApiEndpoints {
+            share_snap: format!("http://{addr}/share/snap"),
+            ..Default::default()
+        });
+
+        let (title, files) = drv
+            .list_share_files_recursive_with_title("sc_dune", "pw99", 2)
+            .await
+            .unwrap();
+        assert_eq!(title, "Dune Collection 4K");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "/Dune.2021.mkv");
     }
 }

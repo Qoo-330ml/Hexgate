@@ -634,6 +634,7 @@ impl OrganizerEngine {
         // Collect valid video files (strictly applying selective `only_source_paths`/`only_source_ids` first!)
         let require_episode_plan_match =
             is_locked_hint && !has_snapshot_id && !has_explicit_scope && has_episode_plan_scope;
+        let allow_episode_plan_bare_basename = !require_episode_plan_match;
         let mut candidate_files: Vec<VfsFile> = Vec::new();
         for file in files {
             if file.is_dir {
@@ -650,7 +651,11 @@ impl OrganizerEngine {
             }
             if require_episode_plan_match
                 && !ep_plan_index
-                    .match_file(&file.path, &file.name)
+                    .match_file_with_options(
+                        &file.path,
+                        &file.name,
+                        allow_episode_plan_bare_basename,
+                    )
                     .is_some_and(|row| row.selected)
             {
                 continue;
@@ -845,7 +850,11 @@ impl OrganizerEngine {
             let mut episode_plan_id = 0i64;
             let mut forced_lib_season = None;
             let mut forced_lib_episode = None;
-            if let Some(plan_row) = ep_plan_index.match_file(&file.path, &file.name) {
+            if let Some(plan_row) = ep_plan_index.match_file_with_options(
+                &file.path,
+                &file.name,
+                allow_episode_plan_bare_basename,
+            ) {
                 if !plan_row.selected {
                     report.skipped += 1;
                     continue;
@@ -2082,21 +2091,18 @@ impl OrganizerEngine {
         plan_key: Option<&str>,
         pipeline_job_id: i64,
     ) -> EpisodePlanIndex {
-        let has_key = plan_key.is_some_and(|k| !k.trim().is_empty());
-        if !has_key && pipeline_job_id <= 0 {
+        let trimmed_key = plan_key.map(str::trim).unwrap_or("");
+        if trimmed_key.is_empty() && pipeline_job_id <= 0 {
             return EpisodePlanIndex::default();
         }
-        let Ok(rows) = self.store.list_episode_plans(500).await else {
+        let Ok(rows) = self
+            .store
+            .list_episode_plans_for_target(trimmed_key, pipeline_job_id)
+            .await
+        else {
             return EpisodePlanIndex::default();
         };
-        let filtered: Vec<DownloadEpisodePlanRow> = rows
-            .into_iter()
-            .filter(|r| {
-                (has_key && r.plan_key == plan_key.unwrap_or(""))
-                    || (pipeline_job_id > 0 && r.pipeline_job_id == Some(pipeline_job_id))
-            })
-            .collect();
-        EpisodePlanIndex::from_rows(filtered)
+        EpisodePlanIndex::from_rows(rows)
     }
 
     async fn resolve_media_match(
@@ -4011,6 +4017,119 @@ mod tests {
             .unwrap();
         assert_eq!(exec.succeeded, 1);
         assert_eq!(drv.tree_scans.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn locked_plan_only_run_without_snapshot_blocks_bare_basename_hijack() {
+        struct PlanOnlyDriver {
+            files: Vec<VfsFile>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for PlanOnlyDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "planonly115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: format!("dir:{path}"),
+                    name: "dir".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:{n}"))
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+
+        let _ = engine
+            .preview_episode_plan(
+                "plan-strict-scope",
+                "Severance",
+                95396,
+                "tv",
+                &[("ShowA/Season 1/S01E01.mkv".into(), 2_000_000_000)],
+            )
+            .await
+            .unwrap();
+
+        let drv = Arc::new(PlanOnlyDriver {
+            files: vec![
+                VfsFile {
+                    id: "f-right".into(),
+                    parent_id: "dir:/Inbox/ShowA/Season 1".into(),
+                    name: "S01E01.mkv".into(),
+                    path: "/Inbox/ShowA/Season 1/S01E01.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f-unrelated".into(),
+                    parent_id: "dir:/Inbox/OtherShow".into(),
+                    name: "S01E01.mkv".into(),
+                    path: "/Inbox/OtherShow/S01E01.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let opts = OrganizeRunOptions {
+            plan_key: Some("plan-strict-scope".into()),
+            hint: Some(crate::media_context::MediaHint {
+                snapshot_id: 0,
+                context: crate::media_context::LockedMediaContext::locked("tv", 95396, "Severance")
+                    .with_season(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dry = engine
+            .organize_with_options(drv, "plan-strict-run", "/Inbox", true, opts)
+            .await
+            .unwrap();
+        assert_eq!(dry.planned, 1);
+        assert_eq!(dry.items[0].file.id, "f-right");
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ use hexgate_core::{StreamRequest, StreamResolution};
 use hexgate_db::{
     ApiRequestLogEntry, PlaybackStatEvent, BINDING_GENERATION_GLOBAL_SCOPE,
 };
-use hexgate_p115::{Open115Client, PlaybackRouteContext};
+use hexgate_p115::PlaybackRouteContext;
 use parking_lot::Mutex;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -725,15 +725,25 @@ where
         if refreshed || transient_retried {
             hdrs.insert("x-hexgate-self-healed", HeaderValue::from_static("1"));
         }
+        if let Some(ref body_bytes) = peeked_403_body
+            && *method != Method::HEAD
+        {
+            // Keep Content-Length aligned with the peeked/truncated 403 body slice
+            hdrs.insert(
+                CONTENT_LENGTH,
+                HeaderValue::from_str(&body_bytes.len().to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            );
+        }
     }
 
-    if let Some(body_bytes) = peeked_403_body {
-        builder
-            .body(Body::from(body_bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    } else if *method == Method::HEAD {
+    if *method == Method::HEAD {
         builder
             .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else if let Some(body_bytes) = peeked_403_body {
+        builder
+            .body(Body::from(body_bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     } else {
         // Hold `_permit` alive until the streamed response body finishes!
@@ -1924,17 +1934,18 @@ pub async fn resolve_cloud_hls(
         return rejection_to_response(rej);
     }
 
-    let account_with_idx = {
+    let (cfg_snapshot, account) = {
         let cfg = state.config.read();
-        cfg.open_platform
+        let found = cfg
+            .open_platform
             .accounts
             .iter()
-            .enumerate()
-            .find(|(_, a)| a.enabled && !a.access_token.trim().is_empty())
-            .map(|(idx, a)| (idx, a.clone()))
+            .find(|a| a.enabled && !a.access_token.trim().is_empty())
+            .cloned();
+        (cfg.clone(), found)
     };
 
-    let Some((acc_idx, acc)) = account_with_idx else {
+    let Some(acc) = account else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "no enabled 115 open platform account with access_token configured" })),
@@ -1942,42 +1953,26 @@ pub async fn resolve_cloud_hls(
             .into_response();
     };
 
-    let client_id = state.config.read().open_platform.client_id.clone();
-    let refresh_hook = state.make_open115_token_refresh_hook(
-        (!acc.name.trim().is_empty()).then(|| acc.name.clone()),
-    );
-    match Open115Client::new(&acc.access_token, &acc.refresh_token) {
-        Ok(client) => {
-            let client = client
-                .with_client_id(&client_id)
-                .with_token_refresh_hook(refresh_hook);
-            let result = client.video_play(&pick_code).await;
-            let updated = client.current_tokens();
-            if (!updated.access_token.is_empty() && updated.access_token != acc.access_token)
-                || (!updated.refresh_token.is_empty() && updated.refresh_token != acc.refresh_token)
-            {
-                let mut next_cfg = state.config.read().clone();
-                if let Some(slot) = next_cfg.open_platform.accounts.get_mut(acc_idx) {
-                    if !updated.access_token.is_empty() {
-                        slot.access_token = updated.access_token;
-                    }
-                    if !updated.refresh_token.is_empty() {
-                        slot.refresh_token = updated.refresh_token;
-                    }
-                    let _ = state.save_config(next_cfg);
-                }
-            }
-            match result {
-                Ok(variants) => {
-                    Json(json!({ "pick_code": pick_code, "variants": variants })).into_response()
-                }
-                Err(e) => {
-                    (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response()
-                }
-            }
+    // P1-10: Delegate to `state.build_open115_client` so proxy, shared QPS pacer, daily budget,
+    // custom base URLs, and atomic account-matched token refresh persistence hook are wired
+    // without stale index writebacks or full config overwrites.
+    let client = match state.build_open115_client(&acc, &cfg_snapshot) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    match client.video_play(&pick_code).await {
+        Ok(variants) => {
+            Json(json!({ "pick_code": pick_code, "variants": variants })).into_response()
         }
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
@@ -2481,5 +2476,135 @@ mod tests {
             .unwrap();
         let groups = fetch_emby_user_group_ids(&state, "u-multi").await;
         assert_eq!(groups, vec!["g-alpha".to_owned(), "g-beta".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn p1_10_resolve_cloud_hls_uses_build_open115_client_without_stale_index_overwrite() {
+        use axum::routing::get;
+        use hexgate_core::config::OpenPlatformAccount;
+        use hexgate_db::Database;
+        use tokio::net::TcpListener;
+
+        let mock_open = axum::Router::new().route(
+            "/open/video/play",
+            get(|| async {
+                Json(json!({
+                    "state": true,
+                    "data": {
+                        "video_url": [
+                            { "definition": 3, "title": "1080P", "url": "https://cdn.example/v.m3u8" }
+                        ]
+                    }
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_open).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.api_key = "hls-emby-key".into();
+            cfg.open_platform.extra.insert(
+                "api_base".into(),
+                serde_yaml_ng::Value::String(format!("http://{addr}")),
+            );
+            cfg.open_platform.accounts = vec![OpenPlatformAccount {
+                name: "open-main".into(),
+                enabled: true,
+                access_token: "acc-tok-1".into(),
+                refresh_token: "ref-tok-1".into(),
+                ..Default::default()
+            }];
+        }
+
+        // Calls mock Open115 via `api_base` override — proves `state.build_open115_client` is wired!
+        let uri: Uri = "/api/v1/hls/pc_hls_1?api_key=hls-emby-key".parse().unwrap();
+        let resp = resolve_cloud_hls(
+            State(state.clone()),
+            Path("pc_hls_1".into()),
+            uri,
+            OptionalPeerIp(None),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["pick_code"], "pc_hls_1");
+        let streams = doc["variants"]["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0]["url"], "https://cdn.example/v.m3u8");
+    }
+
+    #[tokio::test]
+    async fn p2_stream_proxy_response_updates_content_length_for_truncated_403_body() {
+        use axum::routing::get;
+        use hexgate_db::Database;
+        use tokio::net::TcpListener;
+
+        // Return a 403 body larger than CDN_FAILURE_BODY_PEEK (4096 bytes) so peek truncates it.
+        let large_body = "x".repeat(CDN_FAILURE_BODY_PEEK + 2048);
+        let body_for_route = large_body.clone();
+        let mock = axum::Router::new().route(
+            "/big-403",
+            get(move || {
+                let b = body_for_route.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header(CONTENT_LENGTH, b.len().to_string())
+                        .header(CONTENT_TYPE, "text/plain")
+                        .body(Body::from(b))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let res = StreamResolution {
+            url: format!("http://{addr}/big-403"),
+            file_name: "demo.mkv".into(),
+            driver_type: "webdav".into(),
+            ..Default::default()
+        };
+        let resp = stream_proxy_response(
+            &state,
+            "webdav",
+            &Method::GET,
+            &HeaderMap::new(),
+            &res,
+            None::<fn() -> std::future::Ready<Option<StreamResolution>>>,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let cl = resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+        let received = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap();
+        assert_eq!(received.len(), CDN_FAILURE_BODY_PEEK);
+        assert_eq!(
+            cl,
+            Some(CDN_FAILURE_BODY_PEEK),
+            "Content-Length MUST match the truncated peeked 403 body length"
+        );
     }
 }

@@ -1,3 +1,4 @@
+use hexgate_db::ResourceCandidateRow;
 use hexgate_organizer::parse_media_filename;
 use serde::{Deserialize, Serialize};
 
@@ -26,10 +27,14 @@ impl Default for QualityPreference {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CandidateInput {
     pub fingerprint: String,
+    #[serde(default)]
+    pub source_instance_id: String,
     pub source_kind: String,
+    #[serde(default)]
+    pub external_id: String,
     pub title: String,
     pub download_url: String,
     pub receive_code: String,
@@ -37,6 +42,24 @@ pub struct CandidateInput {
     pub seeders: Option<i32>,
     pub hit_and_run: Option<bool>,
     pub download_factor: Option<f64>,
+}
+
+impl From<&ResourceCandidateRow> for CandidateInput {
+    fn from(r: &ResourceCandidateRow) -> Self {
+        Self {
+            fingerprint: r.fingerprint.clone(),
+            source_instance_id: r.source_instance_id.clone(),
+            source_kind: r.source_kind.clone(),
+            external_id: r.external_id.clone(),
+            title: r.title.clone(),
+            download_url: r.download_url.clone(),
+            receive_code: r.receive_code.clone(),
+            size_bytes: r.size_bytes,
+            seeders: r.seeders.map(|s| s as i32),
+            hit_and_run: r.hit_and_run,
+            download_factor: r.download_factor,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +186,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
             &pref,
         );
@@ -177,9 +201,49 @@ mod tests {
                 seeders: Some(2),
                 hit_and_run: Some(true),
                 download_factor: Some(1.0),
+                ..Default::default()
             },
             &pref,
         );
         assert!(a.score > b.score + 50, "a={} b={}", a.score, b.score);
+    }
+
+    #[test]
+    fn candidate_input_preserves_source_instance_and_external_id_and_serde_defaults() {
+        let row = ResourceCandidateRow {
+            fingerprint: "pt-fp-1".into(),
+            source_instance_id: "pt-mteam-1".into(),
+            source_kind: "pt".into(),
+            external_id: "mteam:889900".into(),
+            title: "Dune.2024.2160p.WEB-DL.mkv".into(),
+            download_url: "mteam-id://889900".into(),
+            size_bytes: 12_000_000_000,
+            seeders: Some(42),
+            hit_and_run: Some(false),
+            download_factor: Some(0.0),
+            ..Default::default()
+        };
+        let input = CandidateInput::from(&row);
+        assert_eq!(input.source_instance_id, "pt-mteam-1");
+        assert_eq!(input.external_id, "mteam:889900");
+        assert_eq!(input.seeders, Some(42));
+
+        // Legacy JSON missing the two new fields deserializes cleanly via #[serde(default)]
+        let legacy: CandidateInput = serde_json::from_str(
+            r#"{
+                "fingerprint":"fp-old",
+                "source_kind":"tg",
+                "title":"Test.2024.mkv",
+                "download_url":"https://115cdn.com/s/xyz",
+                "receive_code":"",
+                "size_bytes":100,
+                "seeders":null,
+                "hit_and_run":null,
+                "download_factor":null
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.source_instance_id.is_empty());
+        assert!(legacy.external_id.is_empty());
     }
 }

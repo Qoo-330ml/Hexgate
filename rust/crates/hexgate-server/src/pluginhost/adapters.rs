@@ -84,6 +84,56 @@ fn is_instance_not_configured(err: &HexError) -> bool {
     matches!(err, HexError::NotFound(msg) if msg.to_ascii_lowercase().contains("instance not configured"))
 }
 
+fn is_transport_disconnect_error(err: &HexError) -> bool {
+    matches!(err, HexError::Network(_))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_with_retry<T, F, Fut>(
+    manager: &PluginHostManager,
+    plugin_id: &str,
+    instance_id: &str,
+    account_name: &str,
+    instance_config_json: &Value,
+    last_boot_id: &Mutex<String>,
+    host_policy: &Option<Arc<HostPolicyRegistry>>,
+    op: F,
+) -> Result<T>
+where
+    F: Fn(Arc<UdsPluginClient>) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let _permit = acquire_policy_permit(host_policy, account_name).await?;
+    let client = ensure_synced_client(
+        manager,
+        plugin_id,
+        instance_id,
+        instance_config_json,
+        last_boot_id,
+        false,
+    )
+    .await?;
+    match op(client).await {
+        Ok(v) => Ok(v),
+        Err(e) if is_instance_not_configured(&e) || is_transport_disconnect_error(&e) => {
+            if is_transport_disconnect_error(&e) {
+                tokio::task::yield_now().await;
+            }
+            let client = ensure_synced_client(
+                manager,
+                plugin_id,
+                instance_id,
+                instance_config_json,
+                last_boot_id,
+                true,
+            )
+            .await?;
+            op(client).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn extract_account_name(instance_id: &str, cfg: &Value) -> String {
     cfg.get("name")
         .and_then(Value::as_str)
@@ -219,24 +269,17 @@ impl RemoteVfsDriver {
         F: Fn(Arc<UdsPluginClient>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let _permit = acquire_policy_permit(&self.host_policy, &self.account_name).await?;
-        let client = self.ensure_instance_synced().await?;
-        match op(client).await {
-            Ok(v) => Ok(v),
-            Err(e) if is_instance_not_configured(&e) => {
-                let client = ensure_synced_client(
-                    &self.manager,
-                    &self.plugin_id,
-                    &self.instance_id,
-                    &self.instance_config_json,
-                    &self.last_boot_id,
-                    true,
-                )
-                .await?;
-                op(client).await
-            }
-            Err(e) => Err(e),
-        }
+        call_with_retry(
+            &self.manager,
+            &self.plugin_id,
+            &self.instance_id,
+            &self.account_name,
+            &self.instance_config_json,
+            &self.last_boot_id,
+            &self.host_policy,
+            op,
+        )
+        .await
     }
 
     pub async fn stat_id(&self, entry_id: &str) -> Result<VfsFile> {
@@ -754,24 +797,17 @@ impl RemoteSourceClient {
         F: Fn(Arc<UdsPluginClient>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let _permit = acquire_policy_permit(&self.host_policy, &self.account_name).await?;
-        let client = self.ensure_instance_synced().await?;
-        match op(client).await {
-            Ok(v) => Ok(v),
-            Err(e) if is_instance_not_configured(&e) => {
-                let client = ensure_synced_client(
-                    &self.manager,
-                    &self.plugin_id,
-                    &self.instance_id,
-                    &self.instance_config_json,
-                    &self.last_boot_id,
-                    true,
-                )
-                .await?;
-                op(client).await
-            }
-            Err(e) => Err(e),
-        }
+        call_with_retry(
+            &self.manager,
+            &self.plugin_id,
+            &self.instance_id,
+            &self.account_name,
+            &self.instance_config_json,
+            &self.last_boot_id,
+            &self.host_policy,
+            op,
+        )
+        .await
     }
 
     pub async fn fetch_detail(
@@ -1006,24 +1042,17 @@ impl RemoteDownloaderClient {
         F: Fn(Arc<UdsPluginClient>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let _permit = acquire_policy_permit(&self.host_policy, &self.account_name).await?;
-        let client = self.ensure_instance_synced().await?;
-        match op(client).await {
-            Ok(v) => Ok(v),
-            Err(e) if is_instance_not_configured(&e) => {
-                let client = ensure_synced_client(
-                    &self.manager,
-                    &self.plugin_id,
-                    &self.instance_id,
-                    &self.instance_config_json,
-                    &self.last_boot_id,
-                    true,
-                )
-                .await?;
-                op(client).await
-            }
-            Err(e) => Err(e),
-        }
+        call_with_retry(
+            &self.manager,
+            &self.plugin_id,
+            &self.instance_id,
+            &self.account_name,
+            &self.instance_config_json,
+            &self.last_boot_id,
+            &self.host_policy,
+            op,
+        )
+        .await
     }
 
     async fn post_action(&self, endpoint: &str, payload: Value) -> Result<Value> {
@@ -1980,5 +2009,155 @@ mod tests {
         assert_eq!(tasks[0].upspeed, 512);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave17_p2_adapter_rpc_retries_once_on_transport_disconnect_and_resyncs_config() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let sock_path = tmp.path().join("disconnect_retry.sock");
+
+        let upsert_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let rate_limit_calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = UnixListener::bind(&sock_path).expect("bind disconnect mock UDS");
+        let u_cnt = upsert_calls.clone();
+        let l_cnt = list_calls.clone();
+        let rl_cnt = rate_limit_calls.clone();
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let u_cnt = u_cnt.clone();
+                let l_cnt = l_cnt.clone();
+                let rl_cnt = rl_cnt.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    let (status, body) = if first_line.starts_with("GET /v1/health") {
+                        (
+                            "200 OK",
+                            json!({
+                                "status": "ok",
+                                "plugin_id": "flakyvfs",
+                                "api_version": "vfs.v1",
+                                "boot_id": "boot-flaky-1",
+                                "instances": 1
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/manifest") {
+                        (
+                            "200 OK",
+                            json!({
+                                "id": "flakyvfs",
+                                "category": "storage",
+                                "display_name": "Flaky VFS",
+                                "version": "1.0.0",
+                                "api_version": "vfs.v1"
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("PUT /v1/instances/") {
+                        u_cnt.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", json!({ "ok": true }).to_string())
+                    } else if first_line.starts_with("POST /v1/instances/") && first_line.contains("/list") {
+                        if req.contains("/rate_limited") {
+                            rl_cnt.fetch_add(1, Ordering::SeqCst);
+                            (
+                                "429 Too Many Requests",
+                                json!({ "error": { "code": "rate_limited", "message": "slow down" } })
+                                    .to_string(),
+                            )
+                        } else {
+                            let attempt = l_cnt.fetch_add(1, Ordering::SeqCst);
+                            if attempt == 0 {
+                                // Abruptly close socket without response to simulate mid-RPC crash/disconnect
+                                drop(stream);
+                                return;
+                            }
+                            (
+                                "200 OK",
+                                json!({
+                                    "entries": [{
+                                        "id": "f-recovered",
+                                        "parent_id": "0",
+                                        "name": "Recovered.mkv",
+                                        "path": "/Recovered.mkv",
+                                        "size": 1024,
+                                        "is_dir": false,
+                                        "mod_time": 1700000000,
+                                        "hash": "abc",
+                                        "ref": "pc_rec"
+                                    }]
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else {
+                        ("404 Not Found", json!({ "error": { "code": "not_found", "message": "nope" } }).to_string())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let data_dir = tmp.path().join("data");
+        let mgr = Arc::new(PluginHostManager::new(PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugins/state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: HashSet::new(),
+        }));
+        mgr.attach_socket("flakyvfs", &sock_path)
+            .await
+            .expect("attach socket");
+
+        let driver = RemoteVfsDriver::new(
+            mgr,
+            "flakyvfs",
+            "inst-retry",
+            json!({ "name": "FlakyInstance" }),
+            None,
+        );
+
+        // 1. First list_dir hits abrupt disconnect -> auto-resyncs config & retries once -> succeeds!
+        let files = driver
+            .list_dir("/")
+            .await
+            .expect("transport disconnect should auto-retry once and succeed");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "Recovered.mkv");
+        assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            upsert_calls.load(Ordering::SeqCst),
+            2,
+            "retry must force config upsert before re-executing RPC"
+        );
+
+        // 2. Non-network domain error (RateLimited) MUST NOT trigger retry or extra upsert
+        let err = driver.list_dir("/rate_limited").await.unwrap_err();
+        assert!(matches!(err, HexError::RateLimited(_)));
+        assert_eq!(rate_limit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(upsert_calls.load(Ordering::SeqCst), 2);
+
+        srv_handle.abort();
     }
 }

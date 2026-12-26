@@ -483,6 +483,47 @@ pub struct PortalEntitlements {
     pub resets_at: String,
 }
 
+impl PortalEntitlements {
+    /// Convert to Go-aligned flat entitlements JSON map (`sources/dian115/entitlements.go:toMap`).
+    pub fn to_flat_json(&self) -> Value {
+        let membership_label = match self.membership.trim().to_ascii_lowercase().as_str() {
+            "permanent" => "永久会员",
+            "member" => "限期会员",
+            _ => "成长等级",
+        };
+        json!({
+            "membership": self.membership,
+            "membership_label": membership_label,
+            "level": self.growth.level,
+            "level_name": self.growth.name,
+            "xp": self.growth.xp,
+            "elder": self.growth.elder,
+            "signin_days": self.growth.signin_days,
+            "age_days": self.growth.age_days,
+            "date": self.usage.date,
+            "resets_at": self.resets_at,
+            "unlock_daily_limit": self.benefits.unlock_daily,
+            "unlock_daily_used": self.usage.unlocks,
+            "unlock_daily_remaining": self.remaining.unlock_daily,
+            "big_package_daily_limit": self.benefits.big_package_daily,
+            "big_package_daily_used": self.usage.big_package_unlocks,
+            "big_package_daily_remaining": self.remaining.big_package_daily,
+            "api_daily_limit": self.benefits.api_daily,
+            "api_daily_used": self.usage.api_calls,
+            "api_daily_remaining": self.remaining.api_daily,
+            "api_minute_limit": self.benefits.api_minute,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalSharer {
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub nickname: String,
+    #[serde(default, deserialize_with = "de_flex_bool")]
+    pub is_official: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalShare {
     #[serde(default, deserialize_with = "de_flex_i64")]
@@ -541,6 +582,8 @@ pub struct PortalShare {
     pub share_code: String,
     #[serde(default, deserialize_with = "de_flex_string")]
     pub receive_code: String,
+    #[serde(default)]
+    pub sharer: Option<PortalSharer>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1190,6 +1233,31 @@ impl Dian115Client {
             .map(|a| !a.portal_token.is_empty())
             .unwrap_or(false);
         has_tok || (!self.email.is_empty() && !self.password.is_empty())
+    }
+
+    pub fn auth_mode_label(&self) -> &'static str {
+        let has_tok = self
+            .auth
+            .lock()
+            .map(|a| !a.portal_token.is_empty())
+            .unwrap_or(false);
+        let has_pwd = !self.email.is_empty() && !self.password.is_empty();
+        match (has_pwd, has_tok) {
+            (true, true) => "email+token",
+            (true, false) => "email",
+            (false, true) => "token",
+            (false, false) => "none",
+        }
+    }
+
+    pub fn cached_entitlements(&self) -> Option<PortalEntitlements> {
+        let today = shanghai_date_key();
+        let es = self.entitlements.lock().ok()?;
+        let ent = es.cached.as_ref()?;
+        if !ent.usage.date.is_empty() && ent.usage.date != today {
+            return None;
+        }
+        Some(ent.clone())
     }
 
     pub fn in_risk_cooldown(&self) -> bool {
@@ -2901,6 +2969,36 @@ impl Dian115Source {
         healthy
     }
 
+    fn select_accounts(&self, params: &Value) -> Result<Vec<&Dian115Account>> {
+        if self.accounts.is_empty() {
+            return Err(HexError::Config("未配置颠影账号".into()));
+        }
+        let filter = params
+            .get("account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if filter.is_empty() || filter.eq_ignore_ascii_case("all") {
+            return Ok(self.accounts.iter().collect());
+        }
+        if let Some(acc) = self.accounts.iter().find(|a| {
+            a.key.eq_ignore_ascii_case(filter)
+                || (!a.email.is_empty() && a.email.eq_ignore_ascii_case(filter))
+                || (!a.label.is_empty() && a.label.eq_ignore_ascii_case(filter))
+        }) {
+            return Ok(vec![acc]);
+        }
+        let avail: Vec<String> = self
+            .accounts
+            .iter()
+            .map(|a| first_non_empty(&[&a.email, &a.label, &a.key]))
+            .collect();
+        Err(HexError::InvalidInput(format!(
+            "未找到指定账号 {filter:?}（可用账号：{}）",
+            avail.join(", ")
+        )))
+    }
+
     fn remember_shares(&self, shares: &[PortalShare], fallback_res_id: i64, default_bp: bool) {
         let Ok(mut map) = self.known_shares.lock() else {
             return;
@@ -3036,6 +3134,13 @@ impl Dian115Source {
 
         // 1. Local cache hit -> 0 API calls, 0 points spent!
         if let Some(cached) = self.store.get_unlocked(share_id) {
+            let acc_label = self
+                .accounts
+                .iter()
+                .find(|a| a.key.eq_ignore_ascii_case(&cached.account))
+                .map(|a| a.label.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cached.account.clone());
             return Ok((
                 PortalUnlockResult {
                     url: cached.url,
@@ -3046,8 +3151,8 @@ impl Dian115Source {
                     already: true,
                     owner: false,
                 },
-                cached.account.clone(),
                 cached.account,
+                acc_label,
             ));
         }
 
@@ -3496,18 +3601,111 @@ impl Dian115Source {
                 })
             }
             "entitlements" => {
+                let accounts = self.select_accounts(params)?;
                 let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
-                let mut entries = Vec::new();
-                for acc in &self.accounts {
-                    match acc.client.get_entitlements(force).await {
-                        Ok(ent) => entries.push(json!({ "account_key": acc.key, "ok": true, "entitlements": ent })),
-                        Err(e) => entries.push(json!({ "account_key": acc.key, "ok": false, "error": e.to_string() })),
+                let mut total_points = 0i64;
+                let mut total_unlock_rem = 0i64;
+                let mut total_unlock_limit = 0i64;
+                let mut total_unlock_used = 0i64;
+                let mut has_unlimited_unlock = false;
+                let mut total_bp_rem = 0i64;
+                let mut total_bp_limit = 0i64;
+                let mut total_bp_used = 0i64;
+                let mut has_unlimited_bp = false;
+                let mut ok_count = 0usize;
+                let mut entries = Vec::with_capacity(accounts.len());
+
+                for acc in &accounts {
+                    let in_cooldown = acc.client.in_risk_cooldown();
+                    let today_unlocks = self.store.account_today_unlocks(&acc.key);
+                    let mut item = json!({
+                        "account_key": acc.key,
+                        "account_label": acc.label,
+                        "email": acc.email,
+                        "is_primary": acc.is_primary,
+                        "auth_mode": acc.client.auth_mode_label(),
+                        "in_risk_cooldown": in_cooldown,
+                        "today_unlocks": today_unlocks,
+                    });
+                    if let Some(pts) = acc.client.last_known_points() {
+                        total_points += i64::from(pts);
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("points".into(), json!(pts));
+                        }
                     }
+                    match acc.client.get_entitlements(force).await {
+                        Ok(ent) => {
+                            ok_count += 1;
+                            if ent.benefits.unlock_daily < 0 {
+                                has_unlimited_unlock = true;
+                            } else {
+                                total_unlock_limit += i64::from(ent.benefits.unlock_daily);
+                                if ent.remaining.unlock_daily > 0 {
+                                    total_unlock_rem += i64::from(ent.remaining.unlock_daily);
+                                }
+                            }
+                            total_unlock_used += i64::from(ent.usage.unlocks);
+
+                            if ent.benefits.big_package_daily < 0 {
+                                has_unlimited_bp = true;
+                            } else {
+                                total_bp_limit += i64::from(ent.benefits.big_package_daily);
+                                if ent.remaining.big_package_daily > 0 {
+                                    total_bp_rem += i64::from(ent.remaining.big_package_daily);
+                                }
+                            }
+                            total_bp_used += i64::from(ent.usage.big_package_unlocks);
+
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("ok".into(), json!(true));
+                                obj.insert("entitlements".into(), ent.to_flat_json());
+                            }
+                        }
+                        Err(e) => {
+                            let err_s = e.to_string();
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("ok".into(), json!(false));
+                                obj.insert("error".into(), json!(err_s));
+                                obj.insert("entitlements_error".into(), json!(err_s));
+                            }
+                        }
+                    }
+                    entries.push(item);
                 }
+                let unlock_summary = if has_unlimited_unlock {
+                    "不限".to_owned()
+                } else {
+                    format!("{total_unlock_rem}/{total_unlock_limit}")
+                };
+                let bp_summary = if has_unlimited_bp {
+                    "不限".to_owned()
+                } else {
+                    format!("{total_bp_rem}/{total_bp_limit}")
+                };
                 Ok(SourceActionResponse {
-                    ok: true,
-                    message: format!("已同步 {} 个账号的每日额度", entries.len()),
-                    data: json!({ "accounts": entries }),
+                    ok: ok_count > 0,
+                    message: format!(
+                        "{ok_count}/{} 个账号可用 · 普通解锁剩余 {unlock_summary} · 大包剩余 {bp_summary}",
+                        entries.len()
+                    ),
+                    data: json!({
+                        "account_count": entries.len(),
+                        "available_account_count": ok_count,
+                        "total_points": total_points,
+                        "total_unlock_remaining": total_unlock_rem,
+                        "total_unlock_limit": total_unlock_limit,
+                        "total_unlock_used": total_unlock_used,
+                        "has_unlimited_unlock": has_unlimited_unlock,
+                        "total_big_package_remaining": total_bp_rem,
+                        "total_big_package_limit": total_bp_limit,
+                        "total_big_package_used": total_bp_used,
+                        "has_unlimited_big_package": has_unlimited_bp,
+                        "daily_unlock_reserve": self.daily_unlock_reserve,
+                        "today_spent_points": self.store.today_spent(),
+                        "daily_point_budget": self.daily_point_budget,
+                        "cached_unlocked_count": self.store.unlocked_count(),
+                        "accounts": entries,
+                    }),
                 })
             }
             "list_big_packages" => {
@@ -3520,18 +3718,155 @@ impl Dian115Source {
                 })
             }
             "big_package_detail" => {
-                let rid = params
-                    .get("resource_id")
-                    .or_else(|| params.get("id"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
-                let detail = cli.get_resource_detail_by_id(rid).await?;
-                self.remember_shares(&detail.shares, rid, true);
+                let rid = json_flex_i64(params.get("resource_id").or_else(|| params.get("id")));
+                let key = json_flex_str(params.get("key"));
+                if rid <= 0 && key.is_empty() {
+                    return Err(HexError::InvalidInput("请提供 resource_id 或 key".into()));
+                }
+                let mut detail_opt = None;
+                let mut last_err = None;
+                for acc in self.read_clients() {
+                    let res = if !key.is_empty() {
+                        acc.client.get_resource_detail_by_key(&key).await
+                    } else {
+                        acc.client.get_resource_detail_by_id(rid).await
+                    };
+                    match res {
+                        Ok(d) => {
+                            detail_opt = Some(d);
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+                let detail = detail_opt
+                    .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?;
+                let res_id = if detail.resource.id > 0 {
+                    detail.resource.id
+                } else {
+                    rid
+                };
+                self.remember_shares(&detail.shares, res_id, true);
+
+                let mut shares = Vec::with_capacity(detail.shares.len());
+                for sh in &detail.shares {
+                    if sh.id <= 0 || is_inactive_share_status(&sh.status) {
+                        continue;
+                    }
+                    let (source_kind, provider) = classify_portal_share(sh);
+                    let sh_res_id = if sh.resource_id > 0 {
+                        sh.resource_id
+                    } else {
+                        res_id
+                    };
+                    let (title, subtitle) =
+                        build_share_title_and_subtitle(&detail.resource, sh, "other", 0);
+
+                    let mut cached_url = String::new();
+                    let mut cached_rc = String::new();
+                    let mut cached_unlocked = false;
+                    let mut unlocked = sh.is_unlocked;
+                    let mut cost = sh.unlock_cost.max(0);
+                    if let Some(cached) = self.store.get_unlocked(sh.id) {
+                        cached_url = cached.url;
+                        cached_rc = cached.receive_code;
+                        cached_unlocked = true;
+                        unlocked = true;
+                        cost = 0;
+                    } else {
+                        let inline_raw = first_non_empty(&[&sh.url_115, &sh.url]);
+                        let (u, rc) =
+                            normalize_unlocked_link(&inline_raw, &sh.share_code, &sh.receive_code);
+                        if !u.is_empty() {
+                            cached_url = u;
+                            cached_rc = rc;
+                            cached_unlocked = true;
+                            unlocked = true;
+                            cost = 0;
+                        } else if unlocked {
+                            cost = 0;
+                        }
+                    }
+
+                    let (sharer_nickname, sharer_official) = sh
+                        .sharer
+                        .as_ref()
+                        .map(|s| (s.nickname.trim().to_owned(), s.is_official))
+                        .unwrap_or_default();
+                    let files: Vec<String> = sh.file_list.iter().take(50).cloned().collect();
+                    shares.push(json!({
+                        "id": sh.id,
+                        "share_id": sh.id,
+                        "resource_id": sh_res_id,
+                        "external_id": format_external_id(sh.id, sh_res_id),
+                        "source_kind": source_kind,
+                        "provider": provider,
+                        "share_kind": sh.share_kind.trim().to_ascii_lowercase(),
+                        "offline_type": sh.offline_type.trim().to_ascii_lowercase(),
+                        "title": title,
+                        "subtitle": subtitle,
+                        "unlock_cost": cost,
+                        "is_unlocked": unlocked,
+                        "cached_unlocked": cached_unlocked,
+                        "cached_url": cached_url,
+                        "cached_receive_code": cached_rc,
+                        "total_size_bytes": sh.total_size_bytes,
+                        "total_size_human": sh.total_size_human.trim(),
+                        "episode_count": sh.episode_count,
+                        "file_extension": sh.file_extension.trim(),
+                        "file_list": files,
+                        "subtitle_label": sh.subtitle_label.trim(),
+                        "has_chinese_subtitle": sh.has_chinese_subtitle,
+                        "tag_decoded": sh.tag_decoded,
+                        "sharer_nickname": sharer_nickname,
+                        "sharer_official": sharer_official,
+                        "created_at": sh.created_at.trim(),
+                        "detail_url": format!("{}{}", self.base_url, share_page_path(sh.id)),
+                        "is_big_package": true,
+                    }));
+                }
+
+                let default_cost = if detail.resource.default_unlock_cost > 0 {
+                    detail.resource.default_unlock_cost
+                } else {
+                    detail.resource.unlock_cost
+                };
+                let res_map = json!({
+                    "id": res_id,
+                    "resource_id": res_id,
+                    "resource_key": if res_id > 0 { resource_by_id_key(res_id) } else { String::new() },
+                    "kind": first_non_empty(&[&detail.resource.kind, "big_package"]),
+                    "title": detail.resource.title.trim(),
+                    "description": detail.resource.description.trim(),
+                    "poster_url": detail.resource.poster_url.trim(),
+                    "backdrop_url": detail.resource.backdrop_url.trim(),
+                    "default_unlock_cost": default_cost,
+                    "is_unlocked": detail.resource.is_unlocked,
+                    "unlock_count": detail.resource.unlock_count,
+                    "view_count": detail.resource.view_count,
+                    "created_at": detail.resource.created_at.trim(),
+                    "detail_url": if res_id > 0 {
+                        format!("{}{}", self.base_url, resource_by_id_page_path(res_id))
+                    } else {
+                        String::new()
+                    },
+                });
+                let title_disp = first_non_empty(&[&detail.resource.title, &format!("#{res_id}")]);
                 Ok(SourceActionResponse {
                     ok: true,
-                    message: format!("大包详情：{}", detail.resource.title),
-                    data: serde_json::to_value(&detail).unwrap_or(Value::Null),
+                    message: format!("大包详情：{title_disp}（{} 个版本）", shares.len()),
+                    data: json!({
+                        "resource": res_map,
+                        "shares": shares,
+                    }),
                 })
             }
             "list_collections" => {
@@ -3544,22 +3879,110 @@ impl Dian115Source {
                 })
             }
             "collection_detail" => {
-                let cid = params
-                    .get("collection_id")
-                    .or_else(|| params.get("id"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
-                let (col, items) = cli.get_collection_detail(cid).await?;
+                let cid = json_flex_i64(params.get("collection_id").or_else(|| params.get("id")));
+                let mut col_pair = None;
+                let mut last_err = None;
+                for acc in self.read_clients() {
+                    match acc.client.get_collection_detail(cid).await {
+                        Ok(pair) => {
+                            col_pair = Some(pair);
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+                let (col_raw, items_raw) = col_pair
+                    .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?;
+                let col_obj = col_raw
+                    .get("collection")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or(col_raw);
+                let raw_items: Vec<Value> = items_raw
+                    .as_array()
+                    .or_else(|| items_raw.get("items").and_then(Value::as_array))
+                    .cloned()
+                    .unwrap_or_default();
+
+                let mut enriched_items = Vec::with_capacity(raw_items.len());
+                for mut item in raw_items {
+                    if let Some(obj) = item.as_object_mut() {
+                        let status = json_flex_str(obj.get("status")).to_ascii_lowercase();
+                        if is_inactive_share_status(&status) {
+                            continue;
+                        }
+                        let share_id = json_flex_i64(obj.get("share_id"));
+                        let res_id = json_flex_i64(obj.get("resource_id"));
+                        let mut cached_url = String::new();
+                        let mut cached_rc = String::new();
+                        let mut cached_unlocked = false;
+                        let mut unlocked = json_flex_bool(obj.get("is_unlocked"));
+                        let mut cost = json_flex_i64(obj.get("unlock_cost")).max(0);
+
+                        if share_id > 0 {
+                            if let Some(cached) = self.store.get_unlocked(share_id) {
+                                cached_url = cached.url;
+                                cached_rc = cached.receive_code;
+                                cached_unlocked = true;
+                                unlocked = true;
+                                cost = 0;
+                            } else {
+                                let url_115 = json_flex_str(obj.get("url_115"));
+                                let url_plain = json_flex_str(obj.get("url"));
+                                let inline_raw = first_non_empty(&[&url_115, &url_plain]);
+                                let sc = json_flex_str(obj.get("share_code"));
+                                let rc_raw = json_flex_str(obj.get("receive_code"));
+                                let (u, rc) = normalize_unlocked_link(&inline_raw, &sc, &rc_raw);
+                                if !u.is_empty() {
+                                    cached_url = u;
+                                    cached_rc = rc;
+                                    cached_unlocked = true;
+                                    unlocked = true;
+                                    cost = 0;
+                                } else if unlocked {
+                                    cost = 0;
+                                }
+                            }
+                            if json_flex_str(obj.get("external_id")).is_empty() {
+                                obj.insert(
+                                    "external_id".into(),
+                                    json!(format_external_id(share_id, res_id)),
+                                );
+                            }
+                            if json_flex_str(obj.get("detail_url")).is_empty() {
+                                obj.insert(
+                                    "detail_url".into(),
+                                    json!(format!("{}{}", self.base_url, share_page_path(share_id))),
+                                );
+                            }
+                        }
+
+                        obj.insert("cached_unlocked".into(), json!(cached_unlocked));
+                        obj.insert("cached_url".into(), json!(cached_url));
+                        obj.insert("cached_receive_code".into(), json!(cached_rc));
+                        obj.insert("is_unlocked".into(), json!(unlocked));
+                        obj.insert("unlock_cost".into(), json!(cost));
+                    }
+                    enriched_items.push(item);
+                }
+
                 Ok(SourceActionResponse {
                     ok: true,
                     message: format!("获取片单 #{cid} 详情成功"),
-                    data: json!({ "collection": col, "items": items }),
+                    data: json!({ "collection": col_obj, "items": enriched_items }),
                 })
             }
             "unlock_share" => {
-                let mut sid = params.get("share_id").and_then(Value::as_i64).unwrap_or(0);
-                let mut rid = params.get("resource_id").and_then(Value::as_i64).unwrap_or(0);
+                let mut sid = json_flex_i64(params.get("share_id"));
+                let mut rid = json_flex_i64(params.get("resource_id"));
                 if let Some(ext) = params.get("external_id").and_then(Value::as_str)
                     && let Some((s, r)) = parse_external_id(ext)
                 {
@@ -3570,26 +3993,59 @@ impl Dian115Source {
                         rid = r;
                     }
                 }
-                let is_bp = params
-                    .get("is_big_package")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                if sid <= 0 {
+                    return Err(HexError::InvalidInput(
+                        "请提供有效的 share_id 或 external_id".into(),
+                    ));
+                }
+                let is_bp = json_flex_bool(params.get("is_big_package"));
                 let pref = params.get("account").and_then(Value::as_str);
                 let (res, acc_key, acc_label) = self
                     .unlock_share_with_pool(sid, rid, true, is_bp, pref)
                     .await?;
+                let ent_val = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.key.eq_ignore_ascii_case(&acc_key))
+                    .and_then(|a| a.client.cached_entitlements())
+                    .map(|ent| ent.to_flat_json());
+
+                let mut msg = if res.already || res.owner {
+                    "已解锁（0 积分，直接返回链接）".to_owned()
+                } else if res.cost_points > 0 {
+                    format!("解锁成功（消耗 {} 积分）", res.cost_points)
+                } else {
+                    "免费解锁成功".to_owned()
+                };
+                if !acc_label.is_empty() {
+                    msg = format!("{msg} · 使用账号：{acc_label}");
+                }
+
+                let mut data = json!({
+                    "share_id": sid,
+                    "resource_id": rid,
+                    "external_id": format_external_id(sid, rid),
+                    "url": res.url,
+                    "receive_code": res.receive_code,
+                    "share_kind": res.share_kind,
+                    "offline_type": res.offline_type,
+                    "cost_points": res.cost_points,
+                    "already": res.already,
+                    "owner": res.owner,
+                    "account_key": acc_key,
+                    "account_label": acc_label,
+                    "is_big_package": is_bp,
+                });
+                if let Some(ent) = ent_val
+                    && let Some(obj) = data.as_object_mut()
+                {
+                    obj.insert("entitlements".into(), ent);
+                }
+
                 Ok(SourceActionResponse {
                     ok: true,
-                    message: format!("解锁成功 · 使用账号：{acc_label}"),
-                    data: json!({
-                        "share_id": sid,
-                        "resource_id": rid,
-                        "url": res.url,
-                        "receive_code": res.receive_code,
-                        "cost_points": res.cost_points,
-                        "already": res.already,
-                        "account_key": acc_key,
-                    }),
+                    message: msg,
+                    data,
                 })
             }
             "relogin" => {
@@ -3932,7 +4388,9 @@ impl ResourceSource for Dian115Source {
                 };
                 CandidateInput {
                     fingerprint: make_fingerprint("dian115", &dl_or_ext),
+                    source_instance_id: self.id.clone(),
                     source_kind: "dian115".into(),
+                    external_id: it.external_id,
                     title: it.title,
                     download_url: it.download_url,
                     receive_code: it.receive_code,
@@ -4295,6 +4753,38 @@ fn first_non_empty(vals: &[&str]) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or("")
         .to_owned()
+}
+
+fn json_flex_str(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn json_flex_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn json_flex_bool(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ),
+        _ => false,
+    }
 }
 
 fn account_dedup_key(email: &str, token: &str) -> String {
@@ -4746,5 +5236,319 @@ extra:
             .unwrap();
         assert_eq!(from_url.url, "https://115cdn.com/s/sw3cached");
         assert_eq!(from_url.receive_code, "abcd");
+    }
+
+    #[tokio::test]
+    async fn big_package_and_collection_detail_backfill_local_unlock_cache_and_actions_align_with_go()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut cl: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&data[..pos]).lines() {
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                cl = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end {
+                        if let Some(c) = cl {
+                            if data.len() >= hend + c {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&data).to_string();
+                let path = raw
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                    (
+                        json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 }).to_string(),
+                        "",
+                    )
+                } else if path == "/api/portal/auth/browser-session" {
+                    (
+                        json!({
+                            "code": "ok",
+                            "server_time_ms": Utc::now().timestamp_millis(),
+                            "ttl": 600
+                        })
+                        .to_string(),
+                        "Set-Cookie: __Host-portal_browser=bsid-2; Path=/\r\n",
+                    )
+                } else if path.starts_with("/api/portal/resource-detail") {
+                    (
+                        json!({
+                            "code": "ok",
+                            "resource": {
+                                "id": 500,
+                                "kind": "big_package",
+                                "title": "4K 典藏大包",
+                                "default_unlock_cost": 50,
+                                "is_unlocked": false
+                            },
+                            "shares": [
+                                {
+                                    "id": 901,
+                                    "resource_id": 500,
+                                    "share_kind": "115",
+                                    "unlock_cost": 50,
+                                    "is_unlocked": false,
+                                    "title_override": "大包版本A"
+                                },
+                                {
+                                    "id": 902,
+                                    "resource_id": 500,
+                                    "share_kind": "115",
+                                    "unlock_cost": 80,
+                                    "is_unlocked": false,
+                                    "title_override": "大包版本B"
+                                }
+                            ]
+                        })
+                        .to_string(),
+                        "",
+                    )
+                } else if path == "/api/portal/collections/77" {
+                    (
+                        json!({
+                            "code": "ok",
+                            "collection": {
+                                "id": 77,
+                                "title": "高分科幻片单",
+                                "item_count": 2
+                            }
+                        })
+                        .to_string(),
+                        "",
+                    )
+                } else if path == "/api/portal/collections/77/items" {
+                    (
+                        json!({
+                            "code": "ok",
+                            "items": [
+                                {
+                                    "item_id": 1,
+                                    "resource_id": 500,
+                                    "share_id": 901,
+                                    "resource_title": "片单条目1",
+                                    "unlock_cost": 50,
+                                    "is_unlocked": false
+                                },
+                                {
+                                    "item_id": 2,
+                                    "resource_id": 501,
+                                    "share_id": 903,
+                                    "resource_title": "片单条目2",
+                                    "unlock_cost": 20,
+                                    "is_unlocked": false
+                                }
+                            ]
+                        })
+                        .to_string(),
+                        "",
+                    )
+                } else if path == "/api/portal/me/entitlements" {
+                    (
+                        json!({
+                            "code": "ok",
+                            "entitlements": {
+                                "membership": "member",
+                                "growth": { "level": 3, "name": "Lv3" },
+                                "benefits": { "unlock_daily": 20, "big_package_daily": 5, "api_daily": 1000, "api_minute": 60 },
+                                "usage": { "unlocks": 2, "big_package_unlocks": 1, "api_calls": 10 },
+                                "remaining": { "unlock_daily": 18, "big_package_daily": 4, "api_daily": 990 }
+                            }
+                        })
+                        .to_string(),
+                        "",
+                    )
+                } else if path == "/api/portal/unlock" {
+                    (
+                        json!({
+                            "code": "ok",
+                            "owner": true,
+                            "already": false,
+                            "unlock": { "cost_points": 0, "owner": true },
+                            "payload": {
+                                "url_115": "https://115cdn.com/s/sw902fresh",
+                                "receive_code": "wxyz",
+                                "share_kind": "115",
+                                "offline_type": ""
+                            }
+                        })
+                        .to_string(),
+                        "",
+                    )
+                } else {
+                    (json!({ "code": "ok" }).to_string(), "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "d-parity-test".into(),
+            base_url: format!("http://{addr}"),
+            email: "a1@example.com".into(),
+            token: "tok-a1".into(),
+            accounts: vec![Dian115AccountSpec {
+                email: "a2@example.com".into(),
+                password: String::new(),
+                token: "tok-a2".into(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Put account #2 into risk cooldown and pre-cache unlocked share 901 locally.
+        src.accounts[1]
+            .client
+            .trigger_cooldown(Duration::from_secs(120), "风控测试冷却");
+        src.store.save_unlocked(UnlockedShareRecord {
+            share_id: 901,
+            resource_id: 500,
+            account: "a1@example.com".into(),
+            share_kind: "115".into(),
+            offline_type: String::new(),
+            url: "https://115cdn.com/s/sw901cached?password=abcd".into(),
+            receive_code: "abcd".into(),
+            cost_points: 50,
+            unlocked_at: 1_740_000_000,
+            ..Default::default()
+        });
+
+        // 1. P1-29: big_package_detail backfills local unlock cache for share 901 while leaving 902 locked.
+        let bp_resp = src
+            .execute_action("big_package_detail", &json!({ "resource_id": 500 }))
+            .await
+            .unwrap();
+        let bp_shares = bp_resp.data["shares"].as_array().unwrap();
+        assert_eq!(bp_shares.len(), 2);
+        let s901 = bp_shares.iter().find(|s| s["share_id"] == 901).unwrap();
+        assert_eq!(s901["cached_unlocked"], json!(true));
+        assert_eq!(
+            s901["cached_url"],
+            json!("https://115cdn.com/s/sw901cached?password=abcd")
+        );
+        assert_eq!(s901["cached_receive_code"], json!("abcd"));
+        assert_eq!(s901["is_unlocked"], json!(true));
+        assert_eq!(s901["unlock_cost"], json!(0));
+        let s902 = bp_shares.iter().find(|s| s["share_id"] == 902).unwrap();
+        assert_eq!(s902["cached_unlocked"], json!(false));
+        assert_eq!(s902["is_unlocked"], json!(false));
+        assert_eq!(s902["unlock_cost"], json!(80));
+
+        // 2. P1-29: collection_detail backfills local unlock cache for share 901 while leaving 903 locked.
+        let col_resp = src
+            .execute_action("collection_detail", &json!({ "collection_id": 77 }))
+            .await
+            .unwrap();
+        let col_items = col_resp.data["items"].as_array().unwrap();
+        assert_eq!(col_items.len(), 2);
+        let c901 = col_items.iter().find(|s| s["share_id"] == 901).unwrap();
+        assert_eq!(c901["cached_unlocked"], json!(true));
+        assert_eq!(
+            c901["cached_url"],
+            json!("https://115cdn.com/s/sw901cached?password=abcd")
+        );
+        assert_eq!(c901["cached_receive_code"], json!("abcd"));
+        assert_eq!(c901["is_unlocked"], json!(true));
+        assert_eq!(c901["unlock_cost"], json!(0));
+        let c903 = col_items.iter().find(|s| s["share_id"] == 903).unwrap();
+        assert_eq!(c903["cached_unlocked"], json!(false));
+        assert_eq!(c903["is_unlocked"], json!(false));
+        assert_eq!(c903["unlock_cost"], json!(20));
+
+        // 3. P2: entitlements exposes `in_risk_cooldown` and supports `account` filter.
+        let ent_all = src
+            .execute_action("entitlements", &json!({ "force": true }))
+            .await
+            .unwrap();
+        let ent_accounts = ent_all.data["accounts"].as_array().unwrap();
+        assert_eq!(ent_accounts.len(), 2);
+        let a1 = ent_accounts
+            .iter()
+            .find(|a| a["account_key"] == "a1@example.com")
+            .unwrap();
+        assert_eq!(a1["ok"], json!(true));
+        assert_eq!(a1["in_risk_cooldown"], json!(false));
+        assert_eq!(a1["entitlements"]["unlock_daily_remaining"], json!(18));
+        let a2 = ent_accounts
+            .iter()
+            .find(|a| a["account_key"] == "a2@example.com")
+            .unwrap();
+        assert_eq!(a2["ok"], json!(false));
+        assert_eq!(a2["in_risk_cooldown"], json!(true));
+
+        let ent_filtered = src
+            .execute_action("entitlements", &json!({ "account": "a2@example.com" }))
+            .await
+            .unwrap();
+        let filt_accounts = ent_filtered.data["accounts"].as_array().unwrap();
+        assert_eq!(filt_accounts.len(), 1);
+        assert_eq!(filt_accounts[0]["account_key"], json!("a2@example.com"));
+        assert_eq!(filt_accounts[0]["in_risk_cooldown"], json!(true));
+
+        assert!(
+            src.execute_action("entitlements", &json!({ "account": "missing@example.com" }))
+                .await
+                .is_err()
+        );
+
+        // 4. P2: unlock_share aligns all Go fields (`account_label`, `external_id`, `share_kind`, `offline_type`, `owner`, `entitlements`).
+        let unlock_resp = src
+            .execute_action(
+                "unlock_share",
+                &json!({ "share_id": 902, "resource_id": 500, "is_big_package": true }),
+            )
+            .await
+            .unwrap();
+        assert!(unlock_resp.ok);
+        assert_eq!(unlock_resp.data["share_id"], json!(902));
+        assert_eq!(unlock_resp.data["resource_id"], json!(500));
+        assert_eq!(unlock_resp.data["external_id"], json!("dian115:902:500"));
+        assert_eq!(unlock_resp.data["account_key"], json!("a1@example.com"));
+        assert_eq!(unlock_resp.data["account_label"], json!("a1@example.com"));
+        assert_eq!(unlock_resp.data["share_kind"], json!("115"));
+        assert_eq!(unlock_resp.data["offline_type"], json!(""));
+        assert_eq!(unlock_resp.data["owner"], json!(true));
+        assert_eq!(unlock_resp.data["is_big_package"], json!(true));
+        assert_eq!(
+            unlock_resp.data["entitlements"]["unlock_daily_remaining"],
+            json!(18)
+        );
     }
 }

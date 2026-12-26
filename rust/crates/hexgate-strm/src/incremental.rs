@@ -13,8 +13,8 @@ use crate::baseline::{
     ObservedFile,
 };
 use crate::generator::{
-    effective_cache_driver_name, effective_output_dir, vfs_file_to_remote_cache_row,
-    StrmGeneratedEntry, StrmGenerator, StrmRunOptions, StrmRunReport,
+    effective_cache_driver_name, effective_output_dir, resolve_effective_task_for_driver,
+    vfs_file_to_remote_cache_row, StrmGeneratedEntry, StrmGenerator, StrmRunOptions, StrmRunReport,
 };
 
 const INCREMENTAL_PAGE_LIMIT: usize = 500;
@@ -543,6 +543,8 @@ impl IncrementalSyncer {
             .collect();
 
         for task in enabled_tasks {
+            let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
+            let task = &effective_task;
             let (baseline_key, loaded_meta) = self
                 .load_task_baseline(
                     account_key,

@@ -22,6 +22,7 @@ use sha2::Sha256;
 use sqlx::FromRow;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::economy::{
@@ -30,6 +31,7 @@ use crate::economy::{
     TX_TYPE_ORDER_POINTS_UNHOLD,
 };
 use crate::emby_client::EmbyHttpClient;
+use crate::notification::{NotificationService, RichNotificationPayload};
 
 const PROVISIONING_HKDF_INFO: &[u8] = b"hexgate-payment-provisioning-v1";
 const ORDER_ID_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -769,7 +771,7 @@ pub fn verify_epay_notify_params(
     let trade_status = params
         .get("trade_status")
         .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|| "TRADE_SUCCESS".into());
+        .unwrap_or_default();
     Ok(EpayNotifyPayload {
         out_trade_no,
         trade_no,
@@ -1035,6 +1037,8 @@ pub struct MarkPaidOutcome {
     pub transitioned: bool,
     pub already_paid: bool,
     pub late_payment: bool,
+    #[serde(default)]
+    pub manual_review: bool,
     pub verify_source: String,
 }
 
@@ -1228,6 +1232,7 @@ struct PaymentRuntimeConfig {
     provisioning_key: [u8; 32],
     order_limiter: SlidingWindowLimiter,
     refresh_limiter: SlidingWindowLimiter,
+    notifier: Option<NotificationService>,
 }
 
 impl Default for PaymentRuntimeConfig {
@@ -1246,6 +1251,7 @@ impl Default for PaymentRuntimeConfig {
             notify_base_url: String::new(),
             reserved_usernames: Vec::new(),
             provisioning_key: fallback_key,
+            notifier: None,
         }
     }
 }
@@ -1254,6 +1260,7 @@ impl Default for PaymentRuntimeConfig {
 pub struct PaymentService {
     store: Store,
     runtime: Arc<RwLock<PaymentRuntimeConfig>>,
+    notify_async_fulfill: Arc<AtomicBool>,
 }
 
 impl PaymentService {
@@ -1261,6 +1268,67 @@ impl PaymentService {
         Self {
             store,
             runtime: Arc::new(RwLock::new(PaymentRuntimeConfig::default())),
+            notify_async_fulfill: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Attach a [`NotificationService`] for real-time payment anomaly alerts
+    /// (`grant_failed`, `late_payment`, `amount_mismatch`, `provider_mismatch`, `refund_conflict`).
+    pub fn with_notifier(self, notifier: NotificationService) -> Self {
+        self.set_notifier(notifier);
+        self
+    }
+
+    pub fn set_notifier(&self, notifier: NotificationService) {
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.notifier = Some(notifier);
+        }
+    }
+
+    /// Control whether webhook callbacks (`handle_epay_notify` / `handle_xorpay_notify`) dispatch
+    /// `grant_order` asynchronously via `tokio::spawn` (default `true` so slow Emby provisioning
+    /// never times out payment gateway webhook retries).
+    pub fn with_notify_async_fulfill(self, enabled: bool) -> Self {
+        self.set_notify_async_fulfill(enabled);
+        self
+    }
+
+    pub fn set_notify_async_fulfill(&self, enabled: bool) {
+        self.notify_async_fulfill.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn notify_async_fulfill(&self) -> bool {
+        self.notify_async_fulfill.load(Ordering::Relaxed)
+    }
+
+    fn emit_payment_alert(&self, kind: &str, order_id: &str, title: &str, detail: &str) {
+        if matches!(
+            kind,
+            "grant_failed" | "refund_conflict" | "late_points_insufficient"
+        ) {
+            error!(kind = %kind, order_id = %order_id, "{title}: {detail}");
+        } else {
+            warn!(kind = %kind, order_id = %order_id, "{title}: {detail}");
+        }
+        let notifier = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|rt| rt.notifier.clone());
+        let Some(notifier) = notifier else {
+            return;
+        };
+        let throttle_key = format!("pay_alert:{kind}:{order_id}");
+        if notifier.should_suppress(&throttle_key, 300) {
+            return;
+        }
+        let payload = RichNotificationPayload::new(title, detail).with_event_type("payment");
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = notifier.send_rich_notification(&payload).await {
+                    warn!(error = %e, "payment anomaly realtime notification dispatch failed");
+                }
+            });
         }
     }
 
@@ -1811,18 +1879,6 @@ impl PaymentService {
             ));
         }
 
-        if enforce_governance {
-            let min_cents = payment_cfg.effective_min_amount_cents();
-            let max_cents = payment_cfg.effective_max_amount_cents();
-            if product.price_cents < min_cents || product.price_cents > max_cents {
-                return Err(HexError::InvalidInput(format!(
-                    "订单金额超出允许范围（¥{} ~ ¥{}）",
-                    cents_to_yuan(min_cents),
-                    cents_to_yuan(max_cents)
-                )));
-            }
-        }
-
         let kind_lc = product.product_type.trim().to_ascii_lowercase();
         let is_plan_new = matches!(kind_lc.as_str(), "plan_new" | "new");
 
@@ -1988,6 +2044,19 @@ impl PaymentService {
         }
 
         let payable = (product.price_cents - discount_cents).max(1);
+        // P1-32: enforce min/max governance bounds on final post-discount payable amount.
+        // Returning Err before tx.commit() automatically rolls back stock reservation & points hold.
+        if enforce_governance {
+            let min_cents = payment_cfg.effective_min_amount_cents();
+            let max_cents = payment_cfg.effective_max_amount_cents();
+            if payable < min_cents || payable > max_cents {
+                return Err(HexError::InvalidInput(format!(
+                    "实付金额超出允许范围（¥{} ~ ¥{}）",
+                    cents_to_yuan(min_cents),
+                    cents_to_yuan(max_cents)
+                )));
+            }
+        }
         let allowed_lib_ids_raw: Option<String> = sqlx::query_scalar(
             "SELECT allowed_library_ids_json FROM payment_products WHERE id = ?",
         )
@@ -2238,7 +2307,7 @@ impl PaymentService {
     /// Idempotently mark an order paid (internal/admin call without callback money field).
     pub async fn mark_order_paid(&self, order_id: &str, provider_order_id: &str) -> Result<bool> {
         let out = self
-            .mark_order_paid_core(order_id, provider_order_id, None, false, "manual", "{}")
+            .mark_order_paid_core(order_id, provider_order_id, None, false, None, "manual", "{}")
             .await?;
         Ok(out.transitioned)
     }
@@ -2252,7 +2321,7 @@ impl PaymentService {
         paid_cents: Option<i64>,
     ) -> Result<bool> {
         let out = self
-            .mark_order_paid_core(order_id, provider_order_id, paid_cents, false, "notify", "{}")
+            .mark_order_paid_core(order_id, provider_order_id, paid_cents, false, None, "notify", "{}")
             .await?;
         Ok(out.transitioned)
     }
@@ -2261,7 +2330,8 @@ impl PaymentService {
     /// - REJECTS missing `paid_cents` (`None`)!
     /// - REJECTS any mismatch (`paid_cents != order.amount_cents`)!
     /// - Safely transitions `unpaid`, `expired`, OR `closed` orders to `paid` (flagging
-    ///   `late_payment = 1` and writing `late_paid` audit event when previously expired/closed).
+    ///   `late_payment = 1`, re-holding refunded discount points on late payments, and writing
+    ///   `late_paid` audit event when previously expired/closed).
     pub async fn mark_order_paid_strict(
         &self,
         order_id: &str,
@@ -2275,18 +2345,44 @@ impl PaymentService {
             provider_order_id,
             paid_cents,
             true,
+            None,
             verify_source,
             raw_payload,
         )
         .await
     }
 
+    /// Strict paid CAS additionally verifying that the callback channel `expected_provider`
+    /// matches `payment_orders.provider` (case-insensitive, P1-32).
+    pub async fn mark_order_paid_strict_for_provider(
+        &self,
+        order_id: &str,
+        provider_order_id: &str,
+        paid_cents: Option<i64>,
+        expected_provider: Option<&str>,
+        verify_source: &str,
+        raw_payload: &str,
+    ) -> Result<MarkPaidOutcome> {
+        self.mark_order_paid_core(
+            order_id,
+            provider_order_id,
+            paid_cents,
+            true,
+            expected_provider,
+            verify_source,
+            raw_payload,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn mark_order_paid_core(
         &self,
         order_id: &str,
         provider_order_id: &str,
         paid_cents: Option<i64>,
         require_amount: bool,
+        expected_provider: Option<&str>,
         verify_source: &str,
         raw_payload: &str,
     ) -> Result<MarkPaidOutcome> {
@@ -2307,23 +2403,74 @@ impl PaymentService {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.store.begin_immediate().await?;
 
-        type OrderPayMeta = (String, String, i64, i64);
+        type OrderPayMeta = (
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+        );
         let meta: Option<OrderPayMeta> = sqlx::query_as(
-            "SELECT product_id, pay_status, stock_reserved, amount_cents FROM payment_orders WHERE order_id = ?",
+            r#"SELECT product_id, provider, pay_status, stock_reserved, amount_cents,
+                      emby_user_id, emby_user_name, points_used, points_held, grant_status
+               FROM payment_orders WHERE order_id = ?"#,
         )
         .bind(order_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let Some((product_id, pay_status, stock_reserved, expected_cents)) = meta else {
+        let Some((
+            product_id,
+            order_provider,
+            pay_status,
+            stock_reserved,
+            expected_cents,
+            emby_user_id,
+            emby_user_name,
+            points_used,
+            points_held,
+            current_grant_status,
+        )) = meta
+        else {
             return Err(HexError::NotFound(format!("order not found: {order_id}")));
         };
+
+        // P1-32: Reject cross-provider callback spoofing (e.g. EPay callback for a XorPay order)
+        if let Some(exp_prov) = expected_provider.map(str::trim).filter(|s| !s.is_empty())
+            && !order_provider.trim().eq_ignore_ascii_case(exp_prov)
+        {
+            drop(tx);
+            let msg = format!(
+                "回调渠道 {exp_prov} 与订单归属渠道 {order_provider} 不匹配（order={order_id}）"
+            );
+            self.record_event(
+                order_id,
+                EVENT_NOTIFY_REJECTED,
+                verify_source,
+                &msg,
+                raw_payload,
+            )
+            .await;
+            self.emit_payment_alert(
+                "provider_mismatch",
+                order_id,
+                "支付回调渠道不匹配告警",
+                &msg,
+            );
+            return Err(HexError::InvalidInput(msg));
+        }
 
         if matches!(
             pay_status.as_str(),
             "paid" | "partial_refunded" | "refunded"
         ) {
+            let manual_review = current_grant_status == "manual_review";
             tx.commit()
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
@@ -2332,6 +2479,7 @@ impl PaymentService {
                 transitioned: false,
                 already_paid: true,
                 late_payment: false,
+                manual_review,
                 verify_source: verify_source.to_owned(),
             });
         }
@@ -2353,6 +2501,12 @@ impl PaymentService {
                 raw_payload,
             )
             .await;
+            self.emit_payment_alert(
+                "amount_mismatch",
+                order_id,
+                "支付回调金额不一致告警",
+                &msg,
+            );
             return Err(HexError::InvalidInput(msg));
         }
 
@@ -2363,27 +2517,90 @@ impl PaymentService {
         }
 
         let is_late = matches!(pay_status.as_str(), "expired" | "closed");
-        let res = sqlx::query(
-            r#"UPDATE payment_orders
-               SET pay_status = 'paid',
-                   provider_order_id = CASE WHEN ? <> '' THEN ? ELSE provider_order_id END,
-                   verify_source = ?,
-                   late_payment = ?,
-                   paid_at = ?,
-                   stock_reserved = 0,
-                   updated_at = ?
-               WHERE order_id = ? AND pay_status IN ('unpaid', 'expired', 'closed')"#,
-        )
-        .bind(provider_order_id.trim())
-        .bind(provider_order_id.trim())
-        .bind(verify_source)
-        .bind(if is_late { 1_i64 } else { 0_i64 })
-        .bind(&now)
-        .bind(&now)
-        .bind(order_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+        // P1-33: On late payments whose held discount points were already refunded on expiry/close,
+        // atomically re-deduct `points_used` using idempotency key `late_hold:{order_id}`. If the
+        // user no longer has sufficient balance, STILL book `pay_status = 'paid'` (money arrived)
+        // but mark `grant_status = 'manual_review'` to block automatic entitlement fulfillment!
+        let mut next_points_held = points_held;
+        let mut late_points_insufficient = false;
+        if is_late && points_used > 0 && points_held == 0 && !emby_user_id.trim().is_empty() {
+            match adjust_granules_tx(
+                &mut tx,
+                &AdjustGranulesRequest {
+                    emby_user_id: emby_user_id.clone(),
+                    emby_user_name: emby_user_name.clone(),
+                    delta: -points_used,
+                    tx_type: TX_TYPE_ORDER_POINTS_HOLD.into(),
+                    related_type: "payment_order".into(),
+                    related_id: order_id.to_owned(),
+                    related_order_id: order_id.to_owned(),
+                    idempotency_key: format!("late_hold:{order_id}"),
+                    note: format!("晚到款订单 {order_id} 补扣已退回的抵扣积分"),
+                    operator: "system".into(),
+                    allow_clamp_to_zero: false,
+                },
+                &now,
+            )
+            .await
+            {
+                Ok(_) => {
+                    next_points_held = 1;
+                }
+                Err(_) => {
+                    late_points_insufficient = true;
+                }
+            }
+        }
+
+        let res = if late_points_insufficient {
+            sqlx::query(
+                r#"UPDATE payment_orders
+                   SET pay_status = 'paid',
+                       grant_status = 'manual_review',
+                       last_error = '晚到款积分余额不足以补扣抵扣积分，需人工核查',
+                       provider_order_id = CASE WHEN ? <> '' THEN ? ELSE provider_order_id END,
+                       verify_source = ?,
+                       late_payment = 1,
+                       paid_at = ?,
+                       stock_reserved = 0,
+                       points_held = 0,
+                       updated_at = ?
+                   WHERE order_id = ? AND pay_status IN ('unpaid', 'expired', 'closed')"#,
+            )
+            .bind(provider_order_id.trim())
+            .bind(provider_order_id.trim())
+            .bind(verify_source)
+            .bind(&now)
+            .bind(&now)
+            .bind(order_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+        } else {
+            sqlx::query(
+                r#"UPDATE payment_orders
+                   SET pay_status = 'paid',
+                       provider_order_id = CASE WHEN ? <> '' THEN ? ELSE provider_order_id END,
+                       verify_source = ?,
+                       late_payment = ?,
+                       paid_at = ?,
+                       stock_reserved = 0,
+                       points_held = ?,
+                       updated_at = ?
+                   WHERE order_id = ? AND pay_status IN ('unpaid', 'expired', 'closed')"#,
+            )
+            .bind(provider_order_id.trim())
+            .bind(provider_order_id.trim())
+            .bind(verify_source)
+            .bind(if is_late { 1_i64 } else { 0_i64 })
+            .bind(&now)
+            .bind(next_points_held)
+            .bind(&now)
+            .bind(order_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+        };
 
         if res.rows_affected() == 0 {
             tx.commit()
@@ -2394,6 +2611,7 @@ impl PaymentService {
                 transitioned: false,
                 already_paid: true,
                 late_payment: false,
+                manual_review: false,
                 verify_source: verify_source.to_owned(),
             });
         }
@@ -2420,31 +2638,54 @@ impl PaymentService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let (ev_type, ev_msg) = if is_late {
-            (
-                EVENT_LATE_PAID,
-                format!("订单超时/关闭后收到晚到款（来源：{verify_source}），已安全转入已支付等待履约"),
-            )
+        if late_points_insufficient {
+            let msg = format!(
+                "订单 {order_id} 晚到款已记账，但用户积分余额不足以补扣已退回的 {points_used} 抵扣积分，已阻断自动履约并转入人工核查（manual_review）"
+            );
+            self.record_event(order_id, EVENT_LATE_PAID, verify_source, &msg, raw_payload)
+                .await;
+            self.emit_payment_alert(
+                "late_points_insufficient",
+                order_id,
+                "晚到款积分不足阻断履约告警",
+                &msg,
+            );
+        } else if is_late {
+            let msg = if points_used > 0 && next_points_held > 0 {
+                format!(
+                    "订单超时/关闭后收到晚到款（来源：{verify_source}），已补扣 {points_used} 抵扣积分并安全转入已支付等待履约"
+                )
+            } else {
+                format!("订单超时/关闭后收到晚到款（来源：{verify_source}），已安全转入已支付等待履约")
+            };
+            self.record_event(order_id, EVENT_LATE_PAID, verify_source, &msg, raw_payload)
+                .await;
+            self.emit_payment_alert("late_payment", order_id, "订单晚到款告警", &msg);
         } else {
-            (
+            self.record_event(
+                order_id,
                 EVENT_PAID,
-                format!("支付成功确认（来源：{verify_source}）"),
+                verify_source,
+                &format!("支付成功确认（来源：{verify_source}）"),
+                raw_payload,
             )
-        };
-        self.record_event(order_id, ev_type, verify_source, &ev_msg, raw_payload)
             .await;
+        }
 
         Ok(MarkPaidOutcome {
             order_id: order_id.to_owned(),
             transitioned: true,
             already_paid: false,
             late_payment: is_late,
+            manual_review: late_points_insufficient,
             verify_source: verify_source.to_owned(),
         })
     }
 
     /// Complete EPay webhook handler: verifies signature, enforces non-empty exact `money`,
-    /// performs late-payment CAS, records `payment_events`, and fulfills entitlement.
+    /// requires `trade_status == TRADE_SUCCESS`, verifies channel ownership (`epay`), performs
+    /// late-payment CAS, records `payment_events`, and dispatches entitlement fulfillment
+    /// (asynchronously via `tokio::spawn` by default so slow Emby never times out the gateway).
     pub async fn handle_epay_notify(
         &self,
         params: &BTreeMap<String, String>,
@@ -2466,15 +2707,25 @@ impl PaymentService {
             }
         };
 
-        if !parsed.trade_status.is_empty() && parsed.trade_status != "TRADE_SUCCESS" {
-            return Ok(NotifyHandleResult {
-                order_id: parsed.out_trade_no,
-                transitioned: false,
-                already_paid: false,
-                late_payment: false,
-                granted: false,
-                ignored_status: Some(parsed.trade_status),
-            });
+        // P1-32: Strictly require `TRADE_SUCCESS` (case-insensitive); NEVER allow empty status!
+        if !parsed.trade_status.eq_ignore_ascii_case("TRADE_SUCCESS") {
+            let status_label = if parsed.trade_status.is_empty() {
+                "<empty>"
+            } else {
+                parsed.trade_status.as_str()
+            };
+            let msg = format!(
+                "EPay 回调 trade_status 无效（{status_label}，必须为 TRADE_SUCCESS），已拒绝入账"
+            );
+            self.record_event(
+                &parsed.out_trade_no,
+                EVENT_NOTIFY_REJECTED,
+                "epay",
+                &msg,
+                &raw_json,
+            )
+            .await;
+            return Err(HexError::InvalidInput(msg));
         }
 
         self.record_event(
@@ -2490,17 +2741,29 @@ impl PaymentService {
         .await;
 
         let mark = self
-            .mark_order_paid_strict(
+            .mark_order_paid_strict_for_provider(
                 &parsed.out_trade_no,
                 &parsed.trade_no,
                 Some(parsed.money_cents),
+                Some("epay"),
                 "notify",
                 &raw_json,
             )
             .await?;
 
-        let granted = if mark.transitioned || mark.already_paid {
-            self.grant_order(&parsed.out_trade_no).await.unwrap_or(false)
+        let granted = if (mark.transitioned || mark.already_paid) && !mark.manual_review {
+            if self.notify_async_fulfill() {
+                let svc = self.clone();
+                let oid = parsed.out_trade_no.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = svc.grant_order(&oid).await {
+                        warn!(order_id = %oid, error = %e, "async epay notify grant_order failed");
+                    }
+                });
+                false
+            } else {
+                self.grant_order(&parsed.out_trade_no).await.unwrap_or(false)
+            }
         } else {
             false
         };
@@ -2516,7 +2779,8 @@ impl PaymentService {
     }
 
     /// Complete XorPay webhook handler: verifies signature, enforces non-empty exact `pay_price`,
-    /// performs late-payment CAS, records `payment_events`, and fulfills entitlement.
+    /// verifies channel ownership (`xorpay`), performs late-payment CAS, records `payment_events`,
+    /// and dispatches entitlement fulfillment (asynchronously via `tokio::spawn` by default).
     pub async fn handle_xorpay_notify(
         &self,
         params: &BTreeMap<String, String>,
@@ -2557,17 +2821,29 @@ impl PaymentService {
         .await;
 
         let mark = self
-            .mark_order_paid_strict(
+            .mark_order_paid_strict_for_provider(
                 &parsed.order_id,
                 &parsed.provider_order_id,
                 Some(parsed.pay_price_cents),
+                Some("xorpay"),
                 "notify",
                 &parsed.raw,
             )
             .await?;
 
-        let granted = if mark.transitioned || mark.already_paid {
-            self.grant_order(&parsed.order_id).await.unwrap_or(false)
+        let granted = if (mark.transitioned || mark.already_paid) && !mark.manual_review {
+            if self.notify_async_fulfill() {
+                let svc = self.clone();
+                let oid = parsed.order_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = svc.grant_order(&oid).await {
+                        warn!(order_id = %oid, error = %e, "async xorpay notify grant_order failed");
+                    }
+                });
+                false
+            } else {
+                self.grant_order(&parsed.order_id).await.unwrap_or(false)
+            }
         } else {
             false
         };
@@ -2739,6 +3015,12 @@ impl PaymentService {
                     "{}",
                 )
                 .await;
+                self.emit_payment_alert(
+                    "grant_failed",
+                    order_id,
+                    "支付订单权益发放失败告警",
+                    &format!("订单 {order_id} 权益发放失败：{err_msg}"),
+                );
                 return Err(e);
             }
         };
@@ -3297,11 +3579,13 @@ impl PaymentService {
                         &q.provider_order_id,
                         None,
                         false,
+                        Some("xorpay"),
                         "query",
                         &q.raw,
                     )
                     .await
                     && mark.transitioned
+                    && !mark.manual_review
                 {
                     let _ = self.grant_order(&order_id).await;
                 }
@@ -3364,6 +3648,11 @@ impl PaymentService {
             req.reason.trim()
         };
 
+        // P0-6: Acquire SQLite immediate write lock BEFORE reading refunded balance & in-flight
+        // pending refunds, and atomically commit the `status = 'pending'` mutex row BEFORE calling
+        // upstream real-money gateway refund!
+        let mut init_tx = self.store.begin_immediate().await?;
+
         type RefundOrderMeta = (
             String,
             String,
@@ -3387,7 +3676,7 @@ impl PaymentService {
                FROM payment_orders WHERE order_id = ?"#,
         )
         .bind(order_id)
-        .fetch_optional(self.store.pool())
+        .fetch_optional(&mut *init_tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
@@ -3417,7 +3706,21 @@ impl PaymentService {
             ));
         }
 
-        let remaining = amount_cents - already_refunded;
+        let (pending_sum, pending_count): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(amount_cents), 0), COUNT(*) FROM payment_refunds WHERE order_id = ? AND status = 'pending'",
+        )
+        .bind(order_id)
+        .fetch_one(&mut *init_tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        if pending_count > 0 {
+            return Err(HexError::InvalidInput(
+                "该订单有正在处理中的退款，请稍候再试".into(),
+            ));
+        }
+
+        let remaining = amount_cents - already_refunded - pending_sum;
         if remaining <= 0 {
             return Err(HexError::InvalidInput("order already fully refunded".into()));
         }
@@ -3426,7 +3729,7 @@ impl PaymentService {
         } else {
             req.amount_cents
         };
-        if refund_amt > remaining {
+        if refund_amt > remaining || already_refunded + pending_sum + refund_amt > amount_cents {
             return Err(HexError::InvalidInput(format!(
                 "refund amount {refund_amt} exceeds remaining refundable {remaining}"
             )));
@@ -3454,9 +3757,14 @@ impl PaymentService {
         .bind(operator)
         .bind(&now)
         .bind(&now)
-        .execute(self.store.pool())
+        .execute(&mut *init_tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+
+        init_tx
+            .commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
 
         // Strictly require a real upstream gateway refund — NEVER fall back to a silent local fake refund!
         let (gateway_called, provider_raw) = if provider.eq_ignore_ascii_case("xorpay") {
@@ -3544,8 +3852,43 @@ impl PaymentService {
             .map_err(|e| HexError::Other(e.to_string()))?
         };
         if cas.rows_affected() == 0 {
+            // P0-6: NEVER leave a zombie `'pending'` row when upstream already refunded money!
+            error!(
+                order_id = %order_id,
+                refund_id = %refund_id,
+                amount_cents = refund_amt,
+                "CRITICAL: upstream gateway refund succeeded but payment_orders CAS affected 0 rows; marking refund conflict_manual_review"
+            );
+            let _ = sqlx::query(
+                "UPDATE payment_refunds SET status = 'conflict_manual_review', revoke_result_json = ?, provider_raw = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&revoke_json)
+            .bind(&provider_raw)
+            .bind(&done_ts)
+            .bind(&refund_id)
+            .execute(&mut *tx)
+            .await;
+            let _ = tx.commit().await;
+            let conflict_msg = format!(
+                "上游已退款 ¥{}，但订单状态 CAS 冲突（refund_id={refund_id}），已标记 conflict_manual_review 需立即人工核查",
+                cents_to_yuan(refund_amt)
+            );
+            self.record_event(
+                order_id,
+                EVENT_REFUND_FAILED,
+                operator,
+                &conflict_msg,
+                &provider_raw,
+            )
+            .await;
+            self.emit_payment_alert(
+                "refund_conflict",
+                order_id,
+                "支付退款状态冲突高危告警",
+                &conflict_msg,
+            );
             return Err(HexError::InvalidInput(
-                "concurrent refund conflict on order".into(),
+                "concurrent refund conflict on order; marked conflict_manual_review".into(),
             ));
         }
 
@@ -3826,11 +4169,12 @@ impl PaymentService {
                         &q.provider_order_id,
                         None,
                         false,
+                        Some("xorpay"),
                         "query",
                         &q.raw,
                     )
                     .await?;
-                if mark.transitioned || mark.already_paid {
+                if (mark.transitioned || mark.already_paid) && !mark.manual_review {
                     let _ = self.grant_order(order_id).await;
                 }
             }
@@ -4007,7 +4351,7 @@ impl PaymentService {
                       amount_cents, pay_status, grant_status, grant_attempts, last_error,
                       late_payment, verify_source, created_at, paid_at, updated_at
                FROM payment_orders
-               WHERE pay_status = 'paid' AND grant_status = 'failed'
+               WHERE pay_status = 'paid' AND grant_status IN ('failed', 'manual_review')
                ORDER BY updated_at DESC LIMIT 50"#,
         )
         .fetch_all(self.store.pool())
@@ -4016,7 +4360,12 @@ impl PaymentService {
         let failed_grants: Vec<AnomalyOrderItem> = failed_raw
             .into_iter()
             .map(|o| {
-                let (code, label) = if o.grant_attempts >= MAX_AUTO_GRANT_ATTEMPTS {
+                let (code, label) = if o.grant_status == "manual_review" {
+                    (
+                        "manual_review",
+                        "晚到款抵扣积分不足，已阻断自动履约需人工核查".into(),
+                    )
+                } else if o.grant_attempts >= MAX_AUTO_GRANT_ATTEMPTS {
                     (
                         "grant_exhausted",
                         format!(
@@ -4066,7 +4415,7 @@ impl PaymentService {
             .collect();
 
         let (refund_issues_count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM payment_refunds WHERE status IN ('pending', 'failed') AND created_at >= ?",
+            "SELECT COUNT(*) FROM payment_refunds WHERE status IN ('pending', 'failed', 'conflict_manual_review') AND created_at >= ?",
         )
         .bind(&late_since)
         .fetch_one(self.store.pool())
@@ -4511,11 +4860,13 @@ impl PaymentReconciler {
                             &q.provider_order_id,
                             None,
                             false,
+                            Some("xorpay"),
                             "query",
                             &q.raw,
                         )
                         .await
                         && mark.transitioned
+                        && !mark.manual_review
                     {
                         sum.paid_recovered += 1;
                         let _ = self.service.grant_order(&order_id).await;
@@ -4946,5 +5297,377 @@ mod tests {
             1000,
             "disabled economy must not deduct or hold points on checkout"
         );
+    }
+
+    #[tokio::test]
+    async fn p0_6_concurrent_pending_refund_is_rejected_before_upstream_call() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                refund_enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"p0-6-refund-secret",
+        )
+        .unwrap();
+        pay.seed_default_products().await.unwrap();
+        eco.ensure_user_account("u-ref", "ref_user").await.unwrap();
+
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-ref".into(),
+                emby_user_name: "ref_user".into(),
+                provider: "xorpay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(pay.mark_order_paid(&ord.order_id, "aoid_ref_1").await.unwrap());
+
+        // Simulate an already-in-flight pending refund row
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO payment_refunds
+               (id, order_id, provider, provider_order_id, amount_cents, status, revoke_entitlement,
+                reason, operator, created_at, updated_at)
+               VALUES ('rf_inflight_1', ?, 'xorpay', 'aoid_ref_1', 1500, 'pending', 1, 'in flight', 'admin', ?, ?)"#,
+        )
+        .bind(&ord.order_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Second concurrent refund MUST be rejected BEFORE reaching upstream gateway (even though XorPay is unconfigured)
+        let err = pay
+            .refund_order_full(&RefundOrderRequest {
+                order_id: ord.order_id.clone(),
+                amount_cents: 1500,
+                reason: "double click".into(),
+                revoke_entitlement: true,
+                call_gateway: true,
+                operator: "admin".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("正在处理中的退款"),
+            "expected in-flight pending refund mutex error, got: {err}"
+        );
+
+        let (refund_rows,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM payment_refunds WHERE order_id = ?")
+                .bind(&ord.order_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(refund_rows, 1, "must not insert a second refund row while one is pending");
+    }
+
+    #[tokio::test]
+    async fn p1_32_post_discount_amount_limits_provider_mismatch_and_strict_epay_trade_status() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                min_amount_cents: 1200,
+                max_amount_cents: 50000,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"p1-32-secret",
+        )
+        .unwrap()
+        .with_notify_async_fulfill(false);
+
+        pay.seed_default_products().await.unwrap();
+        eco.ensure_user_account("u-p132", "buyer").await.unwrap();
+        eco.admin_airdrop(&["u-p132".into()], 500, "seed", "admin")
+            .await
+            .unwrap();
+
+        // prod_month is 1500 cents (>= 1200), but 37 pts discounts 370 cents -> payable = 1130 (< 1200)!
+        // Must be rejected AND roll back held points & reserved stock.
+        let err = pay
+            .create_order_full(&CreateOrderFullRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-p132".into(),
+                emby_user_name: "buyer".into(),
+                points_used: 500,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                call_gateway: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("实付金额超出允许范围"));
+        assert_eq!(
+            eco.get_user_balance("u-p132").await.unwrap(),
+            500,
+            "rolled-back order must not deduct user points"
+        );
+
+        // Create a valid XorPay order (payable = 1500 >= 1200)
+        let xor_ord = pay
+            .create_order_full(&CreateOrderFullRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-p132".into(),
+                emby_user_name: "buyer".into(),
+                points_used: 0,
+                provider: "xorpay".into(),
+                pay_type: "alipay".into(),
+                call_gateway: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Cross-provider callback: EPay notify attempting to mark a XorPay order paid MUST be rejected
+        let mut cross_epay = BTreeMap::new();
+        cross_epay.insert("out_trade_no".into(), xor_ord.summary.order_id.clone());
+        cross_epay.insert("trade_no".into(), "EP_SPOOF".into());
+        cross_epay.insert("money".into(), "15.00".into());
+        cross_epay.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        cross_epay.insert("sign".into(), sign_epay_params(&cross_epay, "epsec"));
+        let cross_err = pay
+            .handle_epay_notify(&cross_epay, "epsec")
+            .await
+            .unwrap_err();
+        assert!(cross_err.to_string().contains("不匹配"));
+
+        // Create a valid EPay order and test strict trade_status enforcement
+        let ep_ord = pay
+            .create_order_full(&CreateOrderFullRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-p132".into(),
+                emby_user_name: "buyer".into(),
+                points_used: 0,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                call_gateway: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Missing/empty trade_status MUST be rejected (no longer defaulted to TRADE_SUCCESS)
+        let mut empty_status = BTreeMap::new();
+        empty_status.insert("out_trade_no".into(), ep_ord.summary.order_id.clone());
+        empty_status.insert("trade_no".into(), "EP_EMPTY".into());
+        empty_status.insert("money".into(), "15.00".into());
+        empty_status.insert("sign".into(), sign_epay_params(&empty_status, "epsec"));
+        assert!(pay.handle_epay_notify(&empty_status, "epsec").await.is_err());
+
+        // Non-TRADE_SUCCESS status MUST also be rejected
+        let mut pending_status = BTreeMap::new();
+        pending_status.insert("out_trade_no".into(), ep_ord.summary.order_id.clone());
+        pending_status.insert("trade_no".into(), "EP_PEND".into());
+        pending_status.insert("money".into(), "15.00".into());
+        pending_status.insert("trade_status".into(), "WAIT_BUYER_PAY".into());
+        pending_status.insert("sign".into(), sign_epay_params(&pending_status, "epsec"));
+        assert!(pay.handle_epay_notify(&pending_status, "epsec").await.is_err());
+
+        // Exact TRADE_SUCCESS succeeds
+        let mut ok_epay = BTreeMap::new();
+        ok_epay.insert("out_trade_no".into(), ep_ord.summary.order_id.clone());
+        ok_epay.insert("trade_no".into(), "EP_OK".into());
+        ok_epay.insert("money".into(), "15.00".into());
+        ok_epay.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        ok_epay.insert("sign".into(), sign_epay_params(&ok_epay, "epsec"));
+        let res = pay.handle_epay_notify(&ok_epay, "epsec").await.unwrap();
+        assert!(res.transitioned);
+        assert!(res.granted);
+    }
+
+    #[tokio::test]
+    async fn p1_33_late_payment_reholds_points_when_sufficient_and_blocks_grant_when_insufficient() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"p1-33-late-points-secret",
+        )
+        .unwrap()
+        .with_notify_async_fulfill(false);
+
+        pay.seed_default_products().await.unwrap();
+        eco.ensure_user_account("u-rich", "rich").await.unwrap();
+        eco.ensure_user_account("u-spent", "spent").await.unwrap();
+        eco.admin_airdrop(&["u-rich".into(), "u-spent".into()], 100, "seed", "admin")
+            .await
+            .unwrap();
+
+        // Case 1: Sufficient points on late payment -> re-deducts 20 pts, sets points_held=1, fulfills order
+        let ord_ok = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-rich".into(),
+                emby_user_name: "rich".into(),
+                points_used: 20, // 200 cents discount -> payable = 1300 cents
+                provider: "xorpay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ord_ok.payable_cents, 1300);
+        assert_eq!(eco.get_user_balance("u-rich").await.unwrap(), 80);
+
+        // Expire order -> refunds 20 pts back to 100
+        assert!(pay.expire_order(&ord_ok.order_id, "reconciler", "timeout").await.unwrap());
+        assert_eq!(eco.get_user_balance("u-rich").await.unwrap(), 100);
+
+        // Late XorPay callback arrives -> re-holds 20 pts (balance -> 80) and grants entitlement
+        let mut late_ok = BTreeMap::new();
+        late_ok.insert("aoid".into(), "aoid_late_rich".into());
+        late_ok.insert("order_id".into(), ord_ok.order_id.clone());
+        late_ok.insert("pay_price".into(), "13.00".into());
+        late_ok.insert("pay_time".into(), "2026-12-26 12:00:00".into());
+        late_ok.insert(
+            "sign".into(),
+            sign_xorpay_callback("aoid_late_rich", &ord_ok.order_id, "13.00", "2026-12-26 12:00:00", "xsec"),
+        );
+        let r_ok = pay.handle_xorpay_notify(&late_ok, "xsec").await.unwrap();
+        assert!(r_ok.transitioned);
+        assert!(r_ok.late_payment);
+        assert!(r_ok.granted, "sufficient points on late payment must fulfill");
+        // 80 remaining + 5% cashback of 13.00 CNY (1300 * 10 * 5 / 10000 = 6 pts) = 86
+        let (points_held_after,): (i64,) =
+            sqlx::query_as("SELECT points_held FROM payment_orders WHERE order_id = ?")
+                .bind(&ord_ok.order_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(points_held_after, 1);
+        assert_eq!(eco.get_user_balance("u-rich").await.unwrap(), 86);
+
+        // Case 2: User spent the refunded points before late callback arrives -> MUST book paid,
+        // set grant_status='manual_review', and BLOCK automatic fulfillment!
+        let ord_bad = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-spent".into(),
+                emby_user_name: "spent".into(),
+                points_used: 20,
+                provider: "xorpay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(pay.expire_order(&ord_bad.order_id, "reconciler", "timeout").await.unwrap());
+        assert_eq!(eco.get_user_balance("u-spent").await.unwrap(), 100);
+
+        // Drain user balance below 20 pts (leaving only 5 pts)
+        eco.adjust_granules(&AdjustGranulesRequest {
+            emby_user_id: "u-spent".into(),
+            emby_user_name: "spent".into(),
+            delta: -95,
+            tx_type: "admin_adjust".into(),
+            idempotency_key: "drain-u-spent".into(),
+            note: "spent elsewhere".into(),
+            operator: "admin".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(eco.get_user_balance("u-spent").await.unwrap(), 5);
+
+        let mut late_bad = BTreeMap::new();
+        late_bad.insert("aoid".into(), "aoid_late_spent".into());
+        late_bad.insert("order_id".into(), ord_bad.order_id.clone());
+        late_bad.insert("pay_price".into(), "13.00".into());
+        late_bad.insert("pay_time".into(), "2026-12-26 12:05:00".into());
+        late_bad.insert(
+            "sign".into(),
+            sign_xorpay_callback("aoid_late_spent", &ord_bad.order_id, "13.00", "2026-12-26 12:05:00", "xsec"),
+        );
+        let r_bad = pay.handle_xorpay_notify(&late_bad, "xsec").await.unwrap();
+        assert!(r_bad.transitioned);
+        assert!(r_bad.late_payment);
+        assert!(!r_bad.granted, "insufficient points on late payment MUST block auto-grant");
+
+        let ord_row = pay.get_order(&ord_bad.order_id).await.unwrap().unwrap();
+        assert_eq!(ord_row.pay_status, "paid");
+        assert_eq!(ord_row.grant_status, "manual_review");
+        // Direct grant_order call must ALSO refuse manual_review orders
+        assert!(!pay.grant_order(&ord_bad.order_id).await.unwrap());
+        assert_eq!(eco.get_user_balance("u-spent").await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn p2_3_notify_async_fulfill_spawns_background_grant_by_default() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"p2-3-async-secret",
+        )
+        .unwrap();
+        assert!(pay.notify_async_fulfill(), "notify_async_fulfill must default to true");
+        pay.seed_default_products().await.unwrap();
+        eco.ensure_user_account("u-async", "async_buyer").await.unwrap();
+
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-async".into(),
+                emby_user_name: "async_buyer".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut params = BTreeMap::new();
+        params.insert("out_trade_no".into(), ord.order_id.clone());
+        params.insert("trade_no".into(), "EP_ASYNC_1".into());
+        params.insert("money".into(), "15.00".into());
+        params.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        params.insert("sign".into(), sign_epay_params(&params, "epsec"));
+        let res = pay.handle_epay_notify(&params, "epsec").await.unwrap();
+        assert!(res.transitioned);
+
+        // Wait briefly for spawned background grant_order to finish
+        let mut granted_done = false;
+        for _ in 0..40 {
+            if let Some(row) = pay.get_order(&ord.order_id).await.unwrap()
+                && row.grant_status == "done"
+            {
+                granted_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(granted_done, "background spawned grant_order must complete asynchronously");
     }
 }

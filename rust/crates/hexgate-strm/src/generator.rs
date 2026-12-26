@@ -213,6 +213,8 @@ async fn check_strm_task_inner(
     task: &StrmTaskConfig,
     store: Option<&Store>,
 ) -> Result<StrmTaskCheckReport> {
+    let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
+    let task = &effective_task;
     let root_path = normalize_cloud_path(&task.path);
     let root_dir = driver.get_dir_by_path(&root_path).await?;
     let strm_exts = build_ext_set(&global_cfg.strm_exts);
@@ -426,6 +428,8 @@ impl StrmGenerator {
         binding_generation: i64,
         opts: StrmRunOptions,
     ) -> Result<StrmRunReport> {
+        let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
+        let task = &effective_task;
         let effective_gen = self.resolve_binding_generation(binding_generation).await;
         let mut report = StrmRunReport {
             task_name: task.name.clone(),
@@ -1108,6 +1112,8 @@ impl StrmGenerator {
         binding_generation: i64,
         opts: StrmRunOptions,
     ) -> Result<StrmRunReport> {
+        let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
+        let task = &effective_task;
         let effective_gen = self.resolve_binding_generation(binding_generation).await;
         let effective_sys_host = self.resolve_system_host(&opts.system_host);
         let mut report = StrmRunReport {
@@ -1680,12 +1686,31 @@ async fn resolve_sidecar_download_key(
     }
 }
 
-pub(crate) fn effective_output_dir(task: &StrmTaskConfig, global_cfg: &StrmConfig) -> String {
-    if !task.output_dir.trim().is_empty() {
-        task.output_dir.trim().to_owned()
-    } else {
-        global_cfg.output_dir.trim().to_owned()
+/// Resolve a runtime [`StrmTaskConfig`] against the actual [`StorageDriver`] kind so non-115
+/// storage tasks (WebDAV, OpenList, AliPan, 123Pan, Cloud189, Guangya, Local) never get
+/// misclassified as 115 even when `task.storage_type` carries the default `"115"` value.
+pub fn resolve_effective_task_for_driver(
+    task: &StrmTaskConfig,
+    driver: &dyn StorageDriver,
+) -> StrmTaskConfig {
+    let mut effective = task.clone();
+    if !matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+        let kind_str = driver.kind().as_str();
+        effective.storage_type = kind_str.to_owned();
+        if effective.storage_name.trim().is_empty() {
+            let acct = driver.account_name().trim();
+            effective.storage_name = if !acct.is_empty() {
+                acct.to_owned()
+            } else {
+                kind_str.to_owned()
+            };
+        }
     }
+    effective
+}
+
+pub(crate) fn effective_output_dir(task: &StrmTaskConfig, global_cfg: &StrmConfig) -> String {
+    global_cfg.effective_output_dir(task)
 }
 
 fn is_custom_storage_task(task: &StrmTaskConfig) -> bool {
@@ -3216,5 +3241,154 @@ mod tests {
         assert_eq!(rep3.added_entries[0].sha1, "AABBCCDDEEFF");
         assert_eq!(rep3.added_entries[0].driver_name, "115-primary");
         assert_eq!(rep3.added_entries[0].media_type, "movie");
+    }
+
+    #[tokio::test]
+    async fn non_115_driver_overrides_default_115_storage_type_for_strm_url() {
+        struct WebDavMockDriver {
+            account: String,
+            files: Vec<VfsFile>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for WebDavMockDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::WebDav
+            }
+            fn account_name(&self) -> &str {
+                &self.account
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: format!("dir:{path}"),
+                    name: "Movies".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("1".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+
+        let file = VfsFile {
+            id: "/Movies/Test.mkv".into(),
+            parent_id: "dir:/Movies".into(),
+            name: "Test.mkv".into(),
+            path: "/Movies/Test.mkv".into(),
+            size: 123_456,
+            is_dir: false,
+            pick_code: "/Movies/Test.mkv".into(),
+            ..Default::default()
+        };
+        let driver = Arc::new(WebDavMockDriver {
+            account: "MyWebDAV".into(),
+            files: vec![file],
+        });
+
+        // Simulate UI/Go-migrated task whose storage_type defaults to "115"
+        let task = StrmTaskConfig {
+            name: "webdav-movies".into(),
+            path: "/Movies".into(),
+            output_dir: tmp.path().to_string_lossy().into_owned(),
+            storage_type: "115".into(),
+            storage_name: "MyWebDAV".into(),
+            strm_format: "pickcode".into(),
+            ..Default::default()
+        };
+        let global = StrmConfig {
+            redirect_host: "http://127.0.0.1:2083".into(),
+            ..Default::default()
+        };
+
+        // 1. Direct helper verification (explicit storage_name and empty storage_name fallback)
+        let eff = resolve_effective_task_for_driver(&task, driver.as_ref());
+        assert_eq!(eff.storage_type, "webdav");
+        assert_eq!(eff.storage_name, "MyWebDAV");
+
+        let mut empty_name_task = task.clone();
+        empty_name_task.storage_name.clear();
+        let eff_fallback = resolve_effective_task_for_driver(&empty_name_task, driver.as_ref());
+        assert_eq!(eff_fallback.storage_type, "webdav");
+        assert_eq!(eff_fallback.storage_name, "MyWebDAV");
+
+        // 2. Full run_task generates custom-storage URL (no pickcode=, has storage=, preserves leading /)
+        let rep = generator
+            .run_task(driver.clone(), &global, &task, 1)
+            .await
+            .unwrap();
+        assert_eq!(rep.strm_written, 1);
+        let written = tokio::fs::read_to_string(tmp.path().join("Test.strm"))
+            .await
+            .unwrap();
+        assert_eq!(
+            written,
+            "http://127.0.0.1:2083/strm/api/302?storage=MyWebDAV&path=%2FMovies%2FTest.mkv"
+        );
+        assert!(!written.contains("pickcode="));
+        assert!(written.contains("storage=MyWebDAV"));
+        assert!(written.contains("path=%2FMovies%2FTest.mkv"));
+
+        // 3. apply_targeted_paths also honors actual driver.kind()
+        let tmp_targeted = tempfile::tempdir().unwrap();
+        let targeted_task = StrmTaskConfig {
+            output_dir: tmp_targeted.path().to_string_lossy().into_owned(),
+            ..task
+        };
+        let rep_t = generator
+            .apply_targeted_paths(
+                driver,
+                &global,
+                &targeted_task,
+                &["/Movies/Test.mkv".into()],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_t.strm_written, 1);
+        let written_t = tokio::fs::read_to_string(tmp_targeted.path().join("Test.strm"))
+            .await
+            .unwrap();
+        assert_eq!(
+            written_t,
+            "http://127.0.0.1:2083/strm/api/302?storage=MyWebDAV&path=%2FMovies%2FTest.mkv"
+        );
     }
 }

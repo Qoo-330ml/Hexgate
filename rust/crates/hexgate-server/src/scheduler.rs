@@ -55,8 +55,8 @@ use hexgate_organizer::{
     normalized_media_type, plan_direct_targets, DirectTargetInput, LocalOrganizer,
     LocalOrganizerOptions, LockedMediaContext, MediaHint, MediaIdentityMode, MediaOrigin,
     OrganizeRunOptions, OrganizerEngine, TmdbClient, MEDIA_ERROR_CONTEXT_INVALID,
-    MEDIA_ERROR_EPISODE_PARSE, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_TMDB_CONFLICT,
-    MEDIA_ERROR_TYPE_CONFLICT,
+    MEDIA_ERROR_EPISODE_PARSE, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING,
+    MEDIA_ERROR_TMDB_CONFLICT, MEDIA_ERROR_TYPE_CONFLICT,
 };
 use hexgate_p115::{
     Driver115, GuestCleanupAccountReport, GuestCleanupConfig, GuestCleanupReport,
@@ -66,18 +66,18 @@ use hexgate_services::notification::build_coalesced_arrival_messages;
 use hexgate_services::{
     cookiesync, ArrivalCoalescer, ArrivalItem, BackfillRunOutcome, BrowseQuery, EmbyHttpClient,
     EmbyItemDetail, HexPoolGatewayClient, HexPoolScanReport, HexPoolStmCandidate,
-    HexPoolTunnelClient, MediaSegmentBackfillWorker, NotificationMessage, ResourceMetadata,
-    RichNotificationMessage, SegmentItemMeta,
+    HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
+    MediaSegmentBackfillWorker, NotificationMessage, RichNotificationMessage, SegmentItemMeta,
 };
 use hexgate_sources::{
-    dian115_scheduled_actions, fetch_pt_rss_feed, ptadapter::parse_package_json,
-    ptcatalog::DRIVER_CUSTOM_SCRIPT, AddTorrentOptions, Dian115Source, DownloaderClient, PtSource,
-    PtSourceConfig, ResourceSource, SearchQuery, SourceActionResponse, SourceItem,
+    dian115_scheduled_actions, fetch_pt_rss_feed, ptcatalog::DRIVER_CUSTOM_SCRIPT,
+    AddTorrentOptions, Dian115Source, DownloaderClient, PtSource, PtSourceConfig, ResourceSource,
+    SearchQuery, SourceActionResponse, SourceItem,
 };
 use hexgate_strm::{
-    load_baseline_snapshot_with_meta, resolve_account_key, resolve_strm_output_path,
-    scoped_baseline_task_key, AccountSyncTarget, EmbyStrmWatcher, EmbyStrmWatcherConfig,
-    StrmRunOptions, StrmRunReport,
+    load_baseline_snapshot_with_meta, resolve_account_key, resolve_effective_task_for_driver,
+    resolve_strm_output_path, scoped_baseline_task_key, AccountSyncTarget, EmbyStrmWatcher,
+    EmbyStrmWatcherConfig, StrmRunOptions, StrmRunReport,
 };
 use hexgate_subscription::orchestrator::DEFAULT_STUCK_DELIVERY_MINS;
 use hexgate_subscription::{
@@ -124,12 +124,38 @@ const STATE_KEY_PT_KEEPALIVE: &str = "pt_keepalive_status";
 const STATE_KEY_PT_RSS_AUTOFILL: &str = "pt_rss_autofill_state";
 const STATE_KEY_SOURCE_FEED_POLL: &str = "source_feed_poll_state";
 const PT_RSS_AUTOFILL_INITIAL_DELAY: Duration = Duration::from_secs(5);
-const PASSIVE_FEED_AIR_LEAD_DAYS: i64 = 7;
+const PASSIVE_FEED_AIR_LEAD_DAYS: i64 = 1;
 const MANUAL_OFFLINE_TIMEOUT_SECS: i64 = 6 * 3600;
 const PURGE_BATCH_CHUNK: usize = 50;
 const DOWNLOAD_COMPLETE_HEXGATE_TAG: &str = "Hexgate";
 const DOWNLOAD_COMPLETE_RECENT_WINDOW_SECS: i64 = 15 * 60;
 const DOWNLOAD_COMPLETE_STATE_TTL: Duration = Duration::from_secs(48 * 3600);
+const SOURCE_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// RAII guard ensuring a temporary staging directory is always removed on failure/early-return/drop
+/// unless explicitly disarmed.
+struct TempDirCleanupGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempDirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
 
 /// RAII guard ensuring an organizer cancellation token is always cleared from `AppState`.
 struct OrganizerCancelGuard {
@@ -1137,14 +1163,7 @@ async fn deliver_rich_notification(
 }
 
 fn effective_strm_output_dir(task: &StrmTaskConfig, global_cfg: &StrmConfig) -> String {
-    let task_dir = task.output_dir.trim();
-    if !task_dir.is_empty() {
-        task_dir.to_owned()
-    } else if !global_cfg.output_dir.trim().is_empty() {
-        global_cfg.output_dir.trim().to_owned()
-    } else {
-        "./data/strm".to_owned()
-    }
+    global_cfg.effective_output_dir(task)
 }
 
 /// Collect exact local `.strm` output paths from a `StrmRunReport` and its task config.
@@ -1273,6 +1292,11 @@ impl CronFireTracker {
     }
 }
 
+fn is_generic_115_driver_alias(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    s.is_empty() || matches!(s.as_str(), "115" | "p115" | "dual115" | "115open" | "default")
+}
+
 fn resolve_storage_driver(
     state: &AppState,
     preferred_name: &str,
@@ -1283,15 +1307,28 @@ fn resolve_storage_driver(
         if let Some(d) = state.drivers.get(pref) {
             return Some(d);
         }
-        if let Some(d115) = state.pool115.driver_by_name(pref) {
+        if let Some(d115) = state.resolve_115_driver_strict(pref) {
             return Some(d115 as Arc<dyn StorageDriver>);
+        }
+        if !is_generic_115_driver_alias(pref) {
+            let stype = storage_type.trim();
+            if !stype.is_empty()
+                && !is_generic_115_driver_alias(stype)
+                && let Some(d) = state.drivers.get(stype)
+            {
+                return Some(d);
+            }
+            return None;
         }
     }
     let stype = storage_type.trim();
-    if !stype.is_empty()
-        && let Some(d) = state.drivers.get(stype)
-    {
-        return Some(d);
+    if !stype.is_empty() {
+        if let Some(d) = state.drivers.get(stype) {
+            return Some(d);
+        }
+        if !is_generic_115_driver_alias(stype) {
+            return None;
+        }
     }
     state
         .drivers
@@ -1614,6 +1651,7 @@ pub(crate) async fn execute_scheduled_strm_task(
             ))
         },
     )?;
+    let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
 
     let scope = binding_scope_for_strm_task(idx);
     let scoped_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
@@ -1625,11 +1663,11 @@ pub(crate) async fn execute_scheduled_strm_task(
     };
     state.strm.set_system_host(eff_system_host.clone());
 
-    let account_key = resolve_strm_account_key(state, task, driver.as_ref());
-    let scoped_key = scoped_baseline_task_key(&account_key, &task.name);
+    let account_key = resolve_strm_account_key(state, &effective_task, driver.as_ref());
+    let scoped_key = scoped_baseline_task_key(&account_key, &effective_task.name);
 
     let task_force_full = force_full
-        || task
+        || effective_task
             .extra
             .get("force_full")
             .and_then(|v| v.as_bool())
@@ -1640,7 +1678,7 @@ pub(crate) async fn execute_scheduled_strm_task(
         let now_unix = Utc::now().timestamp();
         let baseline_opt = match load_baseline_snapshot_with_meta(&state.store, &scoped_key).await {
             Ok(Some(b)) => Some(b),
-            _ => load_baseline_snapshot_with_meta(&state.store, &task.name)
+            _ => load_baseline_snapshot_with_meta(&state.store, &effective_task.name)
                 .await
                 .ok()
                 .flatten()
@@ -1678,8 +1716,8 @@ pub(crate) async fn execute_scheduled_strm_task(
                         .await;
                 }
 
-                let target_account_name = if !task.storage_name.trim().is_empty() {
-                    task.storage_name.trim().to_owned()
+                let target_account_name = if !effective_task.storage_name.trim().is_empty() {
+                    effective_task.storage_name.trim().to_owned()
                 } else {
                     driver.account_name().to_owned()
                 };
@@ -1692,12 +1730,16 @@ pub(crate) async fn execute_scheduled_strm_task(
                 };
                 match state
                     .incremental
-                    .poll_and_sync_account(&target, strm_cfg, std::slice::from_ref(task))
+                    .poll_and_sync_account(
+                        &target,
+                        strm_cfg,
+                        std::slice::from_ref(&effective_task),
+                    )
                     .await
                 {
                     Ok(inc_report) => {
                         let mut combined = StrmRunReport {
-                            task_name: task.name.clone(),
+                            task_name: effective_task.name.clone(),
                             ..Default::default()
                         };
                         for rep in inc_report.strm_reports {
@@ -1710,7 +1752,7 @@ pub(crate) async fn execute_scheduled_strm_task(
                             return Err(e);
                         }
                         warn!(
-                            task = %task.name,
+                            task = %effective_task.name,
                             error = %e,
                             "scheduled incremental STRM sync failed; falling back to full scan"
                         );
@@ -1737,7 +1779,13 @@ pub(crate) async fn execute_scheduled_strm_task(
 
     let report = state
         .strm
-        .run_task_with_options(driver.clone(), strm_cfg, task, effective_gen, opts)
+        .run_task_with_options(
+            driver.clone(),
+            strm_cfg,
+            &effective_task,
+            effective_gen,
+            opts,
+        )
         .await?;
 
     // Seed life-event cursor after initial full scan so subsequent scheduled runs stay incremental.
@@ -2499,38 +2547,29 @@ fn build_pt_source_from_instance(
         state_dir: Some(state_dir.to_path_buf()),
         site_config_yaml: extra_str("site_config_yaml"),
     };
-    let cached_custom = state.load_custom_pt_adapter(&cfg.site_id);
-    if cfg.driver.trim().is_empty() && cached_custom.is_some() {
-        cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
-    }
-    if cfg.driver.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT) {
-        let inline_json = extra_str("custom_adapter_json");
-        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
-            match parse_package_json(inline_json.as_bytes()) {
-                Ok(pkg) => {
-                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
-                    (Some(pkg), cached_settings)
-                }
-                Err(_) => match cached_custom {
-                    Some((pkg, settings)) => (Some(pkg), settings),
-                    None => (None, BTreeMap::new()),
-                },
+    match state.resolve_custom_pt_adapter_for_instance(inst) {
+        Ok(Some((resolved_id, pkg, settings))) => {
+            cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
+            if cfg.site_id.trim().is_empty() || cfg.site_id.eq_ignore_ascii_case(&cfg.id) {
+                cfg.site_id = resolved_id;
             }
-        } else {
-            match cached_custom {
-                Some((pkg, settings)) => (Some(pkg), settings),
-                None => (None, BTreeMap::new()),
-            }
-        };
-        PtSource::from_config_with_custom_adapter(
-            cfg,
-            custom_pkg,
-            custom_settings,
-            extra_str("authorization"),
-        )
-        .ok()
-    } else {
-        PtSource::from_config(cfg).ok()
+            PtSource::from_config_with_custom_adapter(
+                cfg,
+                Some(pkg),
+                settings,
+                extra_str("authorization"),
+            )
+            .ok()
+        }
+        Ok(None) => PtSource::from_config(cfg).ok(),
+        Err(e) => {
+            warn!(
+                instance_id = %inst.id,
+                error = %e,
+                "custom PT adapter resolution failed for scheduler instance; skipping instead of fabricating stub"
+            );
+            None
+        }
     }
 }
 
@@ -3718,7 +3757,8 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
         let client = build_pt_rss_http_client(inst_proxy.as_deref(), inst.insecure_tls);
         match fetch_pt_rss_feed(&client, &effective_rss, &site_id, &site_name, false).await {
             Ok(feed_items) => {
-                fetched_items_total += feed_items.len();
+                let site_fetched = feed_items.len();
+                fetched_items_total += site_fetched;
                 let mut seen: HashSet<String> = site_state.seen_guids.iter().cloned().collect();
                 let mut site_new = 0usize;
                 for it in feed_items {
@@ -3741,7 +3781,7 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
                     let drop_n = site_state.seen_guids.len() - 200;
                     site_state.seen_guids.drain(0..drop_n);
                 }
-                site_state.item_count = fetched_items_total;
+                site_state.item_count = site_fetched;
                 site_state.new_items = site_new;
                 site_state.last_fetched_at = now_iso.clone();
                 site_state.last_error.clear();
@@ -4178,9 +4218,10 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
     let hp_cfg = cfg.hexpool.clone();
     state.services.hexpool.update_config(hp_cfg.clone()).await;
 
-    // Group target scan roots per 115 driver name (aligned with Go: locked to configured 115 STRM paths).
+    // Group target scan roots per 115 driver name (aligned with Go: locked to configured 115 STRM paths,
+    // including paused STRM tasks whose paths remain valid shared 115 roots — P1-38).
     let mut roots_by_driver: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for task in cfg.strm.tasks.iter().filter(|t| t.enabled && !t.path.trim().is_empty()) {
+    for task in cfg.strm.tasks.iter().filter(|t| !t.path.trim().is_empty()) {
         let stype = task.storage_type.trim();
         let sname = task.storage_name.trim();
         let is_115 = stype.is_empty()
@@ -4221,21 +4262,23 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
     }
 
     let mut scan_reports: Vec<HexPoolScanReport> = Vec::new();
+    let mut scanned_drivers: HashSet<String> = HashSet::new();
     let mut total_scanned = 0usize;
     let mut total_upserted = 0usize;
     let mut total_pruned = 0usize;
     let mut total_gw_upserted = 0usize;
     let mut total_gw_revoked = 0usize;
 
-    for (drv_name, roots) in roots_by_driver {
-        let Some(driver) = resolve_storage_driver(state, &drv_name, "115") else {
+    for (drv_name, roots) in &roots_by_driver {
+        let Some(driver) = resolve_storage_driver(state, drv_name, "115") else {
             warn!(driver = %drv_name, "HexPool scan_and_sync_driver skipped: driver unavailable");
             continue;
         };
+        scanned_drivers.insert(drv_name.trim().to_ascii_lowercase());
         match state
             .services
             .hexpool
-            .scan_and_sync_driver(&drv_name, driver, &roots, true)
+            .scan_and_sync_driver(drv_name, driver, roots, true)
             .await
         {
             Ok(rep) => {
@@ -4252,19 +4295,79 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
         }
     }
 
-    let enabled_rows = state.services.hexpool.browse_published("", 500).await?;
     let gateway_configured =
         !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty();
-    let mut fallback_skipped = 0usize;
+
+    // P1-38 + P1-39: Load ALL published files without 500-row truncation. When the share scope is
+    // empty (or a driver was removed from configured roots), prune stale local rows and revoke
+    // them from the gateway instead of republishing old resources!
+    let all_existing_rows = state
+        .store
+        .list_all_hexpool_published_files("", false)
+        .await?;
+    let mut orphan_rows_by_driver: BTreeMap<String, Vec<hexgate_db::HexPoolPublishedFileRow>> =
+        BTreeMap::new();
+    for row in all_existing_rows {
+        let drv_key = row.driver_name.trim().to_ascii_lowercase();
+        let active_target = roots_by_driver
+            .keys()
+            .any(|k| k.trim().eq_ignore_ascii_case(&drv_key));
+        if !active_target && !scanned_drivers.contains(&drv_key) {
+            orphan_rows_by_driver
+                .entry(row.driver_name.clone())
+                .or_default()
+                .push(row);
+        }
+    }
+    if !orphan_rows_by_driver.is_empty() {
+        let mut revoke_candidates: Vec<(i64, String)> = Vec::new();
+        for (drv_name, rows) in orphan_rows_by_driver {
+            for r in &rows {
+                let sha = r.sha1.trim().to_ascii_uppercase();
+                if !sha.is_empty() {
+                    revoke_candidates.push((r.id, sha));
+                }
+            }
+            if let Ok(pruned) = state
+                .store
+                .delete_hexpool_published_files_not_in_keys(&drv_name, &[])
+                .await
+            {
+                total_pruned += pruned as usize;
+            }
+        }
+        if gateway_configured && !revoke_candidates.is_empty() {
+            let ids: Vec<i64> = revoke_candidates.iter().map(|(id, _)| *id).collect();
+            let shas: Vec<String> = revoke_candidates.iter().map(|(_, s)| s.clone()).collect();
+            let still_held = state
+                .store
+                .find_other_enabled_hexpool_sha1s(&shas, &ids)
+                .await
+                .unwrap_or_default();
+            let mut seen_revoke = HashSet::new();
+            let revoke_sha1s: Vec<String> = shas
+                .into_iter()
+                .filter(|s| !still_held.contains(s) && seen_revoke.insert(s.clone()))
+                .collect();
+            if !revoke_sha1s.is_empty() {
+                let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
+                for chunk in revoke_sha1s.chunks(hexgate_services::hexpool::MAX_BATCH_SIZE) {
+                    match gateway.unpublish_batch(chunk).await {
+                        Ok(resp) => total_gw_revoked += resp.deleted,
+                        Err(e) => warn!(error = %e, "HexPool empty-scope gateway revoke failed"),
+                    }
+                }
+            }
+        }
+    }
+
+    let enabled_rows = state
+        .store
+        .list_all_hexpool_published_files("", true)
+        .await?;
+    let fallback_skipped = 0usize;
     if gateway_configured {
         let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
-        if scan_reports.is_empty() && !enabled_rows.is_empty() {
-            let meta: Vec<ResourceMetadata> =
-                enabled_rows.iter().map(ResourceMetadata::from).collect();
-            let resp = gateway.publish_batch(&meta).await?;
-            total_gw_upserted += resp.upserted;
-            fallback_skipped = resp.skipped;
-        }
         // Best-effort refresh of live pool-wide resource counts for telemetry endpoints.
         let total_opt = gateway
             .browse_remote(&BrowseQuery {
@@ -4661,6 +4764,7 @@ async fn run_targeted_strm_for_paths(
             warn!(task = %task.name, "targeted STRM skipped: storage driver unavailable");
             continue;
         };
+        let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
         let scope = binding_scope_for_strm_task(idx);
         let binding_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
         let opts = StrmRunOptions {
@@ -4673,7 +4777,7 @@ async fn run_targeted_strm_for_paths(
             .apply_targeted_paths_with_options(
                 driver,
                 &strm_cfg,
-                task,
+                &effective_task,
                 organized_paths,
                 binding_gen,
                 opts,
@@ -4681,7 +4785,7 @@ async fn run_targeted_strm_for_paths(
             .await
         {
             Ok(rep) => {
-                for local in collect_local_strm_paths_for_report(&strm_cfg, task, &rep) {
+                for local in collect_local_strm_paths_for_report(&strm_cfg, &effective_task, &rep) {
                     if seen_local.insert(local.clone()) {
                         created_local_strms.push(local);
                     }
@@ -4689,7 +4793,7 @@ async fn run_targeted_strm_for_paths(
                 reports.push(rep);
             }
             Err(e) => {
-                warn!(task = %task.name, error = %e, "targeted STRM generation failed");
+                warn!(task = %effective_task.name, error = %e, "targeted STRM generation failed");
             }
         }
     }
@@ -4791,7 +4895,25 @@ async fn execute_single_media_pipeline_job(
         None
     };
 
-    let resolved_task_idx: i64 = if job.organizer_task_index >= 0
+    let is_local_snapshot = snapshot
+        .as_ref()
+        .is_some_and(|s| s.share_code.trim().starts_with("standalone_dl:"));
+    let resolved_task_idx: i64 = if !is_local_snapshot
+        && let Some(ref snap) = snapshot
+        && snap.task_index >= 0
+        && cfg
+            .organizer
+            .tasks
+            .get(snap.task_index as usize)
+            .is_some_and(|t| !t.task_type.trim().eq_ignore_ascii_case("local"))
+        && cfg
+            .organizer
+            .tasks
+            .get(job.organizer_task_index as usize)
+            .is_none_or(|t| t.task_type.trim().eq_ignore_ascii_case("local"))
+    {
+        snap.task_index
+    } else if job.organizer_task_index >= 0
         && cfg
             .organizer
             .tasks
@@ -4865,9 +4987,9 @@ async fn execute_single_media_pipeline_job(
                         original_name: orig_name,
                         original_path: rec.source_path.clone(),
                         current_path: target_norm.clone(),
-                        remote_file_id: String::new(),
-                        pick_code: String::new(),
-                        sha1: String::new(),
+                        remote_file_id: rec.remote_file_id.clone(),
+                        pick_code: rec.pick_code.clone(),
+                        sha1: rec.sha1.clone(),
                         file_size: rec.file_size,
                         target_name: rec.remote_file_name.clone(),
                         target_path: target_norm.clone(),
@@ -5820,7 +5942,10 @@ pub(crate) fn map_downloader_remote_path(
     cleaned
 }
 
-fn resolve_downloader(state: &AppState, downloader_id: &str) -> Option<Arc<dyn DownloaderClient>> {
+pub(crate) fn resolve_downloader(
+    state: &AppState,
+    downloader_id: &str,
+) -> Option<Arc<dyn DownloaderClient>> {
     let id = downloader_id.trim();
     if !id.is_empty()
         && let Some(dl) = state.downloaders.get(id)
@@ -5935,10 +6060,7 @@ impl OfflinePoller for ServerOfflinePoller {
         let raw_url_hint = remote_path.trim().to_owned();
 
         Box::pin(async move {
-            let driver115 = (!storage_id.is_empty())
-                .then(|| state.pool115.driver_by_name(&storage_id))
-                .flatten()
-                .or_else(|| state.pool115.primary_driver());
+            let driver115 = state.resolve_115_driver_strict(&storage_id);
 
             if let Some(drv) = driver115 {
                 // Poll up to 5 pages of 115 offline tasks (matching Go `check115CloudOfflineWithCache`).
@@ -5986,7 +6108,7 @@ impl OfflinePoller for ServerOfflinePoller {
 
     fn prepare_offline_snapshot<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
         &'life0 self,
-        _storage_id: &'life1 str,
+        storage_id: &'life1 str,
         task_id: &'life2 str,
         item_name: &'life3 str,
         _locked_ctx: &'life4 LockedMediaContext,
@@ -6000,28 +6122,33 @@ impl OfflinePoller for ServerOfflinePoller {
         Self: 'async_trait,
     {
         let state = self.state.clone();
+        let storage_id = storage_id.trim().to_owned();
         let task_id = task_id.to_owned();
         let item_name = item_name.trim().to_owned();
 
         Box::pin(async move {
-            let save_path = {
-                let cfg = state.config.read();
-                let sp = cfg.organizer.share_transfer.save_path.trim();
-                if sp.is_empty() {
-                    DEFAULT_TRANSFER_INBOX_DIR.to_owned()
-                } else {
-                    normalize_cloud_path(sp)
-                }
-            };
-            let top_level_json = if item_name.is_empty() {
-                "[]".to_owned()
+            // P1-24: Never persist an empty-scope snapshot for offline downloads; returning `0`
+            // causes the post-poll finalizer to transition the job to `needs_review(SNAPSHOT_MISSING)`.
+            if item_name.is_empty() {
+                return Ok(0);
+            }
+            let cfg = state.config_snapshot();
+            let sp = cfg.organizer.share_transfer.save_path.trim();
+            let save_path = if sp.is_empty() {
+                DEFAULT_TRANSFER_INBOX_DIR.to_owned()
             } else {
-                serde_json::to_string(&[item_name]).unwrap_or_else(|_| "[]".to_owned())
+                normalize_cloud_path(sp)
             };
+            let org_idx = resolve_cloud_organizer_task_index(&cfg, None, &save_path, &storage_id)
+                .ok_or_else(|| {
+                    HexError::Config("未找到可用的云端整理任务，无法创建离线快照".into())
+                })?;
+            let top_level_json =
+                serde_json::to_string(&[item_name]).unwrap_or_else(|_| "[]".to_owned());
             let snap = ShareTransferSnapshotRow {
                 share_code: format!("offline:{task_id}"),
                 save_path,
-                task_index: 0,
+                task_index: org_idx as i64,
                 top_level_json,
                 files_json: "[]".into(),
                 status: "pending".into(),
@@ -6032,6 +6159,150 @@ impl OfflinePoller for ServerOfflinePoller {
     }
 }
 
+/// Bind `share_transfer_snapshots.pipeline_job_id` for every newly created media pipeline job
+/// that references a non-zero snapshot (P0-4).
+pub(crate) async fn bind_snapshots_for_pipeline_jobs(state: &AppState, job_ids: &[i64]) {
+    for &job_id in job_ids {
+        if job_id <= 0 {
+            continue;
+        }
+        if let Ok(Some(job)) = state.store.get_media_pipeline_job(job_id).await
+            && job.snapshot_id > 0
+        {
+            let _ = state
+                .store
+                .bind_share_transfer_snapshot_pipeline(job.snapshot_id, job_id)
+                .await;
+        }
+    }
+}
+
+/// Bind valid snapshots and immediately quarantine offline pipeline jobs that lack a non-empty
+/// snapshot into `needs_review` with `MEDIA_ERROR_SNAPSHOT_MISSING` (P0-4 + P1-24).
+async fn finalize_offline_pipeline_jobs(state: &AppState, job_ids: &[i64]) {
+    for &job_id in job_ids {
+        if job_id <= 0 {
+            continue;
+        }
+        let Ok(Some(job)) = state.store.get_media_pipeline_job(job_id).await else {
+            continue;
+        };
+        let has_valid_snapshot = if job.snapshot_id > 0 {
+            match state
+                .store
+                .get_share_transfer_snapshot(job.snapshot_id)
+                .await
+            {
+                Ok(Some(snap)) => {
+                    let top_entries: Vec<String> =
+                        serde_json::from_str(snap.top_level_json.trim()).unwrap_or_default();
+                    let has_top = top_entries.iter().any(|s| !s.trim().is_empty());
+                    if has_top {
+                        let _ = state
+                            .store
+                            .bind_share_transfer_snapshot_pipeline(job.snapshot_id, job_id)
+                            .await;
+                    }
+                    has_top
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        if !has_valid_snapshot {
+            let now = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                "UPDATE media_pipeline_jobs SET stage = 'organize', status = 'needs_review', error_code = ?, error_message = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(MEDIA_ERROR_SNAPSHOT_MISSING)
+            .bind("离线完成但未能记录资源快照，已阻止自动整理")
+            .bind(&now)
+            .bind(job_id)
+            .execute(state.store.pool())
+            .await;
+        }
+    }
+}
+
+/// Dynamically resolve an eligible cloud (non-local) organizer task index instead of hardcoding `0`
+/// (P1-22). Returns `None` when no cloud organizer task is configured.
+fn resolve_cloud_organizer_task_index(
+    cfg: &HexgateConfig,
+    preferred_idx: Option<i64>,
+    save_path: &str,
+    storage_id: &str,
+) -> Option<usize> {
+    let is_cloud = |t: &OrganizerTaskConfig| {
+        t.enabled && !t.task_type.trim().eq_ignore_ascii_case("local")
+    };
+    if let Some(idx) = preferred_idx.and_then(|i| usize::try_from(i).ok())
+        && let Some(t) = cfg.organizer.tasks.get(idx)
+        && is_cloud(t)
+    {
+        return Some(idx);
+    }
+    let norm_save = normalize_cloud_path(save_path);
+    let sid = storage_id.trim();
+    let driver_matches = |t: &OrganizerTaskConfig| {
+        sid.is_empty()
+            || t.driver_name.trim().is_empty()
+            || t.driver_name.trim().eq_ignore_ascii_case(sid)
+    };
+    if !norm_save.is_empty()
+        && norm_save != "/"
+        && let Some((idx, _)) = cfg.organizer.tasks.iter().enumerate().find(|(_, t)| {
+            is_cloud(t)
+                && driver_matches(t)
+                && !t.source_path.trim().is_empty()
+                && path_under_cloud_root(&norm_save, &t.source_path)
+        })
+    {
+        return Some(idx);
+    }
+    if let Some((idx, _)) = cfg
+        .organizer
+        .tasks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| is_cloud(t) && driver_matches(t))
+    {
+        return Some(idx);
+    }
+    cfg.organizer
+        .tasks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| is_cloud(t))
+        .map(|(idx, _)| idx)
+}
+
+/// Ensure every segment of a cloud directory path exists on `driver` and return its directory ID.
+async fn ensure_cloud_dir_chain(driver: &dyn StorageDriver, target_path: &str) -> Result<String> {
+    let clean = target_path.trim().trim_matches('/');
+    if clean.is_empty() {
+        return Ok(driver.get_dir_by_path("/").await?.id);
+    }
+    let full = format!("/{clean}");
+    if let Ok(existing) = driver.get_dir_by_path(&full).await {
+        return Ok(existing.id);
+    }
+    let mut cur_path = String::new();
+    let mut cur_id = driver.get_dir_by_path("/").await?.id;
+    for seg in clean.split('/').filter(|s| !s.is_empty()) {
+        cur_path.push('/');
+        cur_path.push_str(seg);
+        match driver.get_dir_by_path(&cur_path).await {
+            Ok(d) => cur_id = d.id,
+            Err(_) => {
+                cur_id = driver.mkdir(&cur_id, seg).await?;
+            }
+        }
+    }
+    Ok(cur_id)
+}
+
 /// Persisted file metadata written into `ShareTransferSnapshotRow::files_json` for PT Scheme B
 /// direct-to-library uploads (`share_code = "pt_direct:<attempt_id>"`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6040,6 +6311,12 @@ struct PtDirectUploadedRecord {
     remote_dir: String,
     remote_file_name: String,
     remote_target_path: String,
+    #[serde(default)]
+    remote_file_id: String,
+    #[serde(default)]
+    pick_code: String,
+    #[serde(default)]
+    sha1: String,
     file_size: i64,
     media_type: String,
     tmdb_id: i64,
@@ -6209,8 +6486,9 @@ async fn try_plan_pt_scheme_b(
 }
 
 /// Real `PtDeliveryBackend` bridging `state.downloaders`, `state.upload`, `state.drivers`, and `state.store`.
-struct ServerPtDeliveryBackend {
-    state: AppState,
+/// Shared by both the background scheduler and manual `POST /api/subscriptions/poll-pt` (P1-20).
+pub(crate) struct ServerPtDeliveryBackend {
+    pub(crate) state: AppState,
 }
 
 impl PtDeliveryBackend for ServerPtDeliveryBackend {
@@ -6477,6 +6755,7 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 let stage_folder_name = format!("pt_direct_{}", req.attempt_id);
                 let stage_root = stage_base.join(&stage_folder_name);
                 tokio::fs::create_dir_all(&stage_root).await?;
+                let _scheme_b_stage_guard = TempDirCleanupGuard::new(stage_root.clone());
 
                 let mut used_hardlink = false;
                 struct PtDirectGroup {
@@ -6529,6 +6808,9 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         remote_dir: remote_dir.clone(),
                         remote_file_name: pf.remote_file_name,
                         remote_target_path: normalize_cloud_path(&pf.remote_target_path),
+                        remote_file_id: String::new(),
+                        pick_code: String::new(),
+                        sha1: String::new(),
                         file_size: meta.len() as i64,
                         media_type: pf.media_type,
                         tmdb_id: pf.tmdb_id,
@@ -6557,7 +6839,7 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                     let mut all_records = Vec::with_capacity(total_staged);
                     let mut upload_err: Option<HexError> = None;
 
-                    for (remote_dir, group) in grouped_uploads {
+                    for (remote_dir, mut group) in grouped_uploads {
                         let upload_task = UploadTaskConfig {
                             name: format!("pt_direct_{}", req.attempt_id),
                             local_dir: group.local_root.to_string_lossy().into_owned(),
@@ -6575,15 +6857,64 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                             .await
                         {
                             Ok(summary) => {
-                                if summary.failed > 0
-                                    && summary.uploaded_rapid + summary.uploaded_oss == 0
-                                    && summary.skipped_existing == 0
-                                {
+                                // P1-15: ANY failed file in a multi-file Scheme B upload MUST fail
+                                // so the attempt enters retry instead of marking missing episodes fulfilled!
+                                if summary.failed > 0 {
                                     upload_err = Some(HexError::Other(format!(
-                                        "PT Scheme B direct upload failed ({remote_dir}): {}",
+                                        "PT Scheme B direct upload failed ({remote_dir}, failed={}/{}): {}",
+                                        summary.failed,
+                                        group.paths.len(),
                                         summary.errors.join("; ")
                                     )));
                                     break;
+                                }
+                                // P1-14: Best-effort backfill `remote_file_id` / `pick_code` / `sha1`
+                                // from the cloud directory listing + upload summary so re-organize
+                                // always identifies Scheme B records as cloud files.
+                                let sha1_by_target: HashMap<String, String> = summary
+                                    .uploaded_files
+                                    .iter()
+                                    .filter(|u| !u.sha1.trim().is_empty())
+                                    .map(|u| {
+                                        (
+                                            normalize_cloud_path(&u.remote_path).to_ascii_lowercase(),
+                                            u.sha1.trim().to_owned(),
+                                        )
+                                    })
+                                    .collect();
+                                let mut remote_meta_by_name: HashMap<String, (String, String, String)> =
+                                    HashMap::new();
+                                if let Ok(dir_vfs) = driver.get_dir_by_path(&remote_dir).await
+                                    && let Ok(entries) = driver.list_dir(&dir_vfs.id).await
+                                {
+                                    for e in entries {
+                                        if !e.is_dir {
+                                            remote_meta_by_name.insert(
+                                                e.name.trim().to_ascii_lowercase(),
+                                                (e.id, e.pick_code, e.sha1),
+                                            );
+                                        }
+                                    }
+                                }
+                                for rec in &mut group.records {
+                                    let name_key = rec.remote_file_name.trim().to_ascii_lowercase();
+                                    if let Some((fid, pc, sha)) = remote_meta_by_name.get(&name_key) {
+                                        if !fid.trim().is_empty() {
+                                            rec.remote_file_id = fid.trim().to_owned();
+                                        }
+                                        if !pc.trim().is_empty() {
+                                            rec.pick_code = pc.trim().to_owned();
+                                        }
+                                        if !sha.trim().is_empty() {
+                                            rec.sha1 = sha.trim().to_owned();
+                                        }
+                                    }
+                                    if rec.sha1.is_empty()
+                                        && let Some(sha) = sha1_by_target
+                                            .get(&rec.remote_target_path.to_ascii_lowercase())
+                                    {
+                                        rec.sha1 = sha.clone();
+                                    }
                                 }
                                 if first_remote_dir.is_empty() {
                                     first_remote_dir = remote_dir;
@@ -6596,10 +6927,6 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                             }
                         }
                     }
-
-                    // Always clean up temporary renamed Scheme B hardlinks after upload attempt
-                    // (original seeding files remain completely untouched).
-                    let _ = tokio::fs::remove_dir_all(&stage_root).await;
 
                     if let Some(e) = upload_err {
                         return Err(e);
@@ -6640,13 +6967,31 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         used_hardlink,
                     });
                 }
-                let _ = tokio::fs::remove_dir_all(&stage_root).await;
             }
 
             // Scheme A fallback: stage into inbox subfolder + trigger normal cloud organizer pass.
+            let sub_task_idx = if req.locked_context.subscription_id > 0 {
+                state
+                    .store
+                    .get_subscription(req.locked_context.subscription_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.organizer_task_index)
+            } else {
+                None
+            };
+            let org_idx =
+                resolve_cloud_organizer_task_index(&cfg, sub_task_idx, &inbox_dir, &req.storage_id)
+                    .ok_or_else(|| {
+                        HexError::Config("未找到可用的云端整理任务，无法执行 PT 暂存上传".into())
+                    })?;
+
             let stage_folder_name = format!("pt_attempt_{}", req.attempt_id);
             let stage_root = stage_base.join(&stage_folder_name);
             tokio::fs::create_dir_all(&stage_root).await?;
+            // P2: RAII guard always cleans up `stage_root` on any error or early return.
+            let mut stage_guard = TempDirCleanupGuard::new(stage_root.clone());
 
             let mut staged_paths = Vec::new();
             let mut used_hardlink = false;
@@ -6689,9 +7034,11 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 .upload
                 .run_task_for_paths(driver, &upload_task, &staged_paths, 0)
                 .await?;
-            if summary.failed > 0 && summary.uploaded_rapid + summary.uploaded_oss == 0 {
+            if summary.failed > 0 {
                 return Err(HexError::Other(format!(
-                    "PT stage upload failed: {}",
+                    "PT stage upload failed (failed={}/{}): {}",
+                    summary.failed,
+                    staged_paths.len(),
                     summary.errors.join("; ")
                 )));
             }
@@ -6699,7 +7046,7 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
             let snap = ShareTransferSnapshotRow {
                 share_code: format!("pt_stage:{}", req.attempt_id),
                 save_path: inbox_dir.clone(),
-                task_index: 0,
+                task_index: org_idx as i64,
                 top_level_json: serde_json::to_string(&[stage_folder_name])
                     .unwrap_or_else(|_| "[]".into()),
                 files_json: "[]".into(),
@@ -6708,8 +7055,8 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
             };
             let snapshot_id = state.store.create_share_transfer_snapshot(&snap).await?;
 
-            if req.cleanup_staging {
-                let _ = tokio::fs::remove_dir_all(&stage_root).await;
+            if !req.cleanup_staging {
+                stage_guard.disarm();
             }
 
             Ok(PtStageUploadOutcome {
@@ -6924,44 +7271,91 @@ impl ShareTransferBackend for ServerShareTransferBackend {
             })?;
             let driver = resolve_storage_driver(&state, &req.storage_id, "115")
                 .ok_or_else(|| HexError::NotFound("no storage driver available".into()))?;
-            let save_path = {
-                let cfg = state.config.read();
-                let sp = cfg.organizer.share_transfer.save_path.trim();
-                if sp.is_empty() {
-                    DEFAULT_TRANSFER_INBOX_DIR.to_owned()
-                } else {
-                    normalize_cloud_path(sp)
-                }
+            let cfg = state.config_snapshot();
+            let sp = cfg.organizer.share_transfer.save_path.trim();
+            let save_path = if sp.is_empty() {
+                DEFAULT_TRANSFER_INBOX_DIR.to_owned()
+            } else {
+                normalize_cloud_path(sp)
             };
-            let target_dir = driver.get_dir_by_path(&save_path).await?;
-            let file_ids_opt = (!req.file_ids.is_empty()).then_some(req.file_ids.as_slice());
-            driver
-                .receive_share_selective(&share_code, &req.receive_code, &target_dir.id, file_ids_opt)
-                .await?;
-
-            let snap = ShareTransferSnapshotRow {
-                share_code: share_code.clone(),
-                receive_code: req.receive_code.clone(),
-                save_path: save_path.clone(),
-                task_index: 0,
-                top_level_json: serde_json::to_string(&req.file_names)
-                    .unwrap_or_else(|_| "[]".into()),
-                files_json: "[]".into(),
-                status: "pending".into(),
-                ..Default::default()
-            };
-            let snapshot_id = state.store.create_share_transfer_snapshot(&snap).await?;
-
             let sub = state.store.get_subscription(req.subscription_id).await?;
-            let org_idx = sub
-                .as_ref()
-                .and_then(|s| s.organizer_task_index)
-                .unwrap_or(0);
+            let org_idx = resolve_cloud_organizer_task_index(
+                &cfg,
+                sub.as_ref().and_then(|s| s.organizer_task_index),
+                &save_path,
+                &req.storage_id,
+            )
+            .ok_or_else(|| {
+                HexError::Config("未找到可用的云端整理任务，无法执行分享转存流水线".into())
+            })? as i64;
             let strm_json = sub
                 .as_ref()
                 .map(|s| s.strm_task_indexes_json.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "[]".into());
+
+            // P1-24: Ensure inbox directory chain exists before transferring share!
+            let target_dir_id = ensure_cloud_dir_chain(driver.as_ref(), &save_path).await?;
+            let before_names: HashSet<String> = driver
+                .list_dir(&target_dir_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
+            let file_ids_opt = (!req.file_ids.is_empty()).then_some(req.file_ids.as_slice());
+            driver
+                .receive_share_selective(
+                    &share_code,
+                    &req.receive_code,
+                    &target_dir_id,
+                    file_ids_opt,
+                )
+                .await?;
+            let after_names: Vec<String> = driver
+                .list_dir(&target_dir_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.name)
+                .filter(|n| !before_names.contains(n))
+                .collect();
+            let top_level: Vec<String> = if !after_names.is_empty() {
+                after_names
+            } else {
+                req.file_names
+                    .iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+
+            let snapshot_id = if top_level.is_empty() {
+                0
+            } else {
+                let snap = ShareTransferSnapshotRow {
+                    share_code: share_code.clone(),
+                    receive_code: req.receive_code.clone(),
+                    save_path: save_path.clone(),
+                    task_index: org_idx,
+                    top_level_json: serde_json::to_string(&top_level)
+                        .unwrap_or_else(|_| "[]".into()),
+                    files_json: "[]".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                };
+                state.store.create_share_transfer_snapshot(&snap).await?
+            };
+
+            let (status, error_code, error_message) = if snapshot_id == 0 {
+                (
+                    "needs_review",
+                    MEDIA_ERROR_SNAPSHOT_MISSING,
+                    "转存完成但未能记录资源快照，已阻止自动整理",
+                )
+            } else {
+                ("pending", "", "")
+            };
 
             let job_id = state
                 .store
@@ -6987,15 +7381,21 @@ impl ShareTransferBackend for ServerShareTransferBackend {
                     overwrite_existing: false,
                     snapshot_id,
                     stage: "organize".into(),
-                    status: "pending".into(),
-                    error_code: String::new(),
-                    error_message: String::new(),
+                    status: status.into(),
+                    error_code: error_code.into(),
+                    error_message: error_message.into(),
                     attempts: 0,
                     last_attempt_at: None,
                     created_at: String::new(),
                     updated_at: String::new(),
                 })
                 .await?;
+            if snapshot_id > 0 {
+                let _ = state
+                    .store
+                    .bind_share_transfer_snapshot_pipeline(snapshot_id, job_id)
+                    .await;
+            }
 
             Ok(ShareTransferOutcome {
                 remote_path: save_path,
@@ -7178,7 +7578,7 @@ pub(crate) fn should_query_pt_sources(
     }
 }
 
-fn hexpool_allowed_for_subscription(cfg: &HexgateConfig, sub: &SubscriptionRow) -> bool {
+pub(crate) fn hexpool_allowed_for_subscription(cfg: &HexgateConfig, sub: &SubscriptionRow) -> bool {
     if !cfg.hexpool.enabled
         || cfg.hexpool.pool_url.trim().is_empty()
         || cfg.hexpool.node_token.trim().is_empty()
@@ -7212,7 +7612,7 @@ fn hexpool_source_order_position(cfg: &HexgateConfig, sub: &SubscriptionRow) -> 
         .position(|s| s.eq_ignore_ascii_case("hexpool") || s.eq_ignore_ascii_case("hexpool_rapid"))
 }
 
-async fn search_hexpool_candidates_for_media(
+pub(crate) async fn search_hexpool_candidates_for_media(
     cfg: &HexgateConfig,
     media: &MediaItemRow,
 ) -> Vec<(String, CandidateInput, ResourceCandidateRow)> {
@@ -7262,7 +7662,9 @@ async fn search_hexpool_candidates_for_media(
         };
         let cand_in = CandidateInput {
             fingerprint: fp.clone(),
+            source_instance_id: "hexpool".into(),
             source_kind: "hexpool_rapid".into(),
+            external_id: sha1.clone(),
             title: title.clone(),
             download_url: fp.clone(),
             receive_code: String::new(),
@@ -7504,12 +7906,14 @@ fn candidate_input_to_persisted_row(
         hasher.update(format!("{source_id}:{}:{dl_url}", cand.title.trim()).as_bytes());
         hex::encode(hasher.finalize())
     };
+    // P1-21: NEVER stamp unverified live search results with the current subscription's
+    // `tmdb_id`, `imdb_id`, or `douban_id` before L1 identity matching!
     let parsed = parse_candidate(&CandidateIdentityInput {
         source_kind: kind.clone(),
         provider: provider.clone(),
         title: cand.title.clone(),
-        tmdb_id: media.tmdb_id,
-        imdb_id: media.imdb_id.clone(),
+        tmdb_id: 0,
+        imdb_id: String::new(),
         size_bytes: cand.size_bytes,
         seeders: cand.seeders,
         download_factor: cand.download_factor,
@@ -7518,14 +7922,19 @@ fn candidate_input_to_persisted_row(
     });
     let now_iso = now.to_rfc3339();
     let exp_iso = (now + ChronoDuration::days(14)).to_rfc3339();
+    let eff_source_id = if !cand.source_instance_id.trim().is_empty() {
+        cand.source_instance_id.trim().to_owned()
+    } else {
+        source_id.trim().to_owned()
+    };
     ResourceCandidateRow {
         id: 0,
         fingerprint: fp,
-        source_instance_id: source_id.trim().to_owned(),
+        source_instance_id: eff_source_id,
         source_kind: kind,
         provider,
         category: media.kind.clone(),
-        external_id: String::new(),
+        external_id: cand.external_id.trim().to_owned(),
         title: cand.title.trim().to_owned(),
         subtitle: String::new(),
         compact_search_text: String::new(),
@@ -7535,9 +7944,9 @@ fn candidate_input_to_persisted_row(
         sha1: String::new(),
         ed2k,
         info_hash,
-        imdb_id: media.imdb_id.trim().to_ascii_lowercase(),
-        douban_id: media.douban_id.trim().to_owned(),
-        tmdb_id: media.tmdb_id,
+        imdb_id: String::new(),
+        douban_id: String::new(),
+        tmdb_id: 0,
         size_bytes: cand.size_bytes,
         seeders: cand.seeders.map(i64::from),
         leechers: None,
@@ -7938,9 +8347,12 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
                     season: *season,
                     episode: None,
                 };
-                match src.search(&query).await {
-                    Ok(found) => {
-                        for c in found {
+                match tokio::time::timeout(SOURCE_FETCH_TIMEOUT, src.search(&query)).await {
+                    Ok(Ok(found)) => {
+                        for mut c in found {
+                            if c.source_instance_id.trim().is_empty() {
+                                c.source_instance_id = src.id().to_owned();
+                            }
                             let row = candidate_input_to_persisted_row(
                                 src.id(),
                                 src.kind(),
@@ -7959,8 +8371,16 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
                             }
                         }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         warn!(source = src.id(), ?season, error = %e, "subscription source search failed");
+                    }
+                    Err(_) => {
+                        warn!(
+                            source = src.id(),
+                            ?season,
+                            timeout_secs = SOURCE_FETCH_TIMEOUT.as_secs(),
+                            "subscription source search timed out"
+                        );
                     }
                 }
             }
@@ -8016,17 +8436,7 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
                 continue;
             }
             if seen_fps.insert(row.fingerprint.clone()) {
-                candidates.push(CandidateInput {
-                    fingerprint: row.fingerprint,
-                    source_kind: row.source_kind,
-                    title: row.title,
-                    download_url: row.download_url,
-                    receive_code: row.receive_code,
-                    size_bytes: row.size_bytes,
-                    seeders: row.seeders.map(|s| s as i32),
-                    hit_and_run: row.hit_and_run,
-                    download_factor: row.download_factor,
-                });
+                candidates.push(CandidateInput::from(&row));
             }
         }
 
@@ -8413,6 +8823,7 @@ pub(crate) async fn run_post_delivery_cycle(state: &AppState) {
         .await
     {
         Ok(rep) => {
+            finalize_offline_pipeline_jobs(state, &rep.pipeline_jobs_created).await;
             if rep.completed > 0 || rep.timed_out_or_failed > 0 {
                 any_activity = true;
                 state.emit_system_log(
@@ -8434,6 +8845,7 @@ pub(crate) async fn run_post_delivery_cycle(state: &AppState) {
 
     match orchestrator.poll_pt_attempts(&pt_backend, now).await {
         Ok(rep) => {
+            bind_snapshots_for_pipeline_jobs(state, &rep.pipeline_jobs_created).await;
             if rep.staged_uploaded > 0
                 || rep.seed_cleaned > 0
                 || rep.trial_started > 0
@@ -8706,6 +9118,73 @@ fn match_local_organizer_task_for_paths<'a>(
 /// Honors `"Hexgate"` tag/category WITHOUT requiring `subscription.auto_organize` to be enabled,
 /// while still supporting untagged completed torrents when `subscription.auto_organize` is `true`,
 /// and protects against duplicate re-organization via state-transition tracking + persisted markers.
+/// Resolve a strict per-torrent target file or directory entry relative to `source_root` so
+/// standalone completed downloads NEVER blindly scan the entire local inbox (P0-3).
+fn resolve_standalone_download_top_level(
+    source_root: &str,
+    mapped_content: &str,
+    mapped_save: &str,
+    root_name: &str,
+    task_name: &str,
+) -> Vec<String> {
+    let normalize_rel = |raw: &str| -> Option<String> {
+        let cleaned = raw.trim().replace('\\', "/");
+        let trimmed = cleaned.trim_matches('/');
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.split('/').any(|seg| seg == "..")
+        {
+            return None;
+        }
+        Some(trimmed.to_owned())
+    };
+    let normalize_abs = |raw: &str| -> String {
+        let mut s = raw.trim().replace('\\', "/");
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    };
+
+    let src_root_norm = normalize_abs(source_root);
+    let src_root_path = Path::new(source_root.trim());
+
+    let content_trimmed = mapped_content.trim();
+    if !content_trimmed.is_empty() {
+        let content_norm = normalize_abs(content_trimmed);
+        if content_norm != "/" && content_norm != src_root_norm {
+            if let Ok(rel) = Path::new(content_trimmed).strip_prefix(src_root_path)
+                && let Some(clean_rel) = normalize_rel(&rel.to_string_lossy())
+            {
+                return vec![clean_rel];
+            }
+            if Path::new(content_trimmed).exists() {
+                return vec![content_norm];
+            }
+        }
+    }
+
+    let save_rel_prefix = (!mapped_save.trim().is_empty())
+        .then(|| Path::new(mapped_save.trim()).strip_prefix(src_root_path).ok())
+        .flatten()
+        .and_then(|rel| normalize_rel(&rel.to_string_lossy()));
+
+    for raw_name in [root_name, task_name] {
+        if let Some(clean_name) = normalize_rel(raw_name) {
+            let entry = match save_rel_prefix {
+                Some(ref prefix) => format!("{prefix}/{clean_name}"),
+                None => clean_name,
+            };
+            return vec![entry];
+        }
+    }
+
+    Vec::new()
+}
+
+/// Poll standalone completed downloads from configured BT downloaders and hand them off to local
+/// organizer pipelines with a bound per-torrent snapshot (P0-3 + P0-4).
 pub(crate) async fn poll_standalone_completed_downloads_with_tracker(
     state: &AppState,
     tracker: &mut DownloaderCompletionTracker,
@@ -8889,6 +9368,43 @@ pub(crate) async fn poll_standalone_completed_downloads_with_tracker(
                 )
             };
 
+            let top_level = resolve_standalone_download_top_level(
+                &org_task.source_path,
+                &mapped_content,
+                &mapped_save,
+                &task.root_name,
+                &task.name,
+            );
+            let snapshot_id = if top_level.is_empty() {
+                0
+            } else {
+                let snap = ShareTransferSnapshotRow {
+                    share_code: format!("standalone_dl:{dl_id}:{hash_lower}"),
+                    save_path: org_task.source_path.clone(),
+                    task_index: org_idx as i64,
+                    top_level_json: serde_json::to_string(&top_level)
+                        .unwrap_or_else(|_| "[]".into()),
+                    files_json: "[]".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                };
+                state
+                    .store
+                    .create_share_transfer_snapshot(&snap)
+                    .await
+                    .unwrap_or(0)
+            };
+
+            let (job_status, job_error_code, job_error_message) = if snapshot_id == 0 {
+                (
+                    "needs_review",
+                    MEDIA_ERROR_SNAPSHOT_MISSING,
+                    "独立下载完成但未能解析锁定目标文件或根目录，已阻止全目录扫描",
+                )
+            } else {
+                ("pending", "", "")
+            };
+
             let job = MediaPipelineJobRow {
                 id: 0,
                 correlation_id: format!("dl-{dl_id}-{hash_lower}"),
@@ -8909,33 +9425,46 @@ pub(crate) async fn poll_standalone_completed_downloads_with_tracker(
                 auto_organize: true,
                 auto_generate_strm: org_task.auto_generate_strm || cfg.subscription.auto_strm,
                 overwrite_existing: false,
-                snapshot_id: 0,
+                snapshot_id,
                 stage: "organize".into(),
-                status: "pending".into(),
-                error_code: String::new(),
-                error_message: String::new(),
+                status: job_status.into(),
+                error_code: job_error_code.into(),
+                error_message: job_error_message.into(),
                 attempts: 0,
                 last_attempt_at: None,
                 created_at: String::new(),
                 updated_at: String::new(),
             };
             if let Ok(job_id) = state.store.create_media_pipeline_job(&job).await {
+                if snapshot_id > 0 {
+                    let _ = state
+                        .store
+                        .bind_share_transfer_snapshot_pipeline(snapshot_id, job_id)
+                        .await;
+                }
                 tracker.mark_handled(&watch_key, now_inst);
                 let _ = state
                     .store
                     .put_user_preference(
                         SCHEDULER_META_USER_KEY,
                         &pref_key,
-                        &json!({ "pipeline_job_id": job_id, "name": task.name }).to_string(),
+                        &json!({ "pipeline_job_id": job_id, "snapshot_id": snapshot_id, "name": task.name }).to_string(),
                     )
                     .await;
                 state.emit_system_log(
-                    "info",
+                    if snapshot_id > 0 { "info" } else { "warn" },
                     "download",
-                    format!(
-                        "下载任务「{}」完成，已自动投递整理流水线 #{}",
-                        task.name, job_id
-                    ),
+                    if snapshot_id > 0 {
+                        format!(
+                            "下载任务「{}」完成，已建立锁片快照 #{} 并投递整理流水线 #{}",
+                            task.name, snapshot_id, job_id
+                        )
+                    } else {
+                        format!(
+                            "下载任务「{}」完成但缺少可锁定目标范围，已转人工复核流水线 #{}",
+                            task.name, job_id
+                        )
+                    },
                     None,
                 );
                 handed_off += 1;
@@ -9066,7 +9595,14 @@ async fn match_and_dispatch_feed_items_to_subscriptions(
                         &media.original_title,
                     )
             })
-            .map(|(_, _, it)| it.clone().into_candidate_input(fallback_kind))
+            .map(|(src_id, src_kind, it)| {
+                let eff_kind = if src_kind.trim().is_empty() {
+                    fallback_kind
+                } else {
+                    src_kind.as_str()
+                };
+                it.clone().into_candidate_input_for(src_id, eff_kind)
+            })
             .collect();
         if matched.is_empty() {
             continue;
@@ -9186,8 +9722,8 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
             summary.skipped_sources += 1;
             continue;
         }
-        match src.fetch_feed(since_unix, 60).await {
-            Ok(resp) => {
+        match tokio::time::timeout(SOURCE_FETCH_TIMEOUT, src.fetch_feed(since_unix, 60)).await {
+            Ok(Ok(resp)) => {
                 summary.polled_sources += 1;
                 summary.received_items += resp.items.len();
                 summary.warnings.extend(resp.warnings);
@@ -9202,13 +9738,23 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
                     collected_items.push((src_id.clone(), src_kind.clone(), item));
                 }
             }
-            Err(HexError::Unsupported(_)) => {
+            Ok(Err(HexError::Unsupported(_))) => {
                 summary.skipped_sources += 1;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 summary
                     .warnings
                     .push(format!("源 {} ({}) Feed 拉取失败: {e}", src.id(), src.kind()));
+            }
+            Err(_) => {
+                let msg = format!(
+                    "源 {} ({}) Feed 拉取超时 ({}s)",
+                    src.id(),
+                    src.kind(),
+                    SOURCE_FETCH_TIMEOUT.as_secs()
+                );
+                warn!(source = src.id(), kind = src.kind(), "{}", msg);
+                summary.warnings.push(msg);
             }
         }
     }
@@ -9398,35 +9944,15 @@ where
                     }
                 };
 
-                let organizer_task_index: i64 =
-                    if let Some(idx) = hint_val.get("organizer_task_index").and_then(Value::as_i64)
-                    {
-                        idx
-                    } else {
-                        cfg.organizer
-                            .tasks
-                            .iter()
-                            .enumerate()
-                            .find(|(_, t)| {
-                                t.enabled
-                                    && !t.task_type.trim().eq_ignore_ascii_case("local")
-                                    && !t.source_path.trim().is_empty()
-                                    && path_under_cloud_root(&save_path, &t.source_path)
-                            })
-                            .map(|(i, _)| i as i64)
-                            .or_else(|| {
-                                cfg.organizer
-                                    .tasks
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, t)| {
-                                        t.enabled
-                                            && !t.task_type.trim().eq_ignore_ascii_case("local")
-                                    })
-                                    .map(|(i, _)| i as i64)
-                            })
-                            .unwrap_or(0)
-                    };
+                let preferred_idx = hint_val.get("organizer_task_index").and_then(Value::as_i64);
+                let organizer_task_index: i64 = resolve_cloud_organizer_task_index(
+                    &cfg,
+                    preferred_idx,
+                    &save_path,
+                    &entry.account_name,
+                )
+                .map(|i| i as i64)
+                .unwrap_or(-1);
 
                 let strm_task_indexes_json = if entry.strm_task_index >= 0 {
                     format!("[{}]", entry.strm_task_index)
@@ -9437,28 +9963,52 @@ where
                     "[-1]".to_owned()
                 };
 
-                let top_level_json = if !status.item_name.trim().is_empty() {
-                    serde_json::to_string(&[status.item_name.trim()])
-                        .unwrap_or_else(|_| "[]".into())
+                let item_name = status.item_name.trim();
+                let snapshot_id = if item_name.is_empty() {
+                    0
                 } else {
-                    "[]".to_owned()
+                    let snap = ShareTransferSnapshotRow {
+                        share_code: format!("manual_offline:{}", entry.info_hash),
+                        save_path: save_path.clone(),
+                        task_index: organizer_task_index,
+                        top_level_json: serde_json::to_string(&[item_name])
+                            .unwrap_or_else(|_| "[]".into()),
+                        files_json: "[]".into(),
+                        status: "pending".into(),
+                        ..Default::default()
+                    };
+                    state
+                        .store
+                        .create_share_transfer_snapshot(&snap)
+                        .await
+                        .unwrap_or(0)
                 };
-                let snap = ShareTransferSnapshotRow {
-                    share_code: format!("manual_offline:{}", entry.info_hash),
-                    save_path: save_path.clone(),
-                    task_index: organizer_task_index.max(0),
-                    top_level_json,
-                    files_json: "[]".into(),
-                    status: "pending".into(),
-                    ..Default::default()
-                };
-                let snapshot_id = state
-                    .store
-                    .create_share_transfer_snapshot(&snap)
-                    .await
-                    .unwrap_or(0);
 
                 let auto_organize = entry.auto_organize;
+                let (job_stage, job_status, job_error_code, job_error_message) = if auto_organize
+                    && snapshot_id == 0
+                {
+                    (
+                        "organize",
+                        "needs_review",
+                        MEDIA_ERROR_SNAPSHOT_MISSING,
+                        "手动离线完成但未能记录资源快照，已阻止自动整理",
+                    )
+                } else if auto_organize && organizer_task_index < 0 {
+                    (
+                        "organize",
+                        "needs_review",
+                        "",
+                        "未找到可用的云端整理任务，无法自动整理手动离线结果",
+                    )
+                } else {
+                    (
+                        if auto_organize { "organize" } else { "strm" },
+                        "pending",
+                        "",
+                        "",
+                    )
+                };
                 let job = MediaPipelineJobRow {
                     id: 0,
                     correlation_id: format!("manual-offline-{}", entry.info_hash),
@@ -9480,10 +10030,10 @@ where
                     auto_generate_strm: true,
                     overwrite_existing,
                     snapshot_id,
-                    stage: if auto_organize { "organize" } else { "strm" }.into(),
-                    status: "pending".into(),
-                    error_code: String::new(),
-                    error_message: String::new(),
+                    stage: job_stage.into(),
+                    status: job_status.into(),
+                    error_code: job_error_code.into(),
+                    error_message: job_error_message.into(),
                     attempts: 0,
                     last_attempt_at: None,
                     created_at: String::new(),
@@ -9491,6 +10041,12 @@ where
                 };
                 match state.store.create_media_pipeline_job(&job).await {
                     Ok(job_id) => {
+                        if snapshot_id > 0 {
+                            let _ = state
+                                .store
+                                .bind_share_transfer_snapshot_pipeline(snapshot_id, job_id)
+                                .await;
+                        }
                         enqueued += 1;
                         state.emit_system_log(
                             "info",
@@ -10659,6 +11215,7 @@ async fn run_hexpool_tunnel_supervisor(
         .then(|| (hp.pool_url.trim().to_owned(), hp.node_token.trim().to_owned()));
 
         let Some((pool_url, node_token)) = active_target else {
+            state.record_hexpool_ws_status(false, None);
             // Park quietly with 0 network traffic until shutdown or config change.
             tokio::select! {
                 biased;
@@ -10673,13 +11230,23 @@ async fn run_hexpool_tunnel_supervisor(
             }
         };
 
+        let status_state = state.clone();
+        let on_status: HexPoolTunnelStatusHook = Arc::new(move |connected, last_err| {
+            status_state.record_hexpool_ws_status(connected, last_err.as_deref());
+        });
+        let event_state = state.clone();
+        let on_event: HexPoolTunnelEventHook = Arc::new(move || {
+            event_state.record_hexpool_ws_event();
+        });
         let tunnel = match HexPoolTunnelClient::new(
             state.services.hexpool.clone(),
             &pool_url,
             node_token.clone(),
         ) {
-            Ok(t) => t,
+            Ok(t) => t.with_telemetry_hooks(Some(on_status), Some(on_event)),
             Err(e) => {
+                let err_msg = e.to_string();
+                state.record_hexpool_ws_status(false, Some(&err_msg));
                 warn!(error = %e, "invalid HexPool tunnel configuration; waiting for config update");
                 if sleep_or_cancel(Duration::from_secs(30), &mut cancel_rx).await {
                     break;
@@ -12575,6 +13142,18 @@ mod tests {
         let state = AppState::initialize(dir.path().join("config.yaml"), db)
             .await
             .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.tasks.push(hexgate_core::OrganizerTaskConfig {
+                name: "cloud-inbox".into(),
+                task_type: "cloud".into(),
+                enabled: true,
+                source_path: "/Inbox".into(),
+                movie_dest_path: "/Media".into(),
+                driver_name: "main115".into(),
+                ..Default::default()
+            });
+        }
 
         // 1. manual_offline_tracker completion -> MediaPipelineJob creation + entry removal
         let hash = "deadbeef0123456789abcdef0123456789abcdef";
@@ -14069,5 +14648,755 @@ mod tests {
         assert!(telem.last_sync_at.is_some());
         assert!(telem.last_sync_error.is_empty());
         assert!(telem.last_sync_summary.is_some());
+    }
+
+    #[tokio::test]
+    async fn wave17_p0_3_and_p0_4_standalone_download_creates_bound_snapshot_and_quarantines_unresolvable() {
+        struct StandaloneMockDl {
+            tasks: Mutex<Vec<hexgate_sources::DownloaderTask>>,
+        }
+        #[async_trait]
+        impl DownloaderClient for StandaloneMockDl {
+            fn id(&self) -> &str {
+                "qb-w17"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> Result<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(self.tasks.lock().unwrap().clone())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn pause(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn delete(&self, _hashes: &[String], _delete_files: bool) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        let movie_file = dl_dir.join("Dune.Part.Two.2024.2160p.mkv");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::write(&movie_file, b"movie-payload").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let dl_dir_str = dl_dir.to_string_lossy().into_owned();
+        {
+            let mut cfg = state.config.write();
+            cfg.subscription.auto_organize = false;
+            cfg.organizer.tasks = vec![OrganizerTaskConfig {
+                name: "local-dl".into(),
+                enabled: true,
+                task_type: "local".into(),
+                source_path: dl_dir_str.clone(),
+                auto_generate_strm: false,
+                ..Default::default()
+            }];
+        }
+
+        let ok_hash = "1111111111111111111111111111111111111111";
+        let bad_hash = "2222222222222222222222222222222222222222";
+        assert!(state.register_downloader_media_hint(
+            "qb-w17",
+            ok_hash,
+            crate::state::DownloaderMediaHintEntry {
+                tmdb_id: 693134,
+                media_type: "movie".into(),
+                canonical_title: "Dune: Part Two".into(),
+                original_title: "Dune: Part Two".into(),
+                media_year: 2024,
+                season_number: None,
+                origin: "source_search".into(),
+                recorded_at: Utc::now().timestamp(),
+            },
+        ));
+
+        let dl = Arc::new(StandaloneMockDl {
+            tasks: Mutex::new(vec![
+                hexgate_sources::DownloaderTask {
+                    hash: ok_hash.into(),
+                    info_hash: ok_hash.into(),
+                    name: "Dune.Part.Two.2024.2160p.mkv".into(),
+                    state: "completed".into(),
+                    progress: 1.0,
+                    save_path: dl_dir_str.clone(),
+                    content_path: movie_file.to_string_lossy().into_owned(),
+                    tags: vec!["Hexgate".into()],
+                    ..Default::default()
+                },
+                // Unresolvable scope: content_path == source_root, root_name == "", name == ""
+                hexgate_sources::DownloaderTask {
+                    hash: bad_hash.into(),
+                    info_hash: bad_hash.into(),
+                    name: String::new(),
+                    root_name: String::new(),
+                    state: "completed".into(),
+                    progress: 1.0,
+                    completed_at: Utc::now().timestamp(),
+                    save_path: dl_dir_str.clone(),
+                    content_path: dl_dir_str.clone(),
+                    tags: vec!["Hexgate".into()],
+                    ..Default::default()
+                },
+            ]),
+        });
+        state.downloaders.insert("qb-w17".into(), dl);
+
+        let mut tracker = DownloaderCompletionTracker::new();
+        let handed = poll_standalone_completed_downloads_with_tracker(&state, &mut tracker).await;
+        assert_eq!(handed, 2);
+
+        let (pending_jobs, _) = state
+            .store
+            .query_media_pipeline_jobs(Some("pending"), None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(pending_jobs.len(), 1);
+        let ok_job = &pending_jobs[0];
+        assert_eq!(ok_job.identity_mode, "locked");
+        assert!(ok_job.snapshot_id > 0, "standalone locked job must carry real snapshot_id");
+        let snap = state
+            .store
+            .get_share_transfer_snapshot(ok_job.snapshot_id)
+            .await
+            .unwrap()
+            .expect("snapshot must exist");
+        assert_eq!(snap.pipeline_job_id, ok_job.id, "P0-4: snapshot must be bound to pipeline_job_id");
+        assert!(snap.top_level_json.contains("Dune.Part.Two.2024.2160p.mkv"));
+        let protected = state
+            .store
+            .list_protected_pipeline_snapshots(&dl_dir_str, 0)
+            .await
+            .unwrap();
+        assert_eq!(protected.len(), 1);
+
+        let (review_jobs, _) = state
+            .store
+            .query_media_pipeline_jobs(Some("needs_review"), None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(review_jobs.len(), 1);
+        assert_eq!(review_jobs[0].snapshot_id, 0);
+        assert_eq!(review_jobs[0].error_code, MEDIA_ERROR_SNAPSHOT_MISSING);
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_14_and_p1_15_pt_scheme_b_partial_failure_fails_and_success_backfills_remote_ids_and_raii_cleans_stage() {
+        struct PartialFailCloudDriver {
+            inner: InMemoryCloudDriver,
+            fail_needle: Mutex<Option<String>>,
+        }
+        #[async_trait]
+        impl StorageDriver for PartialFailCloudDriver {
+            fn kind(&self) -> VfsKind {
+                self.inner.kind()
+            }
+            fn account_name(&self) -> &str {
+                self.inner.account_name()
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, ua).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                if let Some(ref needle) = *self.fail_needle.lock().unwrap()
+                    && remote_name.contains(needle.as_str())
+                {
+                    return Err(HexError::Other(format!("simulated upload failure for {remote_name}")));
+                }
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn list_changes(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(offset, limit).await
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dl_dir = dir.path().join("pt_dl");
+        let show_dir = dl_dir.join("Severance.S02.1080p");
+        let stage_dir = dir.path().join("pt_stage");
+        std::fs::create_dir_all(&show_dir).unwrap();
+        std::fs::write(show_dir.join("Severance.S02E01.1080p.WEB-DL.H264.mkv"), b"ep1").unwrap();
+        std::fs::write(show_dir.join("Severance.S02E02.1080p.WEB-DL.H264.mkv"), b"ep2").unwrap();
+        std::fs::write(show_dir.join("bonus_ambiguous_clip.mkv"), b"bonus").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let drv = Arc::new(PartialFailCloudDriver {
+            inner: InMemoryCloudDriver::new(Vec::new())
+                .with_account_name("115")
+                .with_dir("/HexGate收件箱", "d_inbox"),
+            fail_needle: Mutex::new(Some("S02E02".into())),
+        });
+        state.drivers.register("115", drv.clone());
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.share_transfer.auto_organize = true;
+            cfg.organizer.share_transfer.save_path = "/HexGate收件箱".into();
+            cfg.tv.0.clear();
+            cfg.organizer.tasks = vec![OrganizerTaskConfig {
+                name: "Cloud Org".into(),
+                enabled: true,
+                task_type: "cloud".into(),
+                driver_name: "115".into(),
+                source_path: "/HexGate收件箱".into(),
+                movie_dest_path: "/Movies".into(),
+                tv_dest_path: "/TV".into(),
+                auto_generate_strm: false,
+                ..Default::default()
+            }];
+        }
+
+        let backend = ServerPtDeliveryBackend {
+            state: state.clone(),
+        };
+        let locked_ctx = LockedMediaContext::locked("tv", 95396, "Severance").with_year(2022);
+
+        // (a) P1-15: Partial failure (1 succeeded + 1 failed) MUST return Err and clean up stage_root!
+        let partial_err = backend
+            .stage_and_upload(&PtStageUploadRequest {
+                attempt_id: 901,
+                storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                save_path: dl_dir.to_string_lossy().into_owned(),
+                stage_dir: stage_dir.to_string_lossy().into_owned(),
+                selected_file_indexes: vec![0, 1],
+                files: vec![
+                    PtTorrentFile {
+                        index: 0,
+                        name: "Severance.S02.1080p/Severance.S02E01.1080p.WEB-DL.H264.mkv".into(),
+                        size: 3,
+                        selected: true,
+                        progress: 1.0,
+                    },
+                    PtTorrentFile {
+                        index: 1,
+                        name: "Severance.S02.1080p/Severance.S02E02.1080p.WEB-DL.H264.mkv".into(),
+                        size: 3,
+                        selected: true,
+                        progress: 1.0,
+                    },
+                ],
+                locked_context: locked_ctx.clone(),
+                cleanup_staging: true,
+            })
+            .await;
+        assert!(partial_err.is_err(), "partial Scheme B failure MUST fail instead of marking fulfilled");
+        assert!(
+            !stage_dir.join("pt_direct_901").exists(),
+            "Scheme B stage_root must be cleaned up on partial failure"
+        );
+
+        // (b) P1-14: Successful Scheme B upload backfills `remote_file_id` & `pick_code` onto OrganizerRecordRow!
+        *drv.fail_needle.lock().unwrap() = None;
+        let ok_out = backend
+            .stage_and_upload(&PtStageUploadRequest {
+                attempt_id: 902,
+                storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                save_path: dl_dir.to_string_lossy().into_owned(),
+                stage_dir: stage_dir.to_string_lossy().into_owned(),
+                selected_file_indexes: vec![0],
+                files: vec![PtTorrentFile {
+                    index: 0,
+                    name: "Severance.S02.1080p/Severance.S02E01.1080p.WEB-DL.H264.mkv".into(),
+                    size: 3,
+                    selected: true,
+                    progress: 1.0,
+                }],
+                locked_context: locked_ctx.clone(),
+                cleanup_staging: true,
+            })
+            .await
+            .unwrap();
+        let job_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: "pt-direct-902".into(),
+                identity_mode: "locked".into(),
+                origin: "subscription".into(),
+                subscription_id: 0,
+                media_request_id: 0,
+                media_type: "tv".into(),
+                tmdb_id: 95396,
+                canonical_title: "Severance".into(),
+                original_title: "Severance".into(),
+                media_year: 2022,
+                season_number: Some(2),
+                start_episode_number: 1,
+                total_episode_count: 1,
+                organizer_task_index: 0,
+                strm_task_indexes_json: "[]".into(),
+                auto_organize: true,
+                auto_generate_strm: false,
+                overwrite_existing: false,
+                snapshot_id: ok_out.snapshot_id,
+                stage: "organize".into(),
+                status: "pending".into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let _ = state
+            .store
+            .bind_share_transfer_snapshot_pipeline(ok_out.snapshot_id, job_id)
+            .await;
+        assert_eq!(process_queued_media_pipelines(&state).await, 1);
+        let recs = state
+            .store
+            .list_succeeded_organizer_records_by_pipeline(job_id)
+            .await
+            .unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(!recs[0].remote_file_id.is_empty(), "Scheme B must backfill remote_file_id");
+        assert!(!recs[0].pick_code.is_empty(), "Scheme B must backfill pick_code");
+
+        // (c) P2: Scheme A failure automatically removes `stage_root` via RAII TempDirCleanupGuard!
+        *drv.fail_needle.lock().unwrap() = Some("bonus_ambiguous_clip".into());
+        let scheme_a_err = backend
+            .stage_and_upload(&PtStageUploadRequest {
+                attempt_id: 903,
+                storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                save_path: dl_dir.to_string_lossy().into_owned(),
+                stage_dir: stage_dir.to_string_lossy().into_owned(),
+                selected_file_indexes: vec![2],
+                files: vec![PtTorrentFile {
+                    index: 2,
+                    name: "Severance.S02.1080p/bonus_ambiguous_clip.mkv".into(),
+                    size: 5,
+                    selected: true,
+                    progress: 1.0,
+                }],
+                locked_context: locked_ctx,
+                cleanup_staging: false, // Even when cleanup_staging=false, errors MUST clean up!
+            })
+            .await;
+        assert!(scheme_a_err.is_err());
+        assert!(
+            !stage_dir.join("pt_attempt_903").exists(),
+            "Scheme A RAII guard must clean up stage_root on upload failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_21_p1_22_p1_23_p1_24_sweep_no_tmdb_stamp_dynamic_cloud_index_and_empty_snapshot_needs_review() {
+        // 1. P1-21: Unverified search result must NOT be stamped with subscription tmdb_id/imdb_id/douban_id!
+        let media = MediaItemRow {
+            id: 1,
+            kind: "movie".into(),
+            tmdb_id: 693134,
+            imdb_id: "tt15239678".into(),
+            douban_id: "35490167".into(),
+            title: "Dune: Part Two".into(),
+            original_title: "Dune: Part Two".into(),
+            year: 2024,
+            status: "Released".into(),
+            release_date: "2024-03-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let cand = CandidateInput {
+            fingerprint: "fp-unverified".into(),
+            source_instance_id: "pt-mteam".into(),
+            source_kind: "pt".into(),
+            external_id: "998877".into(),
+            title: "Unrelated.Movie.2020.1080p.mkv".into(),
+            download_url: "mteam-id://998877".into(),
+            receive_code: String::new(),
+            size_bytes: 1_000_000_000,
+            seeders: Some(10),
+            hit_and_run: Some(false),
+            download_factor: Some(0.0),
+        };
+        let persisted = candidate_input_to_persisted_row("pt-mteam", "pt", &media, &cand, Utc::now());
+        assert_eq!(persisted.tmdb_id, 0);
+        assert!(persisted.imdb_id.is_empty());
+        assert!(persisted.douban_id.is_empty());
+        assert_eq!(persisted.source_instance_id, "pt-mteam");
+        assert_eq!(persisted.external_id, "998877");
+
+        // 2. P1-22: resolve_cloud_organizer_task_index skips local task 0 and picks cloud task 1
+        let mut cfg = HexgateConfig::default();
+        cfg.organizer.tasks = vec![OrganizerTaskConfig {
+            name: "Local Only".into(),
+            enabled: true,
+            task_type: "local".into(),
+            source_path: "/local/dl".into(),
+            ..Default::default()
+        }];
+        assert_eq!(resolve_cloud_organizer_task_index(&cfg, None, "/HexGate收件箱", "115"), None);
+        cfg.organizer.tasks.push(OrganizerTaskConfig {
+            name: "Cloud 115".into(),
+            enabled: true,
+            task_type: "cloud".into(),
+            driver_name: "115".into(),
+            source_path: "/HexGate收件箱".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_cloud_organizer_task_index(&cfg, None, "/HexGate收件箱", "115"),
+            Some(1)
+        );
+
+        // 3. P1-23 & P2: Enforce 30s source timeout and 1-day passive lead window
+        assert_eq!(SOURCE_FETCH_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(PASSIVE_FEED_AIR_LEAD_DAYS, 1);
+
+        // 4. P0-4 + P1-24: ServerShareTransferBackend auto-creates missing inbox dir, binds snapshot,
+        //    and routes empty top_level directly to needs_review(SNAPSHOT_MISSING)!
+        struct ShareMockDriver {
+            inner: InMemoryCloudDriver,
+            emit_name: Mutex<Option<String>>,
+        }
+        #[async_trait]
+        impl StorageDriver for ShareMockDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, ua).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn receive_share_selective(
+                &self,
+                _share_code: &str,
+                _receive_code: &str,
+                target_dir_id: &str,
+                _file_ids: Option<&[String]>,
+            ) -> Result<()> {
+                if let Some(name) = self.emit_name.lock().unwrap().clone() {
+                    let mut files = self.inner.files.lock().unwrap();
+                    files.insert(
+                        format!("f_sh_{name}"),
+                        VfsFile {
+                            id: format!("f_sh_{name}"),
+                            parent_id: target_dir_id.to_owned(),
+                            name,
+                            is_dir: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+                Ok(())
+            }
+            async fn list_changes(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(offset, limit).await
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut st_cfg = state.config.write();
+            st_cfg.organizer.share_transfer.save_path = "/NewInbox/Sub".into();
+            st_cfg.organizer.tasks = cfg.organizer.tasks.clone();
+        }
+        // Note: `/NewInbox/Sub` does NOT exist initially on `share_drv`!
+        let share_drv = Arc::new(ShareMockDriver {
+            inner: InMemoryCloudDriver::new(Vec::new()).with_account_name("115"),
+            emit_name: Mutex::new(Some("Dune.Part.Two.2024.mkv".into())),
+        });
+        state.drivers.register("115", share_drv.clone());
+
+        let share_backend = ServerShareTransferBackend {
+            state: state.clone(),
+        };
+        let out_ok = share_backend
+            .transfer_share(&ShareTransferRequest {
+                subscription_id: 0,
+                storage_id: "115".into(),
+                share_url: "https://115cdn.com/s/sw_autocreate?password=abcd".into(),
+                receive_code: "abcd".into(),
+                provider: "115".into(),
+                file_ids: vec!["f1".into()],
+                file_names: Vec::new(),
+                media_type: "movie".into(),
+                tmdb_id: 693134,
+                canonical_title: "Dune: Part Two".into(),
+            })
+            .await
+            .unwrap();
+        let jid_ok = out_ok.pipeline_job_id.unwrap();
+        let job_ok = state.store.get_media_pipeline_job(jid_ok).await.unwrap().unwrap();
+        assert_eq!(job_ok.status, "pending");
+        assert_eq!(job_ok.organizer_task_index, 1, "must skip local task 0 and use cloud task 1");
+        let snap_ok = state
+            .store
+            .get_share_transfer_snapshot(job_ok.snapshot_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap_ok.pipeline_job_id, jid_ok);
+        assert_eq!(snap_ok.task_index, 1);
+
+        // Empty transfer diff + empty file_names -> needs_review(SNAPSHOT_MISSING)
+        *share_drv.emit_name.lock().unwrap() = None;
+        let out_empty = share_backend
+            .transfer_share(&ShareTransferRequest {
+                subscription_id: 0,
+                storage_id: "115".into(),
+                share_url: "https://115cdn.com/s/sw_empty?password=abcd".into(),
+                receive_code: "abcd".into(),
+                provider: "115".into(),
+                file_ids: vec!["f2".into()],
+                file_names: Vec::new(),
+                media_type: "movie".into(),
+                tmdb_id: 693134,
+                canonical_title: "Dune: Part Two".into(),
+            })
+            .await
+            .unwrap();
+        let jid_empty = out_empty.pipeline_job_id.unwrap();
+        let job_empty = state
+            .store
+            .get_media_pipeline_job(jid_empty)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_empty.snapshot_id, 0);
+        assert_eq!(job_empty.status, "needs_review");
+        assert_eq!(job_empty.error_code, MEDIA_ERROR_SNAPSHOT_MISSING);
+
+        // Offline empty item_name -> snapshot_id == 0 -> finalize_offline_pipeline_jobs quarantines to needs_review!
+        let poller = ServerOfflinePoller {
+            state: state.clone(),
+        };
+        let empty_snap = poller
+            .prepare_offline_snapshot(
+                "115",
+                "hash_empty",
+                "",
+                &LockedMediaContext::locked("movie", 693134, "Dune: Part Two"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_snap, 0);
+        let offline_job_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: "offline-empty-snap".into(),
+                identity_mode: "locked".into(),
+                origin: "subscription".into(),
+                subscription_id: 0,
+                media_request_id: 0,
+                media_type: "movie".into(),
+                tmdb_id: 693134,
+                canonical_title: "Dune: Part Two".into(),
+                original_title: "Dune: Part Two".into(),
+                media_year: 2024,
+                season_number: None,
+                start_episode_number: 0,
+                total_episode_count: 1,
+                organizer_task_index: 1,
+                strm_task_indexes_json: "[]".into(),
+                auto_organize: true,
+                auto_generate_strm: false,
+                overwrite_existing: false,
+                snapshot_id: 0,
+                stage: "organize".into(),
+                status: "pending".into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        finalize_offline_pipeline_jobs(&state, &[offline_job_id]).await;
+        let quarantined = state
+            .store
+            .get_media_pipeline_job(offline_job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.status, "needs_review");
+        assert_eq!(quarantined.error_code, MEDIA_ERROR_SNAPSHOT_MISSING);
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_38_p1_39_and_p2_hexpool_sync_paused_strm_empty_scope_revoke_and_ws_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let mock_driver = Arc::new(InMemoryCloudDriver::new(vec![VfsFile {
+            id: "f_paused1".into(),
+            parent_id: "d_movies".into(),
+            name: "Interstellar.2014.2160p.mkv".into(),
+            path: "/Movies/Interstellar.2014.2160p.mkv".into(),
+            size: 120 * 1024 * 1024,
+            is_dir: false,
+            pick_code: "pc_inter_4k".into(),
+            sha1: "1122334455667788990011223344556677889900".into(),
+            ..Default::default()
+        }]));
+        state.drivers.register("115", mock_driver);
+
+        // P1-38: Paused STRM task (`enabled: false`) must STILL be scanned by HexPool sync!
+        state.config.write().strm.tasks.push(StrmTaskConfig {
+            name: "Paused Movies".into(),
+            path: "/Movies".into(),
+            storage_name: "115".into(),
+            storage_type: "115".into(),
+            enabled: false,
+            ..Default::default()
+        });
+        let first_sync = run_hexpool_sync_once(&state).await.unwrap();
+        assert_eq!(first_sync["upserted"], 1);
+        assert_eq!(first_sync["published"], 1);
+
+        // P1-38 + P1-39: Emptying share scope must prune stale rows instead of republishing them!
+        state.config.write().strm.tasks.clear();
+        let empty_sync = run_hexpool_sync_once(&state).await.unwrap();
+        assert_eq!(empty_sync["stale_pruned"], 1);
+        assert_eq!(empty_sync["published"], 0);
+        assert!(
+            state
+                .store
+                .list_all_hexpool_published_files("", false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // P2: HexPool WS telemetry hooks wire cleanly into AppState telemetry snapshot!
+        let status_state = state.clone();
+        let on_status: HexPoolTunnelStatusHook = Arc::new(move |connected, err| {
+            status_state.record_hexpool_ws_status(connected, err.as_deref());
+        });
+        let event_state = state.clone();
+        let on_event: HexPoolTunnelEventHook = Arc::new(move || {
+            event_state.record_hexpool_ws_event();
+        });
+        let _tunnel = HexPoolTunnelClient::new(
+            state.services.hexpool.clone(),
+            "https://pool.example.com",
+            "tok_123",
+        )
+        .unwrap()
+        .with_telemetry_hooks(Some(on_status.clone()), Some(on_event.clone()));
+
+        on_status(true, None);
+        on_event();
+        let t_conn = state.hexpool_telemetry_snapshot();
+        assert!(t_conn.ws_connected);
+        assert!(t_conn.ws_connected_at.is_some());
+        assert!(t_conn.ws_last_event_at.is_some());
+        assert!(t_conn.ws_last_error.is_empty());
+
+        on_status(false, Some("idle read timeout".to_string()));
+        let t_disc = state.hexpool_telemetry_snapshot();
+        assert!(!t_disc.ws_connected);
+        assert_eq!(t_disc.ws_last_error, "idle read timeout");
     }
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -656,6 +656,7 @@ pub struct AppState {
     pub plugin_oauth_states: Arc<DashMap<String, PluginOAuthPendingState>>,
     // Wave 14 Stage 2a runtimes (long-lived TG sources, QR auth, UDS plugin host/installer, custom PT adapters)
     pub tg_sources: Arc<DashMap<String, (String, Arc<TgChannelSource>)>>,
+    pub dian115_sources: Arc<DashMap<String, (String, Arc<Dian115Source>)>>,
     pub tg_qr_auth: Arc<TgQrAuthManager>,
     pub plugin_host: Arc<PluginHostManager>,
     pub plugin_installer: Arc<PluginInstaller>,
@@ -681,6 +682,11 @@ pub struct AppState {
     debounced_events: Arc<DashMap<String, Value>>,
     qr_pan_client: Arc<RwLock<(String, Option<Pan115Client>)>>,
     open_anon_client: Arc<RwLock<(String, Open115Client)>>,
+    #[allow(clippy::type_complexity)]
+    additional_emby_reload_hook: Arc<RwLock<Option<Arc<dyn Fn(&HexgateConfig) + Send + Sync>>>>,
+    open115_uid_backfill_attempted: Arc<DashSet<String>>,
+    last_persisted_sync_digest: Arc<Mutex<Option<String>>>,
+    runtime_sync_count: Arc<AtomicU64>,
     jwt_secret: Arc<RwLock<String>>,
     strm_sign_secret: Arc<RwLock<String>>,
 }
@@ -1015,9 +1021,12 @@ impl RapidUploadProber for Server115RapidProber {
     {
         let supported = self.supports_driver(driver);
         let resolved_driver = if supported {
-            self.pool115
-                .driver_by_name(driver.account_name())
-                .or_else(|| self.pool115.primary_driver())
+            let acct = driver.account_name().trim();
+            if is_generic_115_driver_ref(acct) {
+                self.pool115.primary_driver()
+            } else {
+                self.pool115.driver_by_name(acct)
+            }
         } else {
             None
         };
@@ -1052,7 +1061,31 @@ struct ServerPostUploadHook {
     douban_client: Arc<RwLock<Option<Arc<DoubanClient>>>>,
 }
 
+fn is_generic_115_driver_ref(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("115")
+        || t.eq_ignore_ascii_case("p115")
+        || t.eq_ignore_ascii_case("dual115")
+        || t.eq_ignore_ascii_case("115open")
+}
+
+fn looks_like_115_account_ref(raw: &str) -> bool {
+    let t = raw.trim();
+    if is_generic_115_driver_ref(t) {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    low.starts_with("cookie:uid:") || low.starts_with("uid:") || low.starts_with("115:")
+}
+
 impl ServerPostUploadHook {
+    fn default_115_driver(&self) -> Option<Arc<dyn StorageDriver>> {
+        self.drivers
+            .default_115()
+            .or_else(|| self.pool115.primary_driver().map(|d| d as Arc<dyn StorageDriver>))
+    }
+
     fn resolve_driver(&self, preferred: &str, storage_type: &str) -> Option<Arc<dyn StorageDriver>> {
         let pref = preferred.trim();
         if !pref.is_empty() {
@@ -1062,25 +1095,50 @@ impl ServerPostUploadHook {
             if let Some(d115) = self.pool115.driver_by_name(pref) {
                 return Some(d115 as Arc<dyn StorageDriver>);
             }
+            // Explicit non-generic account/storage reference missed: NEVER silently fall back to primary 115!
+            return if is_generic_115_driver_ref(pref) {
+                self.default_115_driver()
+            } else {
+                None
+            };
         }
         let st = storage_type.trim();
-        if !st.is_empty()
-            && let Some(d) = self.drivers.get(st)
-        {
-            return Some(d);
+        if !st.is_empty() {
+            if let Some(d) = self.drivers.get(st) {
+                return Some(d);
+            }
+            if let Some(d115) = self.pool115.driver_by_name(st) {
+                return Some(d115 as Arc<dyn StorageDriver>);
+            }
+            return if is_generic_115_driver_ref(st) {
+                self.default_115_driver()
+            } else {
+                None
+            };
         }
-        self.drivers
-            .default_115()
-            .or_else(|| self.pool115.primary_driver().map(|d| d as Arc<dyn StorageDriver>))
+        self.default_115_driver()
     }
 
     fn is_115_driver_name(&self, name: &str) -> bool {
-        let trimmed = name.trim();
-        trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("115")
-            || trimmed.eq_ignore_ascii_case("p115")
-            || trimmed.eq_ignore_ascii_case("dual115")
-            || self.pool115.driver_by_name(trimmed).is_some()
+        looks_like_115_account_ref(name) || self.pool115.is_known_account_ref(name)
+    }
+
+    fn same_115_account_ref(&self, a: &str, b: &str) -> bool {
+        let a = a.trim();
+        let b = b.trim();
+        if is_generic_115_driver_ref(a) || is_generic_115_driver_ref(b) {
+            return true;
+        }
+        if a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+        if let (Some(uid_a), Some(uid_b)) = (
+            self.pool115.resolve_uid_by_account_ref(a),
+            self.pool115.resolve_uid_by_account_ref(b),
+        ) {
+            return uid_a == uid_b;
+        }
+        false
     }
 
     fn path_under_root(path: &str, root: &str) -> bool {
@@ -1247,7 +1305,7 @@ impl PostUploadHook for ServerPostUploadHook {
                             };
                             let driver_matches = if event_is_115 && self.is_115_driver_name(task_drv)
                             {
-                                true
+                                self.same_115_account_ref(&event.driver_name, task_drv)
                             } else {
                                 task_drv.eq_ignore_ascii_case(event.driver_name.trim())
                             };
@@ -2128,6 +2186,7 @@ impl AppState {
             pt_rss_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_oauth_states: Arc::new(DashMap::new()),
             tg_sources: Arc::new(DashMap::new()),
+            dian115_sources: Arc::new(DashMap::new()),
             tg_qr_auth: Arc::new(TgQrAuthManager::new()),
             plugin_host,
             plugin_installer,
@@ -2151,6 +2210,10 @@ impl AppState {
             debounced_events: Arc::new(DashMap::new()),
             qr_pan_client: Arc::new(RwLock::new((String::new(), None))),
             open_anon_client,
+            additional_emby_reload_hook: Arc::new(RwLock::new(None)),
+            open115_uid_backfill_attempted: Arc::new(DashSet::new()),
+            last_persisted_sync_digest: Arc::new(Mutex::new(None)),
+            runtime_sync_count: Arc::new(AtomicU64::new(0)),
             jwt_secret: Arc::new(RwLock::new(jwt_secret)),
             strm_sign_secret: Arc::new(RwLock::new(strm_sign_secret)),
         };
@@ -2173,6 +2236,9 @@ impl AppState {
         let _ = state
             .reconcile_all_115_binding_generations(&cfg, "startup_reconcile")
             .await;
+
+        // Wave 17 P1-09: One-shot deduplicated async backfill for authorized Open115 accounts missing user_id
+        state.schedule_open115_user_id_backfill(&cfg);
 
         Ok(state)
     }
@@ -2611,6 +2677,104 @@ impl AppState {
         Ok(src)
     }
 
+    /// Deterministic SHA-256 hex digest of a Dian115 plugin instance configuration + global proxy
+    /// so cross-request sessions, risk cooldowns, and entitlement caches are preserved until config changes.
+    pub fn dian115_instance_fingerprint(
+        inst: &PluginInstanceConfig,
+        global_proxy: Option<&str>,
+    ) -> String {
+        let extra_val = serde_json::to_value(&inst.extra).unwrap_or(Value::Null);
+        let payload = json!({
+            "id": inst.id.trim(),
+            "enabled": inst.enabled,
+            "base_url": inst.base_url.trim(),
+            "username": inst.username.trim(),
+            "password": inst.password.trim(),
+            "token": inst.token.trim(),
+            "insecure_tls": inst.insecure_tls,
+            "global_proxy": global_proxy.map(str::trim).unwrap_or(""),
+            "extra": extra_val,
+        });
+        let mut canonical = String::new();
+        write_canonical_json(&payload, &mut canonical);
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    /// Return an already-live cached `Dian115Source` instance by `instance_id`, if active.
+    pub fn get_live_dian115_source(&self, instance_id: &str) -> Option<Arc<Dian115Source>> {
+        let key = instance_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.dian115_sources
+            .get(key)
+            .map(|entry| entry.value().1.clone())
+    }
+
+    /// Return the long-lived `Dian115Source` matching `inst`'s current config fingerprint, or
+    /// build and cache one on demand (rebuilding automatically when config/proxy fingerprint changes).
+    pub fn get_or_build_dian115_source(
+        &self,
+        inst: &PluginInstanceConfig,
+    ) -> Result<Arc<Dian115Source>> {
+        let id = if !inst.id.trim().is_empty() {
+            inst.id.trim()
+        } else {
+            inst.name.trim()
+        };
+        let global_proxy = {
+            let cfg = self.config.read();
+            (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
+        };
+        let fp = Self::dian115_instance_fingerprint(inst, global_proxy.as_deref());
+
+        if !id.is_empty()
+            && let Some(entry) = self.dian115_sources.get(id)
+            && entry.value().0 == fp
+        {
+            return Ok(entry.value().1.clone());
+        }
+
+        let state_dir = self.plugin_host.state_dir().to_path_buf();
+        let src = Arc::new(Dian115Source::from_plugin_instance(
+            inst,
+            global_proxy.as_deref(),
+            Some(state_dir),
+        )?);
+        if inst.enabled && !id.is_empty() {
+            self.dian115_sources
+                .insert(id.to_owned(), (fp, src.clone()));
+        }
+        Ok(src)
+    }
+
+    /// Low-level helper to fetch or build a long-lived `Dian115Source` keyed by `(instance_id, fingerprint)`.
+    pub fn get_or_build_dian115_source_with<F>(
+        &self,
+        instance_id: &str,
+        fingerprint: &str,
+        builder: F,
+    ) -> Arc<Dian115Source>
+    where
+        F: FnOnce() -> Dian115Source,
+    {
+        let id = instance_id.trim();
+        if !id.is_empty()
+            && let Some(entry) = self.dian115_sources.get(id)
+            && entry.value().0 == fingerprint
+        {
+            return entry.value().1.clone();
+        }
+        let src = Arc::new(builder());
+        if !id.is_empty() {
+            self.dian115_sources
+                .insert(id.to_owned(), (fingerprint.to_owned(), src.clone()));
+        }
+        src
+    }
+
     /// Gracefully shut down all live TG background workers/MTProto sessions and stop all running
     /// external UDS plugin child processes.
     pub async fn shutdown_runtime_plugins(&self) {
@@ -2628,6 +2792,7 @@ impl AppState {
         for src in tg_instances {
             src.shutdown().await;
         }
+        self.dian115_sources.clear();
         self.plugin_host.stop_all().await;
     }
 
@@ -2998,6 +3163,36 @@ impl AppState {
         }
     }
 
+    /// Register a callback invoked whenever configuration is saved/reloaded so dynamic
+    /// additional Emby server listeners (`emby.additional_servers`) can hot-reload their ports.
+    pub fn register_additional_emby_reload_hook(
+        &self,
+        hook: Arc<dyn Fn(&HexgateConfig) + Send + Sync>,
+    ) {
+        *self.additional_emby_reload_hook.write() = Some(hook);
+    }
+
+    fn invoke_additional_emby_reload_hook(&self, cfg: &HexgateConfig) {
+        let hook = self.additional_emby_reload_hook.read().clone();
+        if let Some(hook) = hook {
+            hook(cfg);
+        }
+    }
+
+    fn config_runtime_digest(cfg: &HexgateConfig) -> String {
+        let mut normalized = cfg.clone();
+        normalized.normalize_legacy_fields();
+        let serialized = serde_yaml_ng::to_string(&normalized).unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(serialized.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_sync_count(&self) -> u64 {
+        self.runtime_sync_count.load(Ordering::Relaxed)
+    }
+
     /// Optimistically locked atomic config persistence using Stage 1A `flock` + `save_to_file_if_match`,
     /// followed by live runtime reload and `"config"` SSE notification.
     pub fn persist_config(
@@ -3005,19 +3200,25 @@ impl AppState {
         expected_rev: Option<&str>,
         mut new_cfg: HexgateConfig,
     ) -> Result<String> {
-        let new_rev = {
+        let (new_rev, old_emby_url) = {
             let _guard = self.config_save_lock.lock();
+            let prev_url = self.config.read().emby.url.clone();
             new_cfg.normalize_legacy_fields();
             let rev = new_cfg.save_to_file_if_match(&self.config_path, expected_rev)?;
             if !new_cfg.server.jwt_secret.trim().is_empty() {
                 *self.jwt_secret.write() = new_cfg.server.jwt_secret.trim().to_owned();
             }
             *self.config.write() = new_cfg.clone();
-            rev
+            (rev, prev_url)
         };
+        if old_emby_url != new_cfg.emby.url {
+            self.emby_host_dns_cache.clear();
+        }
         self.sync_runtime_from_config()?;
+        *self.last_persisted_sync_digest.lock() = Some(Self::config_runtime_digest(&new_cfg));
         self.clear_non115_url_cache();
         self.emit_topic_event("config", json!({ "revision": new_rev }));
+        self.schedule_open115_user_id_backfill(&new_cfg);
         // Trigger async post-save reconciliation in background when running under Tokio
         // (callers that need completion before returning may also await `after_config_saved`).
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -3335,7 +3536,15 @@ impl AppState {
             let scope = binding_scope_for_strm_task(idx);
             let drv = task.storage_name.trim();
             let fp = if !drv.is_empty() {
-                account_fps.get(drv).cloned().unwrap_or_default()
+                account_fps
+                    .get(drv)
+                    .cloned()
+                    .or_else(|| {
+                        self.pool115
+                            .driver_by_name(drv)
+                            .and_then(|d| account_fps.get(d.account_name()).cloned())
+                    })
+                    .unwrap_or_default()
             } else {
                 first_main_fp.clone()
             };
@@ -3642,24 +3851,41 @@ impl AppState {
         self.after_config_saved(&cfg, &cfg).await;
     }
 
-    /// Complete post-config-save runtime synchronization (P0 #15, #17, #21, Wave 13):
+    /// Complete post-config-save runtime synchronization (P0 #15, #17, #21, Wave 13, Wave 17):
     /// updates STRM system host, Emby/MediaSegments config (clearing when URL is blank),
-    /// NotificationService Go config + channels, 115 pool + daily_budget + DriverRegistry,
-    /// HostPolicyRegistry, Emby user binding normalization, non-115 URL cache eviction,
-    /// binding generations, cached TMDB/Douban clients, HexPool, Payment, Economy & Emby watchers.
+    /// NotificationService Go config + channels + proxy, 115 pool + daily_budget + DriverRegistry,
+    /// HostPolicyRegistry, additional Emby reload hook, Emby user binding normalization,
+    /// non-115 URL cache eviction, binding generations, cached TMDB/Douban clients, HexPool,
+    /// Payment, Economy & Emby watchers.
+    ///
+    /// Deduplicates the synchronous `sync_runtime_from_config()` pass when the caller immediately
+    /// preceded this call with `persist_config()` for the exact same config snapshot.
     pub async fn after_config_saved(&self, old_cfg: &HexgateConfig, new_cfg: &HexgateConfig) {
-        self.strm.set_system_host(new_cfg.system.host.clone());
-        if new_cfg.emby.url.trim().is_empty() {
-            self.services.segments.clear_emby_config();
-        } else {
-            self.services.segments.update_emby_config(new_cfg.emby.clone());
-        }
+        let digest = Self::config_runtime_digest(new_cfg);
+        let already_synced_by_persist = {
+            let mut guard = self.last_persisted_sync_digest.lock();
+            if guard.as_deref() == Some(digest.as_str()) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
 
-        // Wave 13: Clear stale non-115 URL cache entries on config changes
-        self.clear_non115_url_cache();
+        if !already_synced_by_persist {
+            self.strm.set_system_host(new_cfg.system.host.clone());
+            if new_cfg.emby.url.trim().is_empty() {
+                self.services.segments.clear_emby_config();
+            } else {
+                self.services.segments.update_emby_config(new_cfg.emby.clone());
+            }
 
-        if let Err(e) = self.sync_runtime_from_config() {
-            warn!(error = %e, "sync_runtime_from_config failed during after_config_saved");
+            // Wave 13: Clear stale non-115 URL cache entries on config changes
+            self.clear_non115_url_cache();
+
+            if let Err(e) = self.sync_runtime_from_config() {
+                warn!(error = %e, "sync_runtime_from_config failed during after_config_saved");
+            }
         }
 
         // Wave 13: Normalize Emby user binding UIDs if configured
@@ -3674,10 +3900,13 @@ impl AppState {
             .reconcile_all_115_binding_generations(new_cfg, "config_saved")
             .await;
 
-        if old_cfg.organizer.tmdb_api_key != new_cfg.organizer.tmdb_api_key
-            || old_cfg.organizer.tmdb_language != new_cfg.organizer.tmdb_language
-            || old_cfg.organizer.region != new_cfg.organizer.region
-            || old_cfg.system.proxy != new_cfg.system.proxy
+        self.schedule_open115_user_id_backfill(new_cfg);
+
+        if !already_synced_by_persist
+            && (old_cfg.organizer.tmdb_api_key != new_cfg.organizer.tmdb_api_key
+                || old_cfg.organizer.tmdb_language != new_cfg.organizer.tmdb_language
+                || old_cfg.organizer.region != new_cfg.organizer.region
+                || old_cfg.system.proxy != new_cfg.system.proxy)
         {
             self.refresh_metadata_clients();
         }
@@ -3699,6 +3928,7 @@ impl AppState {
 
     /// Hot-reload 115 pool, storage drivers, resource sources, downloaders, and domain services from config.
     pub fn sync_runtime_from_config(&self) -> Result<usize> {
+        self.runtime_sync_count.fetch_add(1, Ordering::Relaxed);
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
 
@@ -3788,8 +4018,15 @@ impl AppState {
         // 4. Register all enabled plugin instances (external UDS overrides/extensions + built-ins)
         let state_dir = self.plugin_host.state_dir().to_path_buf();
         let mut active_tg_ids = HashSet::new();
+        let mut active_dian115_ids = HashSet::new();
         for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
-            self.register_plugin_instance(inst, &state_dir, proxy.as_deref(), &mut active_tg_ids);
+            self.register_plugin_instance(
+                inst,
+                &state_dir,
+                proxy.as_deref(),
+                &mut active_tg_ids,
+                &mut active_dian115_ids,
+            );
         }
 
         // Remove and asynchronously shut down any TG instances that are no longer enabled
@@ -3809,14 +4046,29 @@ impl AppState {
             }
         }
 
+        // Remove any cached Dian115 instances that were disabled or deleted
+        let stale_dian115_keys: Vec<String> = self
+            .dian115_sources
+            .iter()
+            .filter(|e| !active_dian115_ids.contains(e.key()))
+            .map(|e| e.key().clone())
+            .collect();
+        for stale_key in stale_dian115_keys {
+            self.dian115_sources.remove(&stale_key);
+        }
+
         // 5. Sync configuration across ServicesHub domain services
         self.sync_services_from_config(&cfg, proxy.as_deref());
+
+        // 6. Trigger dynamic additional Emby listeners hot-reload hook (P1-02)
+        self.invoke_additional_emby_reload_hook(&cfg);
 
         Ok(active)
     }
 
     fn sync_services_from_config(&self, cfg: &HexgateConfig, proxy: Option<&str>) {
-        // Wave 13: Sync Go notification config & Rust notification channels on NotificationService
+        // Wave 13 + Wave 17: Sync Go notification config, Rust channels & live proxy on NotificationService
+        self.services.notifications.set_proxy(&cfg.system.proxy);
         self.services
             .notifications
             .set_go_config(cfg.notification.clone());
@@ -3901,6 +4153,7 @@ impl AppState {
         state_dir: &Path,
         global_proxy: Option<&str>,
         active_tg_ids: &mut HashSet<String>,
+        active_dian115_ids: &mut HashSet<String>,
     ) {
         let id = if inst.id.trim().is_empty() {
             inst.name.trim()
@@ -4089,19 +4342,36 @@ impl AppState {
                 }
             }
             "dian115" | "nullbr" => {
-                match Dian115Source::from_plugin_instance(
-                    inst,
-                    global_proxy,
-                    Some(state_dir.to_path_buf()),
-                ) {
-                    Ok(src) => Some(Arc::new(src)),
-                    Err(e) => {
-                        warn!(
-                            id,
-                            error = %e,
-                            "failed to initialize Dian115Source from_plugin_instance"
-                        );
-                        None
+                let fp = Self::dian115_instance_fingerprint(inst, global_proxy);
+                let existing = self
+                    .dian115_sources
+                    .get(id)
+                    .filter(|entry| entry.value().0 == fp)
+                    .map(|entry| entry.value().1.clone());
+                if let Some(live) = existing {
+                    active_dian115_ids.insert(id.to_owned());
+                    Some(live as Arc<dyn ResourceSource>)
+                } else {
+                    match Dian115Source::from_plugin_instance(
+                        inst,
+                        global_proxy,
+                        Some(state_dir.to_path_buf()),
+                    ) {
+                        Ok(src) => {
+                            let arc_src = Arc::new(src);
+                            self.dian115_sources
+                                .insert(id.to_owned(), (fp, arc_src.clone()));
+                            active_dian115_ids.insert(id.to_owned());
+                            Some(arc_src as Arc<dyn ResourceSource>)
+                        }
+                        Err(e) => {
+                            warn!(
+                                id,
+                                error = %e,
+                                "failed to initialize Dian115Source from_plugin_instance"
+                            );
+                            None
+                        }
                     }
                 }
             }
@@ -4436,6 +4706,19 @@ impl AppState {
             .ok_or_else(|| HexError::NotFound("no enabled 115 account configured".into()))
     }
 
+    /// Resolve a 115 cookie driver strictly: empty or generic 115 aliases (`"115"`, `"p115"`,
+    /// `"dual115"`, `"115open"`) resolve to the primary driver, while explicit account references
+    /// (`cookie:uid:<uid>`, `uid:<uid>`, exact or suffix-stripped logical name) resolve ONLY
+    /// through `Pool115::driver_by_name` and NEVER silently fall back to the primary account.
+    pub fn resolve_115_driver_strict(&self, account_ref: &str) -> Option<Arc<hexgate_p115::Driver115>> {
+        let trimmed = account_ref.trim();
+        if is_generic_115_driver_ref(trimmed) {
+            self.pool115.primary_driver()
+        } else {
+            self.pool115.driver_by_name(trimmed)
+        }
+    }
+
     /// Reuse a single `Pan115Client` (and its underlying HTTP/TLS connection pool) across QR
     /// login/status/poll routes, rebuilding only when `system.proxy` changes.
     pub fn shared_qr_pan_client(&self) -> Result<Pan115Client> {
@@ -4456,11 +4739,23 @@ impl AppState {
 
     /// Build a fully-wired `Open115Client` for `acc` with live proxy, expiry metadata,
     /// shared QPS pacer registry, daily budget enforcement, known `user_id`, custom endpoint
-    /// overrides, and strict account-matched token refresh persistence hook (P1-06).
+    /// overrides, and strict account-matched token refresh persistence hook (P1-06 / P1-09 / P1-10).
     pub fn build_open115_client(
         &self,
         acc: &OpenPlatformAccount,
         cfg: &HexgateConfig,
+    ) -> Result<Open115Client> {
+        self.build_open115_client_with_override(acc, cfg, None)
+    }
+
+    /// Build a fully-wired `Open115Client` for `acc` with an optional `client_id_override`.
+    /// Reads `acc.effective_user_id()` first for `.with_user_id(...)` and prefers per-account
+    /// `acc.extra["api_base"|"auth_base"|"qrcode_base"]` over `cfg.open_platform.extra[...]`.
+    pub fn build_open115_client_with_override(
+        &self,
+        acc: &OpenPlatformAccount,
+        cfg: &HexgateConfig,
+        client_id_override: Option<&str>,
     ) -> Result<Open115Client> {
         let extra_str = |key: &str| -> String {
             acc.extra
@@ -4489,17 +4784,26 @@ impl AppState {
             }
         };
 
-        let known_uid = ["user_id", "uid", "open_uid"]
-            .into_iter()
-            .map(extra_str)
-            .find(|s| !s.is_empty() && s.parse::<i64>().is_ok_and(|n| n > 0));
+        let known_uid = [
+            acc.effective_user_id(),
+            extra_str("uid"),
+            extra_str("open_uid"),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty() && s.parse::<i64>().is_ok_and(|n| n > 0));
+
+        let effective_client_id = client_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| cfg.open_platform.client_id.trim().to_owned());
 
         let quota_key = if let Some(ref uid) = known_uid {
             format!("uid:{uid}")
         } else if !acc.name.trim().is_empty() {
             format!("open:{}", acc.name.trim())
         } else {
-            format!("open:{}", cfg.open_platform.client_id.trim())
+            format!("open:{effective_client_id}")
         };
 
         let effective_qps = ["api_qps", "qps"]
@@ -4537,7 +4841,7 @@ impl AppState {
             &acc.refresh_token,
             effective_proxy.as_deref(),
         )?
-        .with_client_id(&cfg.open_platform.client_id)
+        .with_client_id(&effective_client_id)
         .with_expiry(acc.expires_in, acc.token_obtained_at)
         .with_token_refresh_hook(hook);
 
@@ -4555,7 +4859,11 @@ impl AppState {
             self.budgets.set_daily_budget(&quota_key, eff_budget);
         }
 
-        let cfg_extra_str = |k: &str| -> String {
+        let resolve_base = |k: &str| -> String {
+            let from_acc = extra_str(k);
+            if !from_acc.is_empty() {
+                return from_acc;
+            }
             cfg.open_platform
                 .extra
                 .get(k)
@@ -4564,9 +4872,9 @@ impl AppState {
                 .unwrap_or("")
                 .to_owned()
         };
-        let api_base = cfg_extra_str("api_base");
-        let auth_base = cfg_extra_str("auth_base");
-        let qr_base = cfg_extra_str("qrcode_base");
+        let api_base = resolve_base("api_base");
+        let auth_base = resolve_base("auth_base");
+        let qr_base = resolve_base("qrcode_base");
         if !api_base.is_empty() || !auth_base.is_empty() || !qr_base.is_empty() {
             let eff_api = if api_base.is_empty() {
                 hexgate_p115::open_api::OPEN_API_BASE.to_owned()
@@ -4587,6 +4895,177 @@ impl AppState {
         }
 
         Ok(client)
+    }
+
+    fn open115_uid_backfill_fingerprint(acc: &OpenPlatformAccount) -> String {
+        let token_fp = open115_binding_fingerprint(&acc.access_token, &acc.refresh_token);
+        if token_fp.is_empty() {
+            return String::new();
+        }
+        format!("{}|{}", acc.name.trim().to_ascii_lowercase(), token_fp)
+    }
+
+    fn open115_account_needs_uid_backfill(acc: &OpenPlatformAccount) -> bool {
+        if !acc.enabled {
+            return false;
+        }
+        if acc.access_token.trim().is_empty() && acc.refresh_token.trim().is_empty() {
+            return false;
+        }
+        if !acc.effective_user_id().is_empty() {
+            return false;
+        }
+        let has_legacy_uid = ["uid", "open_uid"].into_iter().any(|k| {
+            acc.extra
+                .get(k)
+                .and_then(|v| match v {
+                    serde_yaml_ng::Value::String(s) => Some(s.trim().to_owned()),
+                    serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .is_some_and(|s| !s.is_empty() && s.parse::<i64>().is_ok_and(|n| n > 0))
+        });
+        !has_legacy_uid
+    }
+
+    /// Spawn a deduplicated one-shot background task to backfill `user_id` for authorized
+    /// `OpenPlatformAccount` entries whose `effective_user_id()` is empty (P1-09).
+    /// Each `(account_name, token_fingerprint)` is attempted at most once to strictly honor
+    /// 115 minimal-request discipline and avoid concurrent request storms.
+    pub fn schedule_open115_user_id_backfill(&self, cfg: &HexgateConfig) {
+        let has_pending = cfg.open_platform.accounts.iter().any(|acc| {
+            if !Self::open115_account_needs_uid_backfill(acc) {
+                return false;
+            }
+            let fp = Self::open115_uid_backfill_fingerprint(acc);
+            !fp.is_empty() && !self.open115_uid_backfill_attempted.contains(&fp)
+        });
+        if !has_pending {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = self.clone();
+        let cfg_owned = cfg.clone();
+        handle.spawn(async move {
+            let _ = state.backfill_missing_open115_user_ids(&cfg_owned).await;
+        });
+    }
+
+    /// Synchronously (async) run one-shot deduplicated `user_id` backfill for authorized Open115
+    /// accounts missing `user_id`, persisting discovered UIDs to `config.yaml` and reloading the
+    /// 115 `DualDriver115` routing policy if any account was updated.
+    pub async fn backfill_missing_open115_user_ids(&self, cfg: &HexgateConfig) -> usize {
+        let mut candidates: Vec<(OpenPlatformAccount, String)> = Vec::new();
+        for acc in &cfg.open_platform.accounts {
+            if !Self::open115_account_needs_uid_backfill(acc) {
+                continue;
+            }
+            let fp = Self::open115_uid_backfill_fingerprint(acc);
+            if fp.is_empty() {
+                continue;
+            }
+            if self.open115_uid_backfill_attempted.insert(fp.clone()) {
+                candidates.push((acc.clone(), fp));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let mut discovered: Vec<(String, String, String)> = Vec::new();
+        for (acc, fp) in candidates {
+            let client = match self.build_open115_client(&acc, cfg) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(
+                        account = %acc.name,
+                        error = %e,
+                        "Open115 user_id backfill skipped: failed to construct client"
+                    );
+                    continue;
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(15), client.user_info()).await {
+                Ok(Ok(info)) => {
+                    let uid = info.user_id.trim().to_owned();
+                    if !uid.is_empty() && uid.parse::<i64>().is_ok_and(|n| n > 0) {
+                        discovered.push((acc.name.clone(), fp, uid));
+                    }
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        account = %acc.name,
+                        error = %e,
+                        "Open115 user_id backfill user_info() failed"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        account = %acc.name,
+                        "Open115 user_id backfill user_info() timed out"
+                    );
+                }
+            }
+        }
+
+        if discovered.is_empty() {
+            return 0;
+        }
+
+        let updated_count = {
+            let _guard = self.config_save_lock.lock();
+            let mut next_cfg = self.config.read().clone();
+            let mut count = 0usize;
+            for (acc_name, orig_fp, uid) in &discovered {
+                let target_idx = if !acc_name.trim().is_empty() {
+                    next_cfg
+                        .open_platform
+                        .accounts
+                        .iter()
+                        .position(|a| a.name.trim().eq_ignore_ascii_case(acc_name.trim()))
+                } else {
+                    next_cfg
+                        .open_platform
+                        .accounts
+                        .iter()
+                        .position(|a| Self::open115_uid_backfill_fingerprint(a) == *orig_fp)
+                };
+                if let Some(idx) = target_idx
+                    && let Some(slot) = next_cfg.open_platform.accounts.get_mut(idx)
+                    && slot.effective_user_id().is_empty()
+                {
+                    slot.user_id = uid.clone();
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                next_cfg.normalize_legacy_fields();
+                match next_cfg.save_to_file_if_match(&self.config_path, None) {
+                    Ok(_) => {
+                        *self.config.write() = next_cfg;
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            "Open115 user_id backfill failed to persist config.yaml; keeping in-memory update"
+                        );
+                        *self.config.write() = next_cfg;
+                    }
+                }
+            }
+            count
+        };
+
+        if updated_count > 0 {
+            info!(
+                updated_count,
+                "Open115 user_id backfilled and persisted; refreshing 115 dual-driver routing"
+            );
+            let _ = self.sync_runtime_from_config();
+        }
+        updated_count
     }
 
     /// Reuse the shared anonymous `Open115Client` HTTP pool for OpenAPI QR & authorize flows,
@@ -5018,6 +5497,7 @@ mod tests {
             ];
             cfg.open_platform.accounts = vec![hexgate_core::config::OpenPlatformAccount {
                 name: "open-main".into(),
+                user_id: String::new(),
                 enabled: true,
                 access_token: "old-access".into(),
                 refresh_token: "old-refresh".into(),
@@ -5481,6 +5961,7 @@ mod tests {
         cfg.open_platform.accounts = vec![
             OpenPlatformAccount {
                 name: "acc-alpha".into(),
+                user_id: String::new(),
                 enabled: true,
                 access_token: "alpha-at-orig".into(),
                 refresh_token: "alpha-rt-orig".into(),
@@ -5488,6 +5969,7 @@ mod tests {
             },
             OpenPlatformAccount {
                 name: "acc-beta".into(),
+                user_id: String::new(),
                 enabled: true,
                 access_token: "beta-at-orig".into(),
                 refresh_token: "beta-rt-orig".into(),
@@ -5575,6 +6057,7 @@ mod tests {
         let expires_in = 7200i64;
         let mut open_acc = OpenPlatformAccount {
             name: "open-u1".into(),
+            user_id: String::new(),
             enabled: true,
             access_token: "tok-u1".into(),
             refresh_token: "rt-u1".into(),
@@ -5907,5 +6390,365 @@ mod tests {
         assert!(tele.ws_connected);
         assert!(tele.ws_connected_at.is_some());
         assert!(tele.ws_last_event_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn wave17_p0_2_p1_08_strict_115_account_ref_and_post_upload_hook_no_primary_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::config::CookieAccount {
+                    name: "主账号 115 Android".into(),
+                    enabled: true,
+                    cookie: "UID=11111_A1_1; CID=c1; SEID=s1".into(),
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: "副账号 115 Web".into(),
+                    enabled: true,
+                    cookie: "UID=22222_A1_1; CID=c2; SEID=s2".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // 1. resolve_115_driver_strict supports cookie:uid:, uid:, exact & suffix-stripped logical names
+        assert_eq!(
+            state
+                .resolve_115_driver_strict("cookie:uid:22222")
+                .unwrap()
+                .account_name(),
+            "副账号 115 Web"
+        );
+        assert_eq!(
+            state
+                .resolve_115_driver_strict("uid:22222")
+                .unwrap()
+                .account_name(),
+            "副账号 115 Web"
+        );
+        assert_eq!(
+            state
+                .resolve_115_driver_strict("副账号")
+                .unwrap()
+                .account_name(),
+            "副账号 115 Web"
+        );
+        assert_eq!(
+            state
+                .resolve_115_driver_strict("115")
+                .unwrap()
+                .account_name(),
+            "主账号 115 Android"
+        );
+        // Explicit unknown account ref MUST NOT fall back to primary
+        assert!(state.resolve_115_driver_strict("cookie:uid:99999").is_none());
+        assert!(state.resolve_115_driver_strict("不存在的账号").is_none());
+
+        // 2. ServerPostUploadHook strict resolution & account-ref matching
+        let hook = ServerPostUploadHook {
+            config: state.config.clone(),
+            store: state.store.clone(),
+            logs: state.logs.clone(),
+            events: state.events.clone(),
+            pool115: state.pool115.clone(),
+            drivers: state.drivers.clone(),
+            strm: state.strm.clone(),
+            notifier: state.notifier.clone(),
+            tmdb_client: state.tmdb_client.clone(),
+            douban_client: state.douban_client.clone(),
+        };
+        assert_eq!(
+            hook.resolve_driver("cookie:uid:22222", "115")
+                .unwrap()
+                .account_name(),
+            "副账号 115 Web"
+        );
+        assert_eq!(
+            hook.resolve_driver("副账号", "115")
+                .unwrap()
+                .account_name(),
+            "副账号 115 Web"
+        );
+        // Unknown explicit preferred account MUST return None instead of silently picking primary!
+        assert!(hook.resolve_driver("cookie:uid:99999", "115").is_none());
+        assert!(hook.resolve_driver("ghost-account", "115").is_none());
+        // Generic empty/115 still resolves to default 115
+        assert!(hook.resolve_driver("", "115").is_some());
+        assert!(hook.resolve_driver("115", "").is_some());
+
+        assert!(hook.is_115_driver_name("cookie:uid:22222"));
+        assert!(hook.is_115_driver_name("uid:22222"));
+        assert!(hook.is_115_driver_name("副账号"));
+        assert!(hook.same_115_account_ref("cookie:uid:22222", "副账号"));
+        assert!(hook.same_115_account_ref("uid:22222", "副账号 115 Web"));
+        assert!(!hook.same_115_account_ref("cookie:uid:11111", "cookie:uid:22222"));
+        assert!(!hook.same_115_account_ref("cookie:uid:11111", "cookie:uid:99999"));
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_09_p1_10_open115_effective_uid_override_api_base_and_deduped_backfill() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
+
+        let acc_hits = Arc::new(AtomicUsize::new(0));
+        let acc_hits_srv = acc_hits.clone();
+        let acc_app = Router::new().route(
+            "/open/user/info",
+            get(move || {
+                let hits = acc_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "user_id": "654321",
+                            "user_name": "account-base-user"
+                        }
+                    }))
+                }
+            }),
+        );
+        let acc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let acc_base = format!("http://{}", acc_listener.local_addr().unwrap());
+        let acc_handle = tokio::spawn(async move {
+            let _ = axum::serve(acc_listener, acc_app).await;
+        });
+
+        let cfg_hits = Arc::new(AtomicUsize::new(0));
+        let cfg_hits_srv = cfg_hits.clone();
+        let cfg_app = Router::new().route(
+            "/open/user/info",
+            get(move || {
+                let hits = cfg_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "user_id": "999999",
+                            "user_name": "global-base-user"
+                        }
+                    }))
+                }
+            }),
+        );
+        let cfg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg_base = format!("http://{}", cfg_listener.local_addr().unwrap());
+        let cfg_handle = tokio::spawn(async move {
+            let _ = axum::serve(cfg_listener, cfg_app).await;
+        });
+
+        // 1. Verify structured user_id + client_id_override + per-account api_base precedence
+        let mut cfg = state.config_snapshot();
+        cfg.cookies.qps = 100.0;
+        cfg.open_platform.client_id = "default-cid".into();
+        cfg.open_platform.extra.insert(
+            "api_base".into(),
+            serde_yaml_ng::Value::String(cfg_base.clone()),
+        );
+
+        let mut acc_with_uid = OpenPlatformAccount {
+            name: "open-direct-uid".into(),
+            user_id: "778899".into(),
+            enabled: true,
+            access_token: "at-direct".into(),
+            refresh_token: "rt-direct".into(),
+            ..Default::default()
+        };
+        acc_with_uid.extra.insert(
+            "api_base".into(),
+            serde_yaml_ng::Value::String(acc_base.clone()),
+        );
+
+        let client = state
+            .build_open115_client_with_override(&acc_with_uid, &cfg, Some("override-cid-99"))
+            .unwrap();
+        assert_eq!(client.cached_user_id().as_deref(), Some("778899"));
+        assert_eq!(client.quota_key(), "uid:778899");
+        assert!(
+            client
+                .authorize_url("https://cb.example/oauth", "st1")
+                .contains("client_id=override-cid-99")
+        );
+
+        // Request hits per-account api_base, NOT global open_platform.extra["api_base"]
+        let info = client.user_info().await.unwrap();
+        assert_eq!(info.user_id, "654321");
+        assert_eq!(acc_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(cfg_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Verify deduplicated one-shot user_id backfill persists UID and does not re-fetch
+        let mut missing_uid_acc = OpenPlatformAccount {
+            name: "open-backfill".into(),
+            user_id: String::new(),
+            enabled: true,
+            access_token: "at-backfill".into(),
+            refresh_token: "rt-backfill".into(),
+            ..Default::default()
+        };
+        missing_uid_acc.extra.insert(
+            "api_base".into(),
+            serde_yaml_ng::Value::String(acc_base.clone()),
+        );
+        cfg.open_platform.accounts = vec![missing_uid_acc];
+        state.save_config_locked(cfg.clone()).unwrap();
+
+        let updated1 = state.backfill_missing_open115_user_ids(&cfg).await;
+        assert_eq!(updated1, 1);
+        assert_eq!(acc_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state.config.read().open_platform.accounts[0].effective_user_id(),
+            "654321"
+        );
+        let on_disk = HexgateConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(on_disk.open_platform.accounts[0].user_id, "654321");
+
+        // Repeating backfill with the stale pre-backfill config snapshot MUST be deduplicated (0 new requests)
+        let updated2 = state.backfill_missing_open115_user_ids(&cfg).await;
+        assert_eq!(updated2, 0);
+        assert_eq!(acc_hits.load(Ordering::SeqCst), 2);
+
+        acc_handle.abort();
+        cfg_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_29_dian115_long_lived_cache_fingerprint_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let mut inst = PluginInstanceConfig {
+            id: "dian_main".into(),
+            plugin_type: "dian115".into(),
+            name: "Dian115 Main".into(),
+            enabled: true,
+            extra: [(
+                "accounts".into(),
+                serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(
+                    "user1@example.com|pass1".into(),
+                )]),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+
+        state.config.write().plugins.instances = vec![inst.clone()];
+        state.sync_runtime_from_config().unwrap();
+
+        let live1 = state
+            .get_live_dian115_source("dian_main")
+            .expect("dian115 source should be cached after sync");
+        let via_get_or_build = state.get_or_build_dian115_source(&inst).unwrap();
+        assert!(Arc::ptr_eq(&live1, &via_get_or_build));
+
+        // Unrelated config reload preserves the exact same Arc<Dian115Source>
+        state.config.write().system.host = "http://127.0.0.1:8888".into();
+        state.sync_runtime_from_config().unwrap();
+        let live2 = state
+            .get_live_dian115_source("dian_main")
+            .expect("dian115 source must survive unrelated reload");
+        assert!(Arc::ptr_eq(&live1, &live2));
+
+        // Changing Dian115 config rebuilds the cached instance
+        inst.extra.insert(
+            "accounts".into(),
+            serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(
+                "user2@example.com|pass2".into(),
+            )]),
+        );
+        state.config.write().plugins.instances = vec![inst.clone()];
+        state.sync_runtime_from_config().unwrap();
+        let live3 = state
+            .get_live_dian115_source("dian_main")
+            .expect("rebuilt dian115 source should be cached");
+        assert!(!Arc::ptr_eq(&live2, &live3));
+
+        // Removing/disabling cleans up dian115_sources during sync_runtime_from_config
+        state.config.write().plugins.instances.clear();
+        state.sync_runtime_from_config().unwrap();
+        assert!(state.get_live_dian115_source("dian_main").is_none());
+
+        // Low-level get_or_build_dian115_source_with reuses same fingerprint and rebuilds on change
+        let built_a = state.get_or_build_dian115_source_with("custom_d115", "fp-1", || {
+            Dian115Source::from_plugin_instance(&inst, None, None).unwrap()
+        });
+        let built_b = state.get_or_build_dian115_source_with("custom_d115", "fp-1", || {
+            panic!("builder must not run on fingerprint cache hit")
+        });
+        assert!(Arc::ptr_eq(&built_a, &built_b));
+        let built_c = state.get_or_build_dian115_source_with("custom_d115", "fp-2", || {
+            Dian115Source::from_plugin_instance(&inst, None, None).unwrap()
+        });
+        assert!(!Arc::ptr_eq(&built_a, &built_c));
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_02_p2_reload_hook_notification_proxy_and_no_double_sync() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let last_seen_proxy = Arc::new(Mutex::new(String::new()));
+        {
+            let calls = hook_calls.clone();
+            let seen = last_seen_proxy.clone();
+            state.register_additional_emby_reload_hook(Arc::new(move |cfg: &HexgateConfig| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                *seen.lock() = cfg.system.proxy.clone();
+            }));
+        }
+
+        let before_sync = state.runtime_sync_count();
+        let old_cfg = state.config_snapshot();
+        let mut next_cfg = old_cfg.clone();
+        next_cfg.system.proxy = "http://127.0.0.1:7890".into();
+
+        // Calling persist_config followed immediately by after_config_saved for the same config
+        // MUST execute sync_runtime_from_config and the reload hook strictly ONCE (not twice!).
+        state.persist_config(None, next_cfg.clone()).unwrap();
+        state.after_config_saved(&old_cfg, &next_cfg).await;
+
+        assert_eq!(state.runtime_sync_count(), before_sync + 1);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*last_seen_proxy.lock(), "http://127.0.0.1:7890");
+        assert_eq!(
+            state.services.notifications.proxy_url(),
+            "http://127.0.0.1:7890"
+        );
+
+        // Standalone after_config_saved (without preceding persist_config) still syncs once
+        let mut cleared_cfg = next_cfg.clone();
+        cleared_cfg.system.proxy.clear();
+        state.save_config_locked(cleared_cfg.clone()).unwrap();
+        state.after_config_saved(&next_cfg, &cleared_cfg).await;
+
+        assert_eq!(state.runtime_sync_count(), before_sync + 2);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert!(state.services.notifications.proxy_url().is_empty());
     }
 }

@@ -3339,7 +3339,9 @@ impl ResourceSource for TgChannelSource {
             .into_iter()
             .map(|it| CandidateInput {
                 fingerprint: make_fingerprint("tg", &it.download_url),
+                source_instance_id: self.id.clone(),
                 source_kind: "tg".into(),
+                external_id: it.external_id,
                 title: it.title,
                 download_url: it.download_url,
                 receive_code: it.receive_code,

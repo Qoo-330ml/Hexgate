@@ -40,7 +40,11 @@ pub const PROTOCOL_VERSION: &str = "v1";
 pub const MAX_RANGE_BYTES: u64 = 256 * 1024; // 256 KiB hard upper bound (P0-07)
 pub const MAX_BATCH_SIZE: usize = 200;
 pub const DEFAULT_WS_PING_SECS: u64 = 25;
+pub const DEFAULT_WS_READ_IDLE_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_WS_MAX_CHALLENGE_CONCURRENCY: usize = 6;
 pub const DEFAULT_WEBHOOK_SKEW_SECS: i64 = 300;
+const BATCH_CHALLENGE_PACING_MS: u64 = 400;
+const RATE_LIMIT_BACKOFF_MS: [u64; 3] = [500, 1500, 3000];
 pub const DEFAULT_MIN_MEDIA_SIZE_BYTES: i64 = 50 * 1024 * 1024; // 50 MiB
 pub const HEXPOOL_VIDEO_EXTENSIONS: &[&str] = &[
     ".mkv", ".mp4", ".ts", ".m2ts", ".iso", ".avi", ".mov", ".wmv", ".flv", ".webm", ".rmvb",
@@ -1047,6 +1051,7 @@ pub struct HexPoolPurityFilter {
     pub min_size_bytes: i64,
     pub exclude_dirs: Vec<String>,
     pub exclude_samples: bool,
+    pub only_recognized_media: bool,
     pub allowed_extensions: Vec<String>,
 }
 
@@ -1056,6 +1061,7 @@ impl Default for HexPoolPurityFilter {
             min_size_bytes: DEFAULT_MIN_MEDIA_SIZE_BYTES,
             exclude_dirs: Vec::new(),
             exclude_samples: true,
+            only_recognized_media: false,
             allowed_extensions: HEXPOOL_VIDEO_EXTENSIONS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -1069,16 +1075,16 @@ impl HexPoolPurityFilter {
         Self::default()
     }
 
+    /// Build a purity filter from [`HexPoolConfig`].
+    /// Preserves an explicit `min_file_size_mb == 0` as unlimited (`min_size_bytes = 0`)
+    /// rather than silently overwriting it with 50 MiB (P1-37).
     pub fn from_config(cfg: &HexPoolConfig) -> Self {
-        let min_size_bytes = if cfg.min_file_size_mb > 0 {
-            (cfg.min_file_size_mb as i64).saturating_mul(1024 * 1024)
-        } else {
-            DEFAULT_MIN_MEDIA_SIZE_BYTES
-        };
+        let min_size_bytes = (cfg.min_file_size_mb as i64).saturating_mul(1024 * 1024);
         Self {
             min_size_bytes,
             exclude_dirs: cfg.exclude_dirs.clone(),
             exclude_samples: cfg.exclude_samples,
+            only_recognized_media: cfg.only_recognized_media,
             ..Self::default()
         }
     }
@@ -1095,6 +1101,11 @@ impl HexPoolPurityFilter {
 
     pub fn with_exclude_samples(mut self, exclude_samples: bool) -> Self {
         self.exclude_samples = exclude_samples;
+        self
+    }
+
+    pub fn with_only_recognized_media(mut self, only_recognized_media: bool) -> Self {
+        self.only_recognized_media = only_recognized_media;
         self
     }
 
@@ -1138,6 +1149,18 @@ impl HexPoolPurityFilter {
         name: &str,
         path: &str,
         size: i64,
+    ) -> std::result::Result<(), &'static str> {
+        self.is_pure_media_file_with_tmdb(name, path, size, 0)
+    }
+
+    /// Evaluate whether a file passes all HexPool purity rules, accepting an optional verified
+    /// `tmdb_id` (when `tmdb_id > 0`, satisfies `only_recognized_media` directly).
+    pub fn is_pure_media_file_with_tmdb(
+        &self,
+        name: &str,
+        path: &str,
+        size: i64,
+        tmdb_id: i64,
     ) -> std::result::Result<(), &'static str> {
         let clean_path = normalize_hexpool_path(path);
         let eff_name = if !name.trim().is_empty() {
@@ -1192,9 +1215,17 @@ impl HexPoolPurityFilter {
             return Err("sample_or_extra");
         }
 
-        // Minimum file size threshold
+        // Minimum file size threshold (`min_size_bytes == 0` disables minimum size cutoff)
         if size <= 0 || (self.min_size_bytes > 0 && size < self.min_size_bytes) {
             return Err("below_min_size");
+        }
+
+        // Recognized movie/TV media purity gate (Go `filter.go:332-395` parity)
+        if self.only_recognized_media {
+            let meta = extract_media_metadata(eff_name, &clean_path);
+            if !is_recognized_media_file(eff_name, &clean_path, &meta, tmdb_id) {
+                return Err("unrecognized_media");
+            }
         }
 
         Ok(())
@@ -1378,6 +1409,228 @@ fn tokenize_media_words(s: &str) -> Vec<&str> {
     })
     .filter(|t| !t.is_empty())
     .collect()
+}
+
+/// Evaluate whether a video file looks like recognizable movie/TV content rather than personal
+/// camera/phone recordings, screen captures, courses, or untitled random clips (Go
+/// `internal/hexpool/filter.go:332-395` 1:1 parity).
+pub fn is_recognized_media_file(
+    name: &str,
+    path: &str,
+    meta: &ExtractedMediaMeta,
+    tmdb_id: i64,
+) -> bool {
+    if tmdb_id > 0 {
+        return true;
+    }
+    let clean_path = normalize_hexpool_path(path);
+    let eff_name = if !name.trim().is_empty() {
+        name.trim()
+    } else {
+        clean_path.rsplit('/').next().unwrap_or("").trim()
+    };
+    let base = match eff_name.rfind('.') {
+        Some(pos) if pos > 0 => &eff_name[..pos],
+        _ => eff_name,
+    }
+    .trim();
+    if base.is_empty() {
+        return false;
+    }
+
+    let (parent_name, grand_parent_name) = split_parent_dirs(&clean_path);
+
+    // Explicit TMDB / IMDb ID tag in filename or parent directory.
+    if has_media_id_tag(base) || has_media_id_tag(&parent_name) {
+        return true;
+    }
+
+    // Reject obvious camera / phone / screen-recording / course patterns.
+    if has_personal_media_prefix(base) {
+        return false;
+    }
+    if has_course_keyword(base) || has_course_keyword(&parent_name) {
+        return false;
+    }
+
+    // TV episodes with explicit episode/season numbering.
+    if meta.media_type == "tv" && meta.episode > 0 {
+        return true;
+    }
+
+    // Movie with valid release year plus structural or release metadata signal.
+    if (1900..=2099).contains(&meta.year) {
+        if !meta.quality.is_empty() || !meta.source.is_empty() || !meta.video_codec.is_empty() {
+            return true;
+        }
+        if !meta.title.trim().is_empty()
+            && (has_paren_year(base)
+                || has_paren_year(&parent_name)
+                || has_paren_year(&grand_parent_name))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn has_paren_year(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 6 {
+        return false;
+    }
+    for i in 0..=chars.len() - 6 {
+        if matches!(chars[i], '(' | '[' | '（')
+            && matches!(chars[i + 5], ')' | ']' | '）')
+            && chars[i + 1..i + 5].iter().all(|c| c.is_ascii_digit())
+        {
+            let year_str: String = chars[i + 1..i + 5].iter().collect();
+            if let Ok(y) = year_str.parse::<i64>()
+                && (1900..=2099).contains(&y)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_media_id_tag(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        let boundary_before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_before && bytes[i..].starts_with(b"tmdb") {
+            let mut j = i + 4;
+            if bytes[j..].starts_with(b"id") {
+                j += 2;
+            }
+            if j < bytes.len()
+                && matches!(bytes[j], b' ' | b'.' | b'_' | b':' | b'=' | b'-')
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].is_ascii_digit() {
+                return true;
+            }
+        }
+        if boundary_before && bytes[i..].starts_with(b"imdb") {
+            let mut j = i + 4;
+            if j < bytes.len()
+                && matches!(bytes[j], b' ' | b'.' | b'_' | b':' | b'=' | b'-')
+            {
+                j += 1;
+            }
+            if bytes[j..].starts_with(b"tt") {
+                let d_start = j + 2;
+                let d_len = bytes[d_start..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if (6..=9).contains(&d_len) {
+                    return true;
+                }
+            }
+        }
+        if boundary_before && bytes[i..].starts_with(b"tt") {
+            let d_start = i + 2;
+            let d_len = bytes[d_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let end = d_start + d_len;
+            if (7..=9).contains(&d_len)
+                && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_personal_media_prefix(base: &str) -> bool {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("screen") {
+        let rest = rest.trim_start_matches([' ', '.', '_', '-']);
+        if let Some(after) = rest.strip_prefix("recording")
+            && (after.is_empty()
+                || after.starts_with(|c: char| matches!(c, '_' | '-' | ' ') || c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    if lower.starts_with("wx_") || lower.starts_with("lv_0_") {
+        return true;
+    }
+    for prefix in ["rpreplay", "mmexport"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && (rest.is_empty()
+                || rest.starts_with(|c: char| matches!(c, '_' | '-' | ' ') || c.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    for prefix in [
+        "dscn", "gopr", "img", "vid", "mov", "mvi", "dsc", "dji", "pxl", "gx0", "gh0",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && rest.starts_with(|c: char| matches!(c, '_' | '-' | ' ') || c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    for zh_prefix in ["录屏", "屏幕录制", "微信视频", "拍摄", "录像"] {
+        if trimmed.starts_with(zh_prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_course_keyword(s: &str) -> bool {
+    for kw in [
+        "公开课",
+        "网课",
+        "教程",
+        "培训",
+        "课件",
+        "讲座",
+        "实战课",
+        "零基础",
+        "入门到精通",
+        "课时",
+    ] {
+        if s.contains(kw) {
+            return true;
+        }
+    }
+    for (pos, _) in s.match_indices('第') {
+        let after = s[pos + '第'.len_utf8()..].trim_start();
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let rest = after[digits_len..].trim_start();
+            if rest.starts_with(['讲', '講', '课', '課', '节', '節', '章']) {
+                return true;
+            }
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    for tok in tokenize_media_words(&lower) {
+        let alpha = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+        if matches!(
+            alpha,
+            "lecture" | "lesson" | "tutorial" | "course" | "chapter"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract clean media metadata (`title`, `year`, `media_type`, `season`, `episode`,
@@ -2359,13 +2612,13 @@ impl HexPoolService {
         }
 
         // Optionally prune stale published rows for this driver not observed in the scan
+        // (P1-39: load ALL rows without 1000-row truncation!)
         let mut revoke_sha1s: Vec<String> = Vec::new();
         if delete_stale && report.errors.is_empty() {
             let existing = self
                 .store
-                .list_hexpool_published_files(Some(&eff_driver), false, 1000, 0)
-                .await
-                .unwrap_or_default();
+                .list_all_hexpool_published_files(&eff_driver, false)
+                .await?;
             let stale_rows: Vec<&HexPoolPublishedFileRow> = existing
                 .iter()
                 .filter(|r| !keep_sha1_set.contains(&r.sha1.trim().to_ascii_uppercase()))
@@ -2475,7 +2728,9 @@ impl HexPoolService {
             } else {
                 file_path.rsplit('/').next().unwrap_or("").to_owned()
             };
-            if let Err(reason) = filter.is_pure_media_file(&file_name, &file_path, cand.file_size) {
+            if let Err(reason) =
+                filter.is_pure_media_file_with_tmdb(&file_name, &file_path, cand.file_size, cand.tmdb_id)
+            {
                 report.skipped += 1;
                 *report.skipped_reasons.entry(reason.to_owned()).or_default() += 1;
                 continue;
@@ -2775,6 +3030,7 @@ impl HexPoolService {
             total: items.len(),
             ..Default::default()
         };
+        let mut challenges_sent = 0usize;
 
         for item in items {
             let started = Instant::now();
@@ -2835,16 +3091,24 @@ impl HexPoolService {
             let final_res = match init_res {
                 Ok(init) if init.status == 2 => Ok((init.pick_code, String::new())),
                 Ok(init) if init.status == 7 => {
-                    // Request secondary Range SHA-1 verification from a federation holder node.
-                    let chal_req = ChallengeRequest {
-                        request_id: format!("req_{}", Uuid::now_v7().simple()),
-                        sha1: norm_sha1.clone(),
-                        sign_check: init.sign_check.clone(),
-                        deadline_unix: Utc::now().timestamp() + 45,
-                        pick_code: String::new(),
-                        requester: cfg.node_id.clone(),
+                    // Request secondary Range SHA-1 verification from a federation holder node
+                    // with gentle batch pacing and exponential backoff on RATE_LIMITED (P1-40).
+                    let pace = if items.len() > 1 && challenges_sent > 0 {
+                        Duration::from_millis(BATCH_CHALLENGE_PACING_MS)
+                    } else {
+                        Duration::ZERO
                     };
-                    match gateway.request_challenge(&chal_req).await {
+                    challenges_sent += 1;
+                    match self
+                        .request_challenge_with_backoff(
+                            gateway,
+                            &norm_sha1,
+                            &init.sign_check,
+                            &cfg.node_id,
+                            pace,
+                        )
+                        .await
+                    {
                         Ok(chal_resp) if chal_resp.ok && !chal_resp.sign_val.trim().is_empty() => {
                             let peer = chal_resp.holder_node_alias.clone();
                             match driver
@@ -2941,6 +3205,75 @@ impl HexPoolService {
 
         Ok(result)
     }
+
+    async fn request_challenge_with_backoff(
+        &self,
+        gateway: &HexPoolGatewayClient,
+        sha1: &str,
+        sign_check: &str,
+        requester: &str,
+        pace_before_first: Duration,
+    ) -> Result<ChallengeResponse> {
+        if !pace_before_first.is_zero() {
+            tokio::time::sleep(pace_before_first).await;
+        }
+        let max_attempts = RATE_LIMIT_BACKOFF_MS.len() + 1;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                let wait_ms = RATE_LIMIT_BACKOFF_MS[attempt - 1];
+                warn!(
+                    sha1 = %sha1,
+                    attempt,
+                    max_retries = RATE_LIMIT_BACKOFF_MS.len(),
+                    backoff_ms = wait_ms,
+                    "hexpool challenge rate limited; backing off before retry"
+                );
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            let chal_req = ChallengeRequest {
+                request_id: format!("req_{}", Uuid::now_v7().simple()),
+                sha1: sha1.to_owned(),
+                sign_check: sign_check.to_owned(),
+                deadline_unix: Utc::now().timestamp() + 45,
+                pick_code: String::new(),
+                requester: requester.to_owned(),
+            };
+            match gateway.request_challenge(&chal_req).await {
+                Ok(resp) => {
+                    let rate_limited = !resp.ok
+                        && (resp.error_code.eq_ignore_ascii_case(ERR_CODE_RATE_LIMITED)
+                            || resp
+                                .error_msg
+                                .to_ascii_uppercase()
+                                .contains(ERR_CODE_RATE_LIMITED));
+                    if rate_limited && attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    if is_gateway_rate_limited_error(&err) && attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(HexError::RateLimited(
+            "hexpool challenge rate limited after retries".into(),
+        ))
+    }
+}
+
+fn is_gateway_rate_limited_error(err: &HexError) -> bool {
+    match err {
+        HexError::RateLimited(_) => true,
+        HexError::Upstream { code: 429, .. } => true,
+        HexError::Upstream { message, .. } | HexError::Other(message) => {
+            message.to_ascii_uppercase().contains(ERR_CODE_RATE_LIMITED)
+        }
+        _ => false,
+    }
 }
 
 // =============================================================================
@@ -2971,11 +3304,17 @@ pub fn build_ws_url(pool_url: &str) -> Result<String> {
     }
 }
 
+pub type HexPoolTunnelStatusHook = Arc<dyn Fn(bool, Option<String>) + Send + Sync>;
+pub type HexPoolTunnelEventHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Persistent `wss://` reverse tunnel client for NAT-traversed HexPool nodes:
 /// - Connects with `Authorization: Bearer {node_token}`
 /// - Sends periodic JSON `ping` heartbeats (default 25s) and replies to server `ping` with `pong`
+/// - Detects half-open dead connections via 90s read idle timeout and triggers reconnect
 /// - Routes inbound `challenge_req` messages to `HexPoolService::handle_challenge_protocol`
-///   and writes `challenge_resp` frames back over the tunnel (strictly without `pick_code`)
+///   bounded by a `Semaphore(6)` concurrency cap and writes `challenge_resp` frames back over
+///   the tunnel (strictly without `pick_code`)
+/// - Invokes optional telemetry hooks (`on_status`, `on_event`) for live health dashboards
 /// - Exponential backoff reconnect (`1s..=30s`) until shutdown signal triggers
 #[derive(Clone)]
 pub struct HexPoolTunnelClient {
@@ -2983,8 +3322,12 @@ pub struct HexPoolTunnelClient {
     ws_url: String,
     node_token: String,
     ping_interval: Duration,
+    read_idle_timeout: Duration,
+    max_challenge_concurrency: usize,
     initial_backoff: Duration,
     max_backoff: Duration,
+    on_status: Option<HexPoolTunnelStatusHook>,
+    on_event: Option<HexPoolTunnelEventHook>,
 }
 
 impl HexPoolTunnelClient {
@@ -2999,8 +3342,12 @@ impl HexPoolTunnelClient {
             ws_url,
             node_token: node_token.into().trim().to_owned(),
             ping_interval: Duration::from_secs(DEFAULT_WS_PING_SECS),
+            read_idle_timeout: Duration::from_secs(DEFAULT_WS_READ_IDLE_TIMEOUT_SECS),
+            max_challenge_concurrency: DEFAULT_WS_MAX_CHALLENGE_CONCURRENCY,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
+            on_status: None,
+            on_event: None,
         })
     }
 
@@ -3016,6 +3363,26 @@ impl HexPoolTunnelClient {
         self
     }
 
+    pub fn with_read_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.read_idle_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    pub fn with_max_challenge_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_challenge_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    pub fn with_telemetry_hooks(
+        mut self,
+        on_status: Option<HexPoolTunnelStatusHook>,
+        on_event: Option<HexPoolTunnelEventHook>,
+    ) -> Self {
+        self.on_status = on_status;
+        self.on_event = on_event;
+        self
+    }
+
     pub fn ws_url(&self) -> &str {
         &self.ws_url
     }
@@ -3024,15 +3391,27 @@ impl HexPoolTunnelClient {
         self.service.ws_connected()
     }
 
-    /// Connect once and process messages until disconnection or shutdown signal.
-    /// Toggles `HexPoolService::ws_connected()` via an RAII guard so every disconnect/error/abort
-    /// accurately clears connectivity, and spawns incoming `challenge_req` handling asynchronously
-    /// so slow Range SHA-1 calculations NEVER stall heartbeats or ping/pong responses.
+    /// Connect once and process messages until disconnection, 90s read idle timeout, or shutdown.
+    /// Toggles `HexPoolService::ws_connected()` and telemetry status hooks via an RAII guard so
+    /// every disconnect/error/abort accurately updates connectivity, and caps concurrent inbound
+    /// `challenge_req` spawns via `Semaphore(max_challenge_concurrency)` (default 6).
     pub async fn run_once(&self, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
-        struct WsConnectedGuard(Arc<AtomicBool>);
+        struct WsConnectedGuard {
+            flag: Arc<AtomicBool>,
+            on_status: Option<HexPoolTunnelStatusHook>,
+            disconnect_reason: Arc<std::sync::Mutex<Option<String>>>,
+        }
         impl Drop for WsConnectedGuard {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.flag.store(false, Ordering::SeqCst);
+                if let Some(ref cb) = self.on_status {
+                    let reason = self
+                        .disconnect_reason
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    cb(false, reason);
+                }
             }
         }
 
@@ -3047,18 +3426,43 @@ impl HexPoolTunnelClient {
             req.headers_mut().insert("Authorization", val);
         }
 
-        let (ws_stream, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| HexError::Network(format!("hexpool ws connect failed: {e}")))?;
+        let (ws_stream, _) = match tokio_tungstenite::connect_async(req).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let err_msg = format!("hexpool ws connect failed: {e}");
+                if let Some(ref cb) = self.on_status {
+                    cb(false, Some(err_msg.clone()));
+                }
+                return Err(HexError::Network(err_msg));
+            }
+        };
         self.service.set_ws_connected(true);
-        let _connected_guard = WsConnectedGuard(self.service.ws_connected_flag());
+        if let Some(ref cb) = self.on_status {
+            cb(true, None);
+        }
+        let disconnect_reason = Arc::new(std::sync::Mutex::new(None::<String>));
+        let _connected_guard = WsConnectedGuard {
+            flag: self.service.ws_connected_flag(),
+            on_status: self.on_status.clone(),
+            disconnect_reason: disconnect_reason.clone(),
+        };
+        let fail_with = |msg: String| -> Result<()> {
+            if let Ok(mut g) = disconnect_reason.lock() {
+                *g = Some(msg.clone());
+            }
+            Err(HexError::Network(msg))
+        };
 
         let (mut write, mut read) = ws_stream.split();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WsFrame>(64);
+        let challenge_sem = Arc::new(Semaphore::new(self.max_challenge_concurrency));
         let mut ping_ticker = tokio::time::interval(self.ping_interval);
         ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume immediate first tick so first ping fires after `ping_interval`.
         ping_ticker.tick().await;
+
+        let read_idle = tokio::time::sleep(self.read_idle_timeout);
+        tokio::pin!(read_idle);
 
         loop {
             tokio::select! {
@@ -3067,6 +3471,13 @@ impl HexPoolTunnelClient {
                         let _ = write.send(WsFrame::Close(None)).await;
                         return Ok(());
                     }
+                }
+                _ = &mut read_idle => {
+                    let _ = write.send(WsFrame::Close(None)).await;
+                    return fail_with(format!(
+                        "hexpool ws read idle timeout after {}ms",
+                        self.read_idle_timeout.as_millis()
+                    ));
                 }
                 _ = ping_ticker.tick() => {
                     let ping_msg = WsMessage {
@@ -3077,17 +3488,23 @@ impl HexPoolTunnelClient {
                     if let Ok(txt) = serde_json::to_string(&ping_msg)
                         && let Err(e) = write.send(WsFrame::Text(txt.into())).await
                     {
-                        return Err(HexError::Network(format!("hexpool ws ping failed: {e}")));
+                        return fail_with(format!("hexpool ws ping failed: {e}"));
                     }
                 }
                 Some(outbound) = out_rx.recv() => {
                     if let Err(e) = write.send(outbound).await {
-                        return Err(HexError::Network(format!("hexpool ws send resp failed: {e}")));
+                        return fail_with(format!("hexpool ws send resp failed: {e}"));
                     }
                 }
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(WsFrame::Text(txt))) => {
+                            read_idle
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + self.read_idle_timeout);
+                            if let Some(ref cb) = self.on_event {
+                                cb();
+                            }
                             let Ok(msg) = serde_json::from_str::<WsMessage>(&txt) else {
                                 debug!("ignoring malformed hexpool ws text frame");
                                 continue;
@@ -3113,38 +3530,74 @@ impl HexPoolTunnelClient {
                                         pick_code: String::new(),
                                         requester: "ws_tunnel".into(),
                                     };
-                                    let service = self.service.clone();
-                                    let reply_tx = out_tx.clone();
-                                    tokio::spawn(async move {
-                                        let resp = service.handle_challenge_protocol(&chal_req).await;
-                                        let reply = WsMessage {
-                                            msg_type: WS_TYPE_CHALLENGE_RESP.to_owned(),
-                                            ts: Utc::now().timestamp(),
-                                            request_id: resp.request_id,
-                                            sha1: resp.sha1,
-                                            sign_check: resp.sign_check,
-                                            deadline_unix: 0,
-                                            ok: resp.ok,
-                                            sign_val: resp.sign_val,
-                                            error_code: resp.error_code,
-                                            error_msg: resp.error_msg,
-                                        };
-                                        if let Ok(out) = serde_json::to_string(&reply) {
-                                            let _ = reply_tx.send(WsFrame::Text(out.into())).await;
+                                    match challenge_sem.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            let service = self.service.clone();
+                                            let reply_tx = out_tx.clone();
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                let resp = service.handle_challenge_protocol(&chal_req).await;
+                                                let reply = WsMessage {
+                                                    msg_type: WS_TYPE_CHALLENGE_RESP.to_owned(),
+                                                    ts: Utc::now().timestamp(),
+                                                    request_id: resp.request_id,
+                                                    sha1: resp.sha1,
+                                                    sign_check: resp.sign_check,
+                                                    deadline_unix: 0,
+                                                    ok: resp.ok,
+                                                    sign_val: resp.sign_val,
+                                                    error_code: resp.error_code,
+                                                    error_msg: resp.error_msg,
+                                                };
+                                                if let Ok(out) = serde_json::to_string(&reply) {
+                                                    let _ = reply_tx.send(WsFrame::Text(out.into())).await;
+                                                }
+                                            });
                                         }
-                                    });
+                                        Err(_) => {
+                                            let reply = WsMessage {
+                                                msg_type: WS_TYPE_CHALLENGE_RESP.to_owned(),
+                                                ts: Utc::now().timestamp(),
+                                                request_id: chal_req.request_id,
+                                                sha1: chal_req.sha1,
+                                                sign_check: chal_req.sign_check,
+                                                deadline_unix: 0,
+                                                ok: false,
+                                                sign_val: String::new(),
+                                                error_code: ERR_CODE_RATE_LIMITED.to_owned(),
+                                                error_msg: "tunnel challenge concurrency limit reached".to_owned(),
+                                            };
+                                            if let Ok(out) = serde_json::to_string(&reply) {
+                                                let _ = out_tx.try_send(WsFrame::Text(out.into()));
+                                            }
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                         Some(Ok(WsFrame::Ping(payload))) => {
+                            read_idle
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + self.read_idle_timeout);
+                            if let Some(ref cb) = self.on_event {
+                                cb();
+                            }
                             let _ = write.send(WsFrame::Pong(payload)).await;
                         }
+                        Some(Ok(WsFrame::Pong(_))) | Some(Ok(WsFrame::Binary(_))) => {
+                            read_idle
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + self.read_idle_timeout);
+                            if let Some(ref cb) = self.on_event {
+                                cb();
+                            }
+                        }
                         Some(Ok(WsFrame::Close(_))) | None => {
-                            return Err(HexError::Network("hexpool ws closed by remote".into()));
+                            return fail_with("hexpool ws closed by remote".into());
                         }
                         Some(Err(e)) => {
-                            return Err(HexError::Network(format!("hexpool ws read error: {e}")));
+                            return fail_with(format!("hexpool ws read error: {e}"));
                         }
                         _ => {}
                     }
@@ -3263,5 +3716,87 @@ mod tests {
         assert!(verify_webhook_signature_at(&cfg, "1700000000", &sig, b"{\"a\":1}", 1700000010).is_ok());
         assert!(verify_webhook_signature_at(&cfg, "1700000000", &sig, b"{\"a\":1}", 1700000500).is_err());
         assert_eq!(build_ws_url("https://pool.example.com/").unwrap(), "wss://pool.example.com/hexpool/v1/ws");
+    }
+
+    #[test]
+    fn p1_37_only_recognized_media_filter_and_zero_min_size_preservation() {
+        // Explicit `min_file_size_mb = 0` must NOT be overwritten to 50 MiB
+        let cfg_zero = HexPoolConfig {
+            min_file_size_mb: 0,
+            exclude_samples: true,
+            only_recognized_media: true,
+            ..Default::default()
+        };
+        let filter = HexPoolPurityFilter::from_config(&cfg_zero);
+        assert_eq!(filter.min_size_bytes, 0);
+        assert!(filter.only_recognized_media);
+
+        let small_valid = 5 * 1024 * 1024_i64; // 5 MiB (< 50 MiB, allowed when min_file_size_mb=0)
+
+        // Recognizable movie/TV structures MUST pass even at 5 MiB
+        assert!(filter
+            .is_pure_media_file(
+                "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
+                "/Movies/Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
+                small_valid,
+            )
+            .is_ok());
+        assert!(filter
+            .is_pure_media_file(
+                "Severance.S02E03.mkv",
+                "/TV/Severance (2022)/Season 2/Severance.S02E03.mkv",
+                small_valid,
+            )
+            .is_ok());
+        assert!(filter
+            .is_pure_media_file(
+                "Inception.mkv",
+                "/Movies/Inception (2010)/Inception.mkv",
+                small_valid,
+            )
+            .is_ok());
+        assert!(filter
+            .is_pure_media_file(
+                "UnknownClip.mkv",
+                "/Movies/Movie {tmdb-27205}/UnknownClip.mkv",
+                small_valid,
+            )
+            .is_ok());
+        assert!(filter
+            .is_pure_media_file_with_tmdb("custom.mkv", "/Misc/custom.mkv", small_valid, 27205)
+            .is_ok());
+
+        // Personal recordings, screen captures, courses, and pure-numeric/unstructured clips MUST be rejected
+        for (name, path) in [
+            ("IMG_20240501.mp4", "/Camera/IMG_20240501.mp4"),
+            ("VID_20240501_143022.mp4", "/Camera/VID_20240501_143022.mp4"),
+            ("Screen Recording 2024-05-01.mov", "/Desktop/Screen Recording 2024-05-01.mov"),
+            ("屏幕录制2024-05-01.mp4", "/Desktop/屏幕录制2024-05-01.mp4"),
+            ("wx_camera_1700000.mp4", "/WeChat/wx_camera_1700000.mp4"),
+            ("第01讲 Rust入门教程.mp4", "/Courses/第01讲 Rust入门教程.mp4"),
+            ("Lecture 03 Concurrency.mp4", "/Study/Lecture 03 Concurrency.mp4"),
+            ("170000123456.mp4", "/Downloads/170000123456.mp4"),
+            ("random_vacation_clip.mp4", "/Misc/random_vacation_clip.mp4"),
+        ] {
+            assert_eq!(
+                filter.is_pure_media_file(name, path, 200 * 1024 * 1024),
+                Err("unrecognized_media"),
+                "expected unrecognized_media for {path}"
+            );
+        }
+
+        // Non-zero configured min_file_size_mb is still enforced
+        let cfg_100 = HexPoolConfig {
+            min_file_size_mb: 100,
+            exclude_samples: true,
+            only_recognized_media: false,
+            ..Default::default()
+        };
+        let filter_100 = HexPoolPurityFilter::from_config(&cfg_100);
+        assert_eq!(filter_100.min_size_bytes, 100 * 1024 * 1024);
+        assert_eq!(
+            filter_100.is_pure_media_file("Dune.2024.1080p.mkv", "/Movies/Dune.2024.1080p.mkv", small_valid),
+            Err("below_min_size")
+        );
     }
 }

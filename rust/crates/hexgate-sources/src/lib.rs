@@ -90,6 +90,16 @@ pub struct SourceItem {
 impl SourceItem {
     /// Convert this rich `SourceItem` into a `CandidateInput` for subscription scoring/dispatch.
     pub fn into_candidate_input(self, fallback_source_kind: &str) -> CandidateInput {
+        self.into_candidate_input_for("", fallback_source_kind)
+    }
+
+    /// Convert this rich `SourceItem` into a `CandidateInput`, preserving the originating
+    /// plugin `source_instance_id` and upstream `external_id`.
+    pub fn into_candidate_input_for(
+        self,
+        source_instance_id: &str,
+        fallback_source_kind: &str,
+    ) -> CandidateInput {
         let sk = if self.source_kind.is_empty() {
             fallback_source_kind.to_owned()
         } else {
@@ -109,7 +119,9 @@ impl SourceItem {
         };
         CandidateInput {
             fingerprint: make_fingerprint(fp_prefix, fp_key),
+            source_instance_id: source_instance_id.to_owned(),
             source_kind: sk,
+            external_id: self.external_id,
             title: self.title,
             download_url: self.download_url,
             receive_code: self.receive_code,

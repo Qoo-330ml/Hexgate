@@ -1034,18 +1034,27 @@ impl PluginHostManager {
         })
     }
 
-    /// Returns snapshots of all currently running external plugins sorted by ID.
+    /// Returns snapshots of all currently running external plugins sorted by ID,
+    /// filtering out managed child processes that have exited/crashed.
     pub fn list_running_plugins(&self) -> Vec<ExternalPluginSnapshot> {
         let map = self.running.read();
-        let mut out: Vec<ExternalPluginSnapshot> = map.values().map(RunningPlugin::snapshot).collect();
+        let mut out: Vec<ExternalPluginSnapshot> = map
+            .values()
+            .filter(|p| p.is_process_alive())
+            .map(RunningPlugin::snapshot)
+            .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
-    /// Returns the running snapshot for `plugin_id`, if active.
+    /// Returns the running snapshot for `plugin_id`, if active and alive.
     pub fn get_running_plugin(&self, plugin_id: &str) -> Option<ExternalPluginSnapshot> {
         let id = normalize_plugin_id(plugin_id);
-        self.running.read().get(&id).map(RunningPlugin::snapshot)
+        self.running
+            .read()
+            .get(&id)
+            .filter(|p| p.is_process_alive())
+            .map(RunningPlugin::snapshot)
     }
 
     /// Returns `(client, boot_id)` for an active external plugin, asynchronously detecting
@@ -1126,37 +1135,46 @@ impl PluginHostManager {
         })
     }
 
-    /// Reports whether an external plugin process or socket is currently active for `plugin_id`.
+    /// Reports whether an external plugin process or socket is currently active and alive for `plugin_id`.
     pub fn is_external_running(&self, plugin_id: &str) -> bool {
         let id = normalize_plugin_id(plugin_id);
-        self.running.read().contains_key(&id)
+        self.running
+            .read()
+            .get(&id)
+            .is_some_and(RunningPlugin::is_process_alive)
     }
 
     /// Resolves a sandboxed UI asset for `plugin_id`:
-    /// 1. Tries UDS `GET /v1/ui-assets/<clean_path>` if the external plugin is running.
+    /// 1. Acquires a live client via [`Self::ensure_client`] (auto-restarting crashed plugins) and
+    ///    tries UDS `GET /v1/ui-assets/<clean_path>` (retrying once on transient disconnect).
     /// 2. Falls back to `<binary_dir>/<static_dir>/<clean_path>` or
     ///    `<state_dir>/<plugin_id>/<static_dir>/<clean_path>` when the manifest declares
     ///    `ui_entry.static_dir`, with `canonicalize` symlink-escape protection and a 10 MiB cap.
     ///
-    /// Returns `Ok(None)` when no external plugin is running for `plugin_id`.
+    /// Returns `Ok(None)` when no external plugin is registered/running for `plugin_id`.
     pub async fn fetch_ui_asset(
         &self,
         plugin_id: &str,
         clean_path: &str,
     ) -> Result<Option<(Vec<u8>, String)>> {
         let id = normalize_plugin_id(plugin_id);
-        let running_info = {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let known_external =
+            self.running.read().contains_key(&id) || self.crashed_plugins.contains_key(&id);
+        if !known_external {
+            return Ok(None);
+        }
+
+        let (client, _) = self.ensure_client(&id).await?;
+        let running_meta = {
             let map = self.running.read();
-            map.get(&id).map(|p| {
-                (
-                    p.client.clone(),
-                    p.binary_path.clone(),
-                    p.manifest.clone(),
-                )
-            })
+            map.get(&id)
+                .map(|p| (p.binary_path.clone(), p.manifest.clone()))
         };
 
-        let Some((client, binary_path, manifest)) = running_info else {
+        let Some((binary_path, manifest)) = running_meta else {
             return Ok(None);
         };
 
@@ -1167,8 +1185,17 @@ impl PluginHostManager {
             .unwrap_or("index.html");
         let sanitized = sanitize_ui_asset_path(clean_path, default_entry)?;
 
-        // 1. Prefer UDS UIAssetProvider.
-        match client.ui_asset(&sanitized).await {
+        // 1. Prefer UDS UIAssetProvider, retrying once via ensure_client on transient disconnect.
+        let first_res = client.ui_asset(&sanitized).await;
+        let uds_res = match first_res {
+            Err(HexError::Network(_)) => match self.ensure_client(&id).await {
+                Ok((fresh_client, _)) => fresh_client.ui_asset(&sanitized).await,
+                Err(restart_err) => Err(restart_err),
+            },
+            other => other,
+        };
+
+        match uds_res {
             Ok((data, mut ct)) => {
                 if ct.trim().is_empty() {
                     ct = detect_ui_asset_content_type(&sanitized, &data);
@@ -1796,6 +1823,55 @@ srv.serve_forever()
             err2.to_string().contains("退避冷却中"),
             "second immediate retry must hit backoff guard: {err2}"
         );
+
+        mgr.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn wave17_p2_crashed_plugin_hidden_from_running_queries_and_healed_by_fetch_ui_asset() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let drivers_dir = data_dir.join("plugins/drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let bin_path = drivers_dir.join("hexgate-driver-uiheal");
+        write_mock_vfs_plugin_script(&bin_path, "uiheal", "storage", "1.0.0");
+
+        let cfg = PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugins/state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: HashSet::new(),
+        };
+        let mgr = PluginHostManager::new(cfg);
+
+        let snap1 = mgr.start_plugin("uiheal").await.expect("start plugin");
+        assert!(mgr.get_running_plugin("uiheal").is_some());
+        assert_eq!(mgr.list_running_plugins().len(), 1);
+        assert!(mgr.is_external_running("uiheal"));
+
+        // Kill managed child without calling stop_plugin -> queries MUST NOT report it online
+        assert!(mgr.kill_child_for_test("uiheal"));
+        assert!(mgr.get_running_plugin("uiheal").is_none());
+        assert!(mgr.list_running_plugins().is_empty());
+        assert!(!mgr.is_external_running("uiheal"));
+
+        // fetch_ui_asset MUST auto-restart via ensure_client and serve the asset cleanly
+        let (bytes, ct) = mgr
+            .fetch_ui_asset("uiheal", "embedded.js")
+            .await
+            .expect("fetch_ui_asset should heal crashed plugin")
+            .expect("asset should be returned");
+        assert_eq!(bytes, b"console.log('embedded');");
+        assert!(ct.contains("javascript"));
+
+        let snap2 = mgr
+            .get_running_plugin("uiheal")
+            .expect("plugin should be online again after fetch_ui_asset self-heal");
+        assert_ne!(snap1.boot_id, snap2.boot_id);
 
         mgr.stop_all().await;
     }

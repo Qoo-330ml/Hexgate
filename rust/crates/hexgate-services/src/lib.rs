@@ -53,17 +53,19 @@ pub use filemanager::{
     TransferProgress, BRIDGE_COPY_MAX_DEPTH,
 };
 pub use hexpool::{
-    build_ws_url, compute_webhook_signature, extract_media_metadata, parse_sign_check,
-    sha1_upper_hex, validate_sha1, validate_sign_check, verify_webhook_signature,
+    build_ws_url, compute_webhook_signature, extract_media_metadata, is_recognized_media_file,
+    parse_sign_check, sha1_upper_hex, validate_sha1, validate_sign_check, verify_webhook_signature,
     verify_webhook_signature_at, ApplyNodeRequest, ApplyNodeResponse, ApplyStatusRequest,
     ApplyStatusResponse, AssistLimiter, AssistPermit, AssistQuotaSnapshot, BatchDeleteRequest,
     BatchDeleteResponse, BatchUpsertRequest, BatchUpsertResponse, BrowseQuery, ChallengeRequest,
     ChallengeResponse, ExtractedMediaMeta, HexPoolGatewayClient, HexPoolPurityFilter,
     HexPoolScanReport, HexPoolService, HexPoolStats, HexPoolStmCandidate, HexPoolStrmCandidate,
-    HexPoolTransferLogRow, HexPoolTunnelClient, ReceiveBatchResult, ReceiveItemInput,
-    ReceiveItemOutcome, RegisterNodeRequest, RegisterNodeResponse, ResourceItem,
-    ResourceListResponse, ResourceMetadata, WsMessage, DEFAULT_MIN_MEDIA_SIZE_BYTES,
-    HEXPOOL_HEADER_SIGNATURE, HEXPOOL_HEADER_TIMESTAMP, HEXPOOL_VIDEO_EXTENSIONS, MAX_RANGE_BYTES,
+    HexPoolTransferLogRow, HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
+    ReceiveBatchResult, ReceiveItemInput, ReceiveItemOutcome, RegisterNodeRequest,
+    RegisterNodeResponse, ResourceItem, ResourceListResponse, ResourceMetadata, WsMessage,
+    DEFAULT_MIN_MEDIA_SIZE_BYTES, DEFAULT_WS_MAX_CHALLENGE_CONCURRENCY,
+    DEFAULT_WS_READ_IDLE_TIMEOUT_SECS, HEXPOOL_HEADER_SIGNATURE, HEXPOOL_HEADER_TIMESTAMP,
+    HEXPOOL_VIDEO_EXTENSIONS, MAX_RANGE_BYTES,
 };
 pub use host_policy::{
     HostPolicyPermit, HostPolicyRegistry, StorageHostPolicy, DEFAULT_POLICY_CACHE_TTL_SEC,
@@ -83,12 +85,12 @@ pub use mediasegments::{
 };
 pub use notification::{
     build_coalesced_arrival_messages, canonical_notification_event, decrypt_wechat_work_callback,
-    encrypt_wechat_work_callback, extract_serverchan3_uid, extract_wechat_work_xml_encrypt,
-    is_notification_event_enabled, render_webhook_body, safe_wechat_work_card_description,
-    serverchan3_endpoint, verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer,
-    ArrivalItem, NotificationChannel, NotificationMessage, NotificationService,
-    RichNotificationMessage, RichNotificationPayload, TestNotificationRequest,
-    TestNotificationResult, WeChatWorkArticle,
+    decrypt_wechat_work_callback_with_corp_id, encrypt_wechat_work_callback,
+    extract_serverchan3_uid, extract_wechat_work_xml_encrypt, is_notification_event_enabled,
+    render_webhook_body, safe_wechat_work_card_description, serverchan3_endpoint,
+    verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer, ArrivalItem,
+    NotificationChannel, NotificationMessage, NotificationService, RichNotificationMessage,
+    RichNotificationPayload, TestNotificationRequest, TestNotificationResult, WeChatWorkArticle,
 };
 pub use payment::{
     alipay_deeplink, build_epay_pay_url, cents_to_yuan, csv_safe_cell,
@@ -109,6 +111,7 @@ pub use payment::{
 pub use playbackstate::{
     is_playback_reopen_request, PlaybackStateService, PlaybackStateSnapshot,
     DEFAULT_DETAIL_PREHEAT_DEBOUNCE_MS, DEFAULT_PLAYBACK_LEASE_TTL,
+    PLAYBACK_INFO_REFRESH_COUNT, PLAYBACK_INFO_REFRESH_WINDOW,
 };
 
 #[derive(Clone)]
@@ -130,14 +133,15 @@ impl ServicesHub {
         let monitor = EmbyMonitorService::new(store.clone()).with_iplocation(iplocation.clone());
         let notifications = NotificationService::new().with_store(store.clone());
         let filemanager = FileManagerService::new(drivers, store.clone()).with_pool115(pool115.clone());
+        let payment = PaymentService::new(store.clone()).with_notifier(notifications.clone());
         Self {
             hexpool: HexPoolService::new(store.clone(), pool115),
             segments: MediaSegmentsService::new(store.clone()),
             monitor,
             notifications,
             iplocation,
-            economy: EconomyService::new(store.clone()),
-            payment: PaymentService::new(store),
+            economy: EconomyService::new(store),
+            payment,
             filemanager,
             playbackstate: PlaybackStateService::new(),
         }

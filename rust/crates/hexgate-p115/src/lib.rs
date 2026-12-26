@@ -50,7 +50,7 @@ pub use pool::{
     PlaybackRouteDecision, PlaybackRoutePlan, Pool115, PoolCacheStats, PoolConfig, PoolEntryConfig,
     PoolGuestCleanupTarget, SWR_WINDOW_RATIO_PCT, account_binding_fingerprint,
     cookie_binding_fingerprint, direct_cache_key, is_within_swr_window,
-    open115_binding_fingerprint,
+    open115_binding_fingerprint, strip_115_terminal_suffix,
 };
 pub use sdk::{
     AccountInfo, ApiEndpoints, CookieFailureHook, Credential, IndexInfo, LoginDeviceInfo,

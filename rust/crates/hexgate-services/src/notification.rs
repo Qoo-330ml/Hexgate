@@ -182,7 +182,8 @@ struct CachedWeComToken {
 
 #[derive(Clone)]
 pub struct NotificationService {
-    http: reqwest::Client,
+    http: Arc<RwLock<reqwest::Client>>,
+    proxy_url: Arc<RwLock<String>>,
     throttle: Arc<DashMap<String, Instant>>,
     wecom_tokens: Arc<DashMap<String, CachedWeComToken>>,
     store: Arc<RwLock<Option<Store>>>,
@@ -190,6 +191,20 @@ pub struct NotificationService {
     go_config: Arc<RwLock<Option<GoNotificationConfig>>>,
     serverchan_host_override: Arc<RwLock<Option<String>>>,
     telegram_api_base_override: Arc<RwLock<Option<String>>>,
+}
+
+fn build_notification_http_client(proxy: &str) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    let trimmed = proxy.trim();
+    if !trimmed.is_empty() {
+        let p = reqwest::Proxy::all(trimmed).map_err(|e| {
+            HexError::Config(format!("invalid notification proxy '{trimmed}': {e}"))
+        })?;
+        builder = builder.proxy(p);
+    }
+    builder
+        .build()
+        .map_err(|e| HexError::Network(format!("build notification http client failed: {e}")))
 }
 
 impl Default for NotificationService {
@@ -200,12 +215,10 @@ impl Default for NotificationService {
 
 impl NotificationService {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
+        let http = build_notification_http_client("").unwrap_or_default();
         Self {
-            http,
+            http: Arc::new(RwLock::new(http)),
+            proxy_url: Arc::new(RwLock::new(String::new())),
             throttle: Arc::new(DashMap::new()),
             wecom_tokens: Arc::new(DashMap::new()),
             store: Arc::new(RwLock::new(None)),
@@ -214,6 +227,49 @@ impl NotificationService {
             serverchan_host_override: Arc::new(RwLock::new(None)),
             telegram_api_base_override: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Dynamically rebuild the internal HTTP client using `proxy` (e.g. `system.proxy`).
+    /// Passing an empty string reverts to a direct (no-proxy) client.
+    pub fn set_proxy(&self, proxy: &str) {
+        let trimmed = proxy.trim();
+        let current = self.proxy_url.read().map(|g| g.clone()).unwrap_or_default();
+        if current == trimmed {
+            return;
+        }
+        match build_notification_http_client(trimmed) {
+            Ok(client) => {
+                if let Ok(mut g) = self.http.write() {
+                    *g = client;
+                }
+                if let Ok(mut p) = self.proxy_url.write() {
+                    *p = trimmed.to_owned();
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    proxy = %trimmed,
+                    error = %e,
+                    "failed to rebuild notification HTTP client with proxy; keeping existing client"
+                );
+            }
+        }
+    }
+
+    pub fn with_proxy(self, proxy: &str) -> Self {
+        self.set_proxy(proxy);
+        self
+    }
+
+    pub fn proxy_url(&self) -> String {
+        self.proxy_url.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| reqwest::Client::new())
     }
 
     pub fn with_store(self, store: Store) -> Self {
@@ -382,7 +438,7 @@ impl NotificationService {
                     throttle_key: msg.throttle_key.clone(),
                     throttle_secs: msg.throttle_secs,
                 };
-                let mut req = self.http.post(url).json(&safe_msg);
+                let mut req = self.http_client().post(url).json(&safe_msg);
                 if let Some(s) = secret.as_deref().filter(|s| !s.is_empty()) {
                     req = req.header("X-Hexgate-Secret", s);
                 }
@@ -570,7 +626,7 @@ impl NotificationService {
                     "timestamp": Utc::now().to_rfc3339(),
                 });
                 let mut req = self
-                    .http
+                    .http_client()
                     .post(url.trim())
                     .header("User-Agent", "Hexgate")
                     .json(&body);
@@ -1003,7 +1059,7 @@ impl NotificationService {
             urlencoding::encode(secret)
         );
         let resp = self
-            .http
+            .http_client()
             .get(&endpoint)
             .header("User-Agent", "Hexgate")
             .send()
@@ -1065,7 +1121,7 @@ impl NotificationService {
         action: &str,
     ) -> Result<()> {
         let resp = self
-            .http
+            .http_client()
             .post(endpoint)
             .header("User-Agent", "Hexgate")
             .json(payload)
@@ -1137,7 +1193,7 @@ impl NotificationService {
 
     async fn post_raw_json(&self, url: &str, body: Vec<u8>) -> Result<()> {
         let resp = self
-            .http
+            .http_client()
             .post(url)
             .header("Content-Type", "application/json")
             .header("User-Agent", "Hexgate")
@@ -1696,6 +1752,28 @@ pub fn decrypt_wechat_work_callback(
     nonce: &str,
     encrypted: &str,
 ) -> Result<String> {
+    decrypt_wechat_work_callback_with_corp_id(
+        token,
+        encoding_aes_key,
+        msg_signature,
+        timestamp,
+        nonce,
+        encrypted,
+        "",
+    )
+}
+
+/// Verify signature, decrypt a WeChat Work AES-256-CBC callback message, and strictly verify the
+/// trailing `receiveid == expected_corp_id` when `expected_corp_id` is non-empty (P1-36).
+pub fn decrypt_wechat_work_callback_with_corp_id(
+    token: &str,
+    encoding_aes_key: &str,
+    msg_signature: &str,
+    timestamp: &str,
+    nonce: &str,
+    encrypted: &str,
+    expected_corp_id: &str,
+) -> Result<String> {
     let enc = encrypted.trim();
     if !verify_wechat_work_signature(token, timestamp, nonce, enc, msg_signature) {
         return Err(HexError::Auth("invalid WeChat Work msg_signature".into()));
@@ -1723,6 +1801,17 @@ pub fn decrypt_wechat_work_callback(
         return Err(HexError::Parse(
             "invalid decrypted WeChat Work message length".into(),
         ));
+    }
+    let expected_corp = expected_corp_id.trim();
+    if !expected_corp.is_empty() {
+        let receive_id = std::str::from_utf8(&unpadded[20 + msg_len..])
+            .map_err(|e| HexError::Auth(format!("invalid utf-8 in WeChat Work receiveid: {e}")))?
+            .trim();
+        if receive_id != expected_corp {
+            return Err(HexError::Auth(format!(
+                "WeChat Work CorpID mismatch (expected '{expected_corp}', got '{receive_id}')"
+            )));
+        }
     }
     String::from_utf8(unpadded[20..20 + msg_len].to_vec())
         .map_err(|e| HexError::Parse(format!("invalid utf-8 in WeChat Work message: {e}")))
@@ -1899,5 +1988,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plain, "<xml><Content>hello</Content></xml>");
+
+        // P1-36: matching CorpID succeeds; mismatched CorpID is rejected with HexError::Auth
+        let verified = decrypt_wechat_work_callback_with_corp_id(
+            "myToken",
+            &aes_key,
+            &sig,
+            "1700000000",
+            "nonce99",
+            &extracted,
+            "ww123456",
+        )
+        .unwrap();
+        assert_eq!(verified, "<xml><Content>hello</Content></xml>");
+
+        let mismatch = decrypt_wechat_work_callback_with_corp_id(
+            "myToken",
+            &aes_key,
+            &sig,
+            "1700000000",
+            "nonce99",
+            &extracted,
+            "ww_other_corp",
+        );
+        assert!(matches!(mismatch, Err(HexError::Auth(_))));
+
+        // Audit-5 P2-4: dynamic proxy refresh updates and resets proxy cleanly
+        let svc = NotificationService::new();
+        assert_eq!(svc.proxy_url(), "");
+        svc.set_proxy("http://127.0.0.1:7890");
+        assert_eq!(svc.proxy_url(), "http://127.0.0.1:7890");
+        svc.set_proxy("");
+        assert_eq!(svc.proxy_url(), "");
     }
 }

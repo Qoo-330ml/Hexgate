@@ -623,7 +623,10 @@ pub fn normalize_storage_id(raw: &str) -> &str {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -859,7 +862,17 @@ impl FileManagerService {
         let trimmed = target_dir.trim();
         if trimmed.is_empty() || trimmed == "/" {
             return Ok(match driver.kind() {
-                VfsKind::Local | VfsKind::WebDav => "/".to_owned(),
+                VfsKind::Local | VfsKind::WebDav | VfsKind::OpenList => "/".to_owned(),
+                VfsKind::Alipan | VfsKind::Cloud189 | VfsKind::Guangya => {
+                    match driver.get_dir_by_path("/").await {
+                        Ok(dir) if !dir.id.trim().is_empty() => dir.id,
+                        _ => match driver.kind() {
+                            VfsKind::Alipan => "root".to_owned(),
+                            VfsKind::Cloud189 => "-11".to_owned(),
+                            _ => "0".to_owned(),
+                        },
+                    }
+                }
                 _ => "0".to_owned(),
             });
         }
@@ -3712,5 +3725,104 @@ mod tests {
             .entries
             .iter()
             .any(|e| !e.is_dir && e.name == "Dune.2021.mkv"));
+    }
+
+    #[tokio::test]
+    async fn p1_12_openlist_and_non_numeric_root_dir_resolution() {
+        struct RootKindDriver {
+            kind: VfsKind,
+            root_id_from_api: Option<String>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for RootKindDriver {
+            fn kind(&self) -> VfsKind {
+                self.kind
+            }
+            fn account_name(&self) -> &str {
+                "mock-root"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                match &self.root_id_from_api {
+                    Some(id) => Ok(VfsFile {
+                        id: id.clone(),
+                        name: "/".into(),
+                        path: path.into(),
+                        is_dir: true,
+                        ..Default::default()
+                    }),
+                    None => Err(HexError::NotFound("simulated lookup failure".into())),
+                }
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("new".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let fm = FileManagerService::new(DriverRegistry::new(), db.store());
+
+        // OpenList root MUST resolve to "/" (never "0" / "/0")
+        let openlist_drv: Arc<dyn StorageDriver> = Arc::new(RootKindDriver {
+            kind: VfsKind::OpenList,
+            root_id_from_api: None,
+        });
+        assert_eq!(fm.resolve_target_dir_id(&openlist_drv, "/").await.unwrap(), "/");
+        assert_eq!(fm.resolve_target_dir_id(&openlist_drv, "").await.unwrap(), "/");
+
+        // Alipan queries get_dir_by_path("/") first and falls back to "root" on error
+        let alipan_live: Arc<dyn StorageDriver> = Arc::new(RootKindDriver {
+            kind: VfsKind::Alipan,
+            root_id_from_api: Some("ali_custom_root_99".into()),
+        });
+        assert_eq!(
+            fm.resolve_target_dir_id(&alipan_live, "/").await.unwrap(),
+            "ali_custom_root_99"
+        );
+        let alipan_fallback: Arc<dyn StorageDriver> = Arc::new(RootKindDriver {
+            kind: VfsKind::Alipan,
+            root_id_from_api: None,
+        });
+        assert_eq!(
+            fm.resolve_target_dir_id(&alipan_fallback, "/").await.unwrap(),
+            "root"
+        );
+
+        // Cloud189 falls back to "-11" when get_dir_by_path("/") fails
+        let c189_fallback: Arc<dyn StorageDriver> = Arc::new(RootKindDriver {
+            kind: VfsKind::Cloud189,
+            root_id_from_api: None,
+        });
+        assert_eq!(
+            fm.resolve_target_dir_id(&c189_fallback, "/").await.unwrap(),
+            "-11"
+        );
     }
 }

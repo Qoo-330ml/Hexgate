@@ -231,6 +231,25 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
+/// Wave 17 P2: Scope `:2083` playback-port CORS strictly to Hexgate playback/resolve routes
+/// (`/d/*`, `/strm/*`, `/api/v1/*`) so proxied Emby upstream requests — including `OPTIONS`
+/// preflight requests and upstream-issued CORS headers — pass through untouched.
+fn is_playback_cors_path(path: &str) -> bool {
+    path == "/d"
+        || path.starts_with("/d/")
+        || path == "/strm"
+        || path.starts_with("/strm/")
+        || path == "/api/v1"
+        || path.starts_with("/api/v1/")
+}
+
+async fn playback_cors_middleware(req: Request, next: Next) -> Response {
+    if !is_playback_cors_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    cors_middleware(req, next).await
+}
+
 /// P0-08: Wrap `text/event-stream` responses so they terminate immediately when `state.shutdown_tx`
 /// broadcasts `true`, preventing `axum::serve(...).with_graceful_shutdown(...)` from deadlocking on
 /// open SSE connections, and ensure `X-Accel-Buffering: no` is always set for reverse proxies.
@@ -302,11 +321,11 @@ fn detect_web_dist_dir() -> Option<PathBuf> {
         .find(|c| c.join("index.html").is_file())
 }
 
-/// Resolve and ensure the user avatar directory matching Go `internal/server/static.go` priority:
-/// 1. Explicit `HEXGATE_AVATARS_DIR` env override
-/// 2. `<config_dir>/avatars` (Go `filepath.Join(filepath.Dir(configPath), "avatars")`)
-/// 3. Legacy fallback `data/uploads/avatars` (if present) or `data/avatars` only when `config_path` has no parent dir.
-fn ensure_avatars_dir(state: &AppState) -> PathBuf {
+/// Resolve and ensure the canonical user avatar directory matching Go `internal/server/static.go`
+/// (shared with `auth_sys.rs` so uploads and static reads always target the exact same directory):
+/// 1. Explicit `HEXGATE_AVATARS_DIR` env override (if non-empty)
+/// 2. `<data_dir>/avatars` (Go `filepath.Join(filepath.Dir(configPath), "avatars")`)
+pub(crate) fn ensure_avatars_dir(data_dir: &std::path::Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("HEXGATE_AVATARS_DIR")
         && !env_dir.trim().is_empty()
     {
@@ -314,20 +333,12 @@ fn ensure_avatars_dir(state: &AppState) -> PathBuf {
         let _ = std::fs::create_dir_all(&p);
         return p;
     }
-    if let Some(parent) = state
-        .config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        let dir = parent.join("avatars");
-        let _ = std::fs::create_dir_all(&dir);
-        return dir;
-    }
-    let legacy = PathBuf::from("data/uploads/avatars");
-    if legacy.is_dir() {
-        return legacy;
-    }
-    let dir = PathBuf::from("data/avatars");
+    let base = if data_dir.as_os_str().is_empty() {
+        std::path::Path::new("./data")
+    } else {
+        data_dir
+    };
+    let dir = base.join("avatars");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -389,7 +400,7 @@ async fn serve_uploaded_avatar(
         return StatusCode::NOT_FOUND.into_response();
     }
     let filename = path_param.trim();
-    let avatars_dir = ensure_avatars_dir(&state);
+    let avatars_dir = ensure_avatars_dir(&state.data_dir());
     let Ok(canonical_dir) = tokio::fs::canonicalize(&avatars_dir).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -478,7 +489,7 @@ pub fn build_playback_router_for_server(
         // Strictly block all management /api/* routes from leaking on the playback port
         .route("/api/{*rest}", any(playback_api_blocked))
         .fallback_service(emby_proxy::emby_proxy_router(target_server_index).with_state(state.clone()))
-        .layer(middleware::from_fn(cors_middleware))
+        .layer(middleware::from_fn(playback_cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -521,7 +532,7 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
             get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),
         );
 
-    let _ = ensure_avatars_dir(&state);
+    let _ = ensure_avatars_dir(&state.data_dir());
     router = router.route(
         "/uploads/avatars/{*path}",
         get(serve_uploaded_avatar).head(serve_uploaded_avatar),
@@ -648,7 +659,7 @@ mod tests {
         let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
 
         // <config_dir>/avatars MUST take priority over any legacy relative path
-        let resolved_dir = ensure_avatars_dir(&state);
+        let resolved_dir = ensure_avatars_dir(&state.data_dir());
         assert_eq!(resolved_dir, dir.path().join("avatars"));
 
         // Write a valid single-segment avatar AND a nested file + sibling secret file
@@ -720,5 +731,152 @@ mod tests {
                 "expected 404 for invalid avatar path {bad_uri}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wave17_p2_playback_port_cors_scoped_to_playback_apis_and_passthroughs_emby() {
+        let upstream = Router::new()
+            .route(
+                "/emby/Users/AuthenticateByName",
+                any(|method: Method| async move {
+                    let is_opt = method == Method::OPTIONS;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "https://emby.client.example")
+                        .header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+                        .header(
+                            "x-upstream-preflight",
+                            if is_opt { "yes" } else { "no" },
+                        )
+                        .body(Body::from(if is_opt { "preflight-ok" } else { "post-ok" }))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/emby/System/Info/Public",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "https://emby.client.example")
+                        .header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+                        .body(Body::from(r#"{"ServerName":"MockEmby"}"#))
+                        .unwrap()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let emby_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = emby_url;
+        }
+        let app = build_playback_router(state);
+
+        // 1. /d/*, /strm/*, /api/v1/* preflight requests receive Hexgate CORS 204
+        for cors_path in [
+            "/d/pickcode/abc123",
+            "/strm/api/302",
+            "/api/v1/resolve",
+            "/api/v1/hls/abc123",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::OPTIONS)
+                        .uri(cors_path)
+                        .header(ORIGIN, "https://player.example")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NO_CONTENT,
+                "expected 204 CORS preflight for {cors_path}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some("*")
+            );
+        }
+
+        // 2. Proxied Emby OPTIONS preflight MUST pass through untouched to upstream Emby
+        let emby_opt = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/emby/Users/AuthenticateByName")
+                    .header(ORIGIN, "https://emby.client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(emby_opt.status(), StatusCode::OK);
+        assert_eq!(
+            emby_opt
+                .headers()
+                .get("x-upstream-preflight")
+                .and_then(|v| v.to_str().ok()),
+            Some("yes")
+        );
+        assert_eq!(
+            emby_opt
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://emby.client.example")
+        );
+        assert_eq!(
+            emby_opt
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // 3. Proxied Emby GET response preserves upstream CORS headers without being overwritten to "*"
+        let emby_get = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/emby/System/Info/Public")
+                    .header(ORIGIN, "https://emby.client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(emby_get.status(), StatusCode::OK);
+        assert_eq!(
+            emby_get
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://emby.client.example")
+        );
+        assert_eq!(
+            emby_get
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        srv_handle.abort();
     }
 }

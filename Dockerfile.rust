@@ -55,9 +55,7 @@ ENV TZ=Asia/Shanghai \
     CONFIG_PATH=/data/config.yaml \
     SERVER_PORT=2084 \
     HEXGATE_PLAYBACK_ADDR=0.0.0.0:2083 \
-    HEXGATE_WEB_DIST=/app/frontend/dist \
-    HEXGATE_LOG_DIR=/data/log \
-    RUST_LOG=info
+    HEXGATE_WEB_DIST=/app/frontend/dist
 
 COPY --from=rust-builder /out/hexgate-rs /usr/local/bin/hexgate-rs
 COPY --from=frontend-builder /frontend/dist /app/frontend/dist

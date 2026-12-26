@@ -286,6 +286,7 @@ fn sync_payment_runtime_if_needed(state: &AppState) {
     state.services.payment.configure_emby(emby_cfg.clone());
     let current = state.services.payment.payment_config();
     if current.enabled != pay_cfg.enabled
+        || current.provider != pay_cfg.provider
         || current.refund_enabled != pay_cfg.refund_enabled
         || current.xorpay.aid != pay_cfg.xorpay.aid
         || current.xorpay.app_secret != pay_cfg.xorpay.app_secret
@@ -2316,40 +2317,28 @@ async fn public_preview_discount(
             Err((status, msg)) => return api_err(status, msg),
         }
     } else {
-        match state
-            .services
-            .payment
-            .preview_discount(req.product_id.trim(), req.use_points, 10)
-            .await
-        {
-            Ok(prev) => {
-                return api_ok(json!({
-                    "data": {
-                        "emby_user_id": "",
-                        "emby_user_name": "",
-                        "quote": {
-                            "enabled": true,
-                            "user_balance": 0,
-                            "points_per_yuan": 10,
-                            "max_discount_pct": 25,
-                            "max_usable_points": prev.points_used,
-                            "max_discount_cents": prev.points_discount_cents,
-                            "applied_points": prev.points_used,
-                            "discount_cents": prev.points_discount_cents,
-                            "original_amount_cents": prev.original_amount_cents,
-                            "final_amount_cents": prev.payable_cents,
-                            "estimated_cashback": 0,
-                        }
-                    },
-                    "product_id": prev.product_id,
-                    "original_amount_cents": prev.original_amount_cents,
-                    "points_used": prev.points_used,
-                    "points_discount_cents": prev.points_discount_cents,
-                    "payable_cents": prev.payable_cents,
-                }));
-            }
-            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
-        }
+        let es = match state.services.economy.get_economy_settings().await {
+            Ok(s) => s,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        let quote = hexgate_services::economy::calculate_points_discount(
+            &es,
+            orig_cents,
+            req.use_points,
+            None,
+        );
+        return api_ok(json!({
+            "data": {
+                "emby_user_id": "",
+                "emby_user_name": "",
+                "quote": quote,
+            },
+            "product_id": req.product_id.trim(),
+            "original_amount_cents": quote.original_amount_cents,
+            "points_used": quote.applied_points,
+            "points_discount_cents": quote.discount_cents,
+            "payable_cents": quote.final_amount_cents,
+        }));
     };
 
     match state
@@ -2390,6 +2379,7 @@ struct PublicCreateOrderReq {
     #[serde(default)]
     emby_user_name: String,
     #[serde(default)]
+    #[allow(dead_code)]
     provider: String,
     #[serde(default)]
     pay_type: String,
@@ -2488,18 +2478,54 @@ async fn public_create_order(
         }
     };
 
-    let provider = if !req.provider.trim().is_empty() {
-        req.provider.trim().to_ascii_lowercase()
-    } else {
-        pay_cfg.effective_provider()
-    };
+    // P1-32: Strictly ignore any client-supplied `req.provider` and enforce the server's
+    // configured `effective_provider()`. Reject with 503 when no valid payment channel is configured.
+    let provider = pay_cfg.effective_provider();
+    match provider.as_str() {
+        "xorpay" => {
+            if state.services.payment.xorpay_client().is_none() {
+                return api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "支付通道（XorPay）尚未配置完整（缺少 AID 或 AppSecret）",
+                );
+            }
+        }
+        "epay" => {
+            let epay_base = pay_cfg
+                .extra
+                .get("epay_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let epay_pid = pay_cfg
+                .extra
+                .get("epay_pid")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
+            if epay_secret.is_empty() || epay_base.is_empty() || epay_pid.trim().is_empty() {
+                return api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "支付通道（EPay）尚未配置完整",
+                );
+            }
+        }
+        _ => {
+            return api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "当前未配置有效的支付通道",
+            );
+        }
+    }
     let pay_type = if !req.pay_type.trim().is_empty() {
         req.pay_type.trim().to_ascii_lowercase()
     } else {
         pay_cfg.xorpay.effective_pay_type()
     };
-    let call_gateway =
-        provider == "xorpay" && state.services.payment.xorpay_client().is_some();
+    let call_gateway = provider == "xorpay";
 
     let full_req = CreateOrderFullRequest {
         product_id: req.product_id.trim().to_owned(),
@@ -2773,8 +2799,19 @@ async fn public_pay_notify(
     RawQuery(raw_query): RawQuery,
     body: Bytes,
 ) -> Response {
-    if provider.trim().eq_ignore_ascii_case("xorpay") {
-        return public_xorpay_callback(State(state), headers, RawQuery(raw_query), body).await;
+    // P1-32: Strictly whitelist provider path parameter (only "xorpay" or "epay").
+    let provider_norm = provider.trim().to_ascii_lowercase();
+    match provider_norm.as_str() {
+        "xorpay" => {
+            return public_xorpay_callback(State(state), headers, RawQuery(raw_query), body).await;
+        }
+        "epay" => {}
+        _ => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported payment provider: {}", provider.trim()),
+            );
+        }
     }
 
     let secret = state
@@ -4206,4 +4243,289 @@ async fn admin_test_pay_settings(_auth: AdminAuth, State(state): State<AppState>
     }
 
     api_ok(json!({ "ok": ok_all, "checks": checks }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use hexgate_db::Database;
+    use tower::ServiceExt;
+
+    use crate::routes::build_router;
+
+    async fn setup_pay_test_app() -> (tempfile::TempDir, AppState, Router, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+        let app = build_router(state.clone());
+        let (_, login) = send_json(
+            &app,
+            "POST",
+            "/api/login",
+            None,
+            Some(json!({ "username": "admin", "password": "admin123" })),
+        )
+        .await;
+        let admin_tok = login["token"].as_str().unwrap().to_owned();
+        (dir, state, app, admin_tok)
+    }
+
+    async fn send_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
+        });
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn p1_32_public_create_order_enforces_server_provider_and_503_when_unconfigured() {
+        let (_dir, state, app, admin_tok) = setup_pay_test_app().await;
+
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/products/seed",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        state.config.write().payment.enabled = true;
+        let (st, prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let prod_id = prods["data"][0]["id"].as_str().unwrap().to_owned();
+
+        let user_tok = issue_user_token(
+            &state.jwt_secret(),
+            "emby-u1",
+            "alice",
+            DEFAULT_USER_JWT_TTL_HOURS,
+        )
+        .unwrap();
+
+        // 1. Server provider is default "xorpay" without credentials -> client passing "epay"
+        //    MUST be ignored and rejected with 503 Service Unavailable (no empty order created).
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            Some(&user_tok),
+            Some(json!({
+                "product_id": prod_id,
+                "provider": "epay",
+                "pay_type": "alipay"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let order_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_orders")
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(order_count, 0);
+
+        // 2. Configure server provider = "epay" with complete credentials -> client forging
+        //    provider = "xorpay" MUST be ignored and order MUST bind to server "epay".
+        {
+            let mut cfg = state.config.write();
+            cfg.payment.provider = "epay".into();
+            cfg.system.payment_secret = "epay-test-secret".into();
+            cfg.payment.extra.insert(
+                "epay_url".into(),
+                serde_yaml_ng::Value::String("https://epay.example.com/submit.php".into()),
+            );
+            cfg.payment.extra.insert(
+                "epay_pid".into(),
+                serde_yaml_ng::Value::String("10086".into()),
+            );
+        }
+        let (st, created) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            Some(&user_tok),
+            Some(json!({
+                "product_id": prod_id,
+                "provider": "xorpay",
+                "pay_type": "alipay"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(created["provider"], "epay");
+        assert!(created["pay_url"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("https://epay.example.com/submit.php"));
+
+        // 3. Unsupported server provider -> 503 Service Unavailable.
+        state.config.write().payment.provider = "mystery_pay".into();
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            Some(&user_tok),
+            Some(json!({ "product_id": prod_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn p1_32_public_pay_notify_strictly_whitelists_provider() {
+        let (_dir, state, app, _admin_tok) = setup_pay_test_app().await;
+        state.config.write().system.payment_secret = "epay-secret-123".into();
+
+        // Arbitrary unknown providers MUST be rejected with 400 Bad Request (never routed to epay).
+        for bad_provider in ["stripe", "alipay", "wechat", "evil_gw"] {
+            let (st, _) = send_json(
+                &app,
+                "POST",
+                &format!("/api/public/pay/notify/{bad_provider}"),
+                None,
+                Some(json!({ "out_trade_no": "ord-1", "sign": "bad" })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "provider {bad_provider} must be rejected with 400"
+            );
+        }
+
+        // Whitelisted providers ("epay" and "xorpay") pass the whitelist gate and reach signature check (401).
+        let (st_epay, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/notify/epay",
+            None,
+            Some(json!({ "out_trade_no": "ord-1", "sign": "bad" })),
+        )
+        .await;
+        assert_eq!(st_epay, StatusCode::UNAUTHORIZED);
+
+        let (st_xorpay, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/notify/xorpay",
+            None,
+            Some(json!({
+                "aoid": "a1",
+                "order_id": "ord-1",
+                "pay_price": "15.00",
+                "pay_time": "2026-12-26 12:00:00",
+                "sign": "bad"
+            })),
+        )
+        .await;
+        assert_eq!(st_xorpay, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn p2_public_preview_discount_anonymous_uses_real_economy_settings() {
+        let (_dir, state, app, admin_tok) = setup_pay_test_app().await;
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/products/seed",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        state.config.write().payment.enabled = true;
+
+        let (_, prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
+        let prod_id = prods["data"][0]["id"].as_str().unwrap().to_owned();
+        let orig_cents = prods["data"][0]["price_cents"].as_i64().unwrap();
+        assert_eq!(orig_cents, 1500);
+
+        // 1. Economy disabled -> anonymous preview MUST report enabled=false and zero discount.
+        state
+            .services
+            .economy
+            .save_economy_settings(&EconomySettings {
+                enabled: false,
+                points_per_yuan: 20,
+                max_points_discount_pct: 40,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let (st, res_off) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/preview-discount",
+            None,
+            Some(json!({ "product_id": prod_id, "use_points": 50 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res_off["data"]["quote"]["enabled"], false);
+        assert_eq!(res_off["data"]["quote"]["points_per_yuan"], 20);
+        assert_eq!(res_off["data"]["quote"]["max_discount_pct"], 40);
+        assert_eq!(res_off["points_used"], 0);
+        assert_eq!(res_off["points_discount_cents"], 0);
+        assert_eq!(res_off["payable_cents"], 1500);
+
+        // 2. Economy enabled with custom settings -> anonymous preview reflects real rates & caps.
+        state
+            .services
+            .economy
+            .save_economy_settings(&EconomySettings {
+                enabled: true,
+                points_per_yuan: 20,
+                max_points_discount_pct: 40,
+                cashback_rate_pct: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let (st, res_on) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/preview-discount",
+            None,
+            Some(json!({ "product_id": prod_id, "use_points": 50 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res_on["data"]["quote"]["enabled"], true);
+        assert_eq!(res_on["data"]["quote"]["points_per_yuan"], 20);
+        assert_eq!(res_on["data"]["quote"]["max_discount_pct"], 40);
+        assert_eq!(res_on["data"]["quote"]["max_discount_cents"], 600);
+        assert_eq!(res_on["data"]["quote"]["max_usable_points"], 120);
+        assert_eq!(res_on["points_used"], 50);
+        assert_eq!(res_on["points_discount_cents"], 250);
+        assert_eq!(res_on["payable_cents"], 1250);
+    }
 }

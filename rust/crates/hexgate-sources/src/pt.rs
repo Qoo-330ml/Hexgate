@@ -1551,7 +1551,7 @@ impl ResourceSource for PtTorznabSource {
         let items = self.search_torznab_items(query).await?;
         Ok(items
             .into_iter()
-            .map(|it| it.into_candidate_input("pt"))
+            .map(|it| it.into_candidate_input_for(&self.id, "pt"))
             .collect())
     }
 
@@ -4667,7 +4667,7 @@ impl ResourceSource for PtSource {
         Ok(resp
             .items
             .into_iter()
-            .map(|it| it.into_candidate_input("pt"))
+            .map(|it| it.into_candidate_input_for(&self.id, "pt"))
             .collect())
     }
 

@@ -578,6 +578,199 @@ pub fn open115_binding_fingerprint(access_token: &str, refresh_token: &str) -> S
     format!("hash:{}", hex::encode(&digest[..8]))
 }
 
+const KNOWN_115_TERMINAL_SUFFIXES: &[&str] = &[
+    "115 Android",
+    "115 QAndroid",
+    "115 iOS",
+    "115 iPad",
+    "115 Web",
+    "115 TV",
+    "115 Linux",
+    "115 Mac",
+    "115 macOS",
+    "115 Windows",
+    "115 客户端",
+    "115 桌面端",
+    "115 网页版",
+    "115 网页",
+    "115 微信小程序",
+    "115 支付宝小程序",
+    "115 微信",
+    "115 支付宝",
+    "微信小程序",
+    "支付宝小程序",
+    "QAndroid",
+    "Android",
+    "网页版",
+    "iPad",
+    "iOS",
+    "TV",
+];
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_known_115_ref_prefixes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = strip_ascii_prefix_ci(s, "storage:")
+            .or_else(|| strip_ascii_prefix_ci(s, "plugin:"))
+            .or_else(|| strip_ascii_prefix_ci(s, "115:"))
+            .or_else(|| strip_ascii_prefix_ci(s, "p115:"))
+        {
+            s = rest.trim();
+        } else {
+            return s;
+        }
+    }
+}
+
+fn parse_explicit_uid_ref(clean: &str) -> Option<String> {
+    let rest = strip_ascii_prefix_ci(clean, "cookie:uid:")
+        .or_else(|| strip_ascii_prefix_ci(clean, "uid:"))?;
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let head = trimmed.split('_').next().unwrap_or(trimmed).trim();
+    if head.is_empty() {
+        None
+    } else {
+        Some(head.to_owned())
+    }
+}
+
+fn parse_trailing_paren_uid(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    let without_close = trimmed.strip_suffix(')')?;
+    let open_idx = without_close.rfind('(')?;
+    let before = &without_close[..open_idx];
+    if !before.chars().last().is_some_and(char::is_whitespace) || before.trim().is_empty() {
+        return None;
+    }
+    let inner = without_close[open_idx + 1..].trim();
+    let uid_rest = strip_ascii_prefix_ci(inner, "uid")?;
+    if !uid_rest.starts_with(char::is_whitespace) && !uid_rest.starts_with(':') {
+        return None;
+    }
+    let uid = uid_rest.trim_start_matches([':', ' ', '\t']).trim();
+    if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+        Some(uid)
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_terminal_paren(s: &str) -> Option<&str> {
+    let without_close = s.strip_suffix(')')?;
+    let open_idx = without_close.rfind('(')?;
+    let before = &without_close[..open_idx];
+    if !before.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let cleaned = before.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let inner = without_close[open_idx + 1..].trim();
+    let is_ssoent = {
+        let b = inner.as_bytes();
+        b.len() == 2 && b[0].is_ascii_alphabetic() && b[1].is_ascii_digit()
+    };
+    let is_uid_tag = strip_ascii_prefix_ci(inner, "uid")
+        .filter(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with(':'))
+        .map(|rest| rest.trim_start_matches([':', ' ', '\t']).trim())
+        .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()));
+    if is_ssoent || is_uid_tag {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Strip known 115 terminal/device suffixes (e.g. `" 115 Android"`, `" 115 iOS"`, `" 115 Web"`,
+/// `" 115 TV"`, `" 115 客户端"`, `" 微信小程序"`, `" (A1)"`, `" (UID 12345)"`) aligned with
+/// frontend `strip115CookieAppSuffix` (`frontend/src/lib/config.ts`).
+pub fn strip_115_terminal_suffix(name: &str) -> String {
+    let mut cur = name.trim();
+    if cur.is_empty() {
+        return String::new();
+    }
+    for _ in 0..4 {
+        let mut changed = false;
+        if let Some(without_paren) = strip_trailing_terminal_paren(cur) {
+            cur = without_paren;
+            changed = true;
+        }
+        if KNOWN_115_TERMINAL_SUFFIXES
+            .iter()
+            .any(|suffix| cur.eq_ignore_ascii_case(suffix))
+        {
+            break;
+        }
+        for suffix in KNOWN_115_TERMINAL_SUFFIXES {
+            if cur.len() <= suffix.len() {
+                continue;
+            }
+            let split_at = cur.len() - suffix.len();
+            if !cur.is_char_boundary(split_at) {
+                continue;
+            }
+            if !cur[split_at..].eq_ignore_ascii_case(suffix) {
+                continue;
+            }
+            let before = &cur[..split_at];
+            if !before.chars().last().is_some_and(char::is_whitespace) {
+                continue;
+            }
+            let cleaned = before.trim();
+            if !cleaned.is_empty() {
+                cur = cleaned;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    cur.to_owned()
+}
+
+fn entry_uid_string(entry: &PoolEntry) -> Option<String> {
+    if let Some(uid) = entry.driver.numeric_user_id() {
+        return Some(uid.to_string());
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(entry.account_key.trim(), "uid:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn find_preferred_entry(
+    entries: &[Arc<PoolEntry>],
+    predicate: impl Fn(&PoolEntry) -> bool,
+) -> Option<&Arc<PoolEntry>> {
+    let now = Instant::now();
+    entries
+        .iter()
+        .find(|e| !e.is_guest && e.is_available(now) && predicate(e))
+        .or_else(|| entries.iter().find(|e| !e.is_guest && predicate(e)))
+        .or_else(|| entries.iter().find(|e| e.is_guest && e.is_available(now) && predicate(e)))
+        .or_else(|| entries.iter().find(|e| e.is_guest && predicate(e)))
+}
+
 /// Shared inner state captured weakly by driver `CookieFailureHook`s (prevents Arc cycles).
 struct PoolHookTarget {
     entries: Arc<RwLock<Vec<Arc<PoolEntry>>>>,
@@ -1364,15 +1557,68 @@ impl Pool115 {
             .map(|e| e.driver.clone())
     }
 
-    pub fn driver_by_name(&self, name: &str) -> Option<Arc<Driver115>> {
+    fn resolve_entry_by_ref(&self, name: &str) -> Option<Arc<PoolEntry>> {
+        let clean = strip_known_115_ref_prefixes(name);
+        if clean.is_empty() {
+            return None;
+        }
         let entries = self.entries.read();
+
+        // 1) Exact case-insensitive slot name match (prefer main over guest)
+        if let Some(entry) =
+            find_preferred_entry(&entries, |e| e.name.trim().eq_ignore_ascii_case(clean))
+        {
+            return Some(entry.clone());
+        }
+
+        // 2) Explicit `cookie:uid:<uid>` / `uid:<uid>` (or display `Name (UID <uid>)`) match by slot UID
+        if let Some(target_uid) = parse_explicit_uid_ref(clean) {
+            return find_preferred_entry(&entries, |e| {
+                entry_uid_string(e).is_some_and(|u| u.eq_ignore_ascii_case(&target_uid))
+            })
+            .cloned();
+        }
+        if let Some(paren_uid) = parse_trailing_paren_uid(clean)
+            && let Some(entry) = find_preferred_entry(&entries, |e| {
+                entry_uid_string(e).is_some_and(|u| u.eq_ignore_ascii_case(paren_uid))
+            })
+        {
+            return Some(entry.clone());
+        }
+
+        // 3) Stripped logical name match (removing terminal suffixes, prefer main over guest)
+        let query_stripped = strip_115_terminal_suffix(clean);
+        if !query_stripped.is_empty()
+            && let Some(entry) = find_preferred_entry(&entries, |e| {
+                let slot_stripped = strip_115_terminal_suffix(&e.name);
+                !slot_stripped.is_empty() && slot_stripped.eq_ignore_ascii_case(&query_stripped)
+            })
+        {
+            return Some(entry.clone());
+        }
+
+        None
+    }
+
+    pub fn driver_by_name(&self, name: &str) -> Option<Arc<Driver115>> {
         if name.trim().is_empty() {
+            let entries = self.entries.read();
             return entries.first().map(|e| e.driver.clone());
         }
-        entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name.trim()))
-            .map(|e| e.driver.clone())
+        self.resolve_entry_by_ref(name).map(|e| e.driver.clone())
+    }
+
+    /// Resolve a canonical numeric 115 UID string for any known account reference
+    /// (exact slot name, `115:`/`storage:`-prefixed name, `cookie:uid:<uid>`, `uid:<uid>`,
+    /// or terminal-suffix-stripped logical name).
+    pub fn resolve_uid_by_account_ref(&self, name: &str) -> Option<String> {
+        let entry = self.resolve_entry_by_ref(name)?;
+        entry_uid_string(&entry)
+    }
+
+    /// Report whether `name` resolves to a known 115 account slot in this pool.
+    pub fn is_known_account_ref(&self, name: &str) -> bool {
+        self.resolve_entry_by_ref(name).is_some()
     }
 
     /// Count currently available (non-disabled) main accounts in the pool.
@@ -4215,5 +4461,147 @@ mod tests {
             1
         );
         assert!(upstream_calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn strip_115_terminal_suffix_matches_frontend_and_device_tags() {
+        assert_eq!(strip_115_terminal_suffix("张三 115 Android"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 iOS"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 Web"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 TV"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 Linux"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 Mac"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 Windows"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 微信"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 支付宝"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 网页"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 客户端"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 微信小程序"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 (A1)"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 115 Android (A1)"), "张三");
+        assert_eq!(strip_115_terminal_suffix("张三 (UID 12345)"), "张三");
+        // Without separating whitespace or with empty prefix -> preserve untouched
+        assert_eq!(strip_115_terminal_suffix("115 Android"), "115 Android");
+        assert_eq!(strip_115_terminal_suffix("张三Android"), "张三Android");
+        assert_eq!(strip_115_terminal_suffix("主号 (VIP)"), "主号 (VIP)");
+    }
+
+    #[test]
+    fn pool_driver_by_name_resolves_exact_uid_refs_and_stripped_logical_names() {
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        let cfg = PoolConfig {
+            entries: vec![
+                PoolEntryConfig {
+                    name: "张三 115 Android".into(),
+                    cookie: "UID=12345_A1_1700000000; CID=c1; SEID=s1".into(),
+                    enabled: true,
+                    is_guest: false,
+                    daily_budget: 0,
+                },
+                PoolEntryConfig {
+                    name: "客号甲 115 Web".into(),
+                    cookie: "UID=67890_W1_1700000000; CID=c2; SEID=s2".into(),
+                    enabled: true,
+                    is_guest: true,
+                    daily_budget: 0,
+                },
+                // Guest sharing logical name with main to verify main-over-guest priority
+                PoolEntryConfig {
+                    name: "张三 115 iOS".into(),
+                    cookie: "UID=54321_I1_1700000000; CID=c3; SEID=s3".into(),
+                    enabled: true,
+                    is_guest: true,
+                    daily_budget: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        pool.sync_config(&cfg).unwrap();
+
+        // 1. Exact slot name & canonical prefixes
+        assert_eq!(
+            pool.driver_by_name("张三 115 Android").unwrap().account_name(),
+            "张三 115 Android"
+        );
+        assert_eq!(
+            pool.driver_by_name("115:张三 115 Android")
+                .unwrap()
+                .account_name(),
+            "张三 115 Android"
+        );
+        assert_eq!(
+            pool.driver_by_name("storage:客号甲 115 Web")
+                .unwrap()
+                .account_name(),
+            "客号甲 115 Web"
+        );
+
+        // 2. cookie:uid:<uid> and uid:<uid> (case-insensitive & with storage: prefix)
+        assert_eq!(
+            pool.driver_by_name("cookie:uid:12345")
+                .unwrap()
+                .account_name(),
+            "张三 115 Android"
+        );
+        assert_eq!(
+            pool.driver_by_name("COOKIE:UID:12345")
+                .unwrap()
+                .account_name(),
+            "张三 115 Android"
+        );
+        assert_eq!(
+            pool.driver_by_name("uid:12345").unwrap().account_name(),
+            "张三 115 Android"
+        );
+        assert_eq!(
+            pool.driver_by_name("storage:cookie:uid:67890")
+                .unwrap()
+                .account_name(),
+            "客号甲 115 Web"
+        );
+        assert!(pool.driver_by_name("cookie:uid:99999").is_none());
+
+        // 3. Terminal-suffix-stripped logical name prefers main over guest
+        assert_eq!(
+            pool.driver_by_name("张三").unwrap().account_name(),
+            "张三 115 Android"
+        );
+        assert_eq!(
+            pool.driver_by_name("张三 (A1)").unwrap().account_name(),
+            "张三 115 Android"
+        );
+        assert_eq!(
+            pool.driver_by_name("客号甲").unwrap().account_name(),
+            "客号甲 115 Web"
+        );
+        // Display disambiguation with (UID <uid>) selects the exact matching guest slot
+        assert_eq!(
+            pool.driver_by_name("张三 (UID 54321)")
+                .unwrap()
+                .account_name(),
+            "张三 115 iOS"
+        );
+
+        // 4. resolve_uid_by_account_ref & is_known_account_ref
+        assert_eq!(
+            pool.resolve_uid_by_account_ref("张三").as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            pool.resolve_uid_by_account_ref("cookie:uid:12345").as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            pool.resolve_uid_by_account_ref("uid:67890").as_deref(),
+            Some("67890")
+        );
+        assert_eq!(pool.resolve_uid_by_account_ref("MyWebDAV"), None);
+
+        assert!(pool.is_known_account_ref("张三"));
+        assert!(pool.is_known_account_ref("cookie:uid:12345"));
+        assert!(pool.is_known_account_ref("uid:67890"));
+        assert!(!pool.is_known_account_ref("MyWebDAV"));
+        assert!(!pool.is_known_account_ref("cookie:uid:99999"));
+        assert!(!pool.is_known_account_ref(""));
     }
 }

@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,17 +26,21 @@ use hexgate_core::config::{
 use hexgate_core::hexlog::{format_narrative_export, HexLogEvent, HexLogExportEntry, HexLogFact};
 use hexgate_core::trusted_proxy::is_ip_trusted;
 use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
-use hexgate_db::{MediaPipelineJobRow, ShareTransferSnapshotRow, SystemLogQuery};
+use hexgate_db::{
+    MediaItemRow, MediaPipelineJobRow, MediaSeasonRow, ShareTransferSnapshotRow, SystemLogQuery,
+};
 use hexgate_organizer::{DoubanClient, TmdbClient, MEDIA_ERROR_SNAPSHOT_MISSING};
 use hexgate_p115::{
     clear_debug_115_events, is_debug_115_enabled, list_debug_115_events, set_debug_115_enabled,
 };
 use hexgate_services::{
-    decrypt_wechat_work_callback, extract_wechat_work_xml_encrypt, NotificationChannel,
-    NotificationMessage, RichNotificationMessage, TestNotificationRequest,
+    decrypt_wechat_work_callback_with_corp_id, extract_wechat_work_xml_encrypt,
+    NotificationChannel, NotificationMessage, RichNotificationMessage, TestNotificationRequest,
 };
 use hexgate_sources::{extract_magnet_info_hash, AddTorrentOptions, SearchQuery};
-use hexgate_subscription::{extract_115_share_code, inspect_resource_links};
+use hexgate_subscription::{
+    extract_115_share_code, inspect_resource_links, CandidateInput, QualityPreference,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -47,7 +50,7 @@ use crate::auth::{
     constant_time_eq, extract_bearer_header, extract_client_ip, hash_password, issue_admin_token,
     verify_password, AdminAuth,
 };
-use crate::routes::{api_err, api_ok, verify_webhook_or_admin};
+use crate::routes::{api_err, api_ok, ensure_avatars_dir, verify_webhook_or_admin};
 use crate::state::{AppState, DownloaderMediaHintEntry, ManualOfflineTrackEntry};
 
 const CONFIG_REVISION_HEADER: &str = "x-hexgate-config-revision";
@@ -273,19 +276,6 @@ async fn get_session(AdminAuth(claims): AdminAuth) -> Response {
 // Profile, Avatar Upload & Password Update
 // =============================================================================
 
-fn resolve_avatars_dir(state: &AppState) -> PathBuf {
-    if let Ok(env_dir) = std::env::var("HEXGATE_AVATARS_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        return PathBuf::from(env_dir.trim());
-    }
-    let legacy = PathBuf::from("data/uploads/avatars");
-    if legacy.is_dir() {
-        return legacy;
-    }
-    state.data_dir().join("avatars")
-}
-
 fn sanitize_theme(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "light" => "light".to_owned(),
@@ -377,7 +367,7 @@ fn save_avatar_bytes(
     let ext = detect_image_ext(hint, bytes);
     let digest = hex::encode(Sha256::digest(bytes));
     let filename = format!("{}{}", &digest[..32], ext);
-    let dir = resolve_avatars_dir(state);
+    let dir = ensure_avatars_dir(&state.data_dir());
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建头像目录失败: {e}"))?;
     let target = dir.join(&filename);
     std::fs::write(&target, bytes).map_err(|e| format!("保存头像文件失败: {e}"))?;
@@ -757,19 +747,23 @@ async fn update_profile_password(
     State(state): State<AppState>,
     Json(req): Json<UpdatePasswordReq>,
 ) -> Response {
+    // P1-41: Strictly require non-empty verified `current_password` before changing admin password.
+    let current_pw = req.current_password.as_deref().unwrap_or("");
+    if current_pw.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "请提供当前密码");
+    }
+
     let mut cfg = state.config_snapshot();
-    if let Some(ref current_pw) = req.current_password {
-        let stored_main = cfg.server.admin_password.clone();
-        let stored_admin = cfg
-            .admin
-            .as_ref()
-            .map(|a| a.password.clone())
-            .unwrap_or_default();
-        let matched = verify_password(current_pw, &stored_main)
-            || (!stored_admin.is_empty() && verify_password(current_pw, &stored_admin));
-        if !matched {
-            return api_err(StatusCode::UNAUTHORIZED, "当前密码不正确");
-        }
+    let stored_main = cfg.server.admin_password.clone();
+    let stored_admin = cfg
+        .admin
+        .as_ref()
+        .map(|a| a.password.clone())
+        .unwrap_or_default();
+    let matched = verify_password(current_pw, &stored_main)
+        || (!stored_admin.is_empty() && verify_password(current_pw, &stored_admin));
+    if !matched {
+        return api_err(StatusCode::UNAUTHORIZED, "当前密码不正确");
     }
 
     let next_pw = req.new_password.trim();
@@ -1280,13 +1274,48 @@ async fn fetch_emby_stats_cached(state: &AppState, emby_url: &str, api_key: &str
         return (g.available, g.movies, g.series, g.users);
     }
 
-    let counts_url = format!("{base}/Items/Counts?api_key={}", urlencoding::encode(key));
-    let users_url = format!("{base}/Users?api_key={}", urlencoding::encode(key));
+    // P1-35: Authenticate via `X-Emby-Token` header (never query string) and fall back from
+    // `/emby/...` to prefixless paths on 404 (Jellyfin 10.9+ compatibility).
+    let mut root = base.to_owned();
+    while root.to_ascii_lowercase().ends_with("/emby") {
+        let new_len = root.len().saturating_sub(5);
+        root.truncate(new_len);
+        root = root.trim_end_matches('/').to_owned();
+    }
     let http = &state.proxy_http;
 
-    let (counts_res, users_res) = tokio::join!(
-        http.get(&counts_url).timeout(Duration::from_secs(5)).send(),
-        http.get(&users_url).timeout(Duration::from_secs(5)).send(),
+    let fetch_with_fallback = |path: &'static str| {
+        let root_url = root.clone();
+        let token = key.to_owned();
+        async move {
+            let primary = format!("{root_url}/emby{path}");
+            let mut resp = http
+                .get(&primary)
+                .header("X-Emby-Token", &token)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .ok()?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                let fallback = format!("{root_url}{path}");
+                resp = http
+                    .get(&fallback)
+                    .header("X-Emby-Token", &token)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .ok()?;
+            }
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.json::<Value>().await.ok()
+        }
+    };
+
+    let (counts_opt, users_opt) = tokio::join!(
+        fetch_with_fallback("/Items/Counts"),
+        fetch_with_fallback("/Users"),
     );
 
     let mut available = false;
@@ -1296,19 +1325,13 @@ async fn fetch_emby_stats_cached(state: &AppState, emby_url: &str, api_key: &str
     let mut counts_ok = false;
     let mut users_ok = false;
 
-    if let Ok(resp) = counts_res
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
-    {
+    if let Some(v) = counts_opt {
         movies = v.get("MovieCount").and_then(Value::as_i64).unwrap_or(0);
         series = v.get("SeriesCount").and_then(Value::as_i64).unwrap_or(0);
         available = true;
         counts_ok = true;
     }
-    if let Ok(resp) = users_res
-        && resp.status().is_success()
-        && let Ok(arr) = resp.json::<Vec<Value>>().await
-    {
+    if let Some(arr) = users_opt.and_then(|v| v.as_array().cloned()) {
         users = arr.len() as i64;
         available = true;
         users_ok = true;
@@ -2147,14 +2170,11 @@ async fn dashboard_overview(
     let (emby_avail, movies, series, users) =
         fetch_emby_stats_cached(&state, &cfg.emby.url, &cfg.emby.api_key).await;
 
-    let seven_days_cutoff = (Utc::now() - ChronoDuration::days(7)).to_rfc3339();
-    let seven_days_added: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM emby_shadow_episodes WHERE created_at >= ?",
-    )
-    .bind(&seven_days_cutoff)
-    .fetch_one(state.store.pool())
-    .await
-    .unwrap_or(0);
+    // P1-35: Align `seven_days_added` (`emby_date_created`) and `watch_calendar` with `/api/emby/stats`.
+    let seven_days_added = crate::routes::emby_segments::compute_seven_days_added(&state).await;
+    let (watch_calendar_events, watch_calendar_total) =
+        crate::routes::emby_segments::build_watch_calendar_data(&state, 30, None, None, None, 200)
+            .await;
 
     let playback_heatmap = build_playback_heatmap(&state).await;
     let recent_logs = state
@@ -2329,8 +2349,10 @@ async fn dashboard_overview(
         },
         "watch_calendar": {
             "calendar": {
-                "events": [],
+                "events": &watch_calendar_events,
             },
+            "events": &watch_calendar_events,
+            "total": watch_calendar_total,
         },
         "scheduled_tasks": scheduled_tasks,
         "playback_heatmap": playback_heatmap,
@@ -2478,13 +2500,16 @@ async fn update_config(
     }
 
     let wecom_changed = wecom_apps_changed(&existing, &next);
-    let masked = next.masked_for_api();
-    match state.persist_config(expected_rev.as_deref(), next.clone()) {
+    match state.persist_config(expected_rev.as_deref(), next) {
         Ok(new_rev) => {
-            state.after_config_saved(&existing, &next).await;
+            // Pass the normalized snapshot stored by `persist_config` so `after_config_saved`
+            // sees the exact same runtime digest and never performs a redundant full reload.
+            let saved_cfg = state.config_snapshot();
+            let masked = saved_cfg.masked_for_api();
+            state.after_config_saved(&existing, &saved_cfg).await;
             if wecom_changed {
                 let st_wecom = state.clone();
-                let cfg_wecom = next.clone();
+                let cfg_wecom = saved_cfg;
                 tokio::spawn(async move {
                     let _ = sync_wecom_menus(&st_wecom, &cfg_wecom, false).await;
                 });
@@ -3473,6 +3498,7 @@ fn format_human_bytes(bytes: i64) -> String {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct CompactSearchResult {
     title: String,
     source: String,
@@ -3490,6 +3516,7 @@ struct CompactSearchResult {
     seeders: Option<i32>,
 }
 
+#[allow(dead_code)]
 impl CompactSearchResult {
     fn to_json(&self) -> Value {
         json!({
@@ -3997,6 +4024,15 @@ async fn execute_unified_transfer(
                     format!("创建媒体流水线任务失败: {e}"),
                 )
             })?;
+
+        // P0-4: Immediately bind `share_transfer_snapshots.pipeline_job_id` so locked-identity
+        // protection & cancellation release work reliably.
+        if snapshot_id > 0 && pipeline_job_id > 0 {
+            let _ = state
+                .store
+                .bind_share_transfer_snapshot_pipeline(snapshot_id, pipeline_job_id)
+                .await;
+        }
 
         state.emit_debounced_event(
             "downloads",
@@ -4857,9 +4893,12 @@ async fn sync_wecom_menu_handler(
 fn wecom_help_text() -> String {
     [
         "发送 115 分享链接 / 磁力 / ed2k：直接转存或离线并入库",
+        "发送「订阅 片名」或「订阅 tv 12345」：一键追更订阅",
+        "发送「追更 订阅ID」：立即定向搜源投递",
         "发送「搜 片名」或「search 片名」：跨源快速检索",
+        "发送「体检」/「health」：订阅全链路体检",
         "发送「状态」/「status」：查看系统状态与资源概况",
-        "发送「订阅」/「sub」：查看订阅列表（「sub run」立即巡检）",
+        "发送「订阅」/「sub」：查看订阅列表（「sub run」全量巡检）",
         "发送「strm」/「整理」：立即触发 STRM 同步或媒体整理",
         "发送「115」/「账号」/「预算」：查看 115 账号与配额健康",
         "发送「任务」/「错误」/「回收」/「帮助」：运维快捷查询",
@@ -5108,6 +5147,464 @@ async fn wecom_trigger_scheduler_job(
     }
 }
 
+async fn wecom_subscription_health_summary(state: &AppState, cfg: &HexgateConfig) -> String {
+    let subs = state.store.list_subscriptions().await.unwrap_or_default();
+    let claims = state.store.list_episode_claims(100).await.unwrap_or_default();
+    let source_count = state.sources.len();
+    let has_storage = !state.drivers.list().is_empty() || state.pool115.primary_driver().is_some();
+    let has_tmdb = !cfg.organizer.tmdb_api_key.trim().is_empty();
+    let has_emby = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+    let scheduler_enabled = cfg.subscription.effective_scheduler_enabled();
+
+    let mut worst = "ok";
+    let mut rows: Vec<(&str, &str, String)> = Vec::new();
+    let mut push_check = |st: &'static str, label: &'static str, detail: String| {
+        if st == "error" {
+            worst = "error";
+        } else if st == "warn" && worst != "error" {
+            worst = "warn";
+        }
+        rows.push((st, label, detail));
+    };
+
+    if scheduler_enabled {
+        push_check(
+            "ok",
+            "后台自动巡检",
+            format!(
+                "运行中（每 {} 分钟轮询被动源）",
+                cfg.subscription.effective_feed_poll_interval_minutes()
+            ),
+        );
+    } else {
+        push_check("warn", "后台自动巡检", "已手动暂停".into());
+    }
+    if has_tmdb {
+        push_check("ok", "TMDB 元数据", "API Key 已配置".into());
+    } else {
+        push_check("error", "TMDB 元数据", "尚未配置 TMDB API Key".into());
+    }
+    if has_storage {
+        let storage_label = if !cfg.subscription.default_storage_id.trim().is_empty() {
+            cfg.subscription.default_storage_id.trim().to_owned()
+        } else {
+            state
+                .drivers
+                .list()
+                .first()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "115".into())
+        };
+        push_check("ok", "目标云盘落点", format!("已就绪（{storage_label}）"));
+    } else {
+        push_check("error", "目标云盘落点", "尚未启用云盘存储实例".into());
+    }
+    if has_emby {
+        push_check("ok", "Emby 影子库对账", "已接入 Emby".into());
+    } else {
+        push_check("warn", "Emby 影子库对账", "未配置 Emby 连接".into());
+    }
+    if source_count > 0 {
+        push_check("ok", "资源获取通道", format!("已启用 {source_count} 个外部源"));
+    } else {
+        push_check("warn", "资源获取通道", "尚未启用外部资源源插件".into());
+    }
+    push_check(
+        "ok",
+        "订阅与防重锁",
+        format!("追踪 {} 项订阅 · {} 条活跃锁定", subs.len(), claims.len()),
+    );
+
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(format!("总体状态：{}", worst.to_ascii_uppercase()));
+    for (st, label, detail) in rows {
+        let icon = match st {
+            "error" => "❌",
+            "warn" => "⚠️",
+            _ => "✅",
+        };
+        lines.push(format!("{icon} {label}：{}", truncate_chars(&detail, 45)));
+    }
+    lines.join("\n")
+}
+
+async fn wecom_quick_subscribe(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    arg: &str,
+) -> (String, String) {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return (
+            "订阅失败".into(),
+            "请发送「订阅 片名」或「订阅 tv TMDB_ID」。".into(),
+        );
+    }
+
+    let mut kind = String::new();
+    let mut tmdb_id: i64 = 0;
+    let mut matched_title = String::new();
+    let mut matched_original_title = String::new();
+    let mut matched_year: i64 = 0;
+    let mut matched_release_date = String::new();
+    let mut matched_poster_path = String::new();
+
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    if fields.len() == 2 {
+        let k = fields[0].to_ascii_lowercase();
+        let parsed_kind = match k.as_str() {
+            "movie" | "电影" => Some("movie"),
+            "tv" | "剧集" | "剧" => Some("tv"),
+            _ => None,
+        };
+        if let Some(pk) = parsed_kind
+            && let Ok(id) = fields[1].parse::<i64>()
+            && id > 0
+        {
+            kind = pk.to_owned();
+            tmdb_id = id;
+        }
+    }
+
+    let tmdb_cli = state.shared_tmdb_client();
+    if tmdb_id == 0 {
+        let Some(ref tmdb) = tmdb_cli else {
+            return (
+                "订阅失败".into(),
+                "尚未配置 TMDB API Key，无法按片名检索；请发送「订阅 tv TMDB_ID」或先配置 TMDB。"
+                    .into(),
+            );
+        };
+        let mut hits = tmdb
+            .search_options("movie", trimmed, None)
+            .await
+            .unwrap_or_default();
+        if hits.is_empty() {
+            hits = tmdb
+                .search_options("tv", trimmed, None)
+                .await
+                .unwrap_or_default();
+        }
+        let Some(first) = hits.into_iter().next() else {
+            return (
+                "订阅失败".into(),
+                format!("未找到「{trimmed}」的 TMDB 条目，请尝试精确片名或发送「订阅 tv TMDB_ID」。"),
+            );
+        };
+        kind = if first.media_type.eq_ignore_ascii_case("tv") {
+            "tv".into()
+        } else {
+            "movie".into()
+        };
+        tmdb_id = first.tmdb_id;
+        matched_title = first.title;
+        matched_original_title = first.original_title;
+        matched_year = first.year.unwrap_or(0) as i64;
+        matched_release_date = first.release_date;
+        matched_poster_path = first.poster_path;
+    }
+
+    // Reuse existing subscription for `(kind, tmdb_id)` matching Go `CreateSubscription`
+    if let Ok(Some(existing_id)) = sqlx::query_scalar::<_, i64>(
+        r#"SELECT s.id FROM subscriptions s
+           JOIN media_items m ON m.id = s.media_item_id
+           WHERE LOWER(m.kind) = LOWER(?) AND m.tmdb_id = ?
+           ORDER BY s.id DESC LIMIT 1"#,
+    )
+    .bind(&kind)
+    .bind(tmdb_id)
+    .fetch_optional(state.store.pool())
+    .await
+    {
+        let sub = state.store.get_subscription(existing_id).await.ok().flatten();
+        let media = match sub.as_ref() {
+            Some(s) => state.store.get_media_item(s.media_item_id).await.ok().flatten(),
+            None => None,
+        };
+        let wanted = state
+            .store
+            .list_wanted_items(existing_id)
+            .await
+            .unwrap_or_default();
+        let total = wanted.len();
+        let fulfilled = wanted.iter().filter(|w| w.status == "fulfilled").count();
+        let missing = total.saturating_sub(fulfilled);
+        let title = media
+            .as_ref()
+            .map(|m| m.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("TMDB #{tmdb_id}"));
+        let year = media.as_ref().map(|m| m.year).unwrap_or(0);
+        let storage_label = sub
+            .as_ref()
+            .map(|s| s.target_storage_id.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "默认云盘".into());
+        return (
+            "已复用订阅".into(),
+            format!(
+                "#{existing_id}《{title}》({year})\n进度：{fulfilled}/{total} 已入库（缺口 {missing}）\n目标云盘：{storage_label}\n回复「追更 {existing_id}」可立即触发搜源。"
+            ),
+        );
+    }
+
+    let mut seasons_episodes: Vec<(i64, i64)> = Vec::new();
+    let mut media_seasons_to_save: Vec<MediaSeasonRow> = Vec::new();
+    let media = if let Some(ref tmdb) = tmdb_cli
+        && let Ok(det) = tmdb.fetch_subscription_details(&kind, tmdb_id).await
+    {
+        if kind == "tv" {
+            for s in &det.seasons {
+                if s.season_number <= 0 {
+                    continue;
+                }
+                let ep_count = (s.episode_count.max(s.episodes.len() as i32) as i64).max(1);
+                media_seasons_to_save.push(MediaSeasonRow {
+                    id: 0,
+                    media_item_id: 0,
+                    season_number: s.season_number as i64,
+                    name: s.name.clone(),
+                    air_date: s.air_date.clone(),
+                    episode_count: ep_count,
+                    episodes_json: serde_json::to_string(&s.episodes)
+                        .unwrap_or_else(|_| "[]".into()),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                });
+                seasons_episodes.push((s.season_number as i64, ep_count));
+            }
+        }
+        MediaItemRow {
+            id: 0,
+            kind: kind.clone(),
+            tmdb_id: det.tmdb_id,
+            imdb_id: det.imdb_id,
+            douban_id: String::new(),
+            title: if det.title.trim().is_empty() {
+                format!("TMDB #{tmdb_id}")
+            } else {
+                det.title
+            },
+            original_title: det.original_title,
+            year: det.year.unwrap_or(0) as i64,
+            status: det.status,
+            release_date: det.release_date,
+            poster_path: det.poster_path,
+            backdrop_path: det.backdrop_path,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    } else {
+        if kind == "tv" {
+            seasons_episodes.push((1, 1));
+        }
+        MediaItemRow {
+            id: 0,
+            kind: kind.clone(),
+            tmdb_id,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: if !matched_title.trim().is_empty() {
+                matched_title
+            } else {
+                format!("TMDB #{tmdb_id}")
+            },
+            original_title: matched_original_title,
+            year: matched_year,
+            status: String::new(),
+            release_date: matched_release_date,
+            poster_path: matched_poster_path,
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    };
+
+    let target_storage = if !cfg.subscription.default_storage_id.trim().is_empty() {
+        cfg.subscription.default_storage_id.trim().to_owned()
+    } else {
+        "115".to_owned()
+    };
+
+    let sub_id = match state
+        .subscription
+        .subscribe_media(&media, &seasons_episodes, &target_storage)
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => return ("订阅失败".into(), e.to_string()),
+    };
+
+    if let Ok(Some(sub)) = state.store.get_subscription(sub_id).await {
+        if !media_seasons_to_save.is_empty() {
+            for ms in &mut media_seasons_to_save {
+                ms.media_item_id = sub.media_item_id;
+            }
+            let _ = state
+                .store
+                .upsert_media_seasons(sub.media_item_id, &media_seasons_to_save)
+                .await;
+        }
+        let follow_future = if kind == "tv" { 1_i64 } else { 0_i64 };
+        let _ = sqlx::query(
+            "UPDATE subscriptions SET follow_future = ?, upgrade_enabled = 1, updated_at = ? WHERE id = ?",
+        )
+        .bind(follow_future)
+        .bind(Utc::now().to_rfc3339())
+        .bind(sub_id)
+        .execute(state.store.pool())
+        .await;
+    }
+
+    let wanted = state
+        .store
+        .list_wanted_items(sub_id)
+        .await
+        .unwrap_or_default();
+    let total = wanted.len();
+    let fulfilled = wanted.iter().filter(|w| w.status == "fulfilled").count();
+    let missing = total.saturating_sub(fulfilled);
+    let storage_label = if target_storage.trim().is_empty() {
+        "默认云盘"
+    } else {
+        target_storage.as_str()
+    };
+
+    state.emit_topic_event(
+        "subscriptions",
+        json!({ "action": "created", "subscription_id": sub_id, "origin": "wechatwork" }),
+    );
+    (
+        "已创建订阅".into(),
+        format!(
+            "#{sub_id}《{}》({})\n进度：{fulfilled}/{total} 已入库（缺口 {missing}）\n目标云盘：{storage_label}\n回复「追更 {sub_id}」可立即触发搜源。",
+            media.title, media.year
+        ),
+    )
+}
+
+async fn wecom_search_subscription_by_id(state: &AppState, arg: &str) -> (String, String) {
+    let Ok(sub_id) = arg.trim().parse::<i64>() else {
+        return (
+            "参数错误".into(),
+            "请发送「追更 订阅ID」，例如：追更 1".into(),
+        );
+    };
+    if sub_id <= 0 {
+        return (
+            "参数错误".into(),
+            "请发送「追更 订阅ID」，例如：追更 1".into(),
+        );
+    }
+
+    let sub = match state.store.get_subscription(sub_id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return ("搜源失败".into(), format!("订阅 #{sub_id} 不存在")),
+        Err(e) => return ("搜源失败".into(), e.to_string()),
+    };
+    let media = state
+        .store
+        .get_media_item(sub.media_item_id)
+        .await
+        .ok()
+        .flatten();
+    let title = media
+        .as_ref()
+        .map(|m| m.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("订阅 #{sub_id}"));
+    let tmdb_id = media.as_ref().map(|m| m.tmdb_id).unwrap_or(0);
+    let imdb_id = media
+        .as_ref()
+        .map(|m| m.imdb_id.clone())
+        .unwrap_or_default();
+    let media_type = media
+        .as_ref()
+        .map(|m| m.kind.clone())
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| "tv".into());
+
+    let query = SearchQuery {
+        keyword: title.clone(),
+        tmdb_id: (tmdb_id > 0).then_some(tmdb_id),
+        imdb_id: (!imdb_id.trim().is_empty()).then_some(imdb_id),
+        media_type,
+        ..Default::default()
+    };
+
+    let sources: Vec<Arc<dyn hexgate_sources::ResourceSource>> = state
+        .sources
+        .iter()
+        .map(|e| e.value().clone())
+        .collect();
+    let queried_sources = sources.len();
+    let search_futs = sources.into_iter().map(|src| {
+        let q = query.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(12), src.search(&q))
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .unwrap_or_default()
+        }
+    });
+    let live_batches = join_all(search_futs).await;
+
+    let mut seen_fp = HashSet::new();
+    let mut candidates: Vec<CandidateInput> = Vec::new();
+    for batch in live_batches {
+        for cand in batch {
+            let key = if !cand.fingerprint.trim().is_empty() {
+                cand.fingerprint.trim().to_owned()
+            } else {
+                format!("{}|{}", cand.source_kind, cand.download_url)
+            };
+            if seen_fp.insert(key) {
+                candidates.push(cand);
+            }
+        }
+    }
+
+    if let Ok(cached_rows) = state
+        .store
+        .list_resource_candidates(None, None, (tmdb_id > 0).then_some(tmdb_id), 200)
+        .await
+    {
+        for row in cached_rows {
+            let cand = CandidateInput::from(&row);
+            let key = if !cand.fingerprint.trim().is_empty() {
+                cand.fingerprint.trim().to_owned()
+            } else {
+                format!("{}|{}", cand.source_kind, cand.download_url)
+            };
+            if seen_fp.insert(key) {
+                candidates.push(cand);
+            }
+        }
+    }
+    let fetched_items = candidates.len();
+
+    match crate::routes::organizer_sub::execute_subscription_dispatch(
+        state,
+        sub_id,
+        tmdb_id,
+        &candidates,
+        &QualityPreference::default(),
+    )
+    .await
+    {
+        Ok(outcome) => (
+            format!("搜源完成：{title}"),
+            format!(
+                "查询源：{queried_sources} · 抓取：{fetched_items} · 命中：{} · 本轮投递：{} 单元",
+                outcome.best_candidates.len(),
+                outcome.delivered_count
+            ),
+        ),
+        Err(e) => ("搜源失败".into(), e.to_string()),
+    }
+}
+
 async fn wecom_quick_search(state: &AppState, keyword: &str) -> (String, String) {
     let kw = keyword.trim();
     if kw.is_empty() {
@@ -5334,6 +5831,13 @@ async fn dispatch_wecom_message(
                 String::new(),
             ));
         }
+        "体检" | "health" => {
+            return Some((
+                "订阅全链路体检".into(),
+                wecom_subscription_health_summary(state, cfg).await,
+                String::new(),
+            ));
+        }
         "追更" | "sub run" | "订阅 触发" | "触发订阅" => {
             let (t, c) =
                 wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
@@ -5364,16 +5868,27 @@ async fn dispatch_wecom_message(
         return Some((t, c, String::new()));
     }
 
-    if let Some(arg) = trim_wecom_prefix(content, &["订阅 ", "sub ", "追更 ", "搜源 "]) {
+    // P1-36: `订阅 <片名 | tv/movie TMDB_ID>` creates/reuses a subscription directly.
+    if let Some(arg) = trim_wecom_prefix(content, &["订阅 ", "sub "]) {
         let low_arg = arg.to_ascii_lowercase();
-        if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检")
-            || arg.parse::<i64>().is_ok()
-        {
+        if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检") {
             let (t, c) =
                 wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
             return Some((t, c, String::new()));
         }
-        let (t, c) = wecom_quick_search(state, arg).await;
+        let (t, c) = wecom_quick_subscribe(state, cfg, arg).await;
+        return Some((t, c, String::new()));
+    }
+
+    // P1-36: `追更 <id>` runs targeted search & dispatch for that specific subscription.
+    if let Some(arg) = trim_wecom_prefix(content, &["追更 ", "搜源 ", "searchsub "]) {
+        let low_arg = arg.to_ascii_lowercase();
+        if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检") {
+            let (t, c) =
+                wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
+            return Some((t, c, String::new()));
+        }
+        let (t, c) = wecom_search_subscription_by_id(state, arg).await;
         return Some((t, c, String::new()));
     }
 
@@ -5484,6 +5999,10 @@ fn load_wecom_app(
     let Some(app) = cfg.notification.wechat_work_apps.get(index).cloned() else {
         return Err((StatusCode::NOT_FOUND, "wechat work app not found").into_response());
     };
+    // P1-36: Reject callbacks targeting a disabled WeChat Work app.
+    if !app.enabled {
+        return Err((StatusCode::FORBIDDEN, "wechat work app is disabled").into_response());
+    }
     if app.token.trim().is_empty() || app.encoding_aes_key.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -5507,13 +6026,14 @@ async fn wechatwork_callback_get(
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    match decrypt_wechat_work_callback(
+    match decrypt_wechat_work_callback_with_corp_id(
         &app.token,
         &app.encoding_aes_key,
         &q.msg_signature,
         &q.timestamp,
         &q.nonce,
         &q.echostr,
+        &app.corp_id,
     ) {
         Ok(plain) => (StatusCode::OK, plain).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -5542,13 +6062,14 @@ async fn wechatwork_callback_post(
         Ok(enc) => enc,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    match decrypt_wechat_work_callback(
+    match decrypt_wechat_work_callback_with_corp_id(
         &app.token,
         &app.encoding_aes_key,
         &q.msg_signature,
         &q.timestamp,
         &q.nonce,
         &encrypted,
+        &app.corp_id,
     ) {
         Ok(plain) => {
             let app_name = if app.name.trim().is_empty() {
@@ -5682,7 +6203,7 @@ fn serialize_shortcut_douban_hint(subj: &hexgate_organizer::DoubanSubject) -> Va
 }
 
 async fn shortcut_search_with_clients(
-    state: &AppState,
+    _state: &AppState,
     tmdb: Option<Arc<TmdbClient>>,
     douban: Arc<DoubanClient>,
     keyword: &str,
@@ -5690,18 +6211,9 @@ async fn shortcut_search_with_clients(
     year: Option<i32>,
     limit: usize,
 ) -> Response {
-    let search_query = SearchQuery {
-        keyword: keyword.to_owned(),
-        media_type: media_type.to_owned(),
-        ..Default::default()
-    };
-    let compact_items = search_active_sources_parallel(state, &search_query, limit).await;
-    let items_json: Vec<Value> = compact_items.iter().map(CompactSearchResult::to_json).collect();
-
-    // Go `shortcut.go` TMDB + Douban fallback contract:
-    // 1. Search TMDB when configured, mapping to Go `TMDBMatch` schema (`id`, NOT `tmdb_id`).
-    // 2. When TMDB fails, returns empty, OR is unconfigured (and no active source items matched),
-    //    fall back to Douban `search_subject` and return `200 OK` with `douban_hint`.
+    // Go `internal/server/shortcut.go` parity (P2):
+    // Shortcut search queries ONLY TMDB + Douban fallback — NEVER blindly scans PT/PanSou/TG sources.
+    let max_results = limit.clamp(1, 20);
     let mut tmdb_results: Vec<Value> = Vec::new();
     let mut tmdb_err: Option<String> = None;
     let mut should_try_douban = false;
@@ -5711,7 +6223,7 @@ async fn shortcut_search_with_clients(
             Ok(matches) => {
                 tmdb_results = matches
                     .iter()
-                    .take(8)
+                    .take(max_results)
                     .map(serialize_shortcut_tmdb_match)
                     .collect();
                 if tmdb_results.is_empty() {
@@ -5723,7 +6235,7 @@ async fn shortcut_search_with_clients(
                 should_try_douban = true;
             }
         }
-    } else if items_json.is_empty() {
+    } else {
         should_try_douban = true;
     }
 
@@ -5736,24 +6248,14 @@ async fn shortcut_search_with_clients(
 
     if let Some(err_msg) = tmdb_err
         && douban_hint.is_none()
-        && items_json.is_empty()
     {
         return api_err(StatusCode::BAD_GATEWAY, err_msg);
     }
 
-    let results_out = if !tmdb_results.is_empty() {
-        tmdb_results.clone()
-    } else if douban_hint.is_some() {
-        Vec::new()
-    } else {
-        items_json.clone()
-    };
-
     let mut payload = json!({
         "query": keyword,
-        "count": items_json.len(),
-        "items": items_json,
-        "results": results_out,
+        "count": tmdb_results.len(),
+        "results": tmdb_results,
         "tmdb_results": tmdb_results,
     });
     if let Some(hint) = douban_hint
@@ -5787,7 +6289,7 @@ async fn shortcut_search(
     } else {
         "movie".to_owned()
     };
-    let limit = q.limit.unwrap_or(20).clamp(1, 50);
+    let limit = q.limit.unwrap_or(8).clamp(1, 50);
 
     shortcut_search_with_clients(
         &state,
@@ -7198,7 +7700,9 @@ mod tests {
         };
         use hexgate_subscription::CandidateInput;
 
-        struct MockPtAndShareSource;
+        struct MockPtAndShareSource {
+            search_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
         #[async_trait]
         impl ResourceSource for MockPtAndShareSource {
             fn id(&self) -> &str {
@@ -7211,12 +7715,16 @@ mod tests {
                 &self,
                 _query: &SearchQuery,
             ) -> hexgate_core::Result<Vec<CandidateInput>> {
+                self.search_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Vec::new())
             }
             async fn search_rich(
                 &self,
                 _query: &SearchQuery,
             ) -> hexgate_core::Result<SourceItemsResponse> {
+                self.search_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(SourceItemsResponse {
                     items: vec![
                         SourceItem {
@@ -7430,9 +7938,13 @@ mod tests {
         assert!(!st_json["masked"].as_str().unwrap().contains(&sc_tok));
 
         // Register mock source, 115 driver, and downloader after token rotation (since persist_config reloads registries)
-        state
-            .sources
-            .insert("pt_mock".into(), Arc::new(MockPtAndShareSource));
+        let source_search_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.sources.insert(
+            "pt_mock".into(),
+            Arc::new(MockPtAndShareSource {
+                search_calls: source_search_calls.clone(),
+            }),
+        );
         state.drivers.register(
             "115",
             Arc::new(Mock115Driver {
@@ -7448,8 +7960,8 @@ mod tests {
             }),
         );
 
-        // 2. Parallel search redacts raw PT passkey behind payload_token
-        let (st, _, sbytes) = send_req(
+        // 2a. P2: GET /api/shortcut/search MUST NOT blindly scan PT/PanSou/TG resource sources.
+        let (st, _, _) = send_req(
             &app,
             "GET",
             "/api/shortcut/search?q=dune",
@@ -7459,19 +7971,37 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        let raw_text = String::from_utf8(sbytes.clone()).unwrap();
+        assert_eq!(
+            source_search_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "shortcut/search must NOT scan PT/PanSou/TG sources"
+        );
+
+        // 2b. Parallel source search redacts raw PT passkey behind server-side payload_token
+        let compact = search_active_sources_parallel(
+            &state,
+            &SearchQuery {
+                keyword: "dune".into(),
+                media_type: "movie".into(),
+                ..Default::default()
+            },
+            10,
+        )
+        .await;
+        assert_eq!(compact.len(), 2);
+        let items_json: Vec<Value> = compact.iter().map(CompactSearchResult::to_json).collect();
+        let raw_text = serde_json::to_string(&items_json).unwrap();
         assert!(
             !raw_text.contains("LEAKME999"),
-            "shortcut search MUST NEVER leak PT passkey: {raw_text}"
+            "parallel source search MUST NEVER leak PT passkey: {raw_text}"
         );
-        let sjson: Value = serde_json::from_slice(&sbytes).unwrap();
-        assert_eq!(sjson["count"], 2);
-        let pt_item = &sjson["items"][0];
+        let pt_item = &items_json[0];
         let payload_token = pt_item["payload_token"].as_str().unwrap().to_owned();
         assert!(payload_token.starts_with(PAYLOAD_TOKEN_PREFIX));
         assert_eq!(pt_item["size"], "12.00 GB");
 
-        // 3. Transfer 115 share link -> calls 115 receive_share & enqueues MediaPipelineJob
+        // 3. Transfer 115 share link -> calls 115 receive_share, enqueues MediaPipelineJob,
+        //    AND binds `share_transfer_snapshots.pipeline_job_id` (P0-4).
         let (st, _, t1) = send_req(
             &app,
             "POST",
@@ -7489,7 +8019,20 @@ mod tests {
         assert_eq!(t1_json["ok"], true);
         assert_eq!(t1_json["kind"], "115_share");
         assert_eq!(t1_json["save_path"], DEFAULT_TRANSFER_INBOX_DIR);
-        assert!(t1_json["pipeline_job_id"].as_i64().unwrap() > 0);
+        let t1_job_id = t1_json["pipeline_job_id"].as_i64().unwrap();
+        let t1_snap_id = t1_json["snapshot_id"].as_i64().unwrap();
+        assert!(t1_job_id > 0);
+        assert!(t1_snap_id > 0);
+        let bound_snap = state
+            .store
+            .get_share_transfer_snapshot(t1_snap_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bound_snap.pipeline_job_id, t1_job_id,
+            "P0-4: share_transfer_snapshot must immediately bind pipeline_job_id"
+        );
         assert_eq!(
             *received_shares.lock().unwrap(),
             vec![("sw998877".into(), "abcd".into(), "dir_inbox".into())]
@@ -7743,5 +8286,444 @@ mod tests {
             .unwrap();
         let j_unconf: Value = serde_json::from_slice(&body_unconf).unwrap();
         assert_eq!(j_unconf["douban_hint"]["id"], "35699105");
+    }
+
+    #[tokio::test]
+    async fn p1_41_update_profile_password_requires_valid_current_password() {
+        let (_dir, _state, app, tok) = setup_app().await;
+
+        // 1. Omitting current_password MUST return 400 Bad Request
+        let (st, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/profile/password",
+            Some(&tok),
+            &[],
+            Some(json!({ "new_password": "HackedPassword123!" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 2. Empty current_password MUST return 400 Bad Request
+        let (st, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/profile/password",
+            Some(&tok),
+            &[],
+            Some(json!({ "current_password": "", "new_password": "HackedPassword123!" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 3. Wrong current_password MUST return 401 Unauthorized
+        let (st, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/profile/password",
+            Some(&tok),
+            &[],
+            Some(json!({ "current_password": "wrong-pass", "new_password": "NewPassword456!" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 4. Correct current_password updates password and old password stops working
+        let (st, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/profile/password",
+            Some(&tok),
+            &[],
+            Some(json!({ "current_password": "admin123", "new_password": "NewPassword456!" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st_old, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/login",
+            None,
+            &[],
+            Some(json!({ "username": "admin", "password": "admin123" })),
+        )
+        .await;
+        assert_eq!(st_old, StatusCode::UNAUTHORIZED);
+
+        let (st_new, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/login",
+            None,
+            &[],
+            Some(json!({ "username": "admin", "password": "NewPassword456!" })),
+        )
+        .await;
+        assert_eq!(st_new, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn p1_05_avatar_upload_uses_canonical_ensure_avatars_dir() {
+        let (_dir, state, app, tok) = setup_app().await;
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/profile/avatar")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(Body::from(png_bytes.to_vec()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let json_resp: Value = serde_json::from_slice(&body).unwrap();
+        let filename = json_resp["filename"].as_str().unwrap();
+        assert_eq!(json_resp["avatar_url"], format!("/uploads/avatars/{filename}"));
+
+        let canonical_dir = ensure_avatars_dir(&state.data_dir());
+        assert!(
+            canonical_dir.join(filename).is_file(),
+            "uploaded avatar must exist in canonical ensure_avatars_dir {:?}",
+            canonical_dir
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_35_dashboard_overview_uses_emby_date_created_watch_calendar_and_token_header_fallback() {
+        use axum::extract::RawQuery;
+        use axum::routing::get as ax_get;
+
+        let saw_query_api_key = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_emby_404 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let qk1 = saw_query_api_key.clone();
+        let qk2 = saw_query_api_key.clone();
+        let f404 = saw_emby_404.clone();
+
+        // Prefixless Jellyfin-style server: `/emby/*` returns 404, prefixless requires `X-Emby-Token`
+        // and rejects any `api_key` query string.
+        let mock_emby = Router::new()
+            .route(
+                "/emby/Items/Counts",
+                ax_get(move || {
+                    let f = f404.clone();
+                    async move {
+                        f.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route("/emby/Users", ax_get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/Items/Counts",
+                ax_get(move |headers: HeaderMap, RawQuery(rq): RawQuery| {
+                    let qk = qk1.clone();
+                    async move {
+                        if rq.as_deref().unwrap_or("").contains("api_key") {
+                            qk.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if headers
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            != Some("emby-hdr-token")
+                        {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+                        }
+                        Json(json!({ "MovieCount": 12, "SeriesCount": 7 })).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/Users",
+                ax_get(move |headers: HeaderMap, RawQuery(rq): RawQuery| {
+                    let qk = qk2.clone();
+                    async move {
+                        if rq.as_deref().unwrap_or("").contains("api_key") {
+                            qk.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if headers
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            != Some("emby-hdr-token")
+                        {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+                        }
+                        Json(json!([{ "Id": "u1" }, { "Id": "u2" }, { "Id": "u3" }])).into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let (_dir, state, app, tok) = setup_app().await;
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-hdr-token".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // Seed 2 shadow episodes both synced NOW (`created_at`), but only 1 has `emby_date_created` within 7 days.
+        let now_iso = Utc::now().to_rfc3339();
+        let two_days_ago = (Utc::now() - ChronoDuration::days(2)).to_rfc3339();
+        let thirty_days_ago = (Utc::now() - ChronoDuration::days(30)).to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO emby_shadow_episodes
+               (item_id, series_name, tmdb_id, season_number, episode_number, emby_date_created, created_at, updated_at)
+               VALUES ('ep-recent', 'Show A', 1001, 1, 1, ?, ?, ?),
+                      ('ep-old', 'Show B', 1002, 1, 1, ?, ?, ?)"#,
+        )
+        .bind(&two_days_ago)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(&thirty_days_ago)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        // Seed 1 playback session for watch_calendar
+        let one_hour_ago = (Utc::now() - ChronoDuration::hours(1)).to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO emby_playback_sessions
+               (session_id, emby_user_id, emby_user_name, item_id, media, client, device, ip, started_at, duration_seconds)
+               VALUES ('cal-sess-1', 'u1', 'Alice', 'it-99', 'Dune: Part Two', 'Infuse', 'Apple TV', '192.168.1.9', ?, 3600)"#,
+        )
+        .bind(&one_hour_ago)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/dashboard/overview?scope=panels",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ov: Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert!(saw_emby_404.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            !saw_query_api_key.load(std::sync::atomic::Ordering::SeqCst),
+            "dashboard Emby requests must use X-Emby-Token header and NEVER put api_key in query string"
+        );
+        assert_eq!(ov["emby_stats"]["available"], true);
+        assert_eq!(ov["emby_stats"]["movies"], 12);
+        assert_eq!(ov["emby_stats"]["series"], 7);
+        assert_eq!(ov["emby_stats"]["users"], 3);
+        assert_eq!(
+            ov["emby_stats"]["seven_days_added"], 1,
+            "seven_days_added must use emby_date_created, not local sync created_at"
+        );
+        let events = ov["watch_calendar"]["calendar"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["title"], "Dune: Part Two");
+    }
+
+    #[tokio::test]
+    async fn p1_36_wecom_callback_enforces_enabled_corp_id_and_subscribe_targeted_search_health_commands() {
+        use async_trait::async_trait;
+        use hexgate_sources::ResourceSource;
+
+        let (_dir, state, app, _tok) = setup_app().await;
+        let aes_key = "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM".to_owned();
+
+        // 1. Disabled WeCom app MUST reject both GET & POST callbacks with 403 Forbidden.
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.system.webhook_api_key = "wk-p1-36".into();
+            cfg.notification.wechat_work_apps = vec![WeChatWorkAppNotificationConfig {
+                name: "DisabledBot".into(),
+                enabled: false,
+                corp_id: "ww_real_corp".into(),
+                agent_id: "1000001".into(),
+                secret: "sec".into(),
+                token: "cbTok36".into(),
+                encoding_aes_key: aes_key.clone(),
+                admin_users: "alice".into(),
+                ..Default::default()
+            }];
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        let (enc_ok, sig_ok) = hexgate_services::encrypt_wechat_work_callback(
+            "cbTok36",
+            &aes_key,
+            "ww_real_corp",
+            "1700000200",
+            "nonce36",
+            "echo-hello",
+        )
+        .unwrap();
+        let get_uri_ok = format!(
+            "/api/wechatwork/callback/0?key=wk-p1-36&msg_signature={sig_ok}&timestamp=1700000200&nonce=nonce36&echostr={}",
+            urlencoding::encode(&enc_ok)
+        );
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().method("GET").uri(&get_uri_ok).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let post_uri = format!(
+            "/api/wechatwork/callback/0?key=wk-p1-36&msg_signature={sig_ok}&timestamp=1700000200&nonce=nonce36"
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&post_uri)
+                    .body(Body::from(format!("<xml><Encrypt><![CDATA[{enc_ok}]]></Encrypt></xml>")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Enable app -> wrong CorpID MUST be rejected (400), matching CorpID succeeds (200).
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.notification.wechat_work_apps[0].enabled = true;
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        let (enc_bad_corp, sig_bad_corp) = hexgate_services::encrypt_wechat_work_callback(
+            "cbTok36",
+            &aes_key,
+            "ww_forged_corp",
+            "1700000201",
+            "nonce37",
+            "echo-forged",
+        )
+        .unwrap();
+        let bad_get_uri = format!(
+            "/api/wechatwork/callback/0?key=wk-p1-36&msg_signature={sig_bad_corp}&timestamp=1700000201&nonce=nonce37&echostr={}",
+            urlencoding::encode(&enc_bad_corp)
+        );
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().method("GET").uri(&bad_get_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let bad_post_uri = format!(
+            "/api/wechatwork/callback/0?key=wk-p1-36&msg_signature={sig_bad_corp}&timestamp=1700000201&nonce=nonce37"
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&bad_post_uri)
+                    .body(Body::from(format!(
+                        "<xml><Encrypt><![CDATA[{enc_bad_corp}]]></Encrypt></xml>"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().method("GET").uri(&get_uri_ok).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let echo_body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(echo_body.as_ref(), b"echo-hello");
+
+        // 3. Interactive commands: `体检`, `订阅 tv 95396` (create + reuse), and `追更 <id>` (targeted search).
+        struct CountingSource {
+            queries: Arc<Mutex<Vec<Option<i64>>>>,
+        }
+        #[async_trait]
+        impl ResourceSource for CountingSource {
+            fn id(&self) -> &str {
+                "src_targeted"
+            }
+            fn kind(&self) -> &str {
+                "pansou"
+            }
+            async fn search(
+                &self,
+                query: &SearchQuery,
+            ) -> hexgate_core::Result<Vec<CandidateInput>> {
+                self.queries.lock().unwrap().push(query.tmdb_id);
+                Ok(Vec::new())
+            }
+        }
+        let queried_tmdb = Arc::new(Mutex::new(Vec::new()));
+        state.sources.insert(
+            "src_targeted".into(),
+            Arc::new(CountingSource {
+                queries: queried_tmdb.clone(),
+            }),
+        );
+
+        let cfg = state.config_snapshot();
+        let make_msg = |text: &str| WeComInboundMessage {
+            from_user_name: "alice".into(),
+            msg_type: "text".into(),
+            content: text.into(),
+            ..Default::default()
+        };
+
+        // 3a. `体检`
+        let (title_h, body_h, _) = dispatch_wecom_message(&state, &cfg, &make_msg("体检"))
+            .await
+            .unwrap();
+        assert_eq!(title_h, "订阅全链路体检");
+        assert!(body_h.contains("总体状态："));
+        assert!(body_h.contains("TMDB 元数据"));
+
+        // 3b. `订阅 tv 95396` creates a real subscription, and second call reuses it
+        let (title_sub1, body_sub1, _) =
+            dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
+                .await
+                .unwrap();
+        assert_eq!(title_sub1, "已创建订阅");
+        assert!(body_sub1.contains("追更 1"), "got: {body_sub1}");
+        let subs = state.store.list_subscriptions().await.unwrap();
+        assert_eq!(subs.len(), 1);
+        let created_sub_id = subs[0].id;
+
+        let (title_sub2, _, _) =
+            dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
+                .await
+                .unwrap();
+        assert_eq!(title_sub2, "已复用订阅");
+        assert_eq!(state.store.list_subscriptions().await.unwrap().len(), 1);
+
+        // 3c. `追更 <id>` runs targeted search for that exact subscription (passing tmdb_id=95396)
+        let (title_chase, body_chase, _) = dispatch_wecom_message(
+            &state,
+            &cfg,
+            &make_msg(&format!("追更 {created_sub_id}")),
+        )
+        .await
+        .unwrap();
+        assert!(title_chase.starts_with("搜源完成："), "got: {title_chase}");
+        assert!(body_chase.contains("查询源：1"), "got: {body_chase}");
+        assert_eq!(*queried_tmdb.lock().unwrap(), vec![Some(95396)]);
+
+        // 3d. Invalid `追更 abc` returns parameter error
+        let (title_bad, _, _) = dispatch_wecom_message(&state, &cfg, &make_msg("追更 abc"))
+            .await
+            .unwrap();
+        assert_eq!(title_bad, "参数错误");
     }
 }

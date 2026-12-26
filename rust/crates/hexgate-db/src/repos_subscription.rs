@@ -2448,6 +2448,32 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Return all `hexpool_published_files` rows matching optional `driver_name` (when non-empty)
+    /// and `enabled_only` (filtering `enabled = 1 AND user_disabled = 0` when true) without any
+    /// 500/1000-row `LIMIT` truncation.
+    pub async fn list_all_hexpool_published_files(
+        &self,
+        driver_name: &str,
+        enabled_only: bool,
+    ) -> Result<Vec<HexPoolPublishedFileRow>> {
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM hexpool_published_files WHERE 1 = 1");
+        let drv = driver_name.trim();
+        if !drv.is_empty() {
+            qb.push(" AND driver_name = ");
+            qb.push_bind(drv.to_owned());
+        }
+        if enabled_only {
+            qb.push(" AND enabled = 1 AND user_disabled = 0");
+        }
+        qb.push(" ORDER BY updated_at DESC, id DESC");
+
+        qb.build_query_as()
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
     pub async fn get_hexpool_published_file(
         &self,
         id: i64,
@@ -2617,9 +2643,11 @@ impl Store {
         .await
     }
 
-    /// Delete rows for `driver_name` whose uppercase `sha1` is not present in `keep_sha1s`.
-    /// Safely handles arbitrarily large `keep_sha1s` sets by diffing IDs inside a single
-    /// `BEGIN IMMEDIATE` transaction and deleting stale IDs in 400-row chunks.
+    /// Delete non-user-disabled rows for `driver_name` whose uppercase `sha1` is not present in
+    /// `keep_sha1s`. Preserves rows with `user_disabled = 1` so transient cloud scan fluctuations
+    /// never erase manual user opt-outs. Safely handles arbitrarily large `keep_sha1s` sets by
+    /// diffing IDs inside a single `BEGIN IMMEDIATE` transaction and deleting stale IDs in
+    /// 400-row chunks.
     pub async fn delete_hexpool_published_files_not_in_keys(
         &self,
         driver_name: &str,
@@ -2639,7 +2667,7 @@ impl Store {
             async move {
                 let mut tx = self.begin_immediate().await?;
                 let existing: Vec<(i64, String)> = sqlx::query_as(
-                    "SELECT id, sha1 FROM hexpool_published_files WHERE driver_name = ?",
+                    "SELECT id, sha1 FROM hexpool_published_files WHERE driver_name = ? AND user_disabled = 0",
                 )
                 .bind(drv)
                 .fetch_all(&mut *tx)
@@ -2655,7 +2683,7 @@ impl Store {
                 let mut deleted = 0_u64;
                 for chunk in stale_ids.chunks(400) {
                     let mut qb = QueryBuilder::<Sqlite>::new(
-                        "DELETE FROM hexpool_published_files WHERE id IN (",
+                        "DELETE FROM hexpool_published_files WHERE user_disabled = 0 AND id IN (",
                     );
                     let mut sep = qb.separated(", ");
                     for id in chunk {
@@ -2945,5 +2973,177 @@ impl Store {
         .fetch_all(self.pool())
         .await
         .map_err(db_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    fn make_published_row(
+        driver_name: &str,
+        sha1: &str,
+        enabled: bool,
+        user_disabled: bool,
+    ) -> HexPoolPublishedFileRow {
+        HexPoolPublishedFileRow {
+            id: 0,
+            driver_name: driver_name.to_owned(),
+            sha1: sha1.to_owned(),
+            file_size: 1024,
+            file_name: format!("{sha1}.mkv"),
+            file_path: format!("/Media/{sha1}.mkv"),
+            pick_code: format!("pc_{sha1}"),
+            media_type: "movie".to_owned(),
+            tmdb_id: 100,
+            tmdb_title: "Demo".to_owned(),
+            tmdb_year: 2024,
+            season: 0,
+            episode: 0,
+            quality: "1080p".to_owned(),
+            source: "WEB-DL".to_owned(),
+            video_codec: "H.265".to_owned(),
+            publish_origin: "strm".to_owned(),
+            enabled,
+            user_disabled,
+            updated_at: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_hexpool_published_files_not_in_keys_preserves_user_disabled_rows() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let kept = store
+            .upsert_hexpool_published_file(&make_published_row("drv-1", "SHA1_KEEP", true, false))
+            .await
+            .unwrap();
+        let stale = store
+            .upsert_hexpool_published_file(&make_published_row("drv-1", "SHA1_STALE", true, false))
+            .await
+            .unwrap();
+        let disabled = store
+            .upsert_hexpool_published_file(&make_published_row(
+                "drv-1",
+                "SHA1_USER_OPT_OUT",
+                false,
+                true,
+            ))
+            .await
+            .unwrap();
+        let other_driver = store
+            .upsert_hexpool_published_file(&make_published_row(
+                "drv-2",
+                "SHA1_OTHER_DRV",
+                true,
+                false,
+            ))
+            .await
+            .unwrap();
+
+        let deleted = store
+            .delete_hexpool_published_files_not_in_keys("drv-1", &["sha1_keep".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        assert!(
+            store
+                .get_hexpool_published_file(kept.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_hexpool_published_file(stale.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let kept_disabled = store
+            .get_hexpool_published_file(disabled.id)
+            .await
+            .unwrap()
+            .expect("user_disabled=1 row MUST be preserved");
+        assert!(kept_disabled.user_disabled);
+        assert!(!kept_disabled.enabled);
+        assert!(
+            store
+                .get_hexpool_published_file(other_driver.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_all_hexpool_published_files_returns_over_1000_rows_without_truncation() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let now = now_iso();
+        let mut tx = store.begin_immediate().await.unwrap();
+        for i in 0..1050_i64 {
+            let (drv, enabled, user_disabled) = if i < 1020 {
+                ("drv-big", 1_i64, 0_i64)
+            } else if i < 1035 {
+                ("drv-big", 0_i64, 1_i64)
+            } else {
+                ("drv-other", 1_i64, 0_i64)
+            };
+            sqlx::query(
+                r#"INSERT INTO hexpool_published_files
+                   (driver_name, sha1, file_size, file_name, file_path, pick_code, media_type,
+                    tmdb_id, tmdb_title, tmdb_year, season, episode, quality, source, video_codec,
+                    publish_origin, published_at, enabled, user_disabled, created_at, updated_at)
+                   VALUES (?, ?, 1024, ?, ?, ?, 'movie', 1, 'T', 2024, 0, 0, '', '', '', 'strm', ?, ?, ?, ?, ?)"#,
+            )
+            .bind(drv)
+            .bind(format!("SHA1_{i:04}"))
+            .bind(format!("f_{i:04}.mkv"))
+            .bind(format!("/Media/f_{i:04}.mkv"))
+            .bind(format!("pc_{i:04}"))
+            .bind(&now)
+            .bind(enabled)
+            .bind(user_disabled)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let all = store
+            .list_all_hexpool_published_files("", false)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 1050);
+
+        let all_enabled = store
+            .list_all_hexpool_published_files("", true)
+            .await
+            .unwrap();
+        assert_eq!(all_enabled.len(), 1035);
+
+        let drv_big_all = store
+            .list_all_hexpool_published_files("drv-big", false)
+            .await
+            .unwrap();
+        assert_eq!(drv_big_all.len(), 1035);
+
+        let drv_big_enabled = store
+            .list_all_hexpool_published_files("drv-big", true)
+            .await
+            .unwrap();
+        assert_eq!(drv_big_enabled.len(), 1020);
+        assert!(
+            drv_big_enabled
+                .iter()
+                .all(|r| r.driver_name == "drv-big" && r.enabled && !r.user_disabled)
+        );
     }
 }

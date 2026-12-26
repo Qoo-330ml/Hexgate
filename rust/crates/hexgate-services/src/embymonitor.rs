@@ -500,6 +500,26 @@ impl EmbyMonitorService {
         detail: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let display_name = if emby_user_name.trim().is_empty() {
+            emby_user_id
+        } else {
+            emby_user_name.trim()
+        };
+        sqlx::query(
+            r#"INSERT OR IGNORE INTO emby_user_accounts
+               (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(emby_user_id)
+        .bind(display_name)
+        .bind(display_name)
+        .bind(!disabled)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
         sqlx::query(
             "UPDATE emby_user_accounts SET enabled = ?, updated_at = ? WHERE emby_user_id = ?",
         )
@@ -779,7 +799,9 @@ impl EmbyMonitorService {
             }
         }
 
-        // 2. Concurrent Stream limit evaluation (kicks OLDEST session first; does NOT short-circuit)
+        // 2. Concurrent Stream limit evaluation (keeps earliest `max_streams` sessions and targets
+        // newly crowded-in excess sessions, matching Go `internal/embymonitor/monitor.go:509-515`;
+        // does NOT short-circuit other rules)
         if cfg.concurrent_stream.enabled {
             let max_streams = cfg.concurrent_stream.max_streams.max(1);
             let mut active_user_sessions: Vec<ActivePlaybackSession> = self
@@ -789,21 +811,21 @@ impl EmbyMonitorService {
                 .map(|e| e.value().clone())
                 .collect();
             if active_user_sessions.len() > max_streams {
-                // Sort ascending by started_at so the OLDEST session is kicked first!
+                // Sort ascending by started_at so the earliest `max_streams` legitimate sessions
+                // are preserved and excess newer sessions are kicked!
                 active_user_sessions.sort_by(|a, b| {
                     a.started_at
                         .cmp(&b.started_at)
                         .then_with(|| a.session_id.cmp(&b.session_id))
                 });
                 let total_streams = active_user_sessions.len();
-                let excess_count = total_streams - max_streams;
                 let active_ids: Vec<String> = active_user_sessions
                     .iter()
                     .map(|s| s.session_id.clone())
                     .collect();
                 let cooldown = Duration::from_secs(cfg.concurrent_stream.cooldown_seconds.max(1));
 
-                for victim in active_user_sessions.into_iter().take(excess_count) {
+                for victim in active_user_sessions.into_iter().skip(max_streams) {
                     let risk_key = format!(
                         "concurrent_stream:{}:{}",
                         victim.user_id, victim.session_id
@@ -818,7 +840,7 @@ impl EmbyMonitorService {
                         victim.network.clone()
                     };
                     let detail = format!(
-                        "user {} exceeded concurrent streams ({} > {}), targeting oldest session {}",
+                        "user {} exceeded concurrent streams ({} > {}), targeting excess session {}",
                         victim.user_name, total_streams, max_streams, victim.session_id
                     );
                     let (action_used, result_str) = if cfg.enabled {
@@ -2051,5 +2073,78 @@ mod tests {
         assert_ne!(a, c);
         assert_eq!(network_key("::ffff:203.0.113.5", 64), "203.0.113.5");
         assert_eq!(extract_ip("[240e:3b4::1]:443"), "240e:3b4::1");
+    }
+
+    #[tokio::test]
+    async fn p2_1_concurrent_stream_keeps_earliest_and_kicks_newer_excess_sessions() {
+        use hexgate_core::config::ConcurrentStreamControlConfig;
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let monitor = EmbyMonitorService::new(db.store());
+        monitor.update_monitor_config(EmbyMonitorConfig {
+            enabled: true,
+            max_concurrent_ips: 10,
+            action: "audit".into(),
+            concurrent_stream: ConcurrentStreamControlConfig {
+                enabled: true,
+                max_streams: 1,
+                risk_action: "stop_session".into(),
+                cooldown_seconds: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let base = Utc::now();
+        let make_sess = |sid: &str, offset_secs: i64| ActivePlaybackSession {
+            session_id: sid.into(),
+            user_id: "u-order".into(),
+            user_name: "alice".into(),
+            item_id: format!("item-{sid}"),
+            item_name: format!("Movie {sid}"),
+            client_ip: "203.0.113.5".into(),
+            device_name: "Device".into(),
+            client_name: "Infuse".into(),
+            started_at: (base + ChronoDuration::seconds(offset_secs)).to_rfc3339(),
+            ..Default::default()
+        };
+
+        // Insert T1 < T2 < T3 directly so all 3 are evaluated together when T3 arrives.
+        assert!(monitor.record_playback_all(make_sess("sess-t1", 0), 10).await.unwrap().is_empty());
+        // Insert T2 into active sessions directly to simulate simultaneous polling of 3 streams
+        let mut s2 = make_sess("sess-t2", 10);
+        s2.last_seen_instant = Some(Instant::now());
+        monitor.sessions.insert("sess-t2".into(), s2);
+
+        let alerts = monitor
+            .record_playback_all(make_sess("sess-t3", 20), 10)
+            .await
+            .unwrap();
+        let cs_alerts: Vec<&RiskAlert> = alerts
+            .iter()
+            .filter(|a| a.risk_type == "concurrent_stream")
+            .collect();
+        assert_eq!(cs_alerts.len(), 2, "must kick the 2 excess newer streams");
+        assert!(cs_alerts.iter().any(|a| a.detail.contains("sess-t2")));
+        assert!(cs_alerts.iter().any(|a| a.detail.contains("sess-t3")));
+
+        let active = monitor.active_session_ids();
+        assert_eq!(active, vec!["sess-t1".to_owned()], "earliest stream T1 must be preserved while T2 and T3 are kicked");
+
+        // Verify `set_user_disabled_local_with_ban` creates missing local account mirror via INSERT OR IGNORE
+        monitor
+            .set_user_disabled_local_with_ban(
+                "u-remote-only",
+                "remote_user",
+                true,
+                "risk:concurrent_stream",
+                "banned remote user",
+            )
+            .await
+            .unwrap();
+        let mirrored = monitor.get_user_by_id("u-remote-only").await.unwrap().expect("missing local mirror row must be created");
+        assert!(!mirrored.enabled);
+        assert_eq!(mirrored.emby_user_name, "remote_user");
     }
 }

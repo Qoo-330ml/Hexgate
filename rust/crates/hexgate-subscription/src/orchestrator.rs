@@ -565,8 +565,10 @@ pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandid
 
     ResourceCandidateRow {
         fingerprint: input.fingerprint.clone(),
+        source_instance_id: input.source_instance_id.clone(),
         source_kind: input.source_kind.clone(),
         provider,
+        external_id: input.external_id.clone(),
         title: input.title.clone(),
         download_url: input.download_url.clone(),
         receive_code: input.receive_code.clone(),
@@ -2931,7 +2933,7 @@ impl PostDeliveryOrchestrator {
                                     self.store
                                         .enqueue_pending_deletion(&PendingDeletionRow {
                                             id: 0,
-                                            source: "subscription_wash".into(),
+                                            source: "subscription_upgrade".into(),
                                             driver_name: storage_id,
                                             remote_file_id: resolved_old_fid,
                                             remote_path: del_req.old_remote_path,
@@ -4865,7 +4867,9 @@ mod tests {
         // 5. CandidateInput bridge (`route_candidate_input`) handles hexpool:<sha1> cleanly
         let hp_input = CandidateInput {
             fingerprint: "hexpool:deadbeef0123456789deadbeef0123456789abcd".into(),
+            source_instance_id: "hexpool-1".into(),
             source_kind: "hexpool".into(),
+            external_id: "hp:deadbeef".into(),
             title: "Severance.S02E01.2160p.WEB-DL.HEVC.中字.mkv".into(),
             download_url: String::new(),
             receive_code: String::new(),
@@ -4874,6 +4878,9 @@ mod tests {
             hit_and_run: None,
             download_factor: None,
         };
+        let hp_row = candidate_input_to_resource_row(&hp_input);
+        assert_eq!(hp_row.source_instance_id, "hexpool-1");
+        assert_eq!(hp_row.external_id, "hp:deadbeef");
         let (r_hp_in, _) = route_candidate_input(&hp_input, &order_hp_first, &caps_vip, "hexpool");
         assert_eq!(r_hp_in, DeliveryRoute::HexpoolRapid);
 

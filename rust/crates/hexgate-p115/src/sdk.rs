@@ -1245,16 +1245,16 @@ impl Pan115Client {
         serde_json::from_value(data).map_err(|e| HexError::Serialization(e.to_string()))
     }
 
-    pub async fn qrcode_login_with_app(
+    async fn qrcode_login_with_app_at_url(
         &self,
-        session: &QRCodeSession,
+        url: &str,
+        uid: &str,
         app: &str,
     ) -> Result<Credential> {
-        let url = API_QRCODE_LOGIN_FMT.replace("{app}", app);
         let resp = self
             .http
-            .post(&url)
-            .form(&[("account", session.uid.as_str()), ("app", app)])
+            .post(url)
+            .form(&[("account", uid), ("app", app)])
             .send()
             .await
             .map_err(Self::map_reqwest_err)?;
@@ -1266,8 +1266,29 @@ impl Pan115Client {
             .and_then(|d| d.get("cookie"))
             .cloned()
             .unwrap_or(Value::Null);
-        let cred: Credential =
-            serde_json::from_value(cookie_obj).map_err(|e| HexError::Serialization(e.to_string()))?;
+        serde_json::from_value(cookie_obj).map_err(|e| HexError::Serialization(e.to_string()))
+    }
+
+    /// Exchange a confirmed QR login `uid` for a 115 `Credential` without modifying shared
+    /// `self.cred` or `self.upload_meta`. Safe to call concurrently on a shared anonymous
+    /// `Pan115Client` without cross-session credential clobbering.
+    pub async fn qrcode_login_with_app_detached(
+        &self,
+        uid: &str,
+        app: &str,
+    ) -> Result<Credential> {
+        let url = API_QRCODE_LOGIN_FMT.replace("{app}", app);
+        self.qrcode_login_with_app_at_url(&url, uid, app).await
+    }
+
+    pub async fn qrcode_login_with_app(
+        &self,
+        session: &QRCodeSession,
+        app: &str,
+    ) -> Result<Credential> {
+        let cred = self
+            .qrcode_login_with_app_detached(session.uid.as_str(), app)
+            .await?;
         self.set_credential(cred.clone());
         Ok(cred)
     }
@@ -3695,5 +3716,46 @@ mod tests {
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].0, "upload-hook-test");
         assert!(fired[0].1.contains("401"));
+    }
+
+    #[tokio::test]
+    async fn qrcode_login_detached_does_not_mutate_shared_credential_or_upload_meta() {
+        use axum::{Form, Router, routing::post};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/qr_login",
+            post(|Form(form): Form<HashMap<String, String>>| async move {
+                let acct = form.get("account").cloned().unwrap_or_default();
+                format!(
+                    r#"{{"state":true,"data":{{"cookie":{{"UID":"{acct}_A1_1700000000","CID":"cid_{acct}","SEID":"seid_{acct}"}}}}}}"#
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/qr_login");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let shared = Pan115Client::new(None).unwrap();
+        assert!(shared.credential().is_none());
+        assert_eq!(shared.upload_meta.read().user_id, 0);
+
+        let (c1, c2) = tokio::join!(
+            shared.qrcode_login_with_app_at_url(&url, "10001", "android"),
+            shared.qrcode_login_with_app_at_url(&url, "20002", "ios"),
+        );
+        let c1 = c1.unwrap();
+        let c2 = c2.unwrap();
+        assert_eq!(c1.numeric_user_id(), Some(10001));
+        assert_eq!(c1.cid, "cid_10001");
+        assert_eq!(c2.numeric_user_id(), Some(20002));
+        assert_eq!(c2.cid, "cid_20002");
+
+        // Shared client credential & upload_meta remain completely untouched
+        assert!(shared.credential().is_none());
+        assert_eq!(shared.upload_meta.read().user_id, 0);
     }
 }

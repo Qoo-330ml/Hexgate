@@ -822,6 +822,8 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     assert!(pay.handle_xorpay_notify(&bad_xor, "sec456").await.is_err());
 
     // 5. Valid XorPay callback provisions Emby user, wipes provisioning_payload_enc, credits cashback
+    // (Use sync fulfill mode here so assertions immediately inspect completed fulfillment)
+    pay.set_notify_async_fulfill(false);
     let mut good_xor = BTreeMap::new();
     good_xor.insert("aoid".into(), "aoid_9001".into());
     good_xor.insert("order_id".into(), new_order_id.clone());
@@ -2597,23 +2599,24 @@ async fn wave11_embymonitor_threshold_progress_preservation_title_and_oldest_kic
         "multi_ip must ALSO fire (no premature short-circuit) and trigger at 2 >= 2!"
     );
 
-    // Oldest session (`old-sess`) must have been kicked FIRST (removed from active sessions),
-    // AND its ended DB row MUST preserve `last_progress_percent == 60.0` (NOT 0.0)!
+    // Earliest session (`old-sess`) must be PRESERVED and newly crowded-in excess session
+    // (`new-sess`) must be kicked (Go `monitor.go:509-515` parity), AND the ended DB row for
+    // `new-sess` MUST preserve `last_progress_percent == 25.0` (NOT 0.0)!
     assert!(
-        !monitor.active_session_ids().contains(&"old-sess".to_owned()),
-        "oldest session must be kicked first"
+        monitor.active_session_ids().contains(&"old-sess".to_owned()),
+        "earliest legitimate session must be preserved"
     );
     assert!(
-        monitor.active_session_ids().contains(&"new-sess".to_owned()),
-        "newer session remains active after oldest is kicked"
+        !monitor.active_session_ids().contains(&"new-sess".to_owned()),
+        "newly crowded-in excess session must be kicked"
     );
     let persisted = monitor.list_playback_sessions(10).await.unwrap();
-    let ended_old = persisted.iter().find(|r| r.session_id == "old-sess").unwrap();
-    assert!(ended_old.ended_at.is_some());
+    let ended_new = persisted.iter().find(|r| r.session_id == "new-sess").unwrap();
+    assert!(ended_new.ended_at.is_some());
     assert!(
-        (ended_old.last_progress_percent - 60.0).abs() < 0.01,
+        (ended_new.last_progress_percent - 25.0).abs() < 0.01,
         "session close MUST preserve last_progress_percent (got {})",
-        ended_old.last_progress_percent
+        ended_new.last_progress_percent
     );
 }
 

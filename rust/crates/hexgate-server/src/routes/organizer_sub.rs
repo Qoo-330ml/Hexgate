@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path as StdPath, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::future::join_all;
 use hexgate_core::config::{
-    OrganizerTaskConfig, PluginInstanceConfig, UploadTaskConfig, DEFAULT_TRANSFER_INBOX_DIR,
+    OrganizerTaskConfig, PluginInstanceConfig, DEFAULT_TRANSFER_INBOX_DIR,
 };
 use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver, VfsKind};
 use hexgate_db::{
@@ -35,12 +35,13 @@ use hexgate_organizer::{
 };
 use hexgate_services::{BrowseQuery, HexPoolGatewayClient};
 use hexgate_sources::{
-    extract_magnet_info_hash, parse_torrent_metadata, ptadapter::parse_package_json,
-    ptcatalog::DRIVER_CUSTOM_SCRIPT, AddTorrentOptions, AnimeRssConfig, AnimeRssSource, AnimeSite,
-    Dian115Source, PtSource, PtSourceConfig, SearchQuery, SourceItem, SourcePayload,
-    TorrentMetadata,
+    extract_magnet_info_hash, parse_torrent_metadata, ptcatalog::DRIVER_CUSTOM_SCRIPT,
+    AddTorrentOptions, AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Source, PtSource,
+    PtSourceConfig, SearchQuery, SourceItem, SourcePayload, TorrentMetadata,
 };
-use hexgate_strm::{resolve_strm_output_path, StrmRunOptions};
+use hexgate_strm::{
+    resolve_effective_task_for_driver, resolve_strm_output_path, StrmRunOptions,
+};
 use hexgate_subscription::{
     candidate_input_to_resource_row, decode_rule_set_row, effective_delivery_order,
     evaluate_rule_set_for_media, evaluate_upgrade, extract_115_share_code, extract_hexpool_sha1,
@@ -50,13 +51,11 @@ use hexgate_subscription::{
     save_pinned_shares, save_smart_memory_optimistic, save_wanted_selection_state,
     select_pt_torrent_files_for_wanted, smart_eligible, watchable, CandidateEvalOptions,
     CandidateIdentityInput, CandidateInput, DeliveryCapabilities, DeliveryDispatchRecordInput,
-    DeliveryRoute, EpisodeCap, LandingCheckResult, MediaIdentity, MediaIdentityMeta,
-    ParsedCandidate, PinnedShare, PinnedShareWatcher, PostDeliveryOrchestrator,
-    PreparedMediaIdentity, PtDeliveryBackend, PtStageUploadOutcome, PtStageUploadRequest,
-    PtTorrentFile, PtTorrentStatus, QualityPreference, QualitySnapshot, RuleScope, RuleSetSpec,
-    ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
-    ShareTransferOutcome, ShareTransferRequest, SmartMemoryView, SmartPolicy, UnitEvalAction,
-    DEFAULT_DELIVERY_ORDER,
+    DeliveryRoute, EpisodeCap, MediaIdentity, MediaIdentityMeta, ParsedCandidate, PinnedShare,
+    PinnedShareWatcher, PostDeliveryOrchestrator, PreparedMediaIdentity, PtTorrentFile,
+    QualityPreference, QualitySnapshot, RuleScope, RuleSetSpec, ShareFileEntry,
+    ShareListFetchStatus, ShareListFetcher, ShareTransferBackend, ShareTransferOutcome,
+    ShareTransferRequest, SmartMemoryView, SmartPolicy, UnitEvalAction, DEFAULT_DELIVERY_ORDER,
 };
 use hexgate_upload::TaskKind;
 use serde::Deserialize;
@@ -517,7 +516,7 @@ fn find_matching_cloud_organizer_task(
         });
     match matched {
         Some((idx, task)) => (idx as i64, Some(task.clone())),
-        None => (0, None),
+        None => (-1, None),
     }
 }
 
@@ -687,38 +686,22 @@ fn build_pt_source_from_instance(
         state_dir: Some(state_dir.to_path_buf()),
         site_config_yaml: extra_str("site_config_yaml"),
     };
-    let cached_custom = state.load_custom_pt_adapter(&cfg.site_id);
-    if cfg.driver.trim().is_empty() && cached_custom.is_some() {
-        cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
-    }
-    if cfg.driver.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT) {
-        let inline_json = extra_str("custom_adapter_json");
-        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
-            match parse_package_json(inline_json.as_bytes()) {
-                Ok(pkg) => {
-                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
-                    (Some(pkg), cached_settings)
-                }
-                Err(_) => match cached_custom {
-                    Some((pkg, settings)) => (Some(pkg), settings),
-                    None => (None, BTreeMap::new()),
-                },
+    match state.resolve_custom_pt_adapter_for_instance(inst) {
+        Ok(Some((resolved_id, pkg, settings))) => {
+            cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
+            if cfg.site_id.trim().is_empty() || cfg.site_id.eq_ignore_ascii_case(&cfg.id) {
+                cfg.site_id = resolved_id;
             }
-        } else {
-            match cached_custom {
-                Some((pkg, settings)) => (Some(pkg), settings),
-                None => (None, BTreeMap::new()),
-            }
-        };
-        PtSource::from_config_with_custom_adapter(
-            cfg,
-            custom_pkg,
-            custom_settings,
-            extra_str("authorization"),
-        )
-        .ok()
-    } else {
-        PtSource::from_config(cfg).ok()
+            PtSource::from_config_with_custom_adapter(
+                cfg,
+                Some(pkg),
+                settings,
+                extra_str("authorization"),
+            )
+            .ok()
+        }
+        Ok(None) => PtSource::from_config(cfg).ok(),
+        Err(_) => None,
     }
 }
 
@@ -1133,6 +1116,12 @@ impl ShareTransferBackend for RouteShareTransferBackend {
                     updated_at: String::new(),
                 })
                 .await?;
+            if snapshot_id > 0 {
+                let _ = state
+                    .store
+                    .bind_share_transfer_snapshot_pipeline(snapshot_id, job_id)
+                    .await;
+            }
 
             Ok(ShareTransferOutcome {
                 remote_path: save_path,
@@ -1690,14 +1679,19 @@ async fn run_post_organize_hooks(
                 .get(strm_drv_name)
                 .or_else(|| {
                     state
-                        .pool115
-                        .driver_by_name(strm_drv_name)
+                        .resolve_115_driver_strict(strm_drv_name)
                         .map(|d| d as Arc<dyn StorageDriver>)
                 })
-                .or_else(|| state.drivers.default_115())
+                .or_else(|| {
+                    is_115_storage_provider(strm_drv_name)
+                        .then(|| state.drivers.default_115())
+                        .flatten()
+                })
             else {
                 continue;
             };
+            let effective_strm_task =
+                resolve_effective_task_for_driver(&strm_task, strm_drv.as_ref());
             let scope = binding_scope_for_strm_task(strm_idx);
             let binding_gen = state
                 .store
@@ -1710,28 +1704,22 @@ async fn run_post_organize_hooks(
                 .apply_targeted_paths_with_options(
                     strm_drv,
                     &cfg.strm,
-                    &strm_task,
+                    &effective_strm_task,
                     strm_paths,
                     binding_gen,
                     opts,
                 )
                 .await
             {
-                let out_dir = if !strm_task.output_dir.trim().is_empty() {
-                    strm_task.output_dir.trim()
-                } else if !cfg.strm.output_dir.trim().is_empty() {
-                    cfg.strm.output_dir.trim()
-                } else {
-                    "./data/strm"
-                };
-                let output_root = PathBuf::from(out_dir);
-                let task_root = normalize_cloud_path(&strm_task.path);
+                let out_dir = cfg.strm.effective_output_dir(&effective_strm_task);
+                let output_root = PathBuf::from(&out_dir);
+                let task_root = normalize_cloud_path(&effective_strm_task.path);
                 for obs in &report.observed_files {
                     if let Ok(Some((_, local_p))) = resolve_strm_output_path(
                         &output_root,
                         &obs.path,
                         &task_root,
-                        strm_task.strip_prefix,
+                        effective_strm_task.strip_prefix,
                     ) {
                         let s = local_p.to_string_lossy().into_owned();
                         if seen_local.insert(s.clone()) {
@@ -1802,6 +1790,19 @@ async fn run_organizer_task(
     run_organizer_task_inner(&state, index).await
 }
 
+/// RAII guard ensuring `organizer_cancels` token is always released even on early return, panic,
+/// or task abort (P2).
+struct OrganizerCancelGuard {
+    state: AppState,
+    task_index: usize,
+}
+
+impl Drop for OrganizerCancelGuard {
+    fn drop(&mut self) {
+        self.state.finish_organizer_cancel_token(self.task_index);
+    }
+}
+
 async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
     let cfg = state.config_snapshot();
     let Some(task) = cfg.organizer.tasks.get(index).cloned() else {
@@ -1827,6 +1828,10 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
     let task_label_bg = task_label.clone();
     let cancel_flag = state.start_organizer_cancel_token(index);
     tokio::spawn(async move {
+        let _cancel_guard = OrganizerCancelGuard {
+            state: st.clone(),
+            task_index: index,
+        };
         if task.task_type.trim().eq_ignore_ascii_case("local") {
             let local_org = build_local_organizer(&st);
             let local_opts = LocalOrganizerOptions {
@@ -1893,7 +1898,6 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
                 .or_else(|| st.drivers.default_115())
             else {
                 handle.fail(format!("未找到存储驱动: {drv_name}"));
-                st.finish_organizer_cancel_token(index);
                 return;
             };
             let engine = build_organizer_engine(&st);
@@ -1950,7 +1954,6 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
                 }
             }
         }
-        st.finish_organizer_cancel_token(index);
     });
 
     state.emit_system_log(
@@ -2137,8 +2140,11 @@ fn is_local_organizer_record(
     if req_storage.trim().eq_ignore_ascii_case("local") {
         return true;
     }
-    if task_cfg.is_some_and(|t| t.task_type.trim().eq_ignore_ascii_case("local")) {
-        return true;
+    if let Some(t) = task_cfg {
+        // P1-14: When the organizer task config exists and is NOT `"local"` (e.g. cloud / empty),
+        // it MUST return `false` so PT Scheme B direct-uploaded cloud records never get misrouted
+        // to `LocalOrganizer` (which would move/corrupt the local seeding file).
+        return t.task_type.trim().eq_ignore_ascii_case("local");
     }
     if orig.remote_file_id.trim().is_empty() && orig.pick_code.trim().is_empty() {
         for cand in [
@@ -2179,14 +2185,11 @@ async fn remove_old_strm_files_for_path(
         {
             continue;
         }
-        let out_dir = if !strm_task.output_dir.trim().is_empty() {
-            strm_task.output_dir.trim()
-        } else if !cfg.strm.output_dir.trim().is_empty() {
-            cfg.strm.output_dir.trim()
-        } else {
+        let out_dir = cfg.strm.effective_output_dir(strm_task);
+        if out_dir.trim().is_empty() {
             continue;
-        };
-        let output_root = PathBuf::from(out_dir);
+        }
+        let output_root = PathBuf::from(&out_dir);
         let task_root = normalize_cloud_path(&strm_task.path);
         if let Ok(Some((_, local_p))) = resolve_strm_output_path(
             &output_root,
@@ -2383,14 +2386,15 @@ async fn reorganize_record_inner(
                         .get(strm_task.storage_name.trim())
                         .or_else(|| {
                             state
-                                .pool115
-                                .driver_by_name(strm_task.storage_name.trim())
+                                .resolve_115_driver_strict(strm_task.storage_name.trim())
                                 .map(|d| d as Arc<dyn StorageDriver>)
                         })
                         .unwrap_or_else(|| drv.clone())
                 } else {
                     drv.clone()
                 };
+                let effective_strm_task =
+                    resolve_effective_task_for_driver(&strm_task, strm_drv.as_ref());
                 let scope = binding_scope_for_strm_task(strm_idx);
                 let binding_gen = state
                     .store
@@ -2403,28 +2407,22 @@ async fn reorganize_record_inner(
                     .apply_targeted_paths_with_options(
                         strm_drv,
                         &cfg.strm,
-                        &strm_task,
+                        &effective_strm_task,
                         std::slice::from_ref(&new_path),
                         binding_gen,
                         opts,
                     )
                     .await
                 {
-                    let out_dir = if !strm_task.output_dir.trim().is_empty() {
-                        strm_task.output_dir.trim()
-                    } else if !cfg.strm.output_dir.trim().is_empty() {
-                        cfg.strm.output_dir.trim()
-                    } else {
-                        "./data/strm"
-                    };
-                    let output_root = PathBuf::from(out_dir);
-                    let task_root = normalize_cloud_path(&strm_task.path);
+                    let out_dir = cfg.strm.effective_output_dir(&effective_strm_task);
+                    let output_root = PathBuf::from(&out_dir);
+                    let task_root = normalize_cloud_path(&effective_strm_task.path);
                     for obs in &report.observed_files {
                         if let Ok(Some((_, local_p))) = resolve_strm_output_path(
                             &output_root,
                             &obs.path,
                             &task_root,
-                            strm_task.strip_prefix,
+                            effective_strm_task.strip_prefix,
                         ) {
                             let s = local_p.to_string_lossy().into_owned();
                             if seen_added.insert(s.clone()) {
@@ -2942,12 +2940,27 @@ async fn direct_plan_execute(
         Err(resp) => return resp,
     };
 
-    let storage = if req.storage.trim().is_empty() {
+    let raw_storage = req.storage.trim();
+    let storage = if raw_storage.is_empty() {
         "115"
     } else {
-        req.storage.trim()
+        raw_storage
     };
-    let Some(driver) = state.drivers.get(storage).or_else(|| state.drivers.default_115()) else {
+    let is_generic_115 = raw_storage.is_empty()
+        || matches!(
+            raw_storage.to_ascii_lowercase().as_str(),
+            "115" | "p115" | "dual115" | "115open"
+        );
+    let driver: Option<Arc<dyn StorageDriver>> = state
+        .drivers
+        .get(storage)
+        .or_else(|| {
+            state
+                .resolve_115_driver_strict(storage)
+                .map(|d| d as Arc<dyn StorageDriver>)
+        })
+        .or_else(|| is_generic_115.then(|| state.drivers.default_115()).flatten());
+    let Some(driver) = driver else {
         return api_err(
             StatusCode::NOT_FOUND,
             format!("storage not found: {storage}"),
@@ -3602,6 +3615,20 @@ async fn create_media_pipeline(
     State(state): State<AppState>,
     Json(req): Json<CreatePipelineReq>,
 ) -> Response {
+    let cfg = state.config_snapshot();
+    let (org_idx, org_task_opt) = find_matching_cloud_organizer_task(&cfg, "");
+    let strm_indexes: Vec<i64> = matching_strm_tasks_for_org(
+        &cfg,
+        org_task_opt.as_ref(),
+        org_task_opt
+            .as_ref()
+            .map(|t| t.driver_name.as_str())
+            .unwrap_or(""),
+        &[],
+    )
+    .into_iter()
+    .map(|(i, _)| i as i64)
+    .collect();
     let job = MediaPipelineJobRow {
         id: 0,
         correlation_id: format!("pipe_{}", Uuid::now_v7().simple()),
@@ -3621,8 +3648,9 @@ async fn create_media_pipeline(
         season_number: req.season_number,
         start_episode_number: 0,
         total_episode_count: 1,
-        organizer_task_index: 0,
-        strm_task_indexes_json: "[0]".into(),
+        organizer_task_index: org_idx,
+        strm_task_indexes_json: serde_json::to_string(&strm_indexes)
+            .unwrap_or_else(|_| "[]".into()),
         auto_organize: true,
         auto_generate_strm: true,
         overwrite_existing: false,
@@ -4608,7 +4636,7 @@ async fn create_link_submit_pipeline_job(
             (params.stage, params.status, "", "")
         };
 
-    state
+    let job_id = state
         .store
         .create_media_pipeline_job(&MediaPipelineJobRow {
             id: 0,
@@ -4646,7 +4674,14 @@ async fn create_link_submit_pipeline_job(
             updated_at: String::new(),
         })
         .await
-        .ok()
+        .ok()?;
+    if params.snapshot_id > 0 {
+        let _ = state
+            .store
+            .bind_share_transfer_snapshot_pipeline(params.snapshot_id, job_id)
+            .await;
+    }
+    Some(job_id)
 }
 
 /// Detect whether a link or identifier is a locked `dian115` / MADREEL resource reference
@@ -8568,6 +8603,53 @@ struct CreateSubReq {
     search_immediately: bool,
 }
 
+/// Extract persisted `MediaSeasonRow`s and initial `(season_number, episode_count)` list from
+/// TMDB details without truncating multi-season TV shows after Season 1 (P1-16).
+fn collect_tmdb_seasons_for_subscription(
+    tmdb_seasons: &[hexgate_organizer::TmdbSubscriptionSeason],
+    explicit_seasons: &[i64],
+    existing_seasons_episodes: &[(i64, i64)],
+) -> (Vec<MediaSeasonRow>, Vec<(i64, i64)>) {
+    let wanted_seasons: HashSet<i64> = explicit_seasons.iter().copied().collect();
+    let should_fill_from_tmdb =
+        existing_seasons_episodes.is_empty() || !wanted_seasons.is_empty();
+    let mut media_seasons_to_save = Vec::new();
+    let mut filled_seasons = Vec::new();
+
+    for s in tmdb_seasons {
+        if s.season_number < 0 {
+            continue;
+        }
+        let ep_count = s.episode_count.max(s.episodes.len() as i32) as i64;
+        if s.season_number == 0 && ep_count <= 0 {
+            continue;
+        }
+        media_seasons_to_save.push(MediaSeasonRow {
+            id: 0,
+            media_item_id: 0,
+            season_number: s.season_number as i64,
+            name: s.name.clone(),
+            air_date: s.air_date.clone(),
+            episode_count: ep_count.max(1),
+            episodes_json: serde_json::to_string(&s.episodes).unwrap_or_else(|_| "[]".into()),
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        if should_fill_from_tmdb {
+            let include = if !wanted_seasons.is_empty() {
+                wanted_seasons.contains(&(s.season_number as i64))
+            } else {
+                s.season_number > 0
+            };
+            if include && existing_seasons_episodes.is_empty() {
+                filled_seasons.push((s.season_number as i64, ep_count.max(1)));
+            }
+        }
+    }
+
+    (media_seasons_to_save, filled_seasons)
+}
+
 async fn create_subscription(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -8611,37 +8693,14 @@ async fn create_subscription(
             && let Ok(det) = tmdb.fetch_subscription_details(&kind, req.tmdb_id).await
         {
             if kind == "tv" {
-                let wanted_seasons: HashSet<i64> = explicit_seasons.iter().copied().collect();
-                for s in &det.seasons {
-                    if s.season_number < 0 {
-                        continue;
-                    }
-                    let ep_count = s.episode_count.max(s.episodes.len() as i32) as i64;
-                    if s.season_number == 0 && ep_count <= 0 {
-                        continue;
-                    }
-                    media_seasons_to_save.push(MediaSeasonRow {
-                        id: 0,
-                        media_item_id: 0,
-                        season_number: s.season_number as i64,
-                        name: s.name.clone(),
-                        air_date: s.air_date.clone(),
-                        episode_count: ep_count.max(1),
-                        episodes_json: serde_json::to_string(&s.episodes)
-                            .unwrap_or_else(|_| "[]".into()),
-                        created_at: String::new(),
-                        updated_at: String::new(),
-                    });
-                    if seasons_episodes.is_empty() || !wanted_seasons.is_empty() {
-                        let include = if !wanted_seasons.is_empty() {
-                            wanted_seasons.contains(&(s.season_number as i64))
-                        } else {
-                            s.season_number > 0
-                        };
-                        if include && req.seasons_episodes.is_empty() {
-                            seasons_episodes.push((s.season_number as i64, ep_count.max(1)));
-                        }
-                    }
+                let (saved_seasons, filled_seasons) = collect_tmdb_seasons_for_subscription(
+                    &det.seasons,
+                    &explicit_seasons,
+                    &seasons_episodes,
+                );
+                media_seasons_to_save.extend(saved_seasons);
+                if req.seasons_episodes.is_empty() {
+                    seasons_episodes.extend(filled_seasons);
                 }
             }
             let row = MediaItemRow {
@@ -8924,9 +8983,18 @@ async fn create_subscription(
             } else {
                 Some(serde_json::to_string(&req.source_ids).unwrap_or_else(|_| "[]".into()))
             };
+            let create_is_smart = req
+                .selection_mode
+                .as_deref()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("smart"));
+            let effective_create_rule_set_id = if create_is_smart {
+                None
+            } else {
+                req.rule_set_id.filter(|&v| v > 0)
+            };
             let _ = sqlx::query(
                 r#"UPDATE subscriptions
-                   SET rule_set_id = COALESCE(?, rule_set_id),
+                   SET rule_set_id = CASE WHEN ? THEN NULL ELSE COALESCE(?, rule_set_id) END,
                        selection_mode = COALESCE(?, selection_mode),
                        downloader_id = CASE WHEN ? <> '' THEN ? ELSE downloader_id END,
                        seasons_json = ?,
@@ -8936,7 +9004,8 @@ async fn create_subscription(
                        updated_at = ?
                    WHERE id = ?"#,
             )
-            .bind(req.rule_set_id)
+            .bind(create_is_smart || req.rule_set_id.is_some_and(|v| v <= 0))
+            .bind(effective_create_rule_set_id)
             .bind(
                 req.selection_mode
                     .as_deref()
@@ -9086,9 +9155,21 @@ async fn update_subscription(
         .source_ids
         .map(|s| serde_json::to_string(&s).unwrap_or_else(|_| "[]".into()));
     let now = Utc::now().to_rfc3339();
+    // P1-17: Explicitly clear `rule_set_id = NULL` when switching to `"smart"` mode or when
+    // `rule_set_id: Some(0)` (or `<= 0`) is sent so the subscription is never trapped on an old rule set.
+    let switching_to_smart = req
+        .selection_mode
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("smart"));
+    let clear_rule_set_id = switching_to_smart || req.rule_set_id.is_some_and(|v| v <= 0);
+    let next_rule_set_id = if clear_rule_set_id {
+        None
+    } else {
+        req.rule_set_id.filter(|&v| v > 0)
+    };
     if let Err(e) = sqlx::query(
         r#"UPDATE subscriptions
-           SET rule_set_id = COALESCE(?, rule_set_id),
+           SET rule_set_id = CASE WHEN ? THEN NULL ELSE COALESCE(?, rule_set_id) END,
                selection_mode = COALESCE(?, selection_mode),
                target_storage_id = COALESCE(?, target_storage_id),
                playback_storage_id = COALESCE(?, playback_storage_id),
@@ -9100,7 +9181,8 @@ async fn update_subscription(
                updated_at = ?
            WHERE id = ?"#,
     )
-    .bind(req.rule_set_id)
+    .bind(clear_rule_set_id)
+    .bind(next_rule_set_id)
     .bind(req.selection_mode)
     .bind(req.target_storage_id)
     .bind(req.playback_storage_id)
@@ -9124,14 +9206,25 @@ async fn update_subscription(
             .put_user_preference("sub_smart_memory", &id.to_string(), &pol_json)
             .await;
     }
-    if let Some(ref order) = req.delivery_order
-        && !order.is_empty()
-        && let Ok(order_json) = serde_json::to_string(order)
-    {
-        let _ = state
-            .store
-            .put_user_preference("sub_delivery_order", &id.to_string(), &order_json)
-            .await;
+    // P2: Sending `delivery_order: Some(vec![])` explicitly clears the per-subscription override
+    // so it falls back to the global default delivery order.
+    if let Some(ref order) = req.delivery_order {
+        let cleaned: Vec<String> = order
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            let _ = state
+                .store
+                .delete_user_preference("sub_delivery_order", &id.to_string())
+                .await;
+        } else if let Ok(order_json) = serde_json::to_string(&cleaned) {
+            let _ = state
+                .store
+                .put_user_preference("sub_delivery_order", &id.to_string(), &order_json)
+                .await;
+        }
     }
     if let Some(caps) = req.episode_caps {
         let mut gap_meta = state
@@ -10069,7 +10162,7 @@ async fn ingest_subscription_candidates(
                 } else {
                     it.source_kind.clone()
                 };
-                it.into_candidate_input(&sk)
+                it.into_candidate_input_for(src_id, &sk)
             })
             .collect();
         let is_manual_source = matches!(
@@ -10450,14 +10543,24 @@ async fn poll_sources_and_match_active_subscriptions(
     let mut active_subs: Vec<(hexgate_db::SubscriptionRow, MediaItemRow, HashSet<String>)> =
         Vec::new();
     for sub in subs {
-        if !sub.status.trim().eq_ignore_ascii_case("active") {
+        let sub_status = sub.status.trim().to_ascii_lowercase();
+        let eligible_sub = matches!(
+            sub_status.as_str(),
+            "active" | "waiting" | "awaiting_subtitles"
+        ) || (sub_status == "completed" && sub.upgrade_enabled);
+        if !eligible_sub {
             continue;
         }
         let wanted = state.store.list_wanted_items(sub.id).await.unwrap_or_default();
-        if !wanted
-            .iter()
-            .any(|w| w.in_scope && w.status.trim().eq_ignore_ascii_case("wanted"))
-        {
+        let has_eligible_wanted = wanted.iter().any(|w| {
+            if !w.in_scope {
+                return false;
+            }
+            let wst = w.status.trim().to_ascii_lowercase();
+            matches!(wst.as_str(), "wanted" | "waiting" | "awaiting_subtitles")
+                || (sub.upgrade_enabled && wst == "fulfilled")
+        });
+        if !has_eligible_wanted {
             continue;
         }
         if let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await {
@@ -10510,7 +10613,7 @@ async fn poll_sources_and_match_active_subscriptions(
                     let cands: Vec<CandidateInput> = resp
                         .items
                         .into_iter()
-                        .map(|it| it.into_candidate_input(&src_kind))
+                        .map(|it| it.into_candidate_input_for(&src_id, &src_kind))
                         .collect();
                     candidates_by_source.push((src_id.clone(), cands));
                 }
@@ -10609,378 +10712,27 @@ async fn poll_subscription_feeds(
     api_ok(summary)
 }
 
-fn resolve_route_downloader(
-    state: &AppState,
-    downloader_id: &str,
-) -> Option<Arc<dyn hexgate_sources::DownloaderClient>> {
-    let trimmed = downloader_id.trim();
-    if !trimmed.is_empty()
-        && let Some(dl) = state.downloaders.get(trimmed).map(|e| e.value().clone())
-    {
-        return Some(dl);
-    }
-    let default_id = state.config.read().subscription.default_downloader_id.clone();
-    if !default_id.trim().is_empty()
-        && let Some(dl) = state
-            .downloaders
-            .get(default_id.trim())
-            .map(|e| e.value().clone())
-    {
-        return Some(dl);
-    }
-    state.downloaders.iter().next().map(|e| e.value().clone())
-}
-
-/// Route-side `PtDeliveryBackend` powering `POST /api/subscriptions/poll-pt` (P1-17)
-/// via `PostDeliveryOrchestrator::poll_pt_attempts`.
-struct RoutePtDeliveryBackend {
-    state: AppState,
-}
-
-impl PtDeliveryBackend for RoutePtDeliveryBackend {
-    fn get_torrent<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 self,
-        downloader_id: &'life1 str,
-        info_hash: &'life2 str,
-        include_files: bool,
-    ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<Option<PtTorrentStatus>>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
-    {
-        let state = self.state.clone();
-        let downloader_id = downloader_id.to_owned();
-        let info_hash = info_hash.to_owned();
-        Box::pin(async move {
-            let Some(dl) = resolve_route_downloader(&state, &downloader_id) else {
-                return Ok(None);
-            };
-            let Some(task) = dl
-                .get_task_detail(&info_hash, include_files, false, false)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let hash = if !task.info_hash.trim().is_empty() {
-                task.info_hash.clone()
-            } else {
-                task.hash.clone()
-            };
-            let root_name = if !task.root_name.trim().is_empty() {
-                task.root_name.clone()
-            } else {
-                task.name.clone()
-            };
-            let downloaded_bytes = if task.downloaded_bytes > 0 {
-                task.downloaded_bytes
-            } else {
-                task.downloaded
-            };
-            let download_speed = if task.download_speed > 0 {
-                task.download_speed
-            } else {
-                task.dlspeed
-            };
-            let files: Vec<PtTorrentFile> = task
-                .files
-                .into_iter()
-                .map(|f| PtTorrentFile {
-                    index: f.index as i64,
-                    name: f.name,
-                    size: f.size,
-                    selected: f.selected,
-                    progress: f.progress,
-                })
-                .collect();
-            Ok(Some(PtTorrentStatus {
-                info_hash: hash,
-                state: task.state,
-                progress: task.progress,
-                downloaded_bytes,
-                download_speed,
-                seeding_time_sec: task.seeding_time_sec,
-                ratio: task.ratio,
-                save_path: task.save_path,
-                root_name,
-                files,
-            }))
-        })
-    }
-
-    fn add_trial_torrent<'life0, 'life1, 'life2, 'life3, 'async_trait>(
-        &'life0 self,
-        downloader_id: &'life1 str,
-        candidate: &'life2 ResourceCandidateRow,
-        selected_files: &'life3 [i64],
-    ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<String>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        'life3: 'async_trait,
-        Self: 'async_trait,
-    {
-        let state = self.state.clone();
-        let downloader_id = downloader_id.to_owned();
-        let download_url = candidate.download_url.clone();
-        let fallback_hash = candidate.info_hash.clone();
-        let selected: Vec<usize> = selected_files
-            .iter()
-            .filter_map(|&i| usize::try_from(i).ok())
-            .collect();
-        Box::pin(async move {
-            let dl = resolve_route_downloader(&state, &downloader_id).ok_or_else(|| {
-                HexError::NotFound(format!("downloader not found: {downloader_id}"))
-            })?;
-            let save_dir = state.config.read().subscription.default_save_dir.clone();
-            let opts = AddTorrentOptions {
-                save_path: (!save_dir.trim().is_empty()).then_some(save_dir),
-                tags: vec!["Hexgate".into(), "subscription".into()],
-                ..Default::default()
-            };
-            let sub_res = dl.add_url_with_options(&download_url, &opts).await?;
-            let hash = if !sub_res.info_hash.trim().is_empty() {
-                sub_res.info_hash
-            } else {
-                fallback_hash
-            };
-            if !selected.is_empty() && !hash.trim().is_empty() {
-                let _ = dl.set_file_selection(&hash, &selected).await;
-            }
-            Ok(hash)
-        })
-    }
-
-    fn delete_tasks<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 self,
-        downloader_id: &'life1 str,
-        hashes: &'life2 [String],
-        delete_files: bool,
-    ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<()>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
-    {
-        let state = self.state.clone();
-        let downloader_id = downloader_id.to_owned();
-        let hashes = hashes.to_vec();
-        Box::pin(async move {
-            let dl = resolve_route_downloader(&state, &downloader_id).ok_or_else(|| {
-                HexError::NotFound(format!("downloader not found: {downloader_id}"))
-            })?;
-            dl.delete(&hashes, delete_files).await
-        })
-    }
-
-    fn check_local_landing_dir<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 self,
-        downloader_id: &'life1 str,
-        save_path: &'life2 str,
-    ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<LandingCheckResult>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
-    {
-        let state = self.state.clone();
-        let downloader_id = downloader_id.to_owned();
-        let save_path = save_path.to_owned();
-        Box::pin(async move {
-            let mappings = state
-                .config
-                .read()
-                .subscription
-                .downloader_path_mappings
-                .clone();
-            let mapped =
-                crate::scheduler::map_downloader_remote_path(&downloader_id, &save_path, &mappings);
-            let p = StdPath::new(&mapped);
-            if mapped.is_empty() || !p.is_dir() {
-                return Ok(LandingCheckResult {
-                    readable: false,
-                    local_dir: mapped,
-                    reason: format!("下载目录不存在或未挂载映射: {save_path}"),
-                });
-            }
-            match std::fs::read_dir(p) {
-                Ok(_) => Ok(LandingCheckResult {
-                    readable: true,
-                    local_dir: mapped,
-                    reason: String::new(),
-                }),
-                Err(e) => Ok(LandingCheckResult {
-                    readable: false,
-                    local_dir: mapped,
-                    reason: format!("下载目录不可读: {e}"),
-                }),
-            }
-        })
-    }
-
-    fn stage_and_upload<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        req: &'life1 PtStageUploadRequest,
-    ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<PtStageUploadOutcome>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let state = self.state.clone();
-        let req = req.clone();
-        Box::pin(async move {
-            let (mappings, inbox_dir) = {
-                let cfg = state.config.read();
-                let sp = cfg.organizer.share_transfer.save_path.trim();
-                let inbox = if sp.is_empty() {
-                    DEFAULT_TRANSFER_INBOX_DIR.to_owned()
-                } else {
-                    normalize_cloud_path(sp)
-                };
-                (cfg.subscription.downloader_path_mappings.clone(), inbox)
-            };
-            let local_save_root = PathBuf::from(crate::scheduler::map_downloader_remote_path(
-                &req.downloader_id,
-                &req.save_path,
-                &mappings,
-            ));
-            if !local_save_root.is_dir() {
-                return Err(HexError::NotFound(format!(
-                    "local landing dir not found: {}",
-                    local_save_root.display()
-                )));
-            }
-            let stage_base = if !req.stage_dir.trim().is_empty() {
-                PathBuf::from(req.stage_dir.trim())
-            } else {
-                state.data_dir().join("pt_staging")
-            };
-            let stage_folder_name = format!("pt_attempt_{}", req.attempt_id);
-            let stage_root = stage_base.join(&stage_folder_name);
-            tokio::fs::create_dir_all(&stage_root).await?;
-
-            let selected_set: HashSet<i64> = req.selected_file_indexes.iter().copied().collect();
-            let target_files: Vec<&PtTorrentFile> = if selected_set.is_empty() {
-                req.files.iter().filter(|f| f.selected).collect()
-            } else {
-                req.files
-                    .iter()
-                    .filter(|f| selected_set.contains(&f.index))
-                    .collect()
-            };
-
-            let mut staged_paths = Vec::new();
-            let mut used_hardlink = false;
-            for f in target_files {
-                let rel = f.name.trim().trim_start_matches(['/', '\\']);
-                if rel.is_empty() || rel.contains("..") {
-                    continue;
-                }
-                let src = local_save_root.join(rel);
-                if !src.is_file() {
-                    continue;
-                }
-                let dst = stage_root.join(rel);
-                if let Some(parent) = dst.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                if dst.exists() {
-                    let _ = tokio::fs::remove_file(&dst).await;
-                }
-                match std::fs::hard_link(&src, &dst) {
-                    Ok(()) => used_hardlink = true,
-                    Err(_) => {
-                        tokio::fs::copy(&src, &dst).await?;
-                    }
-                }
-                staged_paths.push(dst);
-            }
-            if staged_paths.is_empty() {
-                return Err(HexError::NotFound(format!(
-                    "no staged media files found under {}",
-                    local_save_root.display()
-                )));
-            }
-            let driver = state
-                .drivers
-                .get(req.storage_id.trim())
-                .or_else(|| {
-                    state
-                        .pool115
-                        .driver_by_name(req.storage_id.trim())
-                        .map(|d| d as Arc<dyn StorageDriver>)
-                })
-                .or_else(|| state.drivers.default_115())
-                .ok_or_else(|| HexError::NotFound(format!("storage not found: {}", req.storage_id)))?;
-            let remote_dir = if inbox_dir == "/" {
-                format!("/{stage_folder_name}")
-            } else {
-                format!("{inbox_dir}/{stage_folder_name}")
-            };
-            let upload_task = UploadTaskConfig {
-                name: format!("pt_stage_{}", req.attempt_id),
-                local_dir: stage_root.to_string_lossy().into_owned(),
-                remote_dir: remote_dir.clone(),
-                account_name: req.storage_id.clone(),
-                enabled: true,
-                rapid_upload: true,
-                ..Default::default()
-            };
-            let summary = state
-                .upload
-                .run_task_for_paths(driver, &upload_task, &staged_paths, 0)
-                .await?;
-            if summary.failed > 0 && summary.uploaded_rapid + summary.uploaded_oss == 0 {
-                return Err(HexError::Other(format!(
-                    "PT stage upload failed: {}",
-                    summary.errors.join("; ")
-                )));
-            }
-            let snap = ShareTransferSnapshotRow {
-                share_code: format!("pt_stage:{}", req.attempt_id),
-                save_path: inbox_dir.clone(),
-                task_index: 0,
-                top_level_json: serde_json::to_string(&[stage_folder_name])
-                    .unwrap_or_else(|_| "[]".into()),
-                files_json: "[]".into(),
-                status: "pending".into(),
-                ..Default::default()
-            };
-            let snapshot_id = state.store.create_share_transfer_snapshot(&snap).await?;
-            if req.cleanup_staging {
-                let _ = tokio::fs::remove_dir_all(&stage_root).await;
-            }
-            Ok(PtStageUploadOutcome {
-                remote_path: remote_dir,
-                snapshot_id,
-                staged_file_count: staged_paths.len(),
-                used_hardlink,
-            })
-        })
-    }
-}
+static MANUAL_PT_POLL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 async fn poll_subscription_pt(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let Ok(_guard) = state.pt_rss_lock.try_lock() else {
+    // P1-20: Use a dedicated manual PT poll mutex (independent of scheduled `pt_rss_lock`) and
+    // share `crate::scheduler::ServerPtDeliveryBackend` so manual `poll-pt` inherits Scheme B,
+    // partial-failure retry protection, and dynamic cloud organizer resolution.
+    let lock = MANUAL_PT_POLL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let Ok(_guard) = lock.try_lock() else {
         return api_err(StatusCode::CONFLICT, "PT 巡检正在执行中，请稍候");
     };
 
-    // P1-17 (1:1 with Go `pollPTAttemptsNowHandler`): drive `PostDeliveryOrchestrator::poll_pt_attempts`
-    // instead of polling PT RSS feeds!
     let cfg = state.config_snapshot();
     let orchestrator = PostDeliveryOrchestrator::new(state.store.clone(), cfg.subscription.clone());
-    let pt_backend = RoutePtDeliveryBackend {
+    let pt_backend = crate::scheduler::ServerPtDeliveryBackend {
         state: state.clone(),
     };
     let report = match orchestrator.poll_pt_attempts(&pt_backend, Utc::now()).await {
         Ok(r) => r,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    crate::scheduler::bind_snapshots_for_pipeline_jobs(&state, &report.pipeline_jobs_created).await;
 
     state.emit_topic_event(
         "subscriptions",
@@ -11296,9 +11048,10 @@ async fn run_targeted_subscription_grab(
     };
 
     let mut candidates: Vec<CandidateInput> = Vec::new();
+    let mut seen_fps: HashSet<String> = HashSet::new();
     let mut queried_sources = 0usize;
 
-    // 1. Include explicit stored candidate_id or stored resource_candidates for this TMDB ID
+    // 1. Include explicit stored candidate_id when requested
     if let Some(cid) = candidate_id.filter(|&c| c > 0)
         && let Ok(Some(row)) = sqlx::query_as::<_, hexgate_db::ResourceCandidateRow>(
             "SELECT * FROM resource_candidates WHERE id = ? LIMIT 1",
@@ -11306,22 +11059,15 @@ async fn run_targeted_subscription_grab(
         .bind(cid)
         .fetch_optional(state.store.pool())
         .await
+        && seen_fps.insert(row.fingerprint.clone())
     {
-        candidates.push(CandidateInput {
-            fingerprint: row.fingerprint,
-            source_kind: row.source_kind,
-            title: row.title,
-            download_url: row.download_url,
-            receive_code: row.receive_code,
-            size_bytes: row.size_bytes,
-            seeders: row.seeders.map(|s| s as i32),
-            hit_and_run: row.hit_and_run,
-            download_factor: row.download_factor,
-        });
+        candidates.push(CandidateInput::from(&row));
     }
 
-    // 2. Parallel targeted search across eligible enabled sources (unless a specific candidate_id was given)
+    // 2. Parallel targeted search across HexPool + all eligible enabled sources + stored
+    //    `resource_candidates` (P1-19: never skip HexPool or stored RSS hits, and support S00!).
     if candidates.is_empty() {
+        let cfg = state.config_snapshot();
         let allowed = if !override_source_ids.is_empty() {
             override_source_ids
                 .iter()
@@ -11332,57 +11078,150 @@ async fn run_targeted_subscription_grab(
             parse_subscription_source_ids(&sub.source_ids_json)
         };
 
+        let allow_hexpool = if !override_source_ids.is_empty() {
+            cfg.hexpool.enabled
+                && !cfg.hexpool.pool_url.trim().is_empty()
+                && !cfg.hexpool.node_token.trim().is_empty()
+                && (allowed.is_empty()
+                    || allowed.contains("hexpool")
+                    || allowed.contains("hexpool_rapid"))
+        } else {
+            crate::scheduler::hexpool_allowed_for_subscription(&cfg, &sub)
+        };
+
         let query = SearchQuery {
             keyword: media.title.clone(),
             tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
             imdb_id: (!media.imdb_id.is_empty()).then(|| media.imdb_id.clone()),
             media_type: media.kind.clone(),
-            season: season_hint.filter(|&s| s > 0),
+            // P1-19: Allow `season_hint >= 0` so Season 00 (Specials) is preserved!
+            season: season_hint.filter(|&s| s >= 0),
             episode: episode_hint.filter(|&e| e > 0),
         };
 
-        let sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = state
+        let sources: Vec<(String, String, Arc<dyn hexgate_sources::ResourceSource>)> = state
             .sources
             .iter()
             .filter(|e| source_allowed_for_sub(&allowed, e.key()))
-            .map(|e| (e.key().clone(), e.value().clone()))
+            .map(|e| (e.key().clone(), e.value().kind().to_owned(), e.value().clone()))
             .collect();
-        queried_sources = sources.len();
+        queried_sources = sources.len() + usize::from(allow_hexpool);
 
-        let search_futs = sources.into_iter().map(|(_id, src)| {
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let exp_iso = (now + ChronoDuration::days(14)).to_rfc3339();
+        let mut to_persist: Vec<ResourceCandidateRow> = Vec::new();
+
+        if allow_hexpool {
+            let hp_items = crate::scheduler::search_hexpool_candidates_for_media(&cfg, &media).await;
+            for (_, cand, row) in hp_items {
+                if seen_fps.insert(cand.fingerprint.clone()) {
+                    candidates.push(cand);
+                    to_persist.push(row);
+                }
+            }
+        }
+
+        let search_futs = sources.into_iter().map(|(src_id, src_kind, src)| {
             let q = query.clone();
             async move {
-                tokio::time::timeout(Duration::from_secs(25), src.search(&q))
+                let found = tokio::time::timeout(Duration::from_secs(30), src.search(&q))
                     .await
                     .ok()
                     .and_then(std::result::Result::ok)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                (src_id, src_kind, found)
             }
         });
-        for found in join_all(search_futs).await {
-            candidates.extend(found);
+        for (src_id, src_kind, found) in join_all(search_futs).await {
+            for mut c in found {
+                if c.source_instance_id.trim().is_empty() {
+                    c.source_instance_id = src_id.clone();
+                }
+                if c.source_kind.trim().is_empty() {
+                    c.source_kind = src_kind.clone();
+                }
+                if c.fingerprint.trim().is_empty() {
+                    let mut hasher = Sha256::new();
+                    hasher.update(
+                        format!(
+                            "{}:{}:{}",
+                            c.source_instance_id.trim(),
+                            c.title.trim(),
+                            c.download_url.trim()
+                        )
+                        .as_bytes(),
+                    );
+                    c.fingerprint = hex::encode(hasher.finalize());
+                }
+                if !seen_fps.insert(c.fingerprint.clone()) {
+                    continue;
+                }
+                let mut row = candidate_input_to_resource_row(&c);
+                row.category = media.kind.clone();
+                row.observed_at = now_iso.clone();
+                row.last_seen_at = now_iso.clone();
+                row.expires_at = Some(exp_iso.clone());
+                row.created_at = now_iso.clone();
+                row.updated_at = now_iso.clone();
+                row.parse_version = 1;
+                let parsed = parse_candidate(&CandidateIdentityInput {
+                    fingerprint: row.fingerprint.clone(),
+                    source_kind: row.source_kind.clone(),
+                    provider: row.provider.clone(),
+                    title: row.title.clone(),
+                    tmdb_id: 0,
+                    imdb_id: String::new(),
+                    size_bytes: row.size_bytes,
+                    seeders: c.seeders,
+                    download_factor: c.download_factor,
+                    hit_and_run: c.hit_and_run,
+                    ..Default::default()
+                });
+                row.parsed_json = serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".into());
+                to_persist.push(row);
+                candidates.push(c);
+            }
         }
 
-        // Also pull stored resource_candidates matching this TMDB ID if live search returned none
-        if candidates.is_empty()
-            && media.tmdb_id > 0
-            && let Ok(stored) = state
+        if !to_persist.is_empty() {
+            let _ = state
                 .store
-                .list_resource_candidates(None, None, Some(media.tmdb_id), 50)
-                .await
-        {
-            for row in stored {
-                candidates.push(CandidateInput {
-                    fingerprint: row.fingerprint,
-                    source_kind: row.source_kind,
-                    title: row.title,
-                    download_url: row.download_url,
-                    receive_code: row.receive_code,
-                    size_bytes: row.size_bytes,
-                    seeders: row.seeders.map(|s| s as i32),
-                    hit_and_run: row.hit_and_run,
-                    download_factor: row.download_factor,
-                });
+                .upsert_resource_candidates_batch(&to_persist)
+                .await;
+        }
+
+        // Always merge already-ingested `resource_candidates` (e.g. passive RSS/TG/HexPool hits),
+        // deduplicated by fingerprint and filtered strictly by allowed sources.
+        let stored_rows = state
+            .store
+            .list_candidates_for_media(
+                &hexgate_db::MediaCandidateFilter {
+                    tmdb_id: media.tmdb_id,
+                    imdb_id: media.imdb_id.clone(),
+                    douban_id: media.douban_id.clone(),
+                    titles: vec![media.title.clone(), media.original_title.clone()],
+                    now_iso: Some(now_iso),
+                },
+                200,
+            )
+            .await
+            .unwrap_or_default();
+        for row in stored_rows {
+            let is_hp = row.source_instance_id.eq_ignore_ascii_case("hexpool")
+                || row.source_kind.eq_ignore_ascii_case("hexpool_rapid");
+            if is_hp {
+                if !allow_hexpool {
+                    continue;
+                }
+            } else if !allowed.is_empty()
+                && !source_allowed_for_sub(&allowed, &row.source_instance_id)
+                && !source_allowed_for_sub(&allowed, &row.source_kind)
+            {
+                continue;
+            }
+            if seen_fps.insert(row.fingerprint.clone()) {
+                candidates.push(CandidateInput::from(&row));
             }
         }
     }
@@ -11636,7 +11475,7 @@ async fn reselect_wanted_now(
             if att.delivery_method.eq_ignore_ascii_case("pt_upload")
                 && !att.downloader_id.trim().is_empty()
                 && !att.info_hash.trim().is_empty()
-                && let Some(dl) = resolve_route_downloader(&state, &att.downloader_id)
+                && let Some(dl) = crate::scheduler::resolve_downloader(&state, &att.downloader_id)
             {
                 let _ = dl.delete(std::slice::from_ref(&att.info_hash), false).await;
             }
@@ -12254,7 +12093,15 @@ pub(crate) async fn execute_subscription_dispatch(
     let mut dl_cache: PtSubmitCache = HashMap::new();
 
     let orchestrator = PostDeliveryOrchestrator::new(state.store.clone(), cfg.subscription.clone());
-    let (org_task_idx, _) = find_matching_cloud_organizer_task(&cfg, &effective_inbox_path);
+    let org_task_idx = sub
+        .organizer_task_index
+        .filter(|&idx| {
+            usize::try_from(idx)
+                .ok()
+                .and_then(|i| cfg.organizer.tasks.get(i))
+                .is_some_and(|t| t.enabled && !t.task_type.trim().eq_ignore_ascii_case("local"))
+        })
+        .unwrap_or_else(|| find_matching_cloud_organizer_task(&cfg, &effective_inbox_path).0);
 
     let mut delivered_count = 0usize;
     let mut failed_count = 0usize;
@@ -12525,7 +12372,16 @@ pub(crate) async fn execute_subscription_dispatch(
                                 .map_err(|e| e.to_string())
                         } else {
                             // Fetch binary .torrent bytes & run PT selective file selection!
-                            match fetch_torrent_payload_bytes(state, "", "", &url).await {
+                            // P1-20: Forward `source_instance_id` & `external_id` so M-Team
+                            // (`mteam-id://`) and cross-subdomain private trackers resolve properly.
+                            match fetch_torrent_payload_bytes(
+                                state,
+                                scored.input.source_instance_id.trim(),
+                                scored.input.external_id.trim(),
+                                &url,
+                            )
+                            .await
+                            {
                                 Ok(FetchedTorrentPayload::Torrent { bytes, meta }) => {
                                     let mut selected_i64: Vec<i64> = Vec::new();
                                     if let Some(ref media_row) = media_opt
@@ -12806,6 +12662,14 @@ pub(crate) async fn execute_subscription_dispatch(
             .await
         {
             Ok(rec) => {
+                if batch.snapshot_id > 0
+                    && let Some(jid) = rec.pipeline_job_id
+                {
+                    let _ = state
+                        .store
+                        .bind_share_transfer_snapshot_pipeline(batch.snapshot_id, jid)
+                        .await;
+                }
                 if is_instant_cloud && batch.snapshot_id == 0 {
                     // Snapshot missing on instant cloud share: never enqueue a pending organize job;
                     // record a `needs_review` job with `SNAPSHOT_MISSING` matching Go `media_pipeline.go`.
@@ -13040,7 +12904,9 @@ async fn evaluate_candidate_upgrade(
 
     let cand_input = req.candidate.clone().unwrap_or_else(|| CandidateInput {
         fingerprint: String::new(),
+        source_instance_id: String::new(),
         source_kind: source_kind.clone(),
+        external_id: String::new(),
         title: title.clone(),
         download_url: String::new(),
         receive_code: String::new(),
@@ -14031,6 +13897,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         };
         let outcome = execute_subscription_dispatch(
             &state,
@@ -15446,6 +15313,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
             CandidateInput {
                 fingerprint: "fp-other".into(),
@@ -15457,6 +15325,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
         ];
         let out_blocked = execute_subscription_dispatch(
@@ -15482,6 +15351,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         }];
         let out_vip = execute_subscription_dispatch(
             &state,
@@ -15526,6 +15396,7 @@ mod tests {
             seeders: Some(50),
             hit_and_run: Some(false),
             download_factor: Some(0.0),
+            ..Default::default()
         }];
         let out_pt = execute_subscription_dispatch(
             &state,
@@ -15793,5 +15664,404 @@ mod tests {
             .find(|s| s["id"] == "ps_inst_1")
             .expect("ps_inst_1 must appear in available_sources");
         assert_eq!(ps["name"], "我的 PanSou 聚合源");
+    }
+
+    #[test]
+    fn wave17_p1_14_is_local_organizer_record_never_misclassifies_cloud_task_as_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let seeding_file = dir.path().join("Severance.S02E01.1080p.mkv");
+        std::fs::write(&seeding_file, b"seeding-bytes").unwrap();
+
+        let scheme_b_row = hexgate_db::OrganizerRecordRow {
+            id: 1,
+            pipeline_job_id: 10,
+            task_index: 0,
+            task_name: "Cloud Org".into(),
+            media_type: "tv".into(),
+            status: "success".into(),
+            original_name: "Severance.S02E01.1080p.mkv".into(),
+            original_path: seeding_file.to_string_lossy().into_owned(),
+            current_path: "/TV/Severance (2022)/Season 2/Severance S02E01.mkv".into(),
+            remote_file_id: String::new(),
+            pick_code: String::new(),
+            sha1: String::new(),
+            file_size: 13,
+            target_name: "Severance S02E01.mkv".into(),
+            target_path: "/TV/Severance (2022)/Season 2/Severance S02E01.mkv".into(),
+            tmdb_id: 95396,
+            tmdb_title: "Severance".into(),
+            tmdb_year: 2022,
+            season: 2,
+            episode: 1,
+            quality: "1080p".into(),
+            source: "WEB-DL".into(),
+            video_codec: "H264".into(),
+            message: "PT 硬链直传已规范命名".into(),
+            manual_override: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let cloud_task = OrganizerTaskConfig {
+            name: "Cloud Org".into(),
+            task_type: "cloud".into(),
+            ..Default::default()
+        };
+        let default_cloud_task = OrganizerTaskConfig {
+            name: "Default Cloud Org".into(),
+            task_type: String::new(),
+            ..Default::default()
+        };
+        let local_task = OrganizerTaskConfig {
+            name: "Local Org".into(),
+            task_type: "local".into(),
+            ..Default::default()
+        };
+
+        assert!(
+            !is_local_organizer_record("", Some(&cloud_task), &scheme_b_row),
+            "cloud organizer task with local original_path must NOT be classified as local"
+        );
+        assert!(
+            !is_local_organizer_record("", Some(&default_cloud_task), &scheme_b_row),
+            "empty task_type (cloud default) must NOT be classified as local"
+        );
+        assert!(is_local_organizer_record("", Some(&local_task), &scheme_b_row));
+        assert!(is_local_organizer_record("local", Some(&cloud_task), &scheme_b_row));
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_16_p1_17_and_p2_multi_season_clear_rule_set_and_clear_delivery_order() {
+        // 1. P1-16: Multi-season TMDB show without explicit seasons keeps ALL seasons 1..=3 (never truncates at S01!)
+        let tmdb_seasons = vec![
+            hexgate_organizer::TmdbSubscriptionSeason {
+                season_number: 0,
+                name: "Specials".into(),
+                episode_count: 2,
+                ..Default::default()
+            },
+            hexgate_organizer::TmdbSubscriptionSeason {
+                season_number: 1,
+                name: "Season 1".into(),
+                episode_count: 8,
+                ..Default::default()
+            },
+            hexgate_organizer::TmdbSubscriptionSeason {
+                season_number: 2,
+                name: "Season 2".into(),
+                episode_count: 10,
+                ..Default::default()
+            },
+            hexgate_organizer::TmdbSubscriptionSeason {
+                season_number: 3,
+                name: "Season 3".into(),
+                episode_count: 12,
+                ..Default::default()
+            },
+        ];
+        let (saved_rows, filled) = collect_tmdb_seasons_for_subscription(&tmdb_seasons, &[], &[]);
+        assert_eq!(saved_rows.len(), 4);
+        assert_eq!(filled, vec![(1, 8), (2, 10), (3, 12)]);
+
+        // Explicit seasons including S00 specials preserves exactly requested seasons
+        let (_, explicit_filled) =
+            collect_tmdb_seasons_for_subscription(&tmdb_seasons, &[0, 2], &[]);
+        assert_eq!(explicit_filled, vec![(0, 2), (2, 10)]);
+
+        // 2. P1-17 + P2: Switching selection_mode -> "smart", setting rule_set_id=0, and clearing delivery_order=[]
+        let (_dir, state, app, tok) = setup().await;
+        let rule_id = state
+            .store
+            .save_subscription_rule_set(&SubscriptionRuleSetRow {
+                id: 0,
+                name: "4K Rule".into(),
+                is_default: false,
+                priority: 10,
+                match_rules_json: "{}".into(),
+                spec_json: "{}".into(),
+                upgrade_enabled: false,
+                upgrade_ladder_json: "[]".into(),
+                cutoff_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let movie = test_media_row("movie", 693134, "Dune: Part Two", 2024, "2024-03-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&movie, &[], "115")
+            .await
+            .unwrap();
+
+        // Bind rule_set_id and custom delivery_order
+        let (st1, _) = call_api(
+            &app,
+            "PUT",
+            &format!("/api/subscriptions/{sub_id}"),
+            &tok,
+            Some(json!({
+                "selection_mode": "rule",
+                "rule_set_id": rule_id,
+                "delivery_order": ["pt_upload", "cloud_share"]
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        let sub1 = state.store.get_subscription(sub_id).await.unwrap().unwrap();
+        assert_eq!(sub1.rule_set_id, Some(rule_id));
+        assert_eq!(
+            load_sub_delivery_order_override(&state, sub_id).await,
+            vec!["pt_upload".to_owned(), "cloud_share".to_owned()]
+        );
+
+        // Switch back to "smart" AND pass empty delivery_order: [] -> clears BOTH rule_set_id and preference!
+        let (st2, _) = call_api(
+            &app,
+            "PUT",
+            &format!("/api/subscriptions/{sub_id}"),
+            &tok,
+            Some(json!({
+                "selection_mode": "smart",
+                "delivery_order": []
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let sub2 = state.store.get_subscription(sub_id).await.unwrap().unwrap();
+        assert_eq!(sub2.selection_mode, "smart");
+        assert_eq!(sub2.rule_set_id, None, "switching to smart must clear rule_set_id to NULL");
+        assert!(
+            load_sub_delivery_order_override(&state, sub_id).await.is_empty(),
+            "delivery_order: [] must clear user preference override"
+        );
+
+        // Bind again then clear explicitly via rule_set_id: 0
+        let (st3, _) = call_api(
+            &app,
+            "PUT",
+            &format!("/api/subscriptions/{sub_id}"),
+            &tok,
+            Some(json!({ "selection_mode": "rule", "rule_set_id": rule_id })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(
+            state.store.get_subscription(sub_id).await.unwrap().unwrap().rule_set_id,
+            Some(rule_id)
+        );
+        let (st4, _) = call_api(
+            &app,
+            "PUT",
+            &format!("/api/subscriptions/{sub_id}"),
+            &tok,
+            Some(json!({ "rule_set_id": 0 })),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(
+            state.store.get_subscription(sub_id).await.unwrap().unwrap().rule_set_id,
+            None,
+            "rule_set_id: 0 must clear rule_set_id to NULL"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_19_p1_20_p1_22_p1_24_and_p2_targeted_grab_s00_poll_feeds_pt_lock_and_cancel_guard() {
+        let (_dir, state, app, tok) = setup().await;
+
+        // 1. P1-22: find_matching_cloud_organizer_task skips local task 0 and returns -1 when no cloud task exists
+        let mut cfg = HexgateConfig::default();
+        cfg.organizer.tasks.push(OrganizerTaskConfig {
+            name: "Local Only".into(),
+            enabled: true,
+            task_type: "local".into(),
+            source_path: "/dl".into(),
+            ..Default::default()
+        });
+        assert_eq!(find_matching_cloud_organizer_task(&cfg, "/HexGate收件箱").0, -1);
+        cfg.organizer.tasks.push(OrganizerTaskConfig {
+            name: "Cloud 115".into(),
+            enabled: true,
+            task_type: "cloud".into(),
+            source_path: "/HexGate收件箱".into(),
+            ..Default::default()
+        });
+        assert_eq!(find_matching_cloud_organizer_task(&cfg, "/HexGate收件箱").0, 1);
+
+        // 2. P1-20: Manual POST /api/subscriptions/poll-pt must NOT be blocked by scheduled `state.pt_rss_lock`!
+        let _rss_guard = state.pt_rss_lock.lock().await;
+        let (st_pt, pt_res) = call_api(&app, "POST", "/api/subscriptions/poll-pt", &tok, None).await;
+        assert_eq!(
+            st_pt,
+            StatusCode::OK,
+            "manual poll-pt must use its own lock independent of pt_rss_lock: {pt_res}"
+        );
+        drop(_rss_guard);
+
+        // 3. P2: OrganizerCancelGuard automatically releases cancel token on drop!
+        {
+            let _token = state.start_organizer_cancel_token(42);
+            assert!(state.organizer_cancels.contains_key(&42));
+            let _guard = OrganizerCancelGuard {
+                state: state.clone(),
+                task_index: 42,
+            };
+        }
+        assert!(
+            !state.organizer_cancels.contains_key(&42),
+            "OrganizerCancelGuard drop must release organizer_cancels entry"
+        );
+
+        // 4. P1-19: run_targeted_subscription_grab supports S00 specials (`season_hint = Some(0)`),
+        //    persists live hits to `resource_candidates`, and merges pre-existing stored candidates!
+        struct SeasonCaptureSource {
+            seen_seasons: std::sync::Mutex<Vec<Option<i32>>>,
+        }
+        #[async_trait]
+        impl ResourceSource for SeasonCaptureSource {
+            fn id(&self) -> &str {
+                "tg-s00"
+            }
+            fn kind(&self) -> &str {
+                "tg"
+            }
+            async fn search(&self, query: &SearchQuery) -> HexResult<Vec<CandidateInput>> {
+                self.seen_seasons.lock().unwrap().push(query.season);
+                Ok(vec![CandidateInput {
+                    fingerprint: "fp-live-s00".into(),
+                    source_instance_id: "tg-s00".into(),
+                    source_kind: "tg".into(),
+                    external_id: "ext-live-1".into(),
+                    title: "Severance.S00E01.Special.2160p.WEB-DL.mkv".into(),
+                    download_url: "https://115cdn.com/s/sw_live_s00?password=1111".into(),
+                    receive_code: "1111".into(),
+                    size_bytes: 2_000_000_000,
+                    ..Default::default()
+                }])
+            }
+        }
+
+        let cap_src = Arc::new(SeasonCaptureSource {
+            seen_seasons: std::sync::Mutex::new(Vec::new()),
+        });
+        state.sources.insert("tg-s00".into(), cap_src.clone());
+
+        let tv = test_media_row("tv", 95396, "Severance", 2022, "2022-02-18");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(0, 1)], "115")
+            .await
+            .unwrap();
+        let now_iso = Utc::now().to_rfc3339();
+        state
+            .store
+            .upsert_resource_candidates_batch(&[ResourceCandidateRow {
+                fingerprint: "fp-stored-rss".into(),
+                source_instance_id: "tg-s00".into(),
+                source_kind: "tg".into(),
+                provider: "115".into(),
+                category: "tv".into(),
+                title: "Severance.S00E01.StoredRSS.1080p.WEB-DL.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_stored_s00?password=2222".into(),
+                receive_code: "2222".into(),
+                tmdb_id: 95396,
+                size_bytes: 1_500_000_000,
+                observed_at: now_iso.clone(),
+                last_seen_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+                ..Default::default()
+            }])
+            .await
+            .unwrap();
+
+        let grab_res = run_targeted_subscription_grab(&state, sub_id, Some(0), Some(1), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            *cap_src.seen_seasons.lock().unwrap(),
+            vec![Some(0)],
+            "S00 season_hint=Some(0) must be preserved in SearchQuery"
+        );
+        assert_eq!(
+            grab_res["fetched_items"], 2,
+            "must merge BOTH live search hit and stored resource_candidate: {grab_res}"
+        );
+        let stored_after = state
+            .store
+            .list_resource_candidates(None, Some("tg"), None, 20)
+            .await
+            .unwrap();
+        assert!(
+            stored_after.iter().any(|r| r.fingerprint == "fp-live-s00"),
+            "live search hit must be persisted into resource_candidates"
+        );
+
+        // 5. P1-24: poll_sources_and_match_active_subscriptions includes waiting, awaiting_subtitles,
+        //    and completed+upgrade_enabled subscriptions!
+        let movie_wait = test_media_row("movie", 10101, "Waiting Movie", 2024, "2024-01-01");
+        let sub_wait = state
+            .subscription
+            .subscribe_media(&movie_wait, &[], "115")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscriptions SET status = 'waiting' WHERE id = ?")
+            .bind(sub_wait)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscription_wanted_items SET status = 'waiting' WHERE subscription_id = ?")
+            .bind(sub_wait)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        let movie_upg = test_media_row("movie", 10102, "Upgrade Movie", 2024, "2024-01-01");
+        let sub_upg = state
+            .subscription
+            .subscribe_media(&movie_upg, &[], "115")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscriptions SET status = 'completed', upgrade_enabled = 1 WHERE id = ?")
+            .bind(sub_upg)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE subscription_id = ?")
+            .bind(sub_upg)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        // Pause the earlier TV subscription so only waiting + upgrade_enabled subscriptions demand feeds!
+        sqlx::query("UPDATE subscriptions SET status = 'paused' WHERE id = ?")
+            .bind(sub_id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        let feed_src: Arc<dyn hexgate_sources::ResourceSource> = Arc::new(MockFeedAndSearchSource {
+            id: "tg-demand".into(),
+            kind: "tg".into(),
+            delay_ms: 0,
+            items: vec![SourceItem {
+                title: "Waiting.Movie.2024.2160p.WEB-DL.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_wait?password=abcd".into(),
+                receive_code: "abcd".into(),
+                source_kind: "tg".into(),
+                tmdb_id: 10101,
+                ..Default::default()
+            }],
+        });
+        let poll_summary = poll_sources_and_match_active_subscriptions(
+            &state,
+            vec![("tg-demand".into(), feed_src)],
+            true,
+        )
+        .await;
+        assert_eq!(
+            poll_summary["polled_sources"], 1,
+            "demand_only poll-feeds must recognize waiting & completed+upgrade_enabled subscriptions: {poll_summary}"
+        );
     }
 }

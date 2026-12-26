@@ -1328,6 +1328,11 @@ impl EconomyService {
         emby_user_id: &str,
         item_id: &str,
     ) -> Result<(PointsRedeemOrderRow, i64)> {
+        let eco_cfg = self.get_economy_settings().await?;
+        if !eco_cfg.enabled {
+            return Err(HexError::InvalidInput("积分系统暂未开启".into()));
+        }
+
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
         let mut tx = self.store.begin_immediate().await?;
@@ -1341,7 +1346,7 @@ impl EconomyService {
         .map_err(|e| HexError::Other(e.to_string()))?
         .ok_or_else(|| HexError::NotFound(format!("shop item not found: {item_id}")))?;
 
-        if item.cost_granules <= 0 {
+        if item.cost_granules < 0 {
             return Err(HexError::InvalidInput("invalid item cost_granules".into()));
         }
 
@@ -1380,7 +1385,7 @@ impl EconomyService {
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let (emby_user_name, _bal_before, current_expires_at, never_expires, current_ip_threshold) =
+        let (emby_user_name, bal_before, current_expires_at, never_expires, current_ip_threshold) =
             acct_row.ok_or_else(|| HexError::InvalidInput("insufficient granules".into()))?;
 
         if is_renew && never_expires {
@@ -1425,24 +1430,29 @@ impl EconomyService {
         }
 
         let order_id = format!("rdm_{}", Uuid::now_v7().simple());
-        let (balance, _, _) = adjust_granules_tx(
-            &mut tx,
-            &AdjustGranulesRequest {
-                emby_user_id: emby_user_id.to_owned(),
-                emby_user_name: emby_user_name.clone(),
-                delta: -item.cost_granules,
-                tx_type: TX_TYPE_SHOP_REDEEM.into(),
-                related_type: "points_shop_item".into(),
-                related_id: item.id.clone(),
-                related_order_id: order_id.clone(),
-                idempotency_key: format!("redeem:{order_id}"),
-                note: format!("兑换商品 {}", item.name),
-                operator: emby_user_id.to_owned(),
-                allow_clamp_to_zero: false,
-            },
-            &now_iso,
-        )
-        .await?;
+        let balance = if item.cost_granules > 0 {
+            let (bal, _, _) = adjust_granules_tx(
+                &mut tx,
+                &AdjustGranulesRequest {
+                    emby_user_id: emby_user_id.to_owned(),
+                    emby_user_name: emby_user_name.clone(),
+                    delta: -item.cost_granules,
+                    tx_type: TX_TYPE_SHOP_REDEEM.into(),
+                    related_type: "points_shop_item".into(),
+                    related_id: item.id.clone(),
+                    related_order_id: order_id.clone(),
+                    idempotency_key: format!("redeem:{order_id}"),
+                    note: format!("兑换商品 {}", item.name),
+                    operator: emby_user_id.to_owned(),
+                    allow_clamp_to_zero: false,
+                },
+                &now_iso,
+            )
+            .await?;
+            bal
+        } else {
+            bal_before
+        };
 
         let mut order_status = REDEEM_STATUS_DONE.to_owned();
         let mut order_expires_at: Option<String> = None;
@@ -1579,11 +1589,10 @@ impl EconomyService {
                 )
             }
             ITEM_TYPE_UNBAN_PACK => {
-                let cfg = self.get_economy_settings().await.unwrap_or_default();
                 let buffer_days = if item.duration_days > 0 {
                     item.duration_days
                 } else {
-                    cfg.unban_buffer_days.max(1)
+                    eco_cfg.unban_buffer_days.max(1)
                 };
                 let base = current_expires_at
                     .as_deref()
@@ -1618,7 +1627,6 @@ impl EconomyService {
                 )
             }
             "invite" | ITEM_TYPE_INVITE_CODE => {
-                let cfg = self.get_economy_settings().await.unwrap_or_default();
                 let raw_token = generate_invite_raw_token();
                 let invite_code = format!(
                     "INV{}",
@@ -1626,12 +1634,12 @@ impl EconomyService {
                 );
                 let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
                 let token_prefix: String = raw_token.chars().take(8).collect();
-                let expire_hours = cfg.invite_code_expire_hours.max(1);
+                let expire_hours = eco_cfg.invite_code_expire_hours.max(1);
                 let invite_exp = (now + ChronoDuration::hours(expire_hours)).to_rfc3339();
                 let valid_days = if item.valid_days > 0 {
                     item.valid_days
                 } else {
-                    cfg.invite_code_account_days.max(1)
+                    eco_cfg.invite_code_account_days.max(1)
                 };
                 let invite_path = format!("/invite/{raw_token}");
                 sqlx::query(
@@ -3082,6 +3090,10 @@ impl EconomyService {
 
     /// Atomically claim a red-packet coupon (case-insensitive code, ban guard, 1 claim per user).
     pub async fn claim_coupon(&self, emby_user_id: &str, code: &str) -> Result<CouponClaimResult> {
+        let eco_cfg = self.get_economy_settings().await?;
+        if !eco_cfg.enabled {
+            return Err(HexError::InvalidInput("积分系统暂未开启".into()));
+        }
         let code_upper = code.trim().to_ascii_uppercase();
         if code_upper.is_empty() {
             return Err(HexError::InvalidInput("coupon code is required".into()));
@@ -4298,5 +4310,88 @@ mod tests {
             "expires_at earlier on today's local date (>= todayStart) must NOT trigger grace deduction"
         );
         assert_eq!(same_day_grace_days, 0);
+    }
+
+    #[tokio::test]
+    async fn p1_34_economy_disabled_blocks_shop_and_coupon_and_allows_zero_cost_free_item() {
+        let db = Database::open_in_memory().await.unwrap();
+        let eco = EconomyService::new(db.store());
+
+        eco.ensure_user_account("u-p134", "alice").await.unwrap();
+        eco.admin_airdrop(&["u-p134".into()], 200, "seed", "admin")
+            .await
+            .unwrap();
+        eco.seed_default_shop_items().await.unwrap();
+        eco.create_coupon("PROMO10", "Promo", "admin", "", 10, 5, "test")
+            .await
+            .unwrap();
+
+        // Disable economy -> BOTH shop redemption and coupon claim must be rejected
+        eco.save_economy_settings(&EconomySettings {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let err_shop = eco
+            .redeem_shop_item_by_id("u-p134", "shop_renew_7d")
+            .await
+            .unwrap_err();
+        assert!(err_shop.to_string().contains("积分系统暂未开启"));
+
+        let err_cpn = eco.claim_coupon("u-p134", "PROMO10").await.unwrap_err();
+        assert!(err_cpn.to_string().contains("积分系统暂未开启"));
+
+        // Re-enable economy and create a 0-granule free shop item
+        eco.save_economy_settings(&EconomySettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        eco.ensure_user_account("u-zero", "zero_bal").await.unwrap();
+        eco.save_shop_item(&PointsShopItemRow {
+            id: "shop_free_gift".into(),
+            name: "免费体验3天".into(),
+            description: "0积分免费福利".into(),
+            item_type: ITEM_TYPE_RENEW_DAYS.into(),
+            cost_granules: 0,
+            duration_days: 3,
+            ip_delta: 0,
+            group_id: String::new(),
+            valid_days: 3,
+            stock: 2,
+            sold: 0,
+            per_user_limit: 1,
+            badge: "免费".into(),
+            features_json: "[]".into(),
+            enabled: true,
+            sort_order: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .unwrap();
+
+        // User with 0 granules can redeem 0-cost free item and receives entitlement
+        let (order, bal) = eco
+            .redeem_shop_item_by_id("u-zero", "shop_free_gift")
+            .await
+            .unwrap();
+        assert_eq!(order.cost_granules, 0);
+        assert_eq!(bal, 0);
+        let acct = eco.ensure_user_account("u-zero", "zero_bal").await.unwrap();
+        assert!(acct.expires_at.is_some());
+
+        // Per-user limit still enforced on 0-cost free items
+        assert!(eco
+            .redeem_shop_item_by_id("u-zero", "shop_free_gift")
+            .await
+            .is_err());
+
+        // Coupon claim works again once re-enabled
+        let claimed = eco.claim_coupon("u-zero", "PROMO10").await.unwrap();
+        assert_eq!(claimed.reward_granules, 10);
     }
 }

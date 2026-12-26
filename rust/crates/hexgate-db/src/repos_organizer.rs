@@ -1798,6 +1798,33 @@ impl Store {
         Ok(res.last_insert_rowid())
     }
 
+    /// Bind an existing `share_transfer_snapshots` row to its `MediaPipelineJob` ID so
+    /// `list_protected_pipeline_snapshots` and pipeline cancellation/deletion protect and
+    /// release the snapshot accurately.
+    pub async fn bind_share_transfer_snapshot_pipeline(
+        &self,
+        snapshot_id: i64,
+        pipeline_job_id: i64,
+    ) -> Result<u64> {
+        if snapshot_id <= 0 || pipeline_job_id <= 0 {
+            return Ok(0);
+        }
+        let now = now_iso();
+        with_busy_retry(|| async {
+            let res = sqlx::query(
+                "UPDATE share_transfer_snapshots SET pipeline_job_id = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(pipeline_job_id)
+            .bind(&now)
+            .bind(snapshot_id)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
     pub async fn get_share_transfer_snapshot(
         &self,
         id: i64,
@@ -2304,5 +2331,222 @@ impl Store {
         .fetch_all(self.pool())
         .await
         .map_err(db_err)
+    }
+
+    /// Query all `download_episode_plans` rows matching `plan_key` and/or `pipeline_job_id`
+    /// without a 500-row truncation limit. Returns an empty `Vec` when `plan_key` is blank
+    /// and `pipeline_job_id <= 0`.
+    pub async fn list_episode_plans_for_target(
+        &self,
+        plan_key: &str,
+        pipeline_job_id: i64,
+    ) -> Result<Vec<DownloadEpisodePlanRow>> {
+        let key = plan_key.trim();
+        let has_key = !key.is_empty();
+        let has_job = pipeline_job_id > 0;
+        if !has_key && !has_job {
+            return Ok(Vec::new());
+        }
+        if has_key && has_job {
+            sqlx::query_as(
+                "SELECT * FROM download_episode_plans WHERE plan_key = ? OR pipeline_job_id = ? ORDER BY id ASC",
+            )
+            .bind(key)
+            .bind(pipeline_job_id)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+        } else if has_key {
+            sqlx::query_as(
+                "SELECT * FROM download_episode_plans WHERE plan_key = ? ORDER BY id ASC",
+            )
+            .bind(key)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+        } else {
+            sqlx::query_as(
+                "SELECT * FROM download_episode_plans WHERE pipeline_job_id = ? ORDER BY id ASC",
+            )
+            .bind(pipeline_job_id)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    #[tokio::test]
+    async fn bind_share_transfer_snapshot_pipeline_enables_protection_and_release() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let snap_id = store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                pipeline_job_id: 0,
+                share_code: "sc_lock".into(),
+                receive_code: "1234".into(),
+                save_path: "/Inbox".into(),
+                task_index: 2,
+                top_level_json: r#"["ShowDir"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Invalid IDs are rejected safely without mutating the snapshot
+        assert_eq!(
+            store
+                .bind_share_transfer_snapshot_pipeline(0, 77)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .bind_share_transfer_snapshot_pipeline(snap_id, 0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .list_protected_pipeline_snapshots("/Inbox", 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Binding pipeline_job_id moves snapshot into protected set and allows cancellation release
+        let affected = store
+            .bind_share_transfer_snapshot_pipeline(snap_id, 77)
+            .await
+            .unwrap();
+        assert_eq!(affected, 1);
+
+        let loaded = store
+            .get_share_transfer_snapshot(snap_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.pipeline_job_id, 77);
+
+        let protected = store
+            .list_protected_pipeline_snapshots("/Inbox", 2)
+            .await
+            .unwrap();
+        assert_eq!(protected.len(), 1);
+        assert_eq!(protected[0].id, snap_id);
+
+        let released = store
+            .fail_share_transfer_snapshots_by_pipeline(77)
+            .await
+            .unwrap();
+        assert_eq!(released, 1);
+        assert!(
+            store
+                .list_protected_pipeline_snapshots("/Inbox", 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_episode_plans_for_target_filters_precisely_without_500_row_cap() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // Empty / non-positive target returns empty vec
+        assert!(
+            store
+                .list_episode_plans_for_target("", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_episode_plans_for_target("   ", -5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Insert target rows FIRST, then >500 unrelated noise rows so a naive LIMIT 500 DESC query would miss them
+        store
+            .upsert_episode_plan(&DownloadEpisodePlanRow {
+                plan_key: "plan:alpha".into(),
+                pipeline_job_id: Some(42),
+                file_path: "/Show/S01E01.mkv".into(),
+                selected: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_episode_plan(&DownloadEpisodePlanRow {
+                plan_key: "plan:alpha".into(),
+                pipeline_job_id: None,
+                file_path: "/Show/S01E02.mkv".into(),
+                selected: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_episode_plan(&DownloadEpisodePlanRow {
+                plan_key: "plan:beta".into(),
+                pipeline_job_id: Some(42),
+                file_path: "/Show/S01E03.mkv".into(),
+                selected: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        for i in 0..520_i64 {
+            store
+                .upsert_episode_plan(&DownloadEpisodePlanRow {
+                    plan_key: "plan:noise".into(),
+                    pipeline_job_id: Some(999),
+                    file_path: format!("/Noise/E{i:04}.mkv"),
+                    selected: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        let by_key = store
+            .list_episode_plans_for_target("plan:alpha", 0)
+            .await
+            .unwrap();
+        assert_eq!(by_key.len(), 2);
+
+        let by_job = store
+            .list_episode_plans_for_target("", 42)
+            .await
+            .unwrap();
+        assert_eq!(by_job.len(), 2);
+
+        let by_both = store
+            .list_episode_plans_for_target("plan:alpha", 42)
+            .await
+            .unwrap();
+        assert_eq!(by_both.len(), 3);
+
+        // Large single plan (>500 rows) is returned in full without truncation
+        let all_noise = store
+            .list_episode_plans_for_target("plan:noise", 0)
+            .await
+            .unwrap();
+        assert_eq!(all_noise.len(), 520);
     }
 }

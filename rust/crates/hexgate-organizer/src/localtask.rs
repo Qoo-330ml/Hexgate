@@ -4,7 +4,7 @@
 //! sidecar subtitle/NFO following with synced rename, `LocalSkipIndex`, metadata scraping,
 //! and optional empty source directory cleanup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -436,8 +436,9 @@ impl LocalOrganizer {
             return Ok(report);
         }
 
-        let mut skip_index = if opts.overwrite_existing || hint.is_some_and(|h| h.overwrite_existing)
-        {
+        let effective_overwrite =
+            opts.overwrite_existing || hint.is_some_and(|h| h.overwrite_existing);
+        let mut skip_index = if effective_overwrite {
             None
         } else {
             LocalSkipIndex::load(&self.store, task_index as i64).await.ok()
@@ -618,6 +619,45 @@ impl LocalOrganizer {
                 category_dest_path(&task.movie_dest_path, tmdb_match.as_ref(), movie_policy);
             let dest_dir = PathBuf::from(cat_dir).join(movie_base_name(title, year));
             let dest_path = dest_dir.join(&new_name);
+
+            if !effective_overwrite
+                && dest_path.exists()
+                && !is_same_local_file(&video_path, &dest_path)
+            {
+                let msg = format!(
+                    "目标文件已存在且未开启覆盖，已跳过: {}",
+                    dest_path.display()
+                );
+                report.skipped += 1;
+                if !task.dry_run {
+                    let _ = self
+                        .record_local_result(
+                            task_index as i64,
+                            task,
+                            "movie",
+                            &file_name,
+                            &video_path,
+                            &dest_path,
+                            file_size,
+                            &parsed,
+                            tmdb_match.as_ref(),
+                            &new_name,
+                            "skipped",
+                            &msg,
+                            hint.map(|h| h.pipeline_job_id).unwrap_or(0),
+                        )
+                        .await;
+                }
+                report.items.push(LocalOrganizeItemResult {
+                    source_path: video_path,
+                    target_path: dest_path,
+                    media_type: "movie".into(),
+                    status: "skipped".into(),
+                    sidecars_followed: 0,
+                    message: msg,
+                });
+                continue;
+            }
 
             if task.dry_run {
                 report.succeeded += 1;
@@ -841,6 +881,45 @@ impl LocalOrganizer {
                     )
                 };
                 let dest_path = dest_dir.join(&new_name);
+
+                if !effective_overwrite
+                    && dest_path.exists()
+                    && !is_same_local_file(&video_path, &dest_path)
+                {
+                    let msg = format!(
+                        "目标文件已存在且未开启覆盖，已跳过: {}",
+                        dest_path.display()
+                    );
+                    report.skipped += 1;
+                    if !task.dry_run {
+                        let _ = self
+                            .record_local_result(
+                                task_index as i64,
+                                task,
+                                "tv",
+                                &file_name,
+                                &video_path,
+                                &dest_path,
+                                file_size,
+                                &ep,
+                                tmdb_match.as_ref(),
+                                &new_name,
+                                "skipped",
+                                &msg,
+                                hint.map(|h| h.pipeline_job_id).unwrap_or(0),
+                            )
+                            .await;
+                    }
+                    report.items.push(LocalOrganizeItemResult {
+                        source_path: video_path,
+                        target_path: dest_path,
+                        media_type: "tv".into(),
+                        status: "skipped".into(),
+                        sidecars_followed: 0,
+                        message: msg,
+                    });
+                    continue;
+                }
 
                 if task.dry_run {
                     report.succeeded += 1;
@@ -1606,7 +1685,6 @@ pub fn follow_sidecar_files_with_exts(
         return 0;
     };
 
-    let src_stem_lc = src_stem.to_lowercase();
     let mut followed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1619,11 +1697,9 @@ pub fn follow_sidecar_files_with_exts(
         if !is_sidecar_file_with_subtitle_exts(name, custom_subtitle_exts) {
             continue;
         }
-        let name_lc = name.to_lowercase();
-        if !name_lc.starts_with(&src_stem_lc) {
+        let Some(suffix) = strip_prefix_case_insensitive(name, src_stem) else {
             continue;
-        }
-        let suffix = &name[src_stem.len()..];
+        };
         if !suffix.starts_with('.') {
             continue;
         }
@@ -1633,6 +1709,31 @@ pub fn follow_sidecar_files_with_exts(
         }
     }
     followed
+}
+
+/// Safely strip a case-insensitive prefix from `text` on exact Unicode char boundaries.
+/// Handles multi-byte case expansions such as Turkish `'İ'` -> `"i\u{307}"` without panicking.
+fn strip_prefix_case_insensitive<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut prefix_lc = prefix.chars().flat_map(char::to_lowercase);
+    let mut pending_text_lc: VecDeque<char> = VecDeque::new();
+    let mut text_indices = text.char_indices();
+    let mut byte_pos = 0usize;
+
+    for p_ch in &mut prefix_lc {
+        while pending_text_lc.is_empty() {
+            let (idx, t_ch) = text_indices.next()?;
+            byte_pos = idx + t_ch.len_utf8();
+            pending_text_lc.extend(t_ch.to_lowercase());
+        }
+        if pending_text_lc.pop_front()? != p_ch {
+            return None;
+        }
+    }
+
+    if !pending_text_lc.is_empty() {
+        return None;
+    }
+    text.get(byte_pos..)
 }
 
 /// Recursively remove empty subdirectories underneath `root` (never removes `root` itself).
@@ -1872,6 +1973,16 @@ fn is_same_inode(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_same_inode(_a: &Path, _b: &Path) -> bool {
     false
+}
+
+fn is_same_local_file(a: &Path, b: &Path) -> bool {
+    if a == b || is_same_inode(a, b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 fn clean_local_path(raw: &str) -> String {
@@ -2332,6 +2443,169 @@ mod tests {
         assert!(custom_dst.join("Inception (2010)/Inception (2010).zh.mysub").exists());
         assert!(!custom_dst.join("Inception (2010)/Inception (2010).zh.ass").exists());
         assert!(!custom_dst.join("Ignored (2020)").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn local_organize_respects_overwrite_existing_false_for_movie_and_tv() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-no-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("inbox");
+        let movie_dst = tmp_root.join("movies");
+        let tv_dst = tmp_root.join("tv");
+        std::fs::create_dir_all(src_dir.join("ShowA")).unwrap();
+
+        // Pre-populate existing media library files that must be protected when overwrite_existing = false.
+        let existing_movie = movie_dst.join("Inception (2010)/Inception (2010).mkv");
+        let existing_tv = tv_dst.join("Severance/Season 1/Severance - S01E01.mkv");
+        std::fs::create_dir_all(existing_movie.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(existing_tv.parent().unwrap()).unwrap();
+        std::fs::write(&existing_movie, b"existing-movie-original").unwrap();
+        std::fs::write(&existing_tv, b"existing-tv-original").unwrap();
+
+        let src_movie = src_dir.join("Inception.2010.2160p.mkv");
+        let src_tv = src_dir.join("ShowA/Severance.S01E01.2160p.mkv");
+        std::fs::write(&src_movie, b"new-movie-upload").unwrap();
+        std::fs::write(&src_tv, b"new-tv-upload").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let org = LocalOrganizer::new(
+            db.store().clone(),
+            EventBus::new(16),
+            Arc::new(TmdbClient::new("", "zh-CN")),
+            Arc::new(DoubanClient::new()),
+        );
+        let task = OrganizerTaskConfig {
+            name: "local-no-overwrite".into(),
+            task_type: "local".into(),
+            local_mode: "move".into(),
+            source_path: src_dir.to_string_lossy().into_owned(),
+            movie_dest_path: movie_dst.to_string_lossy().into_owned(),
+            tv_dest_path: tv_dst.to_string_lossy().into_owned(),
+            min_video_size_mb: 0,
+            ..Default::default()
+        };
+
+        // 1. Default `overwrite_existing = false` MUST skip both and protect existing library originals.
+        let rep = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &LocalOrganizerOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.succeeded, 0);
+        assert_eq!(rep.skipped, 2);
+        assert_eq!(rep.items.len(), 2);
+        assert!(rep.items.iter().all(|it| it.status == "skipped"));
+        assert_eq!(
+            std::fs::read(&existing_movie).unwrap(),
+            b"existing-movie-original"
+        );
+        assert_eq!(
+            std::fs::read(&existing_tv).unwrap(),
+            b"existing-tv-original"
+        );
+        assert!(src_movie.exists());
+        assert!(src_tv.exists());
+
+        let records = db.store().list_organizer_records(10).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.status == "skipped"));
+
+        // 2. Explicit `overwrite_existing = true` (wash/upgrade) replaces existing destination files cleanly.
+        let rep_overwrite = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &LocalOrganizerOptions {
+                    overwrite_existing: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_overwrite.succeeded, 2);
+        assert_eq!(rep_overwrite.skipped, 0);
+        assert_eq!(std::fs::read(&existing_movie).unwrap(), b"new-movie-upload");
+        assert_eq!(std::fs::read(&existing_tv).unwrap(), b"new-tv-upload");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn strip_prefix_case_insensitive_and_non_ascii_sidecar_following_never_panic() {
+        // Turkish capital dotted I ('İ', 2 UTF-8 bytes) lowercases to "i\u{307}" (3 UTF-8 bytes)
+        assert_eq!(
+            strip_prefix_case_insensitive("i\u{307}stanbul.zh.srt", "İstanbul"),
+            Some(".zh.srt")
+        );
+        assert_eq!(
+            strip_prefix_case_insensitive("İstanbul.zh.srt", "i\u{307}stanbul"),
+            Some(".zh.srt")
+        );
+        // Previously panicked with UTF-8 char boundary slice error when prefix ended mid-codepoint!
+        assert_eq!(
+            strip_prefix_case_insensitive("i\u{307}中.srt", "İ"),
+            Some("中.srt")
+        );
+        assert_eq!(strip_prefix_case_insensitive("İstanbul.zh.srt", "i"), None);
+        // Chinese + mixed ASCII case
+        assert_eq!(
+            strip_prefix_case_insensitive("流浪地球.2019.remux.CHS.ASS", "流浪地球.2019.REMUX"),
+            Some(".CHS.ASS")
+        );
+
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-unicode-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("src");
+        let dst_dir = tmp_root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_video = src_dir.join("İstanbul.2024.mkv");
+        let dst_video = dst_dir.join("Istanbul (2024).mkv");
+        std::fs::write(&src_video, b"vid").unwrap();
+        std::fs::write(src_dir.join("i\u{307}stanbul.2024.zh.srt"), b"tr-sub").unwrap();
+        std::fs::write(src_dir.join("İSTANBUL.2024.EN.ASS"), b"en-sub").unwrap();
+        std::fs::write(src_dir.join("i\u{307}stanbul.2024中.srt"), b"non-dot").unwrap();
+
+        let followed = follow_sidecar_files(
+            &src_video,
+            &dst_video,
+            LocalTransferMode::Copy,
+            CrossDevicePolicy::CopyFallback,
+        );
+        assert_eq!(followed, 2);
+        assert!(dst_dir.join("Istanbul (2024).zh.srt").exists());
+        assert!(dst_dir.join("Istanbul (2024).EN.ASS").exists());
+
+        let cjk_src = src_dir.join("流浪地球.2019.Remux.mkv");
+        let cjk_dst = dst_dir.join("流浪地球 (2019).mkv");
+        std::fs::write(&cjk_src, b"vid2").unwrap();
+        std::fs::write(src_dir.join("流浪地球.2019.REMUX.chs.srt"), b"cjk-sub").unwrap();
+        let followed_cjk = follow_sidecar_files(
+            &cjk_src,
+            &cjk_dst,
+            LocalTransferMode::Copy,
+            CrossDevicePolicy::CopyFallback,
+        );
+        assert_eq!(followed_cjk, 1);
+        assert!(dst_dir.join("流浪地球 (2019).chs.srt").exists());
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

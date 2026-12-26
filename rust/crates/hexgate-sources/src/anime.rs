@@ -906,7 +906,9 @@ pub fn parse_rss_items(xml: &str, source_kind: &str) -> Result<Vec<CandidateInpu
         .into_iter()
         .map(|it| CandidateInput {
             fingerprint: make_fingerprint(source_kind, &it.download_url),
+            source_instance_id: String::new(),
             source_kind: source_kind.to_owned(),
+            external_id: it.external_id,
             title: it.title,
             download_url: it.download_url,
             receive_code: String::new(),
@@ -943,7 +945,9 @@ impl ResourceSource for AnimeRssSource {
             .into_iter()
             .map(|it| CandidateInput {
                 fingerprint: make_fingerprint("anime", &it.download_url),
+                source_instance_id: self.id.clone(),
                 source_kind: "anime".into(),
+                external_id: it.external_id,
                 title: it.title,
                 download_url: it.download_url,
                 receive_code: String::new(),

@@ -8,12 +8,15 @@ pub mod routes;
 pub mod scheduler;
 pub mod state;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use axum::Router;
+use hexgate_core::config::EmbyAdditionalServerConfig;
 use hexgate_db::Database;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -26,8 +29,225 @@ pub use routes::{
 pub use scheduler::spawn_background_scheduler;
 pub use state::AppState;
 
+use crate::emby_proxy::{
+    additional_server_stable_id, AdditionalServerBinding, EmbyProxyTarget, EmbyProxyTargetOverride,
+};
+
 pub const ADDITIONAL_EMBY_PORT_START: u16 = 2077;
 pub const ADDITIONAL_EMBY_PORT_END: u16 = 2082;
+
+/// Build an isolated Playback + Emby Reverse Proxy router bound to a stable `EmbyProxyTarget`
+/// (P1-02: immune to `additional_servers` array index shifts and never falls back to primary Emby).
+pub fn build_playback_router_for_target(state: AppState, target: EmbyProxyTarget) -> Router {
+    build_playback_router(state).layer(axum::Extension(EmbyProxyTargetOverride(target)))
+}
+
+/// Resolved additional Emby server listener binding target with stable identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAdditionalEmbyTarget {
+    pub index: usize,
+    pub port: u16,
+    pub server_id: String,
+    pub name: String,
+    pub url: String,
+}
+
+/// Resolve enabled `emby.additional_servers` into `(port, stable server_id)` listener targets.
+pub fn resolve_additional_emby_targets(
+    servers: &[EmbyAdditionalServerConfig],
+    already_bound: &HashSet<u16>,
+) -> Vec<ResolvedAdditionalEmbyTarget> {
+    resolve_additional_emby_ports(servers, already_bound)
+        .into_iter()
+        .filter_map(|(idx, port)| {
+            let srv = servers.get(idx)?;
+            Some(ResolvedAdditionalEmbyTarget {
+                index: idx,
+                port,
+                server_id: additional_server_stable_id(srv),
+                name: srv.name.clone(),
+                url: srv.url.clone(),
+            })
+        })
+        .collect()
+}
+
+struct RunningAdditionalListener {
+    server_id: String,
+    slot: Arc<parking_lot::RwLock<AdditionalServerBinding>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+/// Dynamic manager for `emby.additional_servers` HTTP/WS listeners (P1-02):
+/// - Binds enabled servers on startup and dynamically reconciles on config save via
+///   `state.register_additional_emby_reload_hook(...)`.
+/// - Gracefully shuts down removed/disabled/moved ports, updates reused ports in-place,
+///   and dynamically binds newly added ports.
+#[derive(Clone)]
+pub struct AdditionalEmbyListenerManager {
+    state: AppState,
+    base_bound_ports: Arc<HashSet<u16>>,
+    bind_host: Arc<String>,
+    active: Arc<tokio::sync::Mutex<HashMap<u16, RunningAdditionalListener>>>,
+}
+
+impl AdditionalEmbyListenerManager {
+    pub fn new(
+        state: AppState,
+        base_bound_ports: HashSet<u16>,
+        bind_host: impl Into<String>,
+    ) -> Self {
+        Self {
+            state,
+            base_bound_ports: Arc::new(base_bound_ports),
+            bind_host: Arc::new(bind_host.into()),
+            active: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn active_ports(&self) -> Vec<u16> {
+        let active = self.active.lock().await;
+        let mut ports: Vec<u16> = active.keys().copied().collect();
+        ports.sort_unstable();
+        ports
+    }
+
+    pub async fn reconcile(&self, servers: &[EmbyAdditionalServerConfig]) {
+        let desired: HashMap<u16, ResolvedAdditionalEmbyTarget> =
+            resolve_additional_emby_targets(servers, &self.base_bound_ports)
+                .into_iter()
+                .map(|t| (t.port, t))
+                .collect();
+
+        let mut active = self.active.lock().await;
+
+        // 1. Gracefully stop removed, disabled, or moved ports FIRST so re-binds never collide
+        let removed_ports: Vec<u16> = active
+            .keys()
+            .copied()
+            .filter(|p| !desired.contains_key(p))
+            .collect();
+        for port in removed_ports {
+            if let Some(running) = active.remove(&port) {
+                running.slot.write().active = false;
+                let _ = running.shutdown_tx.send(true);
+                let mut task = running.task;
+                if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+                info!(
+                    port,
+                    server_id = %running.server_id,
+                    "hexgate-rs additional Emby playback listener stopped"
+                );
+            }
+        }
+
+        // 2. Update kept ports in-place if their bound server_id changed (e.g. auto-port shift)
+        for (port, target) in &desired {
+            if let Some(running) = active.get_mut(port)
+                && running.server_id != target.server_id
+            {
+                running.slot.write().server_id = target.server_id.clone();
+                running.server_id = target.server_id.clone();
+                info!(
+                    port,
+                    server = %target.name,
+                    upstream = %target.url,
+                    "hexgate-rs additional Emby playback listener target switched in-place"
+                );
+            }
+        }
+
+        // 3. Dynamically bind newly added or moved ports
+        let mut to_add: Vec<ResolvedAdditionalEmbyTarget> = desired
+            .into_values()
+            .filter(|t| !active.contains_key(&t.port))
+            .collect();
+        to_add.sort_by_key(|t| t.port);
+
+        for target in to_add {
+            let port = target.port;
+            let bind_addr = format!("{}:{port}", self.bind_host);
+            match TcpListener::bind(&bind_addr).await {
+                Ok(extra_listener) => {
+                    info!(
+                        server = %target.name,
+                        bind_addr = %bind_addr,
+                        upstream = %target.url,
+                        "hexgate-rs additional Emby playback listener started"
+                    );
+                    let slot = Arc::new(parking_lot::RwLock::new(AdditionalServerBinding {
+                        listen_port: port,
+                        server_id: target.server_id.clone(),
+                        active: true,
+                    }));
+                    let (local_shutdown_tx, local_shutdown_rx) =
+                        tokio::sync::watch::channel(false);
+                    let global_shutdown_rx = self.state.shutdown_rx();
+                    let extra_app = build_playback_router_for_target(
+                        self.state.clone(),
+                        EmbyProxyTarget::AdditionalSlot(slot.clone()),
+                    );
+                    let task = tokio::spawn(async move {
+                        let _ = axum::serve(
+                            extra_listener,
+                            extra_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            tokio::select! {
+                                _ = wait_for_shutdown_watch(local_shutdown_rx) => {},
+                                _ = wait_for_shutdown_watch(global_shutdown_rx) => {},
+                            }
+                        })
+                        .await;
+                    });
+                    active.insert(
+                        port,
+                        RunningAdditionalListener {
+                            server_id: target.server_id,
+                            slot,
+                            shutdown_tx: local_shutdown_tx,
+                            task,
+                        },
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        server = %target.name,
+                        bind_addr = %bind_addr,
+                        error = %e,
+                        "failed to bind additional Emby server listener"
+                    );
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<(u16, RunningAdditionalListener)> = {
+            let mut active = self.active.lock().await;
+            active.drain().collect()
+        };
+        for (_, running) in &drained {
+            running.slot.write().active = false;
+            let _ = running.shutdown_tx.send(true);
+        }
+        for (_, running) in drained {
+            let mut task = running.task;
+            if tokio::time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
+    }
+}
 
 /// Resolve effective bind ports for enabled `emby.additional_servers` entries (Audit 5.14):
 /// - Entries with explicit `port > 0` keep their configured port (unless already bound).
@@ -244,40 +464,41 @@ where
         }));
     }
 
-    // Additional Emby server listeners (`emby.additional_servers`, Audit 5.14 auto-ports 2077..=2082)
-    for (idx, port) in resolve_additional_emby_ports(&additional_servers, &bound_ports) {
-        let srv = &additional_servers[idx];
-        bound_ports.insert(port);
-        let bind_addr = format!("0.0.0.0:{port}");
-        match TcpListener::bind(&bind_addr).await {
-            Ok(extra_listener) => {
-                info!(
-                    server = %srv.name,
-                    bind_addr = %bind_addr,
-                    upstream = %srv.url,
-                    "hexgate-rs additional Emby playback listener started"
-                );
-                let extra_app = build_playback_router_for_server(state.clone(), Some(idx));
-                let shutdown_rx = state.shutdown_rx();
-                aux_tasks.push(tokio::spawn(async move {
-                    let _ = axum::serve(
-                        extra_listener,
-                        extra_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                    )
-                    .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
-                    .await;
-                }));
+    // Additional Emby server listeners (`emby.additional_servers`, P1-02 dynamic hot-reload manager)
+    let additional_manager =
+        AdditionalEmbyListenerManager::new(state.clone(), bound_ports.clone(), "0.0.0.0");
+    additional_manager.reconcile(&additional_servers).await;
+
+    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(additional_servers);
+    state.register_additional_emby_reload_hook(Arc::new(
+        move |cfg: &hexgate_core::HexgateConfig| {
+            let _ = reload_tx.send(cfg.emby.additional_servers.clone());
+        },
+    ));
+    let manager_bg = additional_manager.clone();
+    let mut manager_shutdown_rx = state.shutdown_rx();
+    aux_tasks.push(tokio::spawn(async move {
+        loop {
+            if *manager_shutdown_rx.borrow() {
+                break;
             }
-            Err(e) => {
-                warn!(
-                    server = %srv.name,
-                    bind_addr = %bind_addr,
-                    error = %e,
-                    "failed to bind additional Emby server listener"
-                );
+            tokio::select! {
+                res = manager_shutdown_rx.changed() => {
+                    if res.is_err() || *manager_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                changed = reload_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let latest = reload_rx.borrow_and_update().clone();
+                    manager_bg.reconcile(&latest).await;
+                }
             }
         }
-    }
+        manager_bg.shutdown_all().await;
+    }));
 
     // Trigger watch shutdown broadcast when `shutdown_fut` resolves (P0-08: closes SSE & WS cleanly)
     let shutdown_tx = state.shutdown_tx.clone();
@@ -861,7 +1082,11 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        let inv_code = inv["code"].as_str().unwrap().to_owned();
+        let inv_code = inv["invite_token"]
+            .as_str()
+            .or_else(|| inv["code"].as_str())
+            .unwrap()
+            .to_owned();
         // P0-02: invite registration without password must be rejected (400)
         let (st, _) = send_json(
             &app,
@@ -968,8 +1193,21 @@ mod tests {
         assert_eq!(disabled_prods["pay_enabled"], false);
         assert!(disabled_prods["data"].as_array().unwrap().is_empty());
 
-        // Enable payment -> public catalog exposes seeded products
-        state.config.write().payment.enabled = true;
+        // Enable payment + configure server-side EPay channel -> public catalog exposes seeded products
+        {
+            let mut cfg = state.config.write();
+            cfg.payment.enabled = true;
+            cfg.payment.provider = "epay".into();
+            cfg.payment.extra.insert(
+                "epay_url".into(),
+                serde_yaml_ng::Value::String("https://epay.example.com".into()),
+            );
+            cfg.payment.extra.insert(
+                "epay_pid".into(),
+                serde_yaml_ng::Value::String("1001".into()),
+            );
+            cfg.system.payment_secret = "test-pay-secret".into();
+        }
         let (st, pay_prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
         assert_eq!(st, StatusCode::OK);
         let prod_id = pay_prods["data"].as_array().unwrap()[0]["id"]
@@ -1037,6 +1275,7 @@ mod tests {
         assert_eq!(fetched_order["emby_user_id"], "emby-99");
 
         // Payment callback fails closed (503) when secret is unconfigured
+        state.config.write().system.payment_secret.clear();
         let (st, _) = send_json(
             &app,
             "POST",
@@ -1063,6 +1302,7 @@ mod tests {
         let mut no_money_params = std::collections::BTreeMap::new();
         no_money_params.insert("out_trade_no".into(), order_id.clone());
         no_money_params.insert("trade_no".into(), "trd-1001".into());
+        no_money_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
         let no_money_sign = hexgate_services::sign_epay_params(&no_money_params, "test-pay-secret");
         let (st, _) = send_json(
             &app,
@@ -1072,15 +1312,20 @@ mod tests {
             Some(serde_json::json!({
                 "out_trade_no": order_id,
                 "trade_no": "trd-1001",
+                "trade_status": "TRADE_SUCCESS",
                 "sign": no_money_sign
             })),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
+        // Ensure deterministic synchronous grant assertion in this integration test
+        state.services.payment.set_notify_async_fulfill(false);
+
         let mut epay_params = std::collections::BTreeMap::new();
         epay_params.insert("out_trade_no".into(), order_id.clone());
         epay_params.insert("trade_no".into(), "trd-1001".into());
+        epay_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
         epay_params.insert("money".into(), "15.00".into());
         let valid_sign = hexgate_services::sign_epay_params(&epay_params, "test-pay-secret");
         let (st, notify_resp) = send_json(
@@ -1091,6 +1336,7 @@ mod tests {
             Some(serde_json::json!({
                 "out_trade_no": order_id,
                 "trade_no": "trd-1001",
+                "trade_status": "TRADE_SUCCESS",
                 "money": "15.00",
                 "sign": valid_sign
             })),
@@ -1439,6 +1685,7 @@ mod tests {
                     seeders: Some(25),
                     hit_and_run: Some(false),
                     download_factor: Some(1.0),
+                    ..Default::default()
                 }],
             }),
         );
@@ -1614,7 +1861,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // 2. Non-TRADE_SUCCESS query callback is ignored without marking order paid
+        // 2. Non-TRADE_SUCCESS query callback is strictly rejected (400) without marking order paid
         let mut pend_params = std::collections::BTreeMap::new();
         pend_params.insert("out_trade_no".into(), order.order_id.clone());
         pend_params.insert("trade_no".into(), "trd-pend".into());
@@ -1635,7 +1882,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             state
                 .services
@@ -1649,6 +1896,7 @@ mod tests {
         );
 
         // 3. Valid GET query callback with TRADE_SUCCESS + money=15.00 returns plain "success" and grants
+        state.services.payment.set_notify_async_fulfill(false);
         let mut ok_params = std::collections::BTreeMap::new();
         ok_params.insert("out_trade_no".into(), order.order_id.clone());
         ok_params.insert("trade_no".into(), "trd-ok-1".into());
@@ -1753,7 +2001,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(created["instance"]["password"], "********");
+        assert_eq!(created["instance"]["password"], "••••••••");
         assert!(state.downloaders.contains_key("qb-main"));
 
         // PUT with masked password preserves original secret
@@ -3248,5 +3496,131 @@ mod tests {
             sse_resp.headers().get("x-accel-buffering").unwrap(),
             "no"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_02_additional_emby_listener_manager_hot_reloads_add_switch_and_disable_ports() {
+        use axum::routing::get;
+
+        let mock_a = axum::Router::new().route("/emby/System/Ping", get(|| async { "emby-a" }));
+        let mock_b = axum::Router::new().route("/emby/System/Ping", get(|| async { "emby-b" }));
+
+        let up_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = up_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_a, mock_a).await;
+        });
+        let up_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = up_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_b, mock_b).await;
+        });
+
+        // Reserve two free ephemeral ports for deterministic binding
+        let port_1 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let port_2 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert_ne!(port_1, port_2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let mgr = AdditionalEmbyListenerManager::new(state.clone(), HashSet::new(), "127.0.0.1");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+
+        // 1. Dynamically bind initial server-a on port_1
+        let cfg_v1 = vec![EmbyAdditionalServerConfig {
+            name: "srv-a".into(),
+            enabled: true,
+            url: format!("http://{addr_a}"),
+            api_key: "ka".into(),
+            port: port_1,
+            ..Default::default()
+        }];
+        state.config.write().emby.additional_servers = cfg_v1.clone();
+        mgr.reconcile(&cfg_v1).await;
+        assert_eq!(mgr.active_ports().await, vec![port_1]);
+
+        let resp_a = http
+            .get(format!("http://127.0.0.1:{port_1}/emby/System/Ping"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        assert_eq!(resp_a.text().await.unwrap(), "emby-a");
+
+        // 2. Hot-add server-b on port_2 AND disable server-a on port_1
+        let cfg_v2 = vec![
+            EmbyAdditionalServerConfig {
+                name: "srv-a".into(),
+                enabled: false,
+                url: format!("http://{addr_a}"),
+                api_key: "ka".into(),
+                port: port_1,
+                ..Default::default()
+            },
+            EmbyAdditionalServerConfig {
+                name: "srv-b".into(),
+                enabled: true,
+                url: format!("http://{addr_b}"),
+                api_key: "kb".into(),
+                port: port_2,
+                ..Default::default()
+            },
+        ];
+        state.config.write().emby.additional_servers = cfg_v2.clone();
+        mgr.reconcile(&cfg_v2).await;
+        assert_eq!(mgr.active_ports().await, vec![port_2]);
+
+        // port_1 is closed; port_2 serves emby-b
+        assert!(
+            http.get(format!("http://127.0.0.1:{port_1}/emby/System/Ping"))
+                .send()
+                .await
+                .is_err(),
+            "disabled server port_1 must stop listening"
+        );
+        let resp_b = http
+            .get(format!("http://127.0.0.1:{port_2}/emby/System/Ping"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        assert_eq!(resp_b.text().await.unwrap(), "emby-b");
+
+        // 3. Smooth port switch: move server-b from port_2 -> port_1 (removing disabled srv-a)
+        let cfg_v3 = vec![EmbyAdditionalServerConfig {
+            name: "srv-b".into(),
+            enabled: true,
+            url: format!("http://{addr_b}"),
+            api_key: "kb".into(),
+            port: port_1,
+            ..Default::default()
+        }];
+        state.config.write().emby.additional_servers = cfg_v3.clone();
+        mgr.reconcile(&cfg_v3).await;
+        assert_eq!(mgr.active_ports().await, vec![port_1]);
+
+        let resp_b_moved = http
+            .get(format!("http://127.0.0.1:{port_1}/emby/System/Ping"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b_moved.status(), StatusCode::OK);
+        assert_eq!(resp_b_moved.text().await.unwrap(), "emby-b");
+
+        mgr.shutdown_all().await;
+        assert!(mgr.active_ports().await.is_empty());
     }
 }

@@ -647,7 +647,9 @@ impl ResourceSource for PanSouSource {
             .into_iter()
             .map(|it| CandidateInput {
                 fingerprint: make_fingerprint("pansou", &it.download_url),
+                source_instance_id: self.id.clone(),
                 source_kind: "pansou".into(),
+                external_id: it.external_id,
                 title: it.title,
                 download_url: it.download_url,
                 receive_code: it.receive_code,

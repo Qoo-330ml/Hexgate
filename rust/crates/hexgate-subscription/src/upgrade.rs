@@ -115,6 +115,7 @@ pub fn evaluate_upgrade(
         seeders: None,
         hit_and_run: None,
         download_factor: None,
+        ..Default::default()
     };
     let cur = score_candidate(&cur_input, pref);
     let cand = score_candidate(candidate, pref);
@@ -243,6 +244,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         };
 
         let d1 = evaluate_upgrade("Dune.2024.720p.WEB-DL.x264.mkv", &cand_4k, &pref, 20, None);

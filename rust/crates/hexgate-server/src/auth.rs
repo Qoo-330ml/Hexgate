@@ -1029,18 +1029,14 @@ pub async fn verify_emby_token_for_upstream(
             if entry.user_id.is_empty()
                 && let Some(cand) = candidate_uid.filter(|u| is_safe_emby_user_id(u))
             {
-                let endpoint = if base.ends_with("/emby") {
-                    format!("{base}/Users/{}", urlencoding::encode(cand.trim()))
-                } else {
-                    format!("{base}/emby/Users/{}", urlencoding::encode(cand.trim()))
-                };
-                match state
-                    .proxy_http
-                    .get(&endpoint)
-                    .header("X-Emby-Token", token)
-                    .timeout(Duration::from_secs(5))
-                    .send()
-                    .await
+                let suffix = format!("/Users/{}", urlencoding::encode(cand.trim()));
+                match get_emby_endpoint_with_jellyfin_fallback(
+                    &state.proxy_http,
+                    base,
+                    &suffix,
+                    token,
+                )
+                .await
                 {
                     Ok(resp) if resp.status() == StatusCode::OK => {
                         if let Ok(v) = resp.json::<Value>().await
@@ -1105,6 +1101,40 @@ pub async fn verify_emby_token_for_upstream(
     valid.then_some(resolved_uid)
 }
 
+/// Send an Emby/Jellyfin GET request to `/emby{suffix}`, automatically falling back to
+/// `{suffix}` without the `/emby` prefix on HTTP 404 (P1-04: Jellyfin 10.9+ compatibility).
+async fn get_emby_endpoint_with_jellyfin_fallback(
+    http: &reqwest::Client,
+    emby_url: &str,
+    suffix: &str,
+    token: &str,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let base = emby_url.trim_end_matches('/');
+    let has_emby_suffix =
+        base.len() >= 5 && base[base.len() - 5..].eq_ignore_ascii_case("/emby");
+    let primary_url = if has_emby_suffix {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}/emby{suffix}")
+    };
+    let resp = http
+        .get(&primary_url)
+        .header("X-Emby-Token", token)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?;
+    if resp.status() == StatusCode::NOT_FOUND && !has_emby_suffix {
+        let fallback_url = format!("{base}{suffix}");
+        return http
+            .get(&fallback_url)
+            .header("X-Emby-Token", token)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+    }
+    Ok(resp)
+}
+
 async fn probe_emby_token_upstream(
     http: &reqwest::Client,
     emby_url: &str,
@@ -1112,24 +1142,10 @@ async fn probe_emby_token_upstream(
     candidate_uid: Option<&str>,
     device_id: Option<&str>,
 ) -> (bool, String, bool) {
-    let endpoint = |suffix: &str| {
-        if emby_url.ends_with("/emby") {
-            format!("{emby_url}{suffix}")
-        } else {
-            format!("{emby_url}/emby{suffix}")
-        }
-    };
-
-    // 1. Verify token + candidate UserId together via GET /emby/Users/{id}
+    // 1. Verify token + candidate UserId together via GET /emby/Users/{id} (with /Users/{id} 404 fallback)
     if let Some(uid) = candidate_uid.filter(|u| is_safe_emby_user_id(u)) {
-        let url = endpoint(&format!("/Users/{}", urlencoding::encode(uid.trim())));
-        match http
-            .get(&url)
-            .header("X-Emby-Token", token)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
+        let suffix = format!("/Users/{}", urlencoding::encode(uid.trim()));
+        match get_emby_endpoint_with_jellyfin_fallback(http, emby_url, &suffix, token).await {
             Ok(resp) if resp.status() == StatusCode::OK => {
                 if let Ok(v) = resp.json::<Value>().await
                     && let Some(id) = v.get("Id").and_then(Value::as_str).map(str::trim)
@@ -1146,14 +1162,8 @@ async fn probe_emby_token_upstream(
         }
     }
 
-    // 2. Verify token via GET /emby/Sessions and extract UserId by DeviceId or sole session
-    match http
-        .get(endpoint("/Sessions"))
-        .header("X-Emby-Token", token)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
+    // 2. Verify token via GET /emby/Sessions (with /Sessions 404 fallback) and extract UserId by DeviceId or sole session
+    match get_emby_endpoint_with_jellyfin_fallback(http, emby_url, "/Sessions", token).await {
         Ok(resp) if resp.status() == StatusCode::OK => {
             if let Ok(sessions) = resp.json::<Vec<Value>>().await {
                 let target_dev = device_id.unwrap_or("").trim();
@@ -1202,13 +1212,8 @@ async fn probe_emby_token_upstream(
         _ => {}
     }
 
-    // 3. Emby 4.8+ / Jellyfin fallback: GET /emby/System/Endpoint
-    match http
-        .get(endpoint("/System/Endpoint"))
-        .header("X-Emby-Token", token)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
+    // 3. Emby 4.8+ / Jellyfin fallback: GET /emby/System/Endpoint (with /System/Endpoint 404 fallback)
+    match get_emby_endpoint_with_jellyfin_fallback(http, emby_url, "/System/Endpoint", token).await
     {
         Ok(resp) if resp.status() == StatusCode::OK => {
             if let Ok(v) = resp.json::<Value>().await
@@ -1227,14 +1232,8 @@ async fn probe_emby_token_upstream(
         _ => {}
     }
 
-    // 4. Jellyfin fallback: GET /emby/Users/Me
-    match http
-        .get(endpoint("/Users/Me"))
-        .header("X-Emby-Token", token)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
+    // 4. Jellyfin fallback: GET /emby/Users/Me (with /Users/Me 404 fallback)
+    match get_emby_endpoint_with_jellyfin_fallback(http, emby_url, "/Users/Me", token).await {
         Ok(resp) if resp.status() == StatusCode::OK => {
             if let Ok(v) = resp.json::<Value>().await
                 && let Some(id) = v.get("Id").and_then(Value::as_str).map(str::trim)
@@ -1812,14 +1811,17 @@ pub async fn verify_playback_auth(
 ) -> Result<PlaybackAuthIdentity, PlaybackAuthRejection> {
     let query = uri.query();
     let claimed_uid = extract_emby_user_id(headers, query).unwrap_or_default();
+    let hmac_uid = extract_query_param_ci(query, &["uid"]).unwrap_or_default();
     let device_id = extract_emby_device_id(headers, query);
 
     let mut authed_method: Option<&'static str> = None;
     let mut verified_uid = String::new();
     let mut normalized_path: Option<String> = None;
     let mut is_admin_bypass = false;
+    let mut hmac_failed = false;
 
-    // 1. HMAC `sig` + `exp`
+    // 1. HMAC `sig` + `exp` (P1-01: verify strictly against pure query `uid` matching signer,
+    //    and on mismatch/expiry do NOT short-circuit 403 — fall through to Direct Emby / JWT / Emby Token!)
     let sig_param = extract_query_param_ci(query, &["sig"]);
     let exp_param = extract_query_param_ci(query, &["exp"]);
     if let (Some(sig), Some(exp_raw)) = (sig_param.as_deref(), exp_param.as_deref()) {
@@ -1828,17 +1830,15 @@ pub async fn verify_playback_auth(
             storage,
             pick_code,
             path,
-            &claimed_uid,
+            &hmac_uid,
             exp_raw,
             sig,
         ) {
             authed_method = Some("hmac");
-            verified_uid = claimed_uid.clone();
+            verified_uid = hmac_uid;
             normalized_path = Some(norm);
         } else {
-            return Err(PlaybackAuthRejection::Forbidden(
-                "invalid or expired playback signature".into(),
-            ));
+            hmac_failed = true;
         }
     }
 
@@ -1945,6 +1945,10 @@ pub async fn verify_playback_auth(
         if compat_open {
             authed_method = Some("compat_open");
             verified_uid = claimed_uid.clone();
+        } else if hmac_failed {
+            return Err(PlaybackAuthRejection::Forbidden(
+                "invalid or expired playback signature".into(),
+            ));
         } else {
             return Err(PlaybackAuthRejection::Unauthorized(
                 "playback authentication required (valid HMAC sig+exp, Emby token/api_key, or JWT)"
@@ -2317,6 +2321,227 @@ mod tests {
         assert_eq!(
             extract_emby_user_id(&lux_hdrs, Some("api_key=luxpb_tok")).as_deref(),
             Some("lux-hdr-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_01_verify_playback_auth_uses_pure_query_uid_and_falls_back_on_expired_hmac() {
+        use axum::routing::get;
+        use hexgate_db::Database;
+        use tokio::net::TcpListener;
+
+        let mock_emby = axum::Router::new().route(
+            "/emby/Users/u-live",
+            get(|headers: HeaderMap| async move {
+                let tok = headers
+                    .get("x-emby-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if tok == "valid-user-token" {
+                    (StatusCode::OK, Json(json!({ "Id": "u-live", "Name": "Live" })))
+                } else {
+                    (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad token" })))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "admin-emby-key".into();
+        }
+        state
+            .services
+            .economy
+            .ensure_user_account("u-live", "Live")
+            .await
+            .unwrap();
+
+        // 1. Signed with empty uid="": extra Authorization UserId or ?UserId must NOT break HMAC verification!
+        let signed_no_uid = sign_playback_url(
+            &state.strm_sign_secret_bytes(),
+            "/strm/api/302?storage=115&pickcode=pc100",
+            "",
+            3600,
+        );
+        let uri_with_extra_userid: Uri = format!("{signed_no_uid}&UserId=header-or-query-noise")
+            .parse()
+            .unwrap();
+        let mut noisy_headers = HeaderMap::new();
+        noisy_headers.insert(
+            "x-emby-authorization",
+            HeaderValue::from_static("MediaBrowser Client=\"Infuse\", UserId=\"spoof-hdr-uid\""),
+        );
+        let ok_hmac = verify_playback_auth(
+            &state,
+            &noisy_headers,
+            &uri_with_extra_userid,
+            Some(SocketAddr::new("203.0.113.10".parse().unwrap(), 12345)),
+            "115",
+            "pc100",
+            "",
+        )
+        .await
+        .expect("HMAC signed with pure query uid=\"\" must succeed despite header/UserId noise");
+        assert_eq!(ok_hmac.method, "hmac");
+        assert_eq!(ok_hmac.emby_user_id, "");
+
+        // 2. Expired HMAC + valid Emby Token MUST fall back to Emby Token auth instead of short-circuit 403!
+        let past_exp = Utc::now().timestamp() - 60;
+        let expired_sig = compute_playback_hmac(
+            &state.strm_sign_secret_bytes(),
+            "115",
+            "pc100",
+            "",
+            "u-live",
+            past_exp,
+        );
+        let expired_uri: Uri = format!(
+            "/strm/api/302?storage=115&pickcode=pc100&uid=u-live&exp={past_exp}&sig={expired_sig}"
+        )
+        .parse()
+        .unwrap();
+        let mut token_headers = HeaderMap::new();
+        token_headers.insert("x-emby-token", HeaderValue::from_static("valid-user-token"));
+        let fallback_ok = verify_playback_auth(
+            &state,
+            &token_headers,
+            &expired_uri,
+            Some(SocketAddr::new("203.0.113.10".parse().unwrap(), 12345)),
+            "115",
+            "pc100",
+            "",
+        )
+        .await
+        .expect("expired HMAC with valid X-Emby-Token must fall back and succeed");
+        assert_eq!(fallback_ok.method, "emby_token");
+        assert_eq!(fallback_ok.emby_user_id, "u-live");
+
+        // 3. Expired HMAC + valid Direct Emby loopback peer MUST also fall back cleanly
+        let direct_ok = verify_playback_auth(
+            &state,
+            &HeaderMap::new(),
+            &expired_uri,
+            Some(SocketAddr::new("127.0.0.1".parse().unwrap(), 54321)),
+            "115",
+            "pc100",
+            "",
+        )
+        .await
+        .expect("expired HMAC from loopback direct Emby peer must fall back and succeed");
+        assert_eq!(direct_ok.method, "direct_emby_server");
+
+        // 4. Expired/forged HMAC with NO valid fallback credentials returns 403 Forbidden
+        let err = verify_playback_auth(
+            &state,
+            &HeaderMap::new(),
+            &expired_uri,
+            Some(SocketAddr::new("203.0.113.10".parse().unwrap(), 12345)),
+            "115",
+            "pc100",
+            "",
+        )
+        .await
+        .expect_err("expired HMAC with no fallback must fail");
+        assert!(matches!(err, PlaybackAuthRejection::Forbidden(_)));
+    }
+
+    #[tokio::test]
+    async fn p1_04_probe_emby_token_upstream_jellyfin_fallback_without_emby_prefix() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        // Jellyfin 10.9+ upstream: ALL `/emby/*` paths return 404; root paths serve real responses.
+        let mock_jf = axum::Router::new()
+            .route("/emby/Users/{id}", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/emby/Sessions", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/emby/System/Endpoint", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/emby/Users/Me", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/Users/jf-u1",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-user") {
+                        (StatusCode::OK, Json(json!({ "Id": "jf-u1" })))
+                    } else {
+                        (StatusCode::FORBIDDEN, Json(json!({})))
+                    }
+                }),
+            )
+            .route(
+                "/Sessions",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-sess") {
+                        (
+                            StatusCode::OK,
+                            Json(json!([
+                                { "DeviceId": "dev-a", "UserId": "jf-u2" },
+                                { "DeviceId": "dev-b", "UserId": "jf-u3" }
+                            ])),
+                        )
+                    } else {
+                        (StatusCode::FORBIDDEN, Json(json!([])))
+                    }
+                }),
+            )
+            .route(
+                "/System/Endpoint",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-ep") {
+                        (StatusCode::OK, Json(json!({ "IsLocal": true, "IsInNetwork": true })))
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(json!({})))
+                    }
+                }),
+            )
+            .route(
+                "/Users/Me",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-me") {
+                        (StatusCode::OK, Json(json!({ "Id": "jf-me-9" })))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({})))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_jf).await;
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. /emby/Users/jf-u1 (404) -> /Users/jf-u1 (200)
+        assert_eq!(
+            probe_emby_token_upstream(&http, &base, "tok-user", Some("jf-u1"), None).await,
+            (true, "jf-u1".to_owned(), true)
+        );
+        // 2. /emby/Sessions (404) -> /Sessions (200) with DeviceId match
+        assert_eq!(
+            probe_emby_token_upstream(&http, &base, "tok-sess", None, Some("dev-a")).await,
+            (true, "jf-u2".to_owned(), true)
+        );
+        // 3. /emby/System/Endpoint (404) -> /System/Endpoint (200)
+        assert_eq!(
+            probe_emby_token_upstream(&http, &base, "tok-ep", None, None).await,
+            (true, String::new(), true)
+        );
+        // 4. /emby/Users/Me (404) -> /Users/Me (200)
+        assert_eq!(
+            probe_emby_token_upstream(&http, &base, "tok-me", None, None).await,
+            (true, "jf-me-9".to_owned(), true)
         );
     }
 }

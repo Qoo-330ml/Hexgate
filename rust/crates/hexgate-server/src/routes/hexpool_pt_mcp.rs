@@ -15,12 +15,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use hexgate_core::config::{DownloaderPathMapping, HexPoolConfig, PluginInstanceConfig};
-use hexgate_core::{HexError, StorageDriver};
-use hexgate_db::{
-    CustomPtAdapterRow, HexPoolPublishedFileRow, MediaItemRow, MediaPipelineJobRow,
-    ShareTransferSnapshotRow, SubscriptionRow, SystemLogQuery,
+use futures_util::future::join_all;
+use hexgate_core::config::{
+    is_secret_mask_sentinel, DownloaderPathMapping, HexPoolConfig, PluginInstanceConfig,
 };
+use hexgate_core::{HexError, StorageDriver, VfsKind};
+use hexgate_db::{
+    binding_scope_for_strm_task, CustomPtAdapterRow, HexPoolPublishedFileRow, MediaItemRow,
+    MediaPipelineJobRow, MediaSeasonRow, ShareTransferSnapshotRow, SystemLogQuery,
+};
+use hexgate_organizer::MEDIA_ERROR_SNAPSHOT_MISSING;
+use hexgate_services::hexpool::HexPoolPurityFilter;
 use hexgate_services::{
     build_ws_url, builtin_pt_site_catalog, fetch_cookiecloud, find_pt_preset_by_id,
     match_pt_preset_by_host, sync_cookies_to_pt_instances, verify_webhook_signature,
@@ -41,7 +46,11 @@ use hexgate_sources::ptadapter::{
 };
 use hexgate_sources::ptcatalog;
 use hexgate_sources::SearchQuery;
-use hexgate_strm::StrmRunOptions;
+use hexgate_strm::{
+    resolve_account_key, resolve_effective_task_for_driver, scoped_baseline_task_key,
+    StrmRunOptions,
+};
+use hexgate_subscription::{CandidateInput, MediaIdentityMeta, QualityPreference};
 use hexgate_upload::TaskKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -468,16 +477,19 @@ fn build_hexpool_accounts_115(state: &AppState, cfg: &hexgate_core::HexgateConfi
         } else {
             acc.role.trim()
         };
-        let uid = acc
-            .extra
-            .get("uid")
-            .or_else(|| acc.extra.get("user_id"))
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            })
-            .unwrap_or_default();
+        let uid = if !acc.user_id.trim().is_empty() {
+            acc.user_id.trim().to_owned()
+        } else {
+            acc.extra
+                .get("uid")
+                .or_else(|| acc.extra.get("user_id"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default()
+        };
         accounts_115.push(json!({
             "id": name,
             "name": name,
@@ -531,13 +543,7 @@ fn build_hexpool_accounts_115(state: &AppState, cfg: &hexgate_core::HexgateConfi
 }
 
 fn build_hexpool_share_scopes(cfg: &hexgate_core::HexgateConfig) -> (Vec<Value>, Vec<Value>) {
-    let excludes: Vec<String> = cfg
-        .hexpool
-        .exclude_dirs
-        .iter()
-        .map(|s| hexgate_core::normalize_cloud_path(s))
-        .filter(|s| s != "/")
-        .collect();
+    let filter = HexPoolPurityFilter::from_config(&cfg.hexpool);
 
     let mut share_scopes = Vec::new();
     let mut excluded_scopes = Vec::new();
@@ -546,23 +552,30 @@ fn build_hexpool_share_scopes(cfg: &hexgate_core::HexgateConfig) -> (Vec<Value>,
         let sn = task.storage_name.trim();
         let is_115 = (st.is_empty()
             || st.eq_ignore_ascii_case("115")
-            || st.eq_ignore_ascii_case("p115"))
+            || st.eq_ignore_ascii_case("p115")
+            || st.eq_ignore_ascii_case("dual115")
+            || st.eq_ignore_ascii_case("115open"))
             && (sn.is_empty()
                 || sn.eq_ignore_ascii_case("115")
                 || sn.eq_ignore_ascii_case("p115")
+                || sn.eq_ignore_ascii_case("dual115")
+                || sn.eq_ignore_ascii_case("115open")
                 || cfg
                     .cookies
                     .main_cookies
                     .iter()
                     .chain(cfg.cookies.guest_cookies.iter())
-                    .any(|c| c.name.trim().eq_ignore_ascii_case(sn)));
+                    .any(|c| c.name.trim().eq_ignore_ascii_case(sn))
+                || cfg
+                    .open_platform
+                    .accounts
+                    .iter()
+                    .any(|a| a.name.trim().eq_ignore_ascii_case(sn)));
         let norm_path = hexgate_core::normalize_cloud_path(&task.path);
         if !is_115 || task.path.trim().is_empty() {
             continue;
         }
-        let is_excluded = excludes.iter().any(|ex| {
-            norm_path == *ex || norm_path.starts_with(&format!("{ex}/"))
-        });
+        let is_excluded = filter.is_excluded_dir(&norm_path);
         let driver_name = if !sn.is_empty() {
             sn.to_owned()
         } else {
@@ -614,6 +627,9 @@ fn normalize_hexpool_exclude_dirs(raw: &[String]) -> Vec<String> {
 }
 
 fn spawn_hexpool_async_sync(state: AppState) {
+    if !state.config.read().hexpool.enabled {
+        return;
+    }
     state.set_hexpool_sync_running(true);
     tokio::spawn(async move {
         match crate::scheduler::run_hexpool_sync_once(&state).await {
@@ -914,7 +930,7 @@ async fn hexpool_update_config(
             if matches!(
                 k.as_str(),
                 "node_token" | "apply_secret" | "callback_secret"
-            ) && v.as_str().is_some_and(|s| s == "********")
+            ) && v.as_str().is_some_and(is_secret_mask_sentinel)
             {
                 continue;
             }
@@ -939,7 +955,7 @@ async fn hexpool_update_config(
                 next_hp.node_token.clear();
             }
         }
-        Some("********") | Some("") => {
+        Some(v) if v.trim().is_empty() || is_secret_mask_sentinel(v) => {
             if same_gateway_node {
                 next_hp.node_token = existing.hexpool.node_token.clone();
             } else {
@@ -952,7 +968,14 @@ async fn hexpool_update_config(
     }
 
     match explicit_apply_secret {
-        None | Some("********") | Some("") => {
+        None => {
+            if same_gateway_node {
+                next_hp.apply_secret = existing.hexpool.apply_secret.clone();
+            } else {
+                next_hp.apply_secret.clear();
+            }
+        }
+        Some(v) if v.trim().is_empty() || is_secret_mask_sentinel(v) => {
             if same_gateway_node {
                 next_hp.apply_secret = existing.hexpool.apply_secret.clone();
             } else {
@@ -965,7 +988,10 @@ async fn hexpool_update_config(
     }
 
     match explicit_callback_secret {
-        None | Some("********") => {
+        None => {
+            next_hp.callback_secret = existing.hexpool.callback_secret.clone();
+        }
+        Some(v) if is_secret_mask_sentinel(v) => {
             next_hp.callback_secret = existing.hexpool.callback_secret.clone();
         }
         Some(v) => {
@@ -987,12 +1013,15 @@ async fn hexpool_update_config(
 
     let mut next = existing.clone();
     next.hexpool = next_hp;
+    let should_sync = next.hexpool.enabled;
     let hp_for_svc = next.hexpool.clone();
     let masked = next.masked_for_api().hexpool;
     match state.persist_config(None, next) {
         Ok(rev) => {
             state.services.hexpool.update_config(hp_for_svc).await;
-            spawn_hexpool_async_sync(state.clone());
+            if should_sync {
+                spawn_hexpool_async_sync(state.clone());
+            }
             let status_obj = build_hexpool_status_bundle(&state, false)
                 .await
                 .map(|(st, _, _, _)| st)
@@ -1087,7 +1116,7 @@ async fn hexpool_apply(
         existing.hexpool.callback_url.trim().to_owned()
     };
     let callback_secret = if !input.callback_secret.trim().is_empty()
-        && input.callback_secret.trim() != "********"
+        && !is_secret_mask_sentinel(&input.callback_secret)
     {
         input.callback_secret.trim().to_owned()
     } else if !existing.hexpool.callback_secret.trim().is_empty() {
@@ -1180,7 +1209,7 @@ async fn hexpool_apply_status_impl(
         existing.hexpool.node_id.trim().to_owned()
     };
     let apply_secret = if !input.apply_secret.trim().is_empty()
-        && input.apply_secret.trim() != "********"
+        && !is_secret_mask_sentinel(&input.apply_secret)
     {
         input.apply_secret.trim().to_owned()
     } else {
@@ -1285,7 +1314,7 @@ async fn hexpool_register(
         existing.hexpool.callback_url.trim().to_owned()
     };
     let callback_secret = if !input.callback_secret.trim().is_empty()
-        && input.callback_secret.trim() != "********"
+        && !is_secret_mask_sentinel(&input.callback_secret)
     {
         input.callback_secret.trim().to_owned()
     } else if !existing.hexpool.callback_secret.trim().is_empty() {
@@ -1501,11 +1530,11 @@ async fn hexpool_published(
 
     let has_extra_filters = !q.driver_name.trim().is_empty() || !q.publish_origin.trim().is_empty();
     let result = if has_extra_filters {
-        let drv = (!q.driver_name.trim().is_empty()).then_some(q.driver_name.trim());
+        let drv = q.driver_name.trim();
         let enabled_only = effective_status == "enabled";
         match state
             .store
-            .list_hexpool_published_files(drv, enabled_only, 1000, 0)
+            .list_all_hexpool_published_files(drv, enabled_only)
             .await
         {
             Ok(all_rows) => {
@@ -1639,37 +1668,37 @@ fn collect_hexpool_scan_roots(
         return roots;
     }
 
-    let excludes: Vec<String> = cfg
-        .hexpool
-        .exclude_dirs
-        .iter()
-        .map(|s| hexgate_core::normalize_cloud_path(s))
-        .filter(|s| s != "/")
-        .collect();
+    let filter = HexPoolPurityFilter::from_config(&cfg.hexpool);
 
     for task in &cfg.strm.tasks {
         let st = task.storage_type.trim();
         let sn = task.storage_name.trim();
         let is_115 = (st.is_empty()
             || st.eq_ignore_ascii_case("115")
-            || st.eq_ignore_ascii_case("p115"))
+            || st.eq_ignore_ascii_case("p115")
+            || st.eq_ignore_ascii_case("dual115")
+            || st.eq_ignore_ascii_case("115open"))
             && (sn.is_empty()
                 || sn.eq_ignore_ascii_case("115")
                 || sn.eq_ignore_ascii_case("p115")
+                || sn.eq_ignore_ascii_case("dual115")
+                || sn.eq_ignore_ascii_case("115open")
                 || cfg
                     .cookies
                     .main_cookies
                     .iter()
                     .chain(cfg.cookies.guest_cookies.iter())
-                    .any(|c| c.name.trim().eq_ignore_ascii_case(sn)));
+                    .any(|c| c.name.trim().eq_ignore_ascii_case(sn))
+                || cfg
+                    .open_platform
+                    .accounts
+                    .iter()
+                    .any(|a| a.name.trim().eq_ignore_ascii_case(sn)));
         if !is_115 || task.path.trim().is_empty() {
             continue;
         }
         let norm_path = hexgate_core::normalize_cloud_path(&task.path);
-        let is_excluded = excludes
-            .iter()
-            .any(|ex| norm_path == *ex || norm_path.starts_with(&format!("{ex}/")));
-        if !is_excluded {
+        if !filter.is_excluded_dir(&norm_path) {
             push_unique_root(&mut roots, &mut seen, &norm_path);
         }
     }
@@ -1677,10 +1706,7 @@ fn collect_hexpool_scan_roots(
     if roots.is_empty() {
         for dir in &cfg.hexpool.publish_dirs {
             let norm_path = hexgate_core::normalize_cloud_path(dir);
-            let is_excluded = excludes
-                .iter()
-                .any(|ex| norm_path == *ex || norm_path.starts_with(&format!("{ex}/")));
-            if !is_excluded {
+            if !filter.is_excluded_dir(&norm_path) {
                 push_unique_root(&mut roots, &mut seen, &norm_path);
             }
         }
@@ -1774,12 +1800,103 @@ async fn run_hexpool_scan_and_sync_inner(
     state.services.hexpool.update_config(cfg.hexpool.clone()).await;
 
     let roots = collect_hexpool_scan_roots(&cfg, roots_override);
+
+    // P1-38 + P1-39: When effective share roots are empty (either no 115 STRM paths configured
+    // or all paths excluded by `exclude_dirs`), perform a full unpublish locally and on the
+    // remote gateway (without 500/1000-row truncation) instead of re-publishing stale rows.
+    if roots.is_empty() {
+        let driver_filter = driver_override.map(str::trim).unwrap_or("");
+        let mut report = HexPoolScanReport {
+            driver_name: if driver_filter.is_empty() {
+                "115".to_owned()
+            } else {
+                driver_filter.to_owned()
+            },
+            ..Default::default()
+        };
+        let mut synced_remote = false;
+        if delete_stale {
+            let existing_rows = state
+                .store
+                .list_all_hexpool_published_files(driver_filter, false)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            let mut drivers_to_prune: Vec<String> = Vec::new();
+            let mut seen_drivers: HashSet<String> = HashSet::new();
+            let mut candidate_revoke_shas: Vec<String> = Vec::new();
+            let mut seen_shas: HashSet<String> = HashSet::new();
+
+            for row in &existing_rows {
+                let drv = row.driver_name.trim();
+                if !drv.is_empty() && seen_drivers.insert(drv.to_ascii_lowercase()) {
+                    drivers_to_prune.push(drv.to_owned());
+                }
+                if row.enabled && !row.user_disabled {
+                    let sha = row.sha1.trim().to_ascii_uppercase();
+                    if !sha.is_empty() && seen_shas.insert(sha.clone()) {
+                        candidate_revoke_shas.push(sha);
+                    }
+                }
+            }
+            if !driver_filter.is_empty() && seen_drivers.insert(driver_filter.to_ascii_lowercase())
+            {
+                drivers_to_prune.push(driver_filter.to_owned());
+            }
+
+            let mut total_pruned = 0usize;
+            for drv in &drivers_to_prune {
+                let pruned = state
+                    .store
+                    .delete_hexpool_published_files_not_in_keys(drv, &[])
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                total_pruned += pruned as usize;
+            }
+            report.stale_pruned = total_pruned;
+
+            let revoke_shas: Vec<String> = if driver_filter.is_empty() {
+                candidate_revoke_shas
+            } else {
+                let still_enabled: HashSet<String> = state
+                    .store
+                    .list_all_hexpool_published_files("", true)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.sha1.trim().to_ascii_uppercase())
+                    .collect();
+                candidate_revoke_shas
+                    .into_iter()
+                    .filter(|sha| !still_enabled.contains(sha))
+                    .collect()
+            };
+
+            if !revoke_shas.is_empty()
+                && !cfg.hexpool.pool_url.trim().is_empty()
+                && !cfg.hexpool.node_token.trim().is_empty()
+            {
+                let gateway = HexPoolGatewayClient::from_config(&cfg.hexpool);
+                match gateway.unpublish_batch(&revoke_shas).await {
+                    Ok(r) => {
+                        report.gateway_revoked = r.deleted;
+                        synced_remote = true;
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("gateway unpublish: {e}"));
+                    }
+                }
+            }
+        }
+        return Ok(format_hexpool_scan_response(&report, 0, 0, synced_remote));
+    }
+
     let Some((driver_name, driver)) = resolve_hexpool_scan_driver(state, driver_override) else {
-        // Fallback when no 115 storage driver is mounted: sync already-indexed enabled rows
+        // Fallback when no 115 storage driver is mounted: sync ALL already-indexed enabled rows
+        // (P1-39: no 500-row truncation).
         let enabled_rows = state
-            .services
-            .hexpool
-            .browse_published("", 500)
+            .store
+            .list_all_hexpool_published_files(driver_override.unwrap_or(""), true)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let hp_cfg = cfg.hexpool;
@@ -1814,33 +1931,9 @@ async fn run_hexpool_scan_and_sync_inner(
         return Ok(resp);
     };
 
-    if roots.is_empty() {
-        let enabled_rows = state
-            .services
-            .hexpool
-            .browse_published("", 500)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let mut report = HexPoolScanReport {
-            driver_name,
-            ..Default::default()
-        };
-        let mut synced_remote = false;
-        if !cfg.hexpool.pool_url.trim().is_empty() && !cfg.hexpool.node_token.trim().is_empty() {
-            let gateway = HexPoolGatewayClient::from_config(&cfg.hexpool);
-            let meta: Vec<ResourceMetadata> =
-                enabled_rows.iter().map(ResourceMetadata::from).collect();
-            if let Ok(r) = gateway.publish_batch(&meta).await {
-                report.gateway_upserted = r.upserted;
-                synced_remote = true;
-            }
-        }
-        return Ok(format_hexpool_scan_response(&report, 0, 0, synced_remote));
-    }
-
     let before_shas: HashSet<String> = state
         .store
-        .list_hexpool_published_files(Some(&driver_name), false, 1000, 0)
+        .list_all_hexpool_published_files(&driver_name, false)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -1864,7 +1957,7 @@ async fn run_hexpool_scan_and_sync_inner(
 
     let after_rows = state
         .store
-        .list_hexpool_published_files(Some(&driver_name), true, 1000, 0)
+        .list_all_hexpool_published_files(&driver_name, true)
         .await
         .unwrap_or_default();
     let added = after_rows
@@ -2384,13 +2477,9 @@ async fn enqueue_hexpool_receive_pipelines(
             meta.organizer_task_index,
         );
 
-        let should_enqueue = if let Some(explicit) = auto_pipeline_override {
-            explicit
-        } else {
-            auto_pipeline_flag
-                || share_auto_strm
-                || matched_org.as_ref().is_some_and(|(_, t)| t.enabled)
-        };
+        // P1-40: Strictly honor `cfg.hexpool.auto_pipeline` (unless explicitly overridden in
+        // request); never force-start auto organize/STRM pipelines when `auto_pipeline == false`.
+        let should_enqueue = auto_pipeline_override.unwrap_or(auto_pipeline_flag);
         if !should_enqueue {
             continue;
         }
@@ -2506,6 +2595,12 @@ async fn enqueue_hexpool_receive_pipelines(
         };
 
         if let Ok(job_id) = state.store.create_media_pipeline_job(&job).await {
+            if snapshot_id > 0 {
+                let _ = state
+                    .store
+                    .bind_share_transfer_snapshot_pipeline(snapshot_id, job_id)
+                    .await;
+            }
             job_ids.push(job_id);
             state.emit_system_log(
                 "info",
@@ -2520,6 +2615,18 @@ async fn enqueue_hexpool_receive_pipelines(
     }
 
     job_ids
+}
+
+fn is_hexpool_receive_rate_limited(err: &HexError) -> bool {
+    match err {
+        HexError::RateLimited(_) => true,
+        HexError::Upstream { code: 429, .. } => true,
+        HexError::Upstream { message, .. } | HexError::Other(message) => {
+            let upper = message.to_ascii_uppercase();
+            upper.contains("RATE_LIMITED") || upper.contains("429")
+        }
+        _ => false,
+    }
 }
 
 async fn execute_hexpool_receive_task(
@@ -2537,41 +2644,105 @@ async fn execute_hexpool_receive_task(
     };
     let mut all_pipeline_job_ids = Vec::new();
 
-    for meta in &items_meta {
+    // P1-40: Group items by normalized `(driver, target_dir)` while preserving first-seen group
+    // order so `receive_batch_instant_transfer` resolves each target directory CID and existing
+    // SHA-1 listing ONCE per batch, applies in-batch pacing, and retries RATE_LIMITED/429 with
+    // exponential backoff.
+    let mut group_order: Vec<(String, String)> = Vec::new();
+    let mut group_display: HashMap<(String, String), (String, String)> = HashMap::new();
+    let mut grouped_items: HashMap<(String, String), Vec<HexPoolReceiveItemMeta>> = HashMap::new();
+
+    for meta in items_meta {
         let item_driver = if !meta.receive_driver.trim().is_empty() {
             meta.receive_driver.trim().to_owned()
         } else {
             default_driver.clone()
         };
-        let item_dir = if !meta.receive_dir.trim().is_empty() {
-            meta.receive_dir.trim().to_owned()
+        let raw_dir = if !meta.receive_dir.trim().is_empty() {
+            meta.receive_dir.trim()
         } else {
-            default_dir.clone()
+            default_dir.as_str()
         };
-        let input = ReceiveItemInput {
-            sha1: meta.sha1.trim().to_owned(),
-            file_size: meta.file_size,
-            file_name: meta.file_name.trim().to_owned(),
+        let item_dir = if raw_dir.is_empty() {
+            String::new()
+        } else {
+            hexgate_core::normalize_cloud_path(raw_dir)
         };
-        match state
-            .services
-            .hexpool
-            .receive_batch_instant_transfer(
-                &gateway,
-                std::slice::from_ref(&input),
-                (!item_driver.is_empty()).then_some(item_driver.as_str()),
-                (!item_dir.is_empty()).then_some(item_dir.as_str()),
-            )
-            .await
-        {
-            Ok(batch_res) => {
-                let single_meta = std::slice::from_ref(meta);
+        let key = (item_driver.to_ascii_lowercase(), item_dir.clone());
+        if !grouped_items.contains_key(&key) {
+            group_order.push(key.clone());
+            group_display.insert(key.clone(), (item_driver, item_dir));
+        }
+        grouped_items.entry(key).or_default().push(meta);
+    }
+
+    const INTER_GROUP_PACE_MS: u64 = 400;
+    const GROUP_RETRY_BACKOFF_MS: [u64; 3] = [500, 1500, 3000];
+    let mut prev_group_touched_remote = false;
+
+    for key in group_order {
+        let Some(group_metas) = grouped_items.remove(&key) else {
+            continue;
+        };
+        let (group_driver, group_dir) = group_display
+            .remove(&key)
+            .unwrap_or_else(|| (default_driver.clone(), default_dir.clone()));
+
+        if prev_group_touched_remote {
+            tokio::time::sleep(Duration::from_millis(INTER_GROUP_PACE_MS)).await;
+        }
+
+        let inputs: Vec<ReceiveItemInput> = group_metas
+            .iter()
+            .map(|meta| ReceiveItemInput {
+                sha1: meta.sha1.trim().to_owned(),
+                file_size: meta.file_size,
+                file_name: meta.file_name.trim().to_owned(),
+            })
+            .collect();
+
+        let mut batch_res_opt = None;
+        let mut last_err: Option<HexError> = None;
+        for attempt in 0..=GROUP_RETRY_BACKOFF_MS.len() {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(GROUP_RETRY_BACKOFF_MS[attempt - 1]))
+                    .await;
+            }
+            match state
+                .services
+                .hexpool
+                .receive_batch_instant_transfer(
+                    &gateway,
+                    &inputs,
+                    (!group_driver.is_empty()).then_some(group_driver.as_str()),
+                    (!group_dir.is_empty()).then_some(group_dir.as_str()),
+                )
+                .await
+            {
+                Ok(res) => {
+                    batch_res_opt = Some(res);
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    let retryable = is_hexpool_receive_rate_limited(&e)
+                        && attempt < GROUP_RETRY_BACKOFF_MS.len();
+                    last_err = Some(e);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+
+        match batch_res_opt {
+            Some(batch_res) => {
                 let pipe_ids = enqueue_hexpool_receive_pipelines(
                     &state,
-                    single_meta,
+                    &group_metas,
                     &batch_res,
-                    &item_driver,
-                    &item_dir,
+                    &group_driver,
+                    &group_dir,
                     auto_pipeline,
                 )
                 .await;
@@ -2579,8 +2750,12 @@ async fn execute_hexpool_receive_task(
                 aggregate.succeeded += batch_res.succeeded;
                 aggregate.existed += batch_res.existed;
                 aggregate.failed += batch_res.failed;
-                for outcome in batch_res.outcomes {
+                let mut touched_remote = false;
+                for (idx, outcome) in batch_res.outcomes.into_iter().enumerate() {
                     let is_existed = outcome.existed || outcome.status == "existed";
+                    if !is_existed {
+                        touched_remote = true;
+                    }
                     let is_ok = outcome.status == "success" || is_existed;
                     let method = if is_existed {
                         "existed"
@@ -2589,10 +2764,14 @@ async fn execute_hexpool_receive_task(
                     } else {
                         "failed"
                     };
+                    let fallback_name = group_metas
+                        .get(idx)
+                        .map(|m| m.file_name.trim().to_owned())
+                        .unwrap_or_default();
                     let file_name = if !outcome.file_name.trim().is_empty() {
                         outcome.file_name.clone()
                     } else {
-                        meta.file_name.clone()
+                        fallback_name
                     };
                     state.record_hexpool_receive_task_item(
                         &task_id,
@@ -2600,7 +2779,7 @@ async fn execute_hexpool_receive_task(
                             ok: is_ok,
                             existed: is_existed,
                             method: method.into(),
-                            remote_dir: item_dir.clone(),
+                            remote_dir: group_dir.clone(),
                             file_name,
                             file_id: outcome.pick_code.clone(),
                             holder_alias: String::new(),
@@ -2610,35 +2789,41 @@ async fn execute_hexpool_receive_task(
                     );
                     aggregate.outcomes.push(outcome);
                 }
+                prev_group_touched_remote = touched_remote;
             }
-            Err(e) => {
-                let err_msg = e.to_string();
-                aggregate.failed += 1;
-                aggregate
-                    .outcomes
-                    .push(hexgate_services::ReceiveItemOutcome {
-                        sha1: meta.sha1.trim().to_owned(),
-                        file_name: meta.file_name.trim().to_owned(),
-                        status: "failed".into(),
-                        existed: false,
-                        pick_code: String::new(),
-                        error_message: err_msg.clone(),
-                        latency_ms: 0,
-                    });
-                state.record_hexpool_receive_task_item(
-                    &task_id,
-                    HexPoolReceiveTaskResult {
-                        ok: false,
-                        existed: false,
-                        method: "failed".into(),
-                        remote_dir: item_dir,
-                        file_name: meta.file_name.trim().to_owned(),
-                        file_id: String::new(),
-                        holder_alias: String::new(),
-                        error_code: String::new(),
-                        error_message: err_msg,
-                    },
-                );
+            None => {
+                let err_msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "hexpool batch receive failed".into());
+                prev_group_touched_remote = true;
+                for meta in &group_metas {
+                    aggregate.failed += 1;
+                    aggregate
+                        .outcomes
+                        .push(hexgate_services::ReceiveItemOutcome {
+                            sha1: meta.sha1.trim().to_owned(),
+                            file_name: meta.file_name.trim().to_owned(),
+                            status: "failed".into(),
+                            existed: false,
+                            pick_code: String::new(),
+                            error_message: err_msg.clone(),
+                            latency_ms: 0,
+                        });
+                    state.record_hexpool_receive_task_item(
+                        &task_id,
+                        HexPoolReceiveTaskResult {
+                            ok: false,
+                            existed: false,
+                            method: "failed".into(),
+                            remote_dir: group_dir.clone(),
+                            file_name: meta.file_name.trim().to_owned(),
+                            file_id: String::new(),
+                            holder_alias: String::new(),
+                            error_code: String::new(),
+                            error_message: err_msg.clone(),
+                        },
+                    );
+                }
             }
         }
     }
@@ -6282,7 +6467,7 @@ async fn update_custom_pt_adapter_settings(
             Value::String(s) => {
                 if s == "__CLEAR__" {
                     merged.remove(k);
-                } else if s.trim().is_empty() || s == "********" {
+                } else if s.trim().is_empty() || is_secret_mask_sentinel(s) {
                     // Preserve existing stored value when empty or masked sentinel
                 } else {
                     merged.insert(k.to_owned(), s.clone());
@@ -6829,7 +7014,7 @@ async fn put_pt_cookie_sync_config(
         }
         if let Some(v) = req.cookiecloud_password {
             let trimmed = v.trim();
-            if !trimmed.is_empty() && trimmed != hexgate_core::config::MASKED_SECRET_SENTINEL {
+            if !trimmed.is_empty() && !is_secret_mask_sentinel(trimmed) {
                 sc.cookiecloud_password = trimmed.to_owned();
             }
         }
@@ -6848,7 +7033,7 @@ async fn put_pt_cookie_sync_config(
         }
         if let Some(v) = req.extension_sync_token {
             let trimmed = v.trim();
-            if !trimmed.is_empty() && trimmed != hexgate_core::config::MASKED_SECRET_SENTINEL {
+            if !trimmed.is_empty() && !is_secret_mask_sentinel(trimmed) {
                 sc.extension_sync_token = trimmed.to_owned();
             }
         }
@@ -6925,7 +7110,7 @@ async fn run_pt_cookie_sync(
         sync_cfg.cookiecloud_uuid.trim().to_owned()
     };
     let cc_password = if !req.cookiecloud_password.trim().is_empty()
-        && req.cookiecloud_password.trim() != hexgate_core::config::MASKED_SECRET_SENTINEL
+        && !is_secret_mask_sentinel(&req.cookiecloud_password)
     {
         req.cookiecloud_password.trim().to_owned()
     } else {
@@ -8345,9 +8530,7 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
         } else {
             String::new()
         };
-        let password = if req.password.is_empty()
-            || req.password == hexgate_core::config::MASKED_SECRET_SENTINEL
-        {
+        let password = if req.password.is_empty() || is_secret_mask_sentinel(&req.password) {
             saved_inst
                 .as_ref()
                 .map(|i| i.password.clone())
@@ -11604,9 +11787,242 @@ fn mcp_arg_i64(args: &Value, key: &str, fallback: i64) -> i64 {
         .unwrap_or(fallback)
 }
 
+#[derive(Debug)]
 enum McpToolDispatchError {
     UnknownTool(String),
     Execution(String),
+}
+
+struct McpSubscriptionSearchGuard<'a> {
+    state: &'a AppState,
+    id: i64,
+}
+
+impl Drop for McpSubscriptionSearchGuard<'_> {
+    fn drop(&mut self) {
+        self.state.finish_subscription_search(self.id);
+    }
+}
+
+fn extract_share_snapshot_entries(
+    share_files: &[hexgate_core::VfsFile],
+    after_names: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut top_level_names = Vec::new();
+    let mut seen_top = HashSet::new();
+    for name in after_names {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && seen_top.insert(trimmed.to_ascii_lowercase()) {
+            top_level_names.push(trimmed.to_owned());
+        }
+    }
+
+    let mut snapshot_files = Vec::new();
+    let mut seen_files = HashSet::new();
+    for f in share_files {
+        let rel = f.path.trim().trim_start_matches('/');
+        let eff = if !rel.is_empty() { rel } else { f.name.trim() };
+        if eff.is_empty() {
+            continue;
+        }
+        if !f.is_dir && seen_files.insert(eff.to_ascii_lowercase()) {
+            snapshot_files.push(eff.to_owned());
+        }
+        if after_names.is_empty() {
+            let first_seg = eff.split('/').next().map(str::trim).unwrap_or("");
+            if !first_seg.is_empty() && seen_top.insert(first_seg.to_ascii_lowercase()) {
+                top_level_names.push(first_seg.to_owned());
+            }
+        }
+    }
+
+    (top_level_names, snapshot_files)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_mcp_share_transfer_pipeline_job(
+    state: &AppState,
+    cfg: &hexgate_core::HexgateConfig,
+    share_code: &str,
+    receive_code: &str,
+    save_path: &str,
+    driver_name: &str,
+    tmdb_id: i64,
+    media_type: &str,
+    top_level_names: &[String],
+    snapshot_files: &[String],
+) -> Result<(i64, i64, String, String), McpToolDispatchError> {
+    let matched_org = find_matching_hexpool_organizer_task(cfg, save_path, driver_name, None);
+    let org_idx = matched_org.as_ref().map(|(i, _)| *i).unwrap_or(0);
+    let org_task_opt = matched_org.map(|(_, t)| t);
+
+    let mut strm_indexes: Vec<i64> = Vec::new();
+    if let Some(ref ot) = org_task_opt
+        && ot.strm_task_index >= 0
+    {
+        strm_indexes.push(ot.strm_task_index);
+    } else {
+        for (si, st) in cfg.strm.tasks.iter().enumerate() {
+            if st.enabled
+                && (st.storage_type.trim().is_empty()
+                    || st.storage_type.trim().eq_ignore_ascii_case("115")
+                    || st.storage_type.trim().eq_ignore_ascii_case("p115"))
+            {
+                strm_indexes.push(si as i64);
+            }
+        }
+    }
+
+    let snap_id = if top_level_names.is_empty() && snapshot_files.is_empty() {
+        0
+    } else {
+        state
+            .store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                share_code: share_code.to_owned(),
+                receive_code: receive_code.to_owned(),
+                save_path: save_path.to_owned(),
+                task_index: org_idx,
+                top_level_json: serde_json::to_string(top_level_names)
+                    .unwrap_or_else(|_| "[]".into()),
+                files_json: serde_json::to_string(snapshot_files)
+                    .unwrap_or_else(|_| "[]".into()),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?
+    };
+
+    let media_type_norm = media_type.trim().to_ascii_lowercase();
+    let (job_status, error_code, error_message) = if snap_id == 0 {
+        (
+            "needs_review",
+            MEDIA_ERROR_SNAPSHOT_MISSING,
+            "转存完成但未能记录资源快照，已阻止自动整理",
+        )
+    } else {
+        ("pending", "", "")
+    };
+
+    let auto_strm = cfg.organizer.share_transfer.auto_generate_strm
+        || org_task_opt.as_ref().is_some_and(|t| t.auto_generate_strm);
+
+    let job_id = state
+        .store
+        .create_media_pipeline_job(&MediaPipelineJobRow {
+            id: 0,
+            correlation_id: format!("mcp-share-{share_code}-{}", Uuid::now_v7().simple()),
+            identity_mode: if tmdb_id > 0 { "locked" } else { "infer" }.into(),
+            origin: "mcp".into(),
+            subscription_id: 0,
+            media_request_id: 0,
+            media_type: if matches!(media_type_norm.as_str(), "movie" | "tv") {
+                media_type_norm
+            } else {
+                String::new()
+            },
+            tmdb_id,
+            canonical_title: String::new(),
+            original_title: String::new(),
+            media_year: 0,
+            season_number: None,
+            start_episode_number: 0,
+            total_episode_count: snapshot_files.len().max(top_level_names.len()).max(1) as i64,
+            organizer_task_index: org_idx,
+            strm_task_indexes_json: serde_json::to_string(&strm_indexes)
+                .unwrap_or_else(|_| "[]".into()),
+            auto_organize: true,
+            auto_generate_strm: auto_strm,
+            overwrite_existing: false,
+            snapshot_id: snap_id,
+            stage: "organize".into(),
+            status: job_status.to_owned(),
+            error_code: error_code.to_owned(),
+            error_message: error_message.to_owned(),
+            attempts: 0,
+            last_attempt_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+
+    if snap_id > 0 {
+        state
+            .store
+            .bind_share_transfer_snapshot_pipeline(snap_id, job_id)
+            .await
+            .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+    }
+
+    Ok((job_id, snap_id, job_status.to_owned(), error_code.to_owned()))
+}
+
+fn resolve_mcp_strm_account_key(
+    state: &AppState,
+    task: &hexgate_core::StrmTaskConfig,
+    driver: &dyn StorageDriver,
+) -> String {
+    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+        let cookies_cfg = state.config.read().cookies.clone();
+        let target_name = task.storage_name.trim();
+        let matched = if !target_name.is_empty() && !target_name.eq_ignore_ascii_case("115") {
+            cookies_cfg
+                .main_cookies
+                .iter()
+                .find(|a| a.enabled && a.name.trim().eq_ignore_ascii_case(target_name))
+        } else {
+            cookies_cfg
+                .main_cookies
+                .iter()
+                .find(|a| a.enabled && !a.cookie.trim().is_empty())
+        };
+        if let Some(acct) = matched {
+            let qk = acct.quota_key();
+            if !qk.trim().is_empty() {
+                return qk;
+            }
+        }
+    }
+    resolve_account_key("", driver)
+}
+
+async fn execute_mcp_subscriptions_discover(
+    tmdb: &hexgate_organizer::TmdbClient,
+    args: &Value,
+) -> Result<Value, McpToolDispatchError> {
+    let query = {
+        let q = mcp_arg_str(args, "query");
+        if !q.is_empty() {
+            q
+        } else {
+            mcp_arg_str(args, "q")
+        }
+    };
+    if query.is_empty() {
+        return Err(McpToolDispatchError::Execution("query 不能为空".into()));
+    }
+    let raw_kind = {
+        let k = mcp_arg_str(args, "kind");
+        if !k.is_empty() {
+            k
+        } else {
+            mcp_arg_str(args, "media_type")
+        }
+    };
+    let kind = match raw_kind.to_ascii_lowercase().as_str() {
+        "movie" => "movie",
+        "tv" => "tv",
+        _ => "multi",
+    };
+    let year_raw = mcp_arg_i64(args, "year", 0);
+    let year = (year_raw > 0).then_some(year_raw as i32);
+    let results = tmdb
+        .discover_search(kind, &query, year)
+        .await
+        .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+    Ok(json!({ "results": results }))
 }
 
 async fn dispatch_mcp_tool(
@@ -11882,16 +12298,32 @@ async fn dispatch_mcp_tool(
                 .ok_or_else(|| {
                     McpToolDispatchError::Execution("未能从 link 解析出有效的 115 分享码".into())
                 })?;
-            let driver = state
-                .pool115
-                .primary_driver()
-                .ok_or_else(|| McpToolDispatchError::Execution("未配置可用的 115 账号".into()))?;
+            let pwd = if !share_item.receive_code.trim().is_empty() {
+                share_item.receive_code.trim().to_owned()
+            } else {
+                mcp_arg_str(args, "receive_code")
+            };
+
+            let requested_storage = {
+                let s = mcp_arg_str(args, "storage");
+                if !s.is_empty() {
+                    s
+                } else {
+                    mcp_arg_str(args, "driver_name")
+                }
+            };
+            let driver = if !requested_storage.is_empty() {
+                state.resolve_115_driver_strict(&requested_storage)
+            } else {
+                state.pool115.primary_driver()
+            }
+            .ok_or_else(|| McpToolDispatchError::Execution("未配置可用的 115 账号".into()))?;
 
             let cfg = state.config.read().clone();
             let save_path = {
                 let configured = cfg.organizer.share_transfer.save_path.trim();
                 if !configured.is_empty() {
-                    configured.to_owned()
+                    hexgate_core::normalize_cloud_path(configured)
                 } else {
                     "/转存".to_owned()
                 }
@@ -11900,71 +12332,60 @@ async fn dispatch_mcp_tool(
                 .ensure_dir_path(&save_path)
                 .await
                 .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+
+            let before_names: HashSet<String> = driver
+                .list_dir(&dir_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
+            let share_entries = driver
+                .list_share_files_recursive(&share_item.share_code, &pwd, 4)
+                .await
+                .unwrap_or_default();
+
             driver
-                .receive_share(&share_item.share_code, &share_item.receive_code, &dir_id)
+                .receive_share(&share_item.share_code, &pwd, &dir_id)
                 .await
                 .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
 
+            let after_names: Vec<String> = driver
+                .list_dir(&dir_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.name)
+                .filter(|n| !before_names.contains(n))
+                .collect();
+            let (top_level_names, snapshot_files) =
+                extract_share_snapshot_entries(&share_entries, &after_names);
+
             let tmdb_id = mcp_arg_i64(args, "tmdb_id", 0);
             let media_type = mcp_arg_str(args, "media_type").to_ascii_lowercase();
-            let snap_id = state
-                .store
-                .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
-                    share_code: share_item.share_code.clone(),
-                    receive_code: share_item.receive_code.clone(),
-                    save_path: save_path.clone(),
-                    task_index: 0,
-                    top_level_json: "[]".into(),
-                    files_json: "[]".into(),
-                    status: "pending".into(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_or(0);
-            let job_id = state
-                .store
-                .create_media_pipeline_job(&MediaPipelineJobRow {
-                    id: 0,
-                    correlation_id: format!(
-                        "mcp-share-{}-{}",
-                        share_item.share_code,
-                        Uuid::now_v7().simple()
-                    ),
-                    identity_mode: if tmdb_id > 0 { "locked" } else { "infer" }.into(),
-                    origin: "mcp".into(),
-                    subscription_id: 0,
-                    media_request_id: 0,
-                    media_type,
+            let (job_id, snap_id, job_status, error_code) =
+                create_mcp_share_transfer_pipeline_job(
+                    state,
+                    &cfg,
+                    &share_item.share_code,
+                    &pwd,
+                    &save_path,
+                    driver.account_name(),
                     tmdb_id,
-                    canonical_title: String::new(),
-                    original_title: String::new(),
-                    media_year: 0,
-                    season_number: None,
-                    start_episode_number: 0,
-                    total_episode_count: 1,
-                    organizer_task_index: 0,
-                    strm_task_indexes_json: "[]".into(),
-                    auto_organize: true,
-                    auto_generate_strm: cfg.organizer.share_transfer.auto_generate_strm,
-                    overwrite_existing: false,
-                    snapshot_id: snap_id,
-                    stage: "organize".into(),
-                    status: "pending".into(),
-                    error_code: String::new(),
-                    error_message: String::new(),
-                    attempts: 0,
-                    last_attempt_at: None,
-                    created_at: String::new(),
-                    updated_at: String::new(),
-                })
-                .await
-                .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+                    &media_type,
+                    &top_level_names,
+                    &snapshot_files,
+                )
+                .await?;
             Ok(json!({
                 "ok": true,
                 "share_code": share_item.share_code,
                 "save_path": save_path,
                 "pipeline_job_id": job_id,
                 "snapshot_id": snap_id,
+                "status": job_status,
+                "error_code": error_code,
+                "top_level_names": top_level_names,
             }))
         }
 
@@ -11975,14 +12396,14 @@ async fn dispatch_mcp_tool(
                 return Err(McpToolDispatchError::Execution("index 无效".into()));
             }
             let idx = idx_raw as usize;
-            let (task, strm_cfg) = {
+            let (task, strm_cfg, system_host) = {
                 let cfg = state.config.read();
                 let Some(task) = cfg.strm.tasks.get(idx).cloned() else {
                     return Err(McpToolDispatchError::Execution(format!(
                         "STRM 任务 #{idx} 不存在"
                     )));
                 };
-                (task, cfg.strm.clone())
+                (task, cfg.strm.clone(), cfg.system.host.clone())
             };
             let storage_key = if task.storage_name.trim().is_empty() {
                 "115"
@@ -12000,9 +12421,7 @@ async fn dispatch_mcp_tool(
                 })
                 .or_else(|| {
                     state
-                        .pool115
-                        .driver_by_name(storage_key)
-                        .or_else(|| state.pool115.primary_driver())
+                        .resolve_115_driver_strict(storage_key)
                         .map(|d| d as Arc<dyn StorageDriver>)
                 })
                 .ok_or_else(|| {
@@ -12011,11 +12430,16 @@ async fn dispatch_mcp_tool(
                     ))
                 })?;
 
+            let effective_task = resolve_effective_task_for_driver(&task, driver.as_ref());
+            let effective_output_dir = strm_cfg.effective_output_dir(&effective_task);
+            let account_key = resolve_mcp_strm_account_key(state, &effective_task, driver.as_ref());
+            let baseline_task_key = scoped_baseline_task_key(&account_key, &effective_task.name);
+
             let task_id = format!("strm:{idx}");
-            let task_name = if task.name.trim().is_empty() {
+            let task_name = if effective_task.name.trim().is_empty() {
                 format!("STRM #{idx}")
             } else {
-                task.name.clone()
+                effective_task.name.clone()
             };
             let handle = state
                 .runtime_tasks
@@ -12024,21 +12448,42 @@ async fn dispatch_mcp_tool(
 
             let bg_state = state.clone();
             let bg_task_name = task_name.clone();
+            let bg_effective_task = effective_task.clone();
+            let bg_account_key = account_key.clone();
+            let bg_baseline_key = baseline_task_key.clone();
+            let bg_system_host = system_host.clone();
             tokio::spawn(async move {
-                handle.set_current_item(&task.path, "正在扫描目录并生成 STRM...");
+                handle.set_current_item(&bg_effective_task.path, "正在扫描目录并生成 STRM...");
+                let all_output_dirs: Vec<String> = strm_cfg
+                    .tasks
+                    .iter()
+                    .map(|t| strm_cfg.effective_output_dir(t))
+                    .filter(|d| !d.trim().is_empty())
+                    .collect();
                 let opts = StrmRunOptions {
-                    all_output_dirs: strm_cfg
-                        .tasks
-                        .iter()
-                        .map(|t| t.output_dir.clone())
-                        .filter(|d| !d.trim().is_empty())
-                        .collect(),
+                    all_output_dirs,
                     cancel: Some(handle.cancel_token().subscribe()),
-                    ..Default::default()
+                    account_key: Some(bg_account_key),
+                    baseline_task_key: Some(bg_baseline_key),
+                    system_host: bg_system_host,
+                    redirect_port: 0,
                 };
+                let scope = binding_scope_for_strm_task(idx);
+                let scoped_gen = bg_state
+                    .store
+                    .get_binding_generation(&scope)
+                    .await
+                    .unwrap_or(0);
+                let effective_gen = bg_state.strm.resolve_binding_generation(scoped_gen).await;
                 match bg_state
                     .strm
-                    .run_task_with_options(driver, &strm_cfg, &task, 0, opts)
+                    .run_task_with_options(
+                        driver,
+                        &strm_cfg,
+                        &bg_effective_task,
+                        effective_gen,
+                        opts,
+                    )
                     .await
                 {
                     Ok(report) => {
@@ -12058,12 +12503,18 @@ async fn dispatch_mcp_tool(
                 "index": idx,
                 "task_id": task_id,
                 "task_name": task_name,
+                "storage_type": effective_task.storage_type,
+                "effective_output_dir": effective_output_dir,
+                "account_key": account_key,
+                "baseline_task_key": baseline_task_key,
+                "system_host": system_host,
                 "message": format!("STRM 任务 #{idx} 已触发"),
             }))
         }
 
         // 10. subscriptions_health
         "subscriptions_health" => {
+            let cfg = state.config_snapshot();
             let subs = state.store.list_subscriptions().await.unwrap_or_default();
             let claims = state
                 .store
@@ -12075,16 +12526,69 @@ async fn dispatch_mcp_tool(
             let downloader_count = state.downloaders.len();
             let has_115 =
                 state.drivers.default_115().is_some() || state.pool115.primary_driver().is_some();
-            let status = if source_count > 0 && (downloader_count > 0 || has_115) {
-                "healthy"
-            } else if source_count > 0 || downloader_count > 0 || has_115 {
-                "degraded"
-            } else {
-                "attention"
+            let has_storage = !state.drivers.list().is_empty() || has_115;
+            let has_tmdb = !cfg.organizer.tmdb_api_key.trim().is_empty();
+            let has_emby =
+                !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+            let scheduler_enabled = cfg.subscription.effective_scheduler_enabled();
+
+            let mut checks: Vec<Value> = Vec::new();
+            let mut worst = "ok";
+            let mut record_check = |key: &str, label: &str, st: &str, detail: String| {
+                if st == "error" {
+                    worst = "error";
+                } else if st == "warn" && worst != "error" {
+                    worst = "warn";
+                }
+                checks.push(json!({
+                    "key": key,
+                    "label": label,
+                    "status": st,
+                    "detail": detail,
+                }));
             };
+
+            if scheduler_enabled {
+                record_check("scheduler", "后台自动巡检", "ok", "后台调度运行中".into());
+            } else {
+                record_check("scheduler", "后台自动巡检", "warn", "订阅后台自动巡检已暂停".into());
+            }
+            if has_tmdb {
+                record_check("tmdb", "TMDB 元数据", "ok", "TMDB API Key 已配置".into());
+            } else {
+                record_check("tmdb", "TMDB 元数据", "error", "尚未配置 TMDB API Key".into());
+            }
+            if has_storage {
+                record_check("storage", "目标云盘落点", "ok", "云盘存储实例已就绪".into());
+            } else {
+                record_check("storage", "目标云盘落点", "error", "尚未启用任何云盘存储实例".into());
+            }
+            if has_emby {
+                record_check("emby_shadow", "Emby 影子库对账", "ok", "已接入 Emby 影子库".into());
+            } else {
+                record_check("emby_shadow", "Emby 影子库对账", "warn", "未配置 Emby 连接".into());
+            }
+            if source_count > 0 {
+                record_check(
+                    "sources",
+                    "资源获取通道",
+                    "ok",
+                    format!("已启用 {source_count} 个外部资源源插件"),
+                );
+            } else {
+                record_check("sources", "资源获取通道", "warn", "尚未启用外部资源源插件".into());
+            }
+            record_check(
+                "claims",
+                "剧集防重锁",
+                "ok",
+                format!("{} 条活跃锁定", claims.len()),
+            );
+
             Ok(json!({
                 "ok": true,
-                "status": status,
+                "status": worst,
+                "checks": checks,
                 "subscription_count": subs.len(),
                 "active_claims": claims.len(),
                 "source_count": source_count,
@@ -12141,36 +12645,10 @@ async fn dispatch_mcp_tool(
 
         // 13. subscriptions_discover (plus alias hexgate_discover_search)
         "subscriptions_discover" | "hexgate_discover_search" => {
-            let query = {
-                let q = mcp_arg_str(args, "query");
-                if !q.is_empty() {
-                    q
-                } else {
-                    mcp_arg_str(args, "q")
-                }
-            };
-            if query.is_empty() {
-                return Err(McpToolDispatchError::Execution("query 不能为空".into()));
-            }
-            let raw_kind = {
-                let k = mcp_arg_str(args, "kind");
-                if !k.is_empty() {
-                    k
-                } else {
-                    mcp_arg_str(args, "media_type")
-                }
-            };
-            let kind = match raw_kind.to_ascii_lowercase().as_str() {
-                "movie" => "movie",
-                "tv" => "tv",
-                _ => "multi",
-            };
-            let tmdb = state.tmdb_client();
-            let results = tmdb
-                .discover_search(&query, kind, Some(1))
-                .await
-                .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
-            Ok(json!({ "results": results }))
+            let tmdb = state
+                .shared_tmdb_client()
+                .unwrap_or_else(|| Arc::new(state.tmdb_client()));
+            execute_mcp_subscriptions_discover(tmdb.as_ref(), args).await
         }
 
         // 14. subscriptions_create (plus alias create_subscription)
@@ -12183,26 +12661,137 @@ async fn dispatch_mcp_tool(
                 ));
             }
             let title_override = mcp_arg_str(args, "title");
+            let mut explicit_seasons: Vec<i64> = args
+                .get("seasons")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                        })
+                        .filter(|&s| s >= 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            explicit_seasons.sort_unstable();
+            explicit_seasons.dedup();
+
+            // Idempotent reuse if subscription for `(kind, tmdb_id)` already exists
+            if let Ok(Some(existing_id)) = sqlx::query_scalar::<_, i64>(
+                r#"SELECT s.id FROM subscriptions s
+                   JOIN media_items m ON m.id = s.media_item_id
+                   WHERE LOWER(m.kind) = LOWER(?) AND m.tmdb_id = ?
+                   ORDER BY s.id DESC LIMIT 1"#,
+            )
+            .bind(&kind)
+            .bind(tmdb_id)
+            .fetch_optional(state.store.pool())
+            .await
+            {
+                let existing = state
+                    .store
+                    .get_subscription(existing_id)
+                    .await
+                    .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+                let wanted = state
+                    .store
+                    .list_wanted_items(existing_id)
+                    .await
+                    .unwrap_or_default();
+                return Ok(json!({
+                    "id": existing_id,
+                    "subscription": existing,
+                    "wanted_items": wanted,
+                    "wanted_count": wanted.len(),
+                    "reused": true,
+                }));
+            }
+
+            let mut seasons_episodes: Vec<(i64, i64)> = Vec::new();
+            let mut media_seasons_to_save: Vec<MediaSeasonRow> = Vec::new();
+            let mut fetched_details: Option<hexgate_organizer::TmdbSubscriptionDetails> = None;
+
             let media_row = if let Some(tmdb) = state.shared_tmdb_client()
                 && let Ok(det) = tmdb.fetch_subscription_details(&kind, tmdb_id).await
             {
-                MediaItemRow {
+                if kind == "tv" {
+                    let wanted_seasons: HashSet<i64> = explicit_seasons.iter().copied().collect();
+                    for s in &det.seasons {
+                        if s.season_number < 0 {
+                            continue;
+                        }
+                        let ep_count = s.episode_count.max(s.episodes.len() as i32) as i64;
+                        if s.season_number == 0 && ep_count <= 0 {
+                            continue;
+                        }
+                        media_seasons_to_save.push(MediaSeasonRow {
+                            id: 0,
+                            media_item_id: 0,
+                            season_number: s.season_number as i64,
+                            name: s.name.clone(),
+                            air_date: s.air_date.clone(),
+                            episode_count: ep_count.max(1),
+                            episodes_json: serde_json::to_string(&s.episodes)
+                                .unwrap_or_else(|_| "[]".into()),
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                        });
+                        let include = if !wanted_seasons.is_empty() {
+                            wanted_seasons.contains(&(s.season_number as i64))
+                        } else {
+                            s.season_number > 0
+                        };
+                        if include {
+                            seasons_episodes.push((s.season_number as i64, ep_count.max(1)));
+                        }
+                    }
+                }
+                let row = MediaItemRow {
                     id: 0,
                     kind: kind.clone(),
                     tmdb_id: det.tmdb_id,
-                    imdb_id: det.imdb_id,
+                    imdb_id: det.imdb_id.clone(),
                     douban_id: String::new(),
-                    title: det.title,
-                    original_title: det.original_title,
+                    title: det.title.clone(),
+                    original_title: det.original_title.clone(),
                     year: det.year.unwrap_or(0) as i64,
-                    status: det.status,
-                    release_date: det.release_date,
-                    poster_path: det.poster_path,
-                    backdrop_path: det.backdrop_path,
+                    status: det.status.clone(),
+                    release_date: det.release_date.clone(),
+                    poster_path: det.poster_path.clone(),
+                    backdrop_path: det.backdrop_path.clone(),
                     created_at: String::new(),
                     updated_at: String::new(),
-                }
+                };
+                fetched_details = Some(det);
+                row
             } else {
+                if kind == "tv" {
+                    if !explicit_seasons.is_empty() {
+                        for &s in &explicit_seasons {
+                            seasons_episodes.push((s, 1));
+                        }
+                    } else if let Ok(Some(mid)) = sqlx::query_scalar::<_, i64>(
+                        "SELECT id FROM media_items WHERE LOWER(kind) = LOWER(?) AND tmdb_id = ? LIMIT 1",
+                    )
+                    .bind(&kind)
+                    .bind(tmdb_id)
+                    .fetch_optional(state.store.pool())
+                    .await
+                    {
+                        let pre_seasons = state
+                            .store
+                            .list_media_seasons(mid)
+                            .await
+                            .unwrap_or_default();
+                        for ps in &pre_seasons {
+                            if ps.season_number > 0 {
+                                seasons_episodes.push((ps.season_number, ps.episode_count.max(1)));
+                            }
+                        }
+                        media_seasons_to_save = pre_seasons;
+                    }
+                }
                 let fallback_title = if title_override.is_empty() {
                     format!("TMDB #{tmdb_id}")
                 } else {
@@ -12226,21 +12815,6 @@ async fn dispatch_mcp_tool(
                 }
             };
 
-            let media_item_id = state
-                .store
-                .upsert_media_item(&media_row)
-                .await
-                .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
-
-            // Idempotent reuse if subscription for this media item already exists
-            if let Ok(existing_subs) = state.store.list_subscriptions().await
-                && let Some(existing) = existing_subs
-                    .into_iter()
-                    .find(|s| s.media_item_id == media_item_id)
-            {
-                return Ok(json!({ "subscription": existing, "reused": true }));
-            }
-
             let selection_mode = {
                 let m = mcp_arg_str(args, "selection_mode");
                 if m.eq_ignore_ascii_case("rule") {
@@ -12249,58 +12823,127 @@ async fn dispatch_mcp_tool(
                     "smart".to_owned()
                 }
             };
+            let cfg_sub = state.config.read().subscription.clone();
             let target_storage_id = {
                 let t = mcp_arg_str(args, "target_storage_id");
                 if !t.is_empty() {
                     t
+                } else if !cfg_sub.default_storage_id.trim().is_empty() {
+                    cfg_sub.default_storage_id.trim().to_owned()
                 } else {
-                    state.config.read().subscription.default_storage_id.clone()
+                    "115".to_owned()
                 }
             };
             let upgrade_enabled = args
                 .get("upgrade_enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let follow_future = args
-                .get("follow_future")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-
-            let new_sub = SubscriptionRow {
-                id: 0,
-                media_item_id,
-                status: "active".into(),
-                selection_mode,
-                rule_set_id: None,
-                seasons_json: "[]".into(),
-                follow_future,
-                target_storage_id,
-                playback_storage_id: String::new(),
-                organizer_task_index: None,
-                strm_task_indexes_json: "[]".into(),
-                upgrade_enabled,
-                source_ids_json: "[]".into(),
-                downloader_id: state
-                    .config
-                    .read()
-                    .subscription
-                    .default_downloader_id
-                    .clone(),
-                last_activity_at: String::new(),
-                created_at: String::new(),
-                updated_at: String::new(),
+            let follow_future = if kind == "movie" {
+                false
+            } else {
+                args.get("follow_future")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
             };
+
+            // Full real subscription creation chain: upsert media + create subscription +
+            // initialize wanted units + persist rich seasons & L1 identity meta + shadow reconcile.
             let sub_id = state
-                .store
-                .create_subscription(&new_sub)
+                .subscription
+                .subscribe_media(&media_row, &seasons_episodes, &target_storage_id)
                 .await
                 .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+
+            if let Ok(Some(sub)) = state.store.get_subscription(sub_id).await
+                && !media_seasons_to_save.is_empty()
+            {
+                for ms in &mut media_seasons_to_save {
+                    ms.media_item_id = sub.media_item_id;
+                }
+                let _ = state
+                    .store
+                    .upsert_media_seasons(sub.media_item_id, &media_seasons_to_save)
+                    .await;
+            }
+
+            let ident_meta = if let Some(ref det) = fetched_details {
+                MediaIdentityMeta::from_tmdb_subscription_details(det)
+            } else {
+                MediaIdentityMeta {
+                    tmdb_id: media_row.tmdb_id,
+                    imdb_id: media_row.imdb_id.clone(),
+                    title: media_row.title.clone(),
+                    original_title: media_row.original_title.clone(),
+                    year: media_row.year as i32,
+                    ..Default::default()
+                }
+            };
+            let _ = state
+                .subscription
+                .save_subscription_identity_meta(sub_id, &ident_meta)
+                .await;
+
+            let mut final_seasons: Vec<i64> = if !explicit_seasons.is_empty() {
+                explicit_seasons
+            } else {
+                seasons_episodes
+                    .iter()
+                    .map(|(s, _)| *s)
+                    .filter(|&s| s >= 0)
+                    .collect()
+            };
+            final_seasons.sort_unstable();
+            final_seasons.dedup();
+            if kind == "movie" {
+                final_seasons.clear();
+            }
+            let seasons_json =
+                serde_json::to_string(&final_seasons).unwrap_or_else(|_| "[]".into());
+            let now_iso = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                r#"UPDATE subscriptions
+                   SET selection_mode = ?,
+                       seasons_json = ?,
+                       follow_future = ?,
+                       upgrade_enabled = ?,
+                       downloader_id = CASE WHEN ? <> '' THEN ? ELSE downloader_id END,
+                       updated_at = ?
+                   WHERE id = ?"#,
+            )
+            .bind(&selection_mode)
+            .bind(&seasons_json)
+            .bind(follow_future)
+            .bind(upgrade_enabled)
+            .bind(cfg_sub.default_downloader_id.trim())
+            .bind(cfg_sub.default_downloader_id.trim())
+            .bind(&now_iso)
+            .bind(sub_id)
+            .execute(state.store.pool())
+            .await;
+
+            let reconcile = state
+                .subscription
+                .reconcile_subscription_with_shadow(sub_id)
+                .await
+                .ok();
             let saved = state
                 .store
                 .get_subscription(sub_id)
                 .await
                 .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
-            Ok(json!({ "subscription": saved, "id": sub_id, "reused": false }))
+            let wanted = state
+                .store
+                .list_wanted_items(sub_id)
+                .await
+                .unwrap_or_default();
+            Ok(json!({
+                "id": sub_id,
+                "subscription": saved,
+                "wanted_items": wanted,
+                "wanted_count": wanted.len(),
+                "reconciled": reconcile.is_some(),
+                "reused": false,
+            }))
         }
 
         // 15. subscriptions_search_now
@@ -12309,6 +12952,13 @@ async fn dispatch_mcp_tool(
             if id <= 0 {
                 return Err(McpToolDispatchError::Execution("id 必须大于 0".into()));
             }
+            if !state.begin_subscription_search(id) {
+                return Err(McpToolDispatchError::Execution(
+                    "该订阅正在后台搜源中，请稍候".into(),
+                ));
+            }
+            let _search_guard = McpSubscriptionSearchGuard { state, id };
+
             let sub = state
                 .store
                 .get_subscription(id)
@@ -12317,50 +12967,157 @@ async fn dispatch_mcp_tool(
                 .ok_or_else(|| {
                     McpToolDispatchError::Execution(format!("未找到订阅 #{id}"))
                 })?;
-            let media: Option<MediaItemRow> =
-                sqlx::query_as("SELECT * FROM media_items WHERE id = ? LIMIT 1")
-                    .bind(sub.media_item_id)
-                    .fetch_optional(state.store.pool())
-                    .await
-                    .ok()
-                    .flatten();
-            let keyword = media
-                .as_ref()
-                .map(|m| m.title.clone())
-                .unwrap_or_else(|| format!("sub-{id}"));
+            let media = state
+                .store
+                .get_media_item(sub.media_item_id)
+                .await
+                .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?
+                .ok_or_else(|| {
+                    McpToolDispatchError::Execution(format!("未找到订阅 #{id} 关联的影视条目"))
+                })?;
+
+            let allowed_sources: HashSet<String> =
+                serde_json::from_str::<Vec<String>>(&sub.source_ids_json)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
             let sq = SearchQuery {
-                keyword: keyword.clone(),
-                tmdb_id: media.as_ref().map(|m| m.tmdb_id),
-                imdb_id: media
-                    .as_ref()
-                    .and_then(|m| (!m.imdb_id.trim().is_empty()).then(|| m.imdb_id.clone())),
-                media_type: media
-                    .as_ref()
-                    .map(|m| m.kind.clone())
-                    .unwrap_or_else(|| "movie".into()),
+                keyword: media.title.clone(),
+                tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+                imdb_id: (!media.imdb_id.trim().is_empty()).then(|| media.imdb_id.clone()),
+                media_type: media.kind.clone(),
                 season: None,
                 episode: None,
             };
             let sources: Vec<_> = state
                 .sources
                 .iter()
+                .filter(|e| {
+                    allowed_sources.is_empty()
+                        || allowed_sources.contains(&e.key().trim().to_ascii_lowercase())
+                })
                 .map(|e| (e.key().clone(), e.value().clone()))
                 .collect();
-            let mut candidates_found = 0usize;
+            let queried_sources = sources.len();
+
+            let mut candidates: Vec<CandidateInput> = Vec::new();
+            let mut seen_fps: HashSet<String> = HashSet::new();
             let mut warnings = Vec::new();
-            for (sid, src) in &sources {
-                match tokio::time::timeout(Duration::from_secs(10), src.search(&sq)).await {
-                    Ok(Ok(items)) => candidates_found += items.len(),
-                    Ok(Err(e)) => warnings.push(format!("{sid}: {e}")),
-                    Err(_) => warnings.push(format!("{sid}: search timeout")),
+
+            let search_futs = sources.into_iter().map(|(sid, src)| {
+                let q = sq.clone();
+                async move {
+                    match tokio::time::timeout(Duration::from_secs(25), src.search(&q)).await {
+                        Ok(Ok(items)) => (sid, Ok(items)),
+                        Ok(Err(e)) => (sid, Err(e.to_string())),
+                        Err(_) => (sid, Err("search timeout".to_owned())),
+                    }
+                }
+            });
+            for (sid, res) in join_all(search_futs).await {
+                match res {
+                    Ok(items) => {
+                        for item in items {
+                            let fp = item.fingerprint.trim().to_ascii_lowercase();
+                            if fp.is_empty() || seen_fps.insert(fp) {
+                                candidates.push(item);
+                            }
+                        }
+                    }
+                    Err(e) => warnings.push(format!("{sid}: {e}")),
                 }
             }
+
+            // Include stored RSS/feed candidates matching this TMDB ID (never skipped even if live search hit)
+            if media.tmdb_id > 0
+                && let Ok(stored) = state
+                    .store
+                    .list_resource_candidates(None, None, Some(media.tmdb_id), 50)
+                    .await
+            {
+                for row in stored {
+                    let cand = CandidateInput::from(&row);
+                    let fp = cand.fingerprint.trim().to_ascii_lowercase();
+                    if fp.is_empty() || seen_fps.insert(fp) {
+                        candidates.push(cand);
+                    }
+                }
+            }
+
+            // Include online HexPool P2P candidates when HexPool is enabled & connected
+            let hp_cfg = state.config.read().hexpool.clone();
+            if hp_cfg.enabled
+                && !hp_cfg.pool_url.trim().is_empty()
+                && !hp_cfg.node_token.trim().is_empty()
+                && media.tmdb_id > 0
+            {
+                let gw = HexPoolGatewayClient::from_config(&hp_cfg);
+                let hp_q = HpBrowseQuery {
+                    q: String::new(),
+                    tmdb_id: media.tmdb_id,
+                    media_type: media.kind.clone(),
+                    online_only: true,
+                    page: 1,
+                    page_size: 50,
+                };
+                if let Ok(Ok(resp)) =
+                    tokio::time::timeout(Duration::from_secs(8), gw.browse_remote(&hp_q)).await
+                {
+                    for item in resp.items {
+                        let sha_upper = item.sha1.trim().to_ascii_uppercase();
+                        if sha_upper.is_empty() {
+                            continue;
+                        }
+                        let fp = format!("hexpool:{sha_upper}");
+                        if seen_fps.insert(fp.to_ascii_lowercase()) {
+                            candidates.push(CandidateInput {
+                                fingerprint: fp,
+                                source_instance_id: "hexpool".into(),
+                                source_kind: "hexpool".into(),
+                                external_id: sha_upper.clone(),
+                                title: item.file_name,
+                                download_url: format!("hexpool://{}/{}", sha_upper, item.file_size),
+                                receive_code: String::new(),
+                                size_bytes: item.file_size,
+                                seeders: Some(item.online_holders_count.max(1) as i32),
+                                hit_and_run: Some(false),
+                                download_factor: Some(0.0),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let fetched_items = candidates.len();
+            let pref = QualityPreference::default();
+            let outcome = crate::routes::organizer_sub::execute_subscription_dispatch(
+                state,
+                id,
+                media.tmdb_id,
+                &candidates,
+                &pref,
+            )
+            .await
+            .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+
             Ok(json!({
+                "ok": true,
                 "subscription_id": id,
-                "keyword": keyword,
-                "searched_sources": sources.len(),
-                "candidates_found": candidates_found,
+                "title": media.title,
+                "keyword": media.title,
+                "searched_sources": queried_sources,
+                "queried_sources": queried_sources,
+                "candidates_found": fetched_items,
+                "fetched_items": fetched_items,
+                "matched_items": outcome.best_candidates.len(),
+                "dispatched_units": outcome.delivered_count,
+                "delivered_count": outcome.delivered_count,
+                "failed_count": outcome.failed_count,
                 "warnings": warnings,
+                "outcome": outcome,
             }))
         }
 
@@ -12658,7 +13415,7 @@ mod tests {
     use hexgate_core::config::{
         CookieAccount, CookiesConfig, OrganizerTaskConfig, StrmTaskConfig, UploadTaskConfig,
     };
-    use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsFile, VfsKind};
+    use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsFile};
     use hexgate_db::{Database, PendingDeletionRow};
     use hexgate_p115::ApiEndpoints;
     use hexgate_sources::downloaders::{DownloaderStatus, DownloaderTask};
@@ -14826,6 +15583,7 @@ function download(ctx) {
             "/api/hexpool/config",
             Some(&tok),
             Some(json!({
+                "enabled": true,
                 "pool_url": "https://new-pool.example",
                 "node_id": "new_node",
                 "assist_enabled": false,
@@ -15143,5 +15901,1173 @@ function download(ctx) {
         assert_eq!(deluge["base_url"], "http://127.0.0.1:8112/json");
         assert_eq!(deluge["default_save_path"], "/downloads/deluge");
         assert_eq!(deluge["registered"], true);
+    }
+
+    // =========================================================================
+    // Wave 17 Stage 3D Regression Tests
+    // =========================================================================
+
+    #[tokio::test]
+    async fn wave17_p1_25_mcp_subscriptions_discover_arg_order_and_year() {
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::<(String, String, String)>::new()));
+        let rec_movie = recorded.clone();
+        let rec_tv = recorded.clone();
+
+        let mock_tmdb = Router::new()
+            .route(
+                "/3/search/movie",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let rec = rec_movie.clone();
+                    async move {
+                        let query = q.get("query").cloned().unwrap_or_default();
+                        let year = q.get("year").cloned().unwrap_or_default();
+                        rec.lock().push(("movie".into(), query.clone(), year));
+                        Json(json!({
+                            "results": [{
+                                "id": 27205,
+                                "title": query,
+                                "original_title": "Inception",
+                                "release_date": "2010-07-16",
+                                "poster_path": "/p.jpg"
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/3/search/tv",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let rec = rec_tv.clone();
+                    async move {
+                        let query = q.get("query").cloned().unwrap_or_default();
+                        let year = q.get("first_air_date_year").cloned().unwrap_or_default();
+                        rec.lock().push(("tv".into(), query.clone(), year));
+                        Json(json!({
+                            "results": [{
+                                "id": 125988,
+                                "name": query,
+                                "original_name": "Silo",
+                                "first_air_date": "2023-05-05",
+                                "poster_path": "/s.jpg"
+                            }]
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_tmdb).await;
+        });
+
+        let tmdb = hexgate_organizer::TmdbClient::new("test-tmdb-key", "zh-CN")
+            .with_base_urls(vec![format!("http://{addr}/3")]);
+
+        // 1. Movie search passes (kind="movie", query="Inception", year=Some(2010))
+        let res1 = execute_mcp_subscriptions_discover(
+            &tmdb,
+            &json!({ "query": "Inception", "kind": "movie", "year": 2010 }),
+        )
+        .await
+        .expect("movie discover must succeed");
+        assert_eq!(res1["results"].as_array().unwrap().len(), 1);
+        assert_eq!(res1["results"][0]["tmdb_id"], 27205);
+
+        // 2. TV search passes (kind="tv", query="Silo", year=Some(2023))
+        let res2 = execute_mcp_subscriptions_discover(
+            &tmdb,
+            &json!({ "query": "Silo", "kind": "tv", "year": 2023 }),
+        )
+        .await
+        .expect("tv discover must succeed");
+        assert_eq!(res2["results"].as_array().unwrap().len(), 1);
+        assert_eq!(res2["results"][0]["tmdb_id"], 125988);
+
+        // 3. Omitting year does NOT pass hardcoded year=1
+        let res3 = execute_mcp_subscriptions_discover(
+            &tmdb,
+            &json!({ "query": "Dune", "kind": "movie" }),
+        )
+        .await
+        .expect("no-year movie discover must succeed");
+        assert_eq!(res3["results"].as_array().unwrap().len(), 1);
+
+        let calls = recorded.lock().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("movie".to_owned(), "Inception".to_owned(), "2010".to_owned()),
+                ("tv".to_owned(), "Silo".to_owned(), "2023".to_owned()),
+                ("movie".to_owned(), "Dune".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_30_mcp_share_transfer_execute_binds_snapshot_and_blocks_empty_locked_snapshot()
+    {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let list_calls_srv = list_calls.clone();
+        let mock_115 = Router::new()
+            .route(
+                "/files/getid",
+                get(|| async { Json(json!({ "state": true, "id": "9100" })) }),
+            )
+            .route(
+                "/files/list",
+                get(move || {
+                    let counter = list_calls_srv.clone();
+                    async move {
+                        let n = counter.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({ "state": true, "count": 0, "data": [] }))
+                        } else {
+                            Json(json!({
+                                "state": true,
+                                "count": 1,
+                                "data": [{
+                                    "fid": "701",
+                                    "n": "Dune.2021.2160p.mkv",
+                                    "s": 500_000_000_i64,
+                                    "pc": "pc_dune_1",
+                                    "sha": "1111111111111111111111111111111111111111"
+                                }]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/share/snap",
+                get(|| async {
+                    Json(json!({
+                        "state": true,
+                        "data": {
+                            "count": 1,
+                            "shareinfo": { "share_title": "Dune 2021" },
+                            "list": [{
+                                "fid": "801",
+                                "n": "Dune.2021.2160p.mkv",
+                                "s": 500_000_000_i64,
+                                "sha": "1111111111111111111111111111111111111111"
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/share/receive",
+                post(|| async { Json(json!({ "state": true })) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_115).await;
+        });
+        let base = format!("http://{addr}");
+
+        let cookies_cfg = CookiesConfig {
+            main_cookies: vec![CookieAccount {
+                name: "main115".into(),
+                cookie: "UID=40086_A1_1700000000; CID=c4; SEID=s4".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+        let drv115 = state.pool115.primary_driver().unwrap();
+        drv115.client().set_api_endpoints(ApiEndpoints {
+            dir_name_2_cid: format!("{base}/files/getid"),
+            file_list: format!("{base}/files/list"),
+            share_snap: format!("{base}/share/snap"),
+            share_receive: format!("{base}/share/receive"),
+            ..Default::default()
+        });
+
+        // 1. Real share_transfer_execute persists snapshot AND binds snapshot -> pipeline_job_id
+        let (st, resp) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "share_transfer_execute",
+                    "arguments": {
+                        "confirm": true,
+                        "link": "https://115.com/s/sw123abc?password=abcd",
+                        "tmdb_id": 438631,
+                        "media_type": "movie"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resp={resp}");
+        assert_eq!(resp["result"]["isError"], false, "resp={resp}");
+        let payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let snap_id = payload["snapshot_id"].as_i64().unwrap();
+        let job_id = payload["pipeline_job_id"].as_i64().unwrap();
+        assert!(snap_id > 0, "payload={payload}");
+        assert!(job_id > 0, "payload={payload}");
+        assert_eq!(payload["status"], "pending");
+
+        let snap = state
+            .store
+            .get_share_transfer_snapshot(snap_id)
+            .await
+            .unwrap()
+            .expect("snapshot row must exist");
+        assert_eq!(
+            snap.pipeline_job_id, job_id,
+            "bind_share_transfer_snapshot_pipeline must link snapshot to pipeline_job_id"
+        );
+        assert!(snap.top_level_json.contains("Dune.2021.2160p.mkv"));
+        assert!(snap.files_json.contains("Dune.2021.2160p.mkv"));
+
+        // 2. Empty locked snapshot MUST be blocked as needs_review(SNAPSHOT_MISSING)
+        let cfg = state.config.read().clone();
+        let (blocked_job_id, blocked_snap_id, blocked_status, blocked_err) =
+            create_mcp_share_transfer_pipeline_job(
+                &state,
+                &cfg,
+                "swempty00",
+                "",
+                "/转存",
+                "main115",
+                438631,
+                "movie",
+                &[],
+                &[],
+            )
+            .await
+            .expect("blocked job creation must succeed");
+        assert_eq!(blocked_snap_id, 0);
+        assert_eq!(blocked_status, "needs_review");
+        assert_eq!(blocked_err, MEDIA_ERROR_SNAPSHOT_MISSING);
+
+        let jobs = state.store.list_media_pipeline_jobs(20).await.unwrap();
+        let blocked_job = jobs
+            .into_iter()
+            .find(|j| j.id == blocked_job_id)
+            .expect("blocked pipeline job must be persisted");
+        assert_eq!(blocked_job.status, "needs_review");
+        assert_eq!(blocked_job.error_code, MEDIA_ERROR_SNAPSHOT_MISSING);
+        assert_eq!(blocked_job.identity_mode, "locked");
+        assert_eq!(blocked_job.snapshot_id, 0);
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_30_mcp_subscriptions_create_inits_wanted_and_shadow_reconciles() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        // Pre-seed media_items + 2 seasons + 1 Emby shadow episode (S01E01)
+        let media_id = state
+            .store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 94997,
+                imdb_id: "tt11198330".into(),
+                douban_id: String::new(),
+                title: "House of the Dragon".into(),
+                original_title: "House of the Dragon".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-08-21".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_media_seasons(
+                media_id,
+                &[
+                    MediaSeasonRow {
+                        id: 0,
+                        media_item_id: media_id,
+                        season_number: 1,
+                        name: "Season 1".into(),
+                        air_date: "2022-08-21".into(),
+                        episode_count: 2,
+                        episodes_json: "[]".into(),
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    },
+                    MediaSeasonRow {
+                        id: 0,
+                        media_item_id: media_id,
+                        season_number: 2,
+                        name: "Season 2".into(),
+                        air_date: "2024-06-16".into(),
+                        episode_count: 2,
+                        episodes_json: "[]".into(),
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_emby_shadow_episodes_batch(&[hexgate_db::EmbyShadowEpisodeRow {
+                id: 0,
+                item_id: "emby_hotd_s01e01".into(),
+                series_id: "emby_hotd".into(),
+                series_name: "House of the Dragon".into(),
+                tmdb_id: 94997,
+                season_number: 1,
+                episode_number: 1,
+                path: "/media/TV/House of the Dragon/Season 1/S01E01.strm".into(),
+                emby_date_created: None,
+                emby_date_last_saved: None,
+                seen_at: Utc::now().to_rfc3339(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            }])
+            .await
+            .unwrap();
+
+        let (st, resp) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "subscriptions_create",
+                    "arguments": {
+                        "kind": "tv",
+                        "tmdb_id": 94997,
+                        "title": "House of the Dragon"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resp={resp}");
+        assert_eq!(resp["result"]["isError"], false, "resp={resp}");
+        let payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["reused"], false);
+        assert_eq!(payload["wanted_count"], 4, "all 2 seasons x 2 eps must be initialized");
+        let sub_id = payload["id"].as_i64().unwrap();
+
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        assert_eq!(wanted.len(), 4);
+        let s1e1 = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 1)
+            .expect("S01E01 wanted row");
+        assert!(
+            s1e1.emby_synced || s1e1.status == "fulfilled" || s1e1.status == "skipped",
+            "S01E01 must be reconciled against Emby shadow library: status={}, emby_synced={}",
+            s1e1.status,
+            s1e1.emby_synced
+        );
+        let s2e2 = wanted
+            .iter()
+            .find(|w| w.season_number == 2 && w.episode_number == 2)
+            .expect("S02E02 wanted row");
+        assert_eq!(s2e2.status, "wanted");
+
+        // Second call is idempotent and returns reused=true
+        let (st2, resp2) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "subscriptions_create",
+                    "arguments": { "kind": "tv", "tmdb_id": 94997 }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let payload2: Value =
+            serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload2["reused"], true);
+        assert_eq!(payload2["id"], sub_id);
+        assert_eq!(state.store.list_subscriptions().await.unwrap().len(), 1);
+    }
+
+    struct MockMcpSearchSource {
+        id: String,
+        candidates: Vec<CandidateInput>,
+    }
+
+    #[async_trait]
+    impl hexgate_sources::ResourceSource for MockMcpSearchSource {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> &str {
+            "pt"
+        }
+        async fn search(&self, _query: &SearchQuery) -> hexgate_core::Result<Vec<CandidateInput>> {
+            Ok(self.candidates.clone())
+        }
+    }
+
+    struct RecordingDownloader {
+        id: String,
+        submitted: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl DownloaderClient for RecordingDownloader {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> &str {
+            "qbittorrent"
+        }
+        async fn list_tasks(&self) -> hexgate_core::Result<Vec<DownloaderTask>> {
+            Ok(Vec::new())
+        }
+        async fn add_url(
+            &self,
+            url: &str,
+            _save_path: Option<&str>,
+            _category: Option<&str>,
+        ) -> hexgate_core::Result<()> {
+            self.submitted.lock().push(url.to_owned());
+            Ok(())
+        }
+        async fn get_version_and_free_space(&self) -> hexgate_core::Result<DownloaderStatus> {
+            Ok(DownloaderStatus::default())
+        }
+        async fn pause(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+        async fn resume(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _hashes: &[String], _delete_files: bool) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_30_mcp_subscriptions_search_now_dispatches_real_candidates() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let submitted = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        state.downloaders.insert(
+            "qb-main".into(),
+            Arc::new(RecordingDownloader {
+                id: "qb-main".into(),
+                submitted: submitted.clone(),
+            }),
+        );
+        {
+            let mut next = state.config.read().clone();
+            next.subscription.default_downloader_id = "qb-main".into();
+            state.persist_config(None, next).unwrap();
+        }
+        // Re-insert mock downloader & source after persist_config rebuilds runtime registries
+        state.downloaders.insert(
+            "qb-main".into(),
+            Arc::new(RecordingDownloader {
+                id: "qb-main".into(),
+                submitted: submitted.clone(),
+            }),
+        );
+        state.sources.insert(
+            "pt-mock".into(),
+            Arc::new(MockMcpSearchSource {
+                id: "pt-mock".into(),
+                candidates: vec![CandidateInput {
+                    fingerprint: "pt-mock:inception-2010-2160p".into(),
+                    source_instance_id: "pt-mock".into(),
+                    source_kind: "pt".into(),
+                    external_id: "ext-101".into(),
+                    title: "Inception.2010.2160p.UHD.BluRay.HEVC.CHS-Group".into(),
+                    download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+                        .into(),
+                    receive_code: String::new(),
+                    size_bytes: 12 * 1024 * 1024 * 1024,
+                    seeders: Some(42),
+                    hit_and_run: Some(false),
+                    download_factor: Some(0.0),
+                }],
+            }),
+        );
+
+        let (st, created) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "subscriptions_create",
+                    "arguments": { "kind": "movie", "tmdb_id": 27205, "title": "Inception" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "created={created}");
+        let created_payload: Value =
+            serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let sub_id = created_payload["id"].as_i64().unwrap();
+
+        let (st2, search_res) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "subscriptions_search_now",
+                    "arguments": { "id": sub_id }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "search_res={search_res}");
+        assert_eq!(search_res["result"]["isError"], false, "search_res={search_res}");
+        let payload: Value =
+            serde_json::from_str(search_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["searched_sources"], 1);
+        assert_eq!(payload["candidates_found"], 1);
+        assert!(
+            payload["delivered_count"].as_u64().unwrap_or(0) >= 1,
+            "subscriptions_search_now must execute real dispatch, got {payload}"
+        );
+        assert_eq!(submitted.lock().len(), 1);
+        assert!(
+            !state.is_subscription_searching(sub_id),
+            "RAII guard must release searching lock after completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_38_39_hexpool_disabled_config_gate_empty_scope_unpublish_and_no_500_truncation(
+    ) {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let revoked_shas = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let revoked_srv = revoked_shas.clone();
+        let mock_gw = Router::new().route(
+            "/hexpool/v1/resources/batch-delete",
+            post(move |Json(body): Json<Value>| {
+                let revoked = revoked_srv.clone();
+                async move {
+                    let shas: Vec<String> = body["sha1s"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let n = shas.len();
+                    revoked.lock().extend(shas);
+                    Json(json!({ "deleted": n }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_gw).await;
+        });
+        let gw_url = format!("http://{gw_addr}");
+
+        // (a) PUT /api/hexpool/config with enabled=false MUST NOT trigger sync
+        let (st, put_disabled) = call_json(
+            &app,
+            "PUT",
+            "/api/hexpool/config",
+            Some(&tok),
+            Some(json!({
+                "enabled": false,
+                "pool_url": gw_url,
+                "node_id": "node_dis",
+                "node_token": "tok_dis",
+                "exclude_dirs": ["/Movies"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "put_disabled={put_disabled}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let tel = state.hexpool_telemetry_snapshot();
+        assert!(!tel.sync_running);
+        assert!(
+            tel.last_sync_at.is_none(),
+            "enabled=false must never spawn sync"
+        );
+        assert!(revoked_shas.lock().is_empty());
+
+        // (b) Seed 520 enabled published files (>500 old cap!) + 1 user_disabled tombstone
+        let mut seed_rows = Vec::with_capacity(521);
+        for i in 0..520_usize {
+            seed_rows.push(HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115".into(),
+                sha1: format!("{i:040X}"),
+                file_size: 100 * 1024 * 1024,
+                file_name: format!("Movie.{i:03}.2024.1080p.mkv"),
+                file_path: format!("/Movies/Movie.{i:03}.2024.1080p.mkv"),
+                pick_code: format!("pc_{i:04}"),
+                media_type: "movie".into(),
+                tmdb_id: 0,
+                tmdb_title: format!("Movie {i}"),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "1080P".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "scan".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            });
+        }
+        state.services.hexpool.publish_files(&seed_rows).await.unwrap();
+        let tombstone_row = state
+            .store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115".into(),
+                sha1: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".into(),
+                file_size: 100 * 1024 * 1024,
+                file_name: "OptOut.2024.1080p.mkv".into(),
+                file_path: "/Movies/OptOut.2024.1080p.mkv".into(),
+                pick_code: "pc_optout".into(),
+                media_type: "movie".into(),
+                tmdb_id: 0,
+                tmdb_title: "OptOut".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "1080P".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "scan".into(),
+                enabled: false,
+                user_disabled: true,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .set_hexpool_published_user_disabled(tombstone_row.id, true)
+            .await
+            .unwrap();
+
+        // Configure 1 STRM task under /Movies, then exclude /Movies -> empty effective roots
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = true;
+            next.hexpool.pool_url = gw_url.clone();
+            next.hexpool.node_token = "tok_live_unpub".into();
+            next.hexpool.exclude_dirs = vec!["/Movies".into()];
+            next.strm.tasks.push(StrmTaskConfig {
+                name: "Movies".into(),
+                storage_type: "115".into(),
+                storage_name: "115".into(),
+                path: "/Movies".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let (st, sync_res) = call_json(&app, "POST", "/api/hexpool/sync", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "sync_res={sync_res}");
+        assert_eq!(sync_res["removed"], 520, "all 520 rows must be pruned locally");
+        assert_eq!(
+            sync_res["gateway_revoked"], 520,
+            "all 520 SHA1s must be revoked on gateway without 500-row cap"
+        );
+        assert_eq!(revoked_shas.lock().len(), 520);
+        assert!(
+            state
+                .store
+                .list_all_hexpool_published_files("", true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Tombstone row (user_disabled=1) must be preserved
+        let kept_tombstone = state
+            .store
+            .get_hexpool_published_file(tombstone_row.id)
+            .await
+            .unwrap()
+            .expect("user_disabled tombstone must survive full unpublish");
+        assert!(kept_tombstone.user_disabled);
+    }
+
+    #[tokio::test]
+    async fn wave17_p1_40_hexpool_receive_respects_auto_pipeline_caches_dir_and_retries_429() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let sha1 = "1111111111111111111111111111111111111111";
+        let sha2 = "2222222222222222222222222222222222222222";
+        let sha3 = "3333333333333333333333333333333333333333";
+
+        let getid_hits = Arc::new(AtomicUsize::new(0));
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let getid_srv = getid_hits.clone();
+        let list_srv = list_hits.clone();
+
+        let mock_115 = Router::new()
+            .route(
+                "/files/getid",
+                get(move || {
+                    let c = getid_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "state": true, "id": "9200" }))
+                    }
+                }),
+            )
+            .route(
+                "/files/list",
+                get(move || {
+                    let c = list_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "state": true,
+                            "count": 3,
+                            "data": [
+                                { "fid": "f1", "n": "Ep01.mkv", "s": 100_000_000_i64, "pc": "pc1", "sha": sha1 },
+                                { "fid": "f2", "n": "Ep02.mkv", "s": 100_000_000_i64, "pc": "pc2", "sha": sha2 },
+                                { "fid": "f3", "n": "Ep03.mkv", "s": 100_000_000_i64, "pc": "pc3", "sha": sha3 }
+                            ]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_115).await;
+        });
+        let base = format!("http://{addr}");
+
+        // Explicitly disable `hexpool.auto_pipeline` even though organizer task & auto_generate_strm are ON
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.auto_pipeline = false;
+            next.organizer.share_transfer.auto_generate_strm = true;
+            next.organizer.tasks.push(OrganizerTaskConfig {
+                name: "Cloud Org".into(),
+                enabled: true,
+                task_type: "cloud".into(),
+                source_path: "/HexPoolInbox".into(),
+                auto_generate_strm: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let cookies_cfg = CookiesConfig {
+            main_cookies: vec![CookieAccount {
+                name: "main115".into(),
+                cookie: "UID=50086_A1_1700000000; CID=c5; SEID=s5".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+        let drv115 = state.pool115.primary_driver().unwrap();
+        drv115.client().set_api_endpoints(ApiEndpoints {
+            dir_name_2_cid: format!("{base}/files/getid"),
+            file_list: format!("{base}/files/list"),
+            ..Default::default()
+        });
+
+        let (st, rx) = call_json(
+            &app,
+            "POST",
+            "/api/hexpool/receive?sync=1",
+            Some(&tok),
+            Some(json!({
+                "receive_dir": "/HexPoolInbox",
+                "items": [
+                    { "sha1": sha1, "file_name": "Ep01.mkv", "file_size": 100_000_000_i64 },
+                    { "sha1": sha2, "file_name": "Ep02.mkv", "file_size": 100_000_000_i64 },
+                    { "sha1": sha3, "file_name": "Ep03.mkv", "file_size": 100_000_000_i64 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rx={rx}");
+        assert_eq!(rx["succeeded"], 3);
+        assert_eq!(rx["existed"], 3);
+        assert_eq!(
+            getid_hits.load(Ordering::SeqCst),
+            1,
+            "batch receive must cache target dir CID once per (driver, dir)"
+        );
+        assert_eq!(
+            list_hits.load(Ordering::SeqCst),
+            1,
+            "batch receive must cache target dir file listing once per (driver, dir)"
+        );
+        assert!(
+            state
+                .store
+                .list_media_pipeline_jobs(20)
+                .await
+                .unwrap()
+                .is_empty(),
+            "cfg.hexpool.auto_pipeline=false must NOT enqueue automatic pipeline jobs"
+        );
+
+        // Verify rate-limit classifier covers RateLimited, HTTP 429, and RATE_LIMITED text
+        assert!(is_hexpool_receive_rate_limited(&HexError::RateLimited(
+            "slow down".into()
+        )));
+        assert!(is_hexpool_receive_rate_limited(&HexError::Upstream {
+            code: 429,
+            message: "too many requests".into(),
+        }));
+        assert!(is_hexpool_receive_rate_limited(&HexError::Upstream {
+            code: 7,
+            message: "challenge rejected (RATE_LIMITED)".into(),
+        }));
+        assert!(!is_hexpool_receive_rate_limited(&HexError::NotFound(
+            "missing".into()
+        )));
+    }
+
+    struct MockWebDavStrmDriver {
+        name: String,
+        files: Vec<VfsFile>,
+    }
+
+    #[async_trait]
+    impl StorageDriver for MockWebDavStrmDriver {
+        fn kind(&self) -> VfsKind {
+            VfsKind::WebDav
+        }
+        fn account_name(&self) -> &str {
+            &self.name
+        }
+        async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+            Ok(VfsFile {
+                id: path.to_owned(),
+                name: path.rsplit('/').next().unwrap_or("root").into(),
+                path: path.to_owned(),
+                is_dir: true,
+                ..Default::default()
+            })
+        }
+        async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+            Ok(self.files.clone())
+        }
+        async fn list_flat_tree(
+            &self,
+            _dir_id: &str,
+            _root_path: &str,
+            _file_type: Option<u8>,
+        ) -> hexgate_core::Result<Vec<VfsFile>> {
+            Ok(self.files.clone())
+        }
+        async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn move_files(
+            &self,
+            _target_dir_id: &str,
+            _file_ids: &[String],
+        ) -> hexgate_core::Result<()> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn batch_rename(
+            &self,
+            _renames: &HashMap<String, String>,
+        ) -> hexgate_core::Result<()> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn resolve_download(
+            &self,
+            _pick_code: &str,
+            _user_agent: &str,
+        ) -> hexgate_core::Result<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn upload_file(
+            &self,
+            _local_path: &FsPath,
+            _remote_dir_id: &str,
+            _remote_name: &str,
+        ) -> hexgate_core::Result<UploadOutcome> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn list_changes(
+            &self,
+            _page: usize,
+            _limit: usize,
+        ) -> hexgate_core::Result<Vec<BehaviorEvent>> {
+            Ok(Vec::new())
+        }
+        async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn wave17_p2_secret_mask_sentinels_mcp_health_and_strm_task_run_options() {
+        let (dir, state, app, tok) = setup_test_app().await;
+
+        // 1. Both "••••••••" and "********" preserve secrets across HexPool & PT cookie-sync routes
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = false;
+            next.hexpool.pool_url = "https://pool.local".into();
+            next.hexpool.node_id = "node_1".into();
+            next.hexpool.node_token = "real_node_token".into();
+            next.hexpool.apply_secret = "real_apply_secret".into();
+            next.hexpool.callback_secret = "real_cb_secret".into();
+            next.pt_cookie_sync.cookiecloud_password = "real_cc_password".into();
+            next.pt_cookie_sync.extension_sync_token = "real_ext_token".into();
+            state.persist_config(None, next).unwrap();
+        }
+
+        let (st, _) = call_json(
+            &app,
+            "PUT",
+            "/api/hexpool/config",
+            Some(&tok),
+            Some(json!({
+                "enabled": false,
+                "pool_url": "https://pool.local",
+                "node_id": "node_1",
+                "node_token": "••••••••",
+                "apply_secret": "••••••••",
+                "callback_secret": "••••••••"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        {
+            let cfg = state.config.read();
+            assert_eq!(cfg.hexpool.node_token, "real_node_token");
+            assert_eq!(cfg.hexpool.apply_secret, "real_apply_secret");
+            assert_eq!(cfg.hexpool.callback_secret, "real_cb_secret");
+        }
+
+        let (st, _) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/cookie-sync/config",
+            Some(&tok),
+            Some(json!({
+                "cookiecloud_password": "••••••••",
+                "extension_sync_token": "********"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        {
+            let cfg = state.config.read();
+            assert_eq!(cfg.pt_cookie_sync.cookiecloud_password, "real_cc_password");
+            assert_eq!(cfg.pt_cookie_sync.extension_sync_token, "real_ext_token");
+        }
+
+        // 2. MCP subscriptions_health strictly returns "error" / "warn" / "ok"
+        let (st, h_err) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": { "name": "subscriptions_health", "arguments": {} }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let p_err: Value =
+            serde_json::from_str(h_err["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p_err["status"], "error");
+
+        {
+            let mut next = state.config.read().clone();
+            next.organizer.tmdb_api_key = "tmdb_key_ok".into();
+            state.persist_config(None, next).unwrap();
+        }
+        let global_strm_dir = dir.path().join("global_strm");
+        let webdav_drv = Arc::new(MockWebDavStrmDriver {
+            name: "my-webdav".into(),
+            files: vec![VfsFile {
+                id: "/Movies/Matrix.1999.mkv".into(),
+                name: "Matrix.1999.mkv".into(),
+                path: "/Movies/Matrix.1999.mkv".into(),
+                size: 1_500_000_000,
+                is_dir: false,
+                ..Default::default()
+            }],
+        });
+        state.drivers.register("my-webdav", webdav_drv.clone());
+
+        let (_, h_warn) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": { "name": "subscriptions_health", "arguments": {} }
+            })),
+        )
+        .await;
+        let p_warn: Value =
+            serde_json::from_str(h_warn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p_warn["status"], "warn");
+
+        {
+            let mut next = state.config.read().clone();
+            next.emby.url = "http://127.0.0.1:8096".into();
+            next.emby.api_key = "emby_key_ok".into();
+            next.system.host = "http://10.0.0.5:2083".into();
+            next.strm.output_dir = global_strm_dir.to_string_lossy().to_string();
+            next.strm.tasks.push(StrmTaskConfig {
+                name: "WebDAV Movies".into(),
+                storage_type: "115".into(), // default legacy value — must be resolved to webdav!
+                storage_name: "my-webdav".into(),
+                path: "/Movies".into(),
+                output_dir: String::new(), // empty — must inherit global strm.output_dir!
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+        state.drivers.register("my-webdav", webdav_drv);
+        state.sources.insert(
+            "pt-health".into(),
+            Arc::new(MockMcpSearchSource {
+                id: "pt-health".into(),
+                candidates: Vec::new(),
+            }),
+        );
+
+        let (_, h_ok) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": { "name": "subscriptions_health", "arguments": {} }
+            })),
+        )
+        .await;
+        let p_ok: Value =
+            serde_json::from_str(h_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p_ok["status"], "ok");
+
+        // 3. MCP strm_task_run passes system_host, account_key, baseline_task_key,
+        //    resolve_effective_task_for_driver (webdav), and global effective_output_dir
+        let (st_run, run_res) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": { "name": "strm_task_run", "arguments": { "index": 0 } }
+            })),
+        )
+        .await;
+        assert_eq!(st_run, StatusCode::OK, "run_res={run_res}");
+        assert_eq!(run_res["result"]["isError"], false, "run_res={run_res}");
+        let run_payload: Value =
+            serde_json::from_str(run_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(run_payload["triggered"], true);
+        assert_eq!(run_payload["storage_type"], "webdav");
+        assert_eq!(
+            run_payload["effective_output_dir"],
+            global_strm_dir.to_string_lossy().as_ref()
+        );
+        assert_eq!(run_payload["system_host"], "http://10.0.0.5:2083");
+        assert!(
+            run_payload["account_key"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            run_payload["baseline_task_key"]
+                .as_str()
+                .is_some_and(|s| s.contains("WebDAV Movies"))
+        );
+
+        // Wait for async STRM generation to write Matrix.1999.strm in global_strm_dir
+        // (task_root "/Movies" is stripped first by `resolve_strm_output_path`).
+        let expected_strm = global_strm_dir.join("Matrix.1999.strm");
+        let mut strm_content = String::new();
+        for _ in 0..40 {
+            if let Ok(text) = std::fs::read_to_string(&expected_strm) {
+                strm_content = text;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !strm_content.is_empty(),
+            "expected STRM file at {}",
+            expected_strm.display()
+        );
+        assert!(
+            strm_content.starts_with("http://10.0.0.5:2083"),
+            "STRM URL must inherit system_host: {strm_content}"
+        );
+        assert!(
+            strm_content.contains("storage=my-webdav"),
+            "non-115 STRM URL must contain storage=my-webdav via resolve_effective_task_for_driver: {strm_content}"
+        );
     }
 }

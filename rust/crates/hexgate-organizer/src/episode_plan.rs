@@ -694,6 +694,19 @@ impl EpisodePlanIndex {
     }
 
     pub fn match_file(&self, path: &str, name: &str) -> Option<&DownloadEpisodePlanRow> {
+        self.match_file_with_options(path, name, true)
+    }
+
+    /// Match a file against this episode plan index.
+    /// When `allow_bare_basename_fallback` is `false` (strict no-snapshot plan-only scoping),
+    /// matches must share an exact path or a directory-qualified relative path suffix so generic
+    /// bare filenames like `01.mkv` or `S01E01.mkv` in unrelated directories are never hijacked.
+    pub fn match_file_with_options(
+        &self,
+        path: &str,
+        name: &str,
+        allow_bare_basename_fallback: bool,
+    ) -> Option<&DownloadEpisodePlanRow> {
         if self.is_empty() {
             return None;
         }
@@ -702,15 +715,27 @@ impl EpisodePlanIndex {
             if let Some(row) = self.by_path.get(&clean) {
                 return Some(row);
             }
+            let c_trim = clean.trim_start_matches('/');
             for (k, row) in &self.by_path {
                 let k_trim = k.trim_start_matches('/');
-                let c_trim = clean.trim_start_matches('/');
-                if c_trim.ends_with(&format!("/{k_trim}"))
-                    || k_trim.ends_with(&format!("/{c_trim}"))
+                if k_trim.is_empty() {
+                    continue;
+                }
+                if !allow_bare_basename_fallback && !k_trim.contains('/') {
+                    continue;
+                }
+                if c_trim.ends_with(&format!("/{k_trim}")) {
+                    return Some(row);
+                }
+                if (allow_bare_basename_fallback || c_trim.contains('/'))
+                    && k_trim.ends_with(&format!("/{c_trim}"))
                 {
                     return Some(row);
                 }
             }
+        }
+        if !allow_bare_basename_fallback {
+            return None;
         }
         let base = name.trim().to_lowercase();
         if !base.is_empty() {
@@ -796,5 +821,62 @@ mod tests {
         assert_eq!(detail.completed_files, 1);
         assert_eq!(detail.items.len(), 4);
         assert_eq!(detail.items[1].meta.archive_target, "main");
+    }
+
+    #[test]
+    fn episode_plan_index_disables_bare_basename_fallback_in_strict_mode() {
+        let rows = vec![
+            DownloadEpisodePlanRow {
+                id: 1,
+                plan_key: "pack-a".into(),
+                file_path: "ShowA/Season 1/01.mkv".into(),
+                selected: true,
+                library_season: 1,
+                library_episode: 1,
+                ..Default::default()
+            },
+            DownloadEpisodePlanRow {
+                id: 2,
+                plan_key: "pack-a".into(),
+                file_path: "S01E02.mkv".into(),
+                selected: true,
+                library_season: 1,
+                library_episode: 2,
+                ..Default::default()
+            },
+        ];
+        let idx = EpisodePlanIndex::from_rows(rows);
+
+        // Strict mode (`allow_bare_basename_fallback = false`) allows exact / directory-qualified matches:
+        assert_eq!(
+            idx.match_file_with_options("/Inbox/ShowA/Season 1/01.mkv", "01.mkv", false)
+                .map(|r| r.id),
+            Some(1)
+        );
+        // Strict mode MUST reject generic bare filenames in other directories:
+        assert!(
+            idx.match_file_with_options("/Inbox/OtherShow/01.mkv", "01.mkv", false)
+                .is_none()
+        );
+        assert!(
+            idx.match_file_with_options("/Inbox/OtherShow/Season 1/01.mkv", "01.mkv", false)
+                .is_none()
+        );
+        assert!(
+            idx.match_file_with_options("/Inbox/OtherShow/S01E02.mkv", "S01E02.mkv", false)
+                .is_none()
+        );
+        // Exact full path match still works even when bare:
+        assert_eq!(
+            idx.match_file_with_options("/S01E02.mkv", "S01E02.mkv", false)
+                .map(|r| r.id),
+            Some(2)
+        );
+        // Legacy fallback (`allow_bare_basename_fallback = true`, used with snapshot scoping) keeps basename match:
+        assert_eq!(
+            idx.match_file("/Inbox/OtherShow/01.mkv", "01.mkv")
+                .map(|r| r.id),
+            Some(1)
+        );
     }
 }

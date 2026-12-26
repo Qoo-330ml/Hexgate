@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::debug::{Debug115Event, is_debug_115_enabled, record_debug_115_event};
 
-pub const DEFAULT_OPEN_CLIENT_ID: &str = "100195135";
+pub use hexgate_core::config::DEFAULT_OPEN_CLIENT_ID;
 pub const OPEN_API_BASE: &str = "https://proapi.115.com";
 pub const OPEN_PASSPORT_BASE: &str = "https://passportapi.115.com";
 pub const OPEN_QRCODE_BASE: &str = "https://qrcodeapi.115.com";

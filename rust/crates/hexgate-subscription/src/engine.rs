@@ -786,7 +786,7 @@ impl SubscriptionEngine {
                 follow_future: true,
                 target_storage_id: target_storage_id.to_owned(),
                 playback_storage_id: target_storage_id.to_owned(),
-                organizer_task_index: Some(0),
+                organizer_task_index: None,
                 strm_task_indexes_json: "[0]".into(),
                 upgrade_enabled: false,
                 source_ids_json: "[]".into(),
@@ -1574,8 +1574,12 @@ impl SubscriptionEngine {
         ident.identity_twins = media_meta.identity_twins;
         let prepared = prepare_media_identity(ident);
 
-        let bound_rule_set = if let Some(rs_id) = sub.rule_set_id {
-            load_rule_set_by_id(&self.store, rs_id).await?
+        let bound_rule_set = if sub.selection_mode.trim().eq_ignore_ascii_case("rule") {
+            if let Some(rs_id) = sub.rule_set_id {
+                load_rule_set_by_id(&self.store, rs_id).await?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1750,8 +1754,12 @@ impl SubscriptionEngine {
         }
         let prepared = prepare_media_identity(ident);
 
-        let bound_rule_set = if let Some(rs_id) = sub.rule_set_id {
-            load_rule_set_by_id(&self.store, rs_id).await?
+        let bound_rule_set = if sub.selection_mode.trim().eq_ignore_ascii_case("rule") {
+            if let Some(rs_id) = sub.rule_set_id {
+                load_rule_set_by_id(&self.store, rs_id).await?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2329,6 +2337,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         }];
         let r1 = engine
             .plan_dispatch(sub_id, 95396, &candidates, &QualityPreference::default())
@@ -2433,6 +2442,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
             CandidateInput {
                 fingerprint: "trailer".into(),
@@ -2444,6 +2454,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
             CandidateInput {
                 fingerprint: "quark".into(),
@@ -2455,6 +2466,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
         ];
         let r_bad = engine
@@ -2474,6 +2486,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         }];
         let r_good = engine
             .plan_dispatch(sub_id, 693134, &good_candidate, &QualityPreference::default())
@@ -2720,6 +2733,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         }];
         let eval_opts = CandidateEvalOptions {
             smart_policy: Some(SmartPolicy::default()), // watchable_languages = ["zh"], target = 2160p web-dl
@@ -2744,6 +2758,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         }];
         let rep_wait = engine
             .evaluate_candidates_with_smart_and_upgrade(sub_id, &sub_1080p_cand, &eval_opts)
@@ -2763,6 +2778,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         }];
         let rep_disp = engine
             .evaluate_candidates_with_smart_and_upgrade(sub_id, &target_2160p_cand, &eval_opts)
@@ -2863,6 +2879,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         }];
         let wash_rep = engine
             .evaluate_candidates_with_smart_and_upgrade(u_sub_id, &cand_4k, &eval_opts)
@@ -2988,6 +3005,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
             CandidateInput {
                 fingerprint: "fp-other-https".into(),
@@ -2999,6 +3017,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
             CandidateInput {
                 fingerprint: "fp-xunlei".into(),
@@ -3010,6 +3029,7 @@ mod tests {
                 seeders: None,
                 hit_and_run: None,
                 download_factor: None,
+                ..Default::default()
             },
         ];
         let rep_blocked = engine
@@ -3037,6 +3057,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         };
         let hp_cand = CandidateInput {
             fingerprint: "hexpool:0123456789ABCDEF0123456789ABCDEF01234567".into(),
@@ -3048,6 +3069,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         };
 
         let rep_hp_first = engine
@@ -3096,5 +3118,218 @@ mod tests {
                 provider: "115".into()
             })
         );
+    }
+
+    #[tokio::test]
+    async fn smart_mode_ignores_stale_rule_set_id_and_subscribe_media_omits_default_task_index() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        let movie = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 693134,
+            imdb_id: "tt15239678".into(),
+            douban_id: String::new(),
+            title: "沙丘2".into(),
+            original_title: "Dune: Part Two".into(),
+            year: 2024,
+            status: "Released".into(),
+            release_date: "2024-03-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // 1. P1-22: subscribe_media must NOT hardcode organizer_task_index: Some(0)
+        let default_sub_id = engine
+            .subscribe_media(&movie, &[], "115-main")
+            .await
+            .unwrap();
+        let default_sub = store
+            .get_subscription(default_sub_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_sub.organizer_task_index, None);
+
+        // 2. P1-17: Create a strict REMUX-only rule set that rejects WEB-DL candidates
+        let strict_spec = crate::ruleset::RuleSetSpec {
+            source_tiers: vec!["remux".into()],
+            ..Default::default()
+        };
+        let rs_id = store
+            .save_subscription_rule_set(&hexgate_db::SubscriptionRuleSetRow {
+                id: 0,
+                name: "RemuxOnly".into(),
+                is_default: false,
+                priority: 100,
+                match_rules_json: "{}".into(),
+                spec_json: serde_json::to_string(&strict_spec).unwrap(),
+                upgrade_enabled: false,
+                upgrade_ladder_json: "[]".into(),
+                cutoff_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let mut second_movie = movie.clone();
+        second_movie.id = 0;
+        second_movie.tmdb_id = 693135;
+        second_movie.imdb_id = String::new();
+        second_movie.title = "Dune: Messiah".into();
+        second_movie.original_title = "Dune: Messiah".into();
+        second_movie.year = 2026;
+        let media_id = store.upsert_media_item(&second_movie).await.unwrap();
+        // Subscription switched back to `"smart"` mode but still carrying a stale `rule_set_id`
+        let smart_stale_sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: Some(rs_id),
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: smart_stale_sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2024-03-01".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let webdl_cand = vec![CandidateInput {
+            fingerprint: "fp-webdl-smart".into(),
+            source_kind: "115_share".into(),
+            title: "Dune.Messiah.2026.2160p.WEB-DL.HEVC.中字.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_dune_webdl".into(),
+            receive_code: "1234".into(),
+            size_bytes: 18_000_000_000,
+            ..Default::default()
+        }];
+
+        // Smart mode MUST ignore stale rule_set_id in both evaluate & plan_dispatch!
+        let smart_eval = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                smart_stale_sub_id,
+                &webdl_cand,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(smart_eval.dispatch_count, 1);
+        assert_eq!(smart_eval.decisions[0].action, UnitEvalAction::Dispatch);
+
+        let smart_plan = engine
+            .plan_dispatch(
+                smart_stale_sub_id,
+                693135,
+                &webdl_cand,
+                &QualityPreference::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(smart_plan.claimed_episodes, vec![(0, 0)]);
+
+        // Meanwhile, explicit `"rule"` mode with the same `rule_set_id` MUST enforce the REMUX-only filter!
+        let mut third_movie = second_movie.clone();
+        third_movie.tmdb_id = 693136;
+        let rule_media_id = store.upsert_media_item(&third_movie).await.unwrap();
+        let rule_sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: rule_media_id,
+                status: "active".into(),
+                selection_mode: "rule".into(),
+                rule_set_id: Some(rs_id),
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: rule_sub_id,
+                media_item_id: rule_media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2024-03-01".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let rule_eval = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                rule_sub_id,
+                &webdl_cand,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rule_eval.dispatch_count, 0);
+        assert_eq!(rule_eval.decisions[0].action, UnitEvalAction::NoMatch);
     }
 }

@@ -29,6 +29,10 @@ pub const PLAYBACK_REOPEN_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 pub const PLAYBACK_REPEATED_RANGE_WINDOW: Duration = Duration::from_secs(5);
 /// Threshold for repeated identical Range forced refresh (3 requests within 5s).
 pub const PLAYBACK_REPEATED_RANGE_COUNT: usize = 3;
+/// Window for repeated `PlaybackInfo` forced CDN refresh detection (5 seconds).
+pub const PLAYBACK_INFO_REFRESH_WINDOW: Duration = Duration::from_secs(5);
+/// Threshold for repeated `PlaybackInfo` forced CDN refresh (3 requests within 5s).
+pub const PLAYBACK_INFO_REFRESH_COUNT: usize = 3;
 
 const SWEEP_EVERY_MARKS: u64 = 256;
 const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(30);
@@ -706,6 +710,40 @@ impl PlaybackStateService {
         reopen || repeated_range
     }
 
+    /// Trigger forced CDN refresh when `PlaybackInfo` is requested 3 times within 5 seconds
+    /// for the same `key` (uses an isolated `playbackinfo:` key namespace so it NEVER interferes
+    /// with stream `reopen-count` 30s window / 60s cooldown or repeated-Range counters; Go
+    /// `plugins/redir302_download.go:390-404` parity).
+    pub fn should_refresh_playback_info_cdn(&self, key: &str) -> bool {
+        self.should_refresh_playback_info_cdn_at(Instant::now(), key)
+    }
+
+    pub fn should_refresh_playback_info_cdn_at(&self, now: Instant, key: &str) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let state_key = if trimmed.starts_with("playbackinfo:") {
+            trimmed.to_owned()
+        } else {
+            format!("playbackinfo:{trimmed}")
+        };
+        let Ok(mut state) = self.refresh_state.lock() else {
+            return false;
+        };
+        if state.len() >= MAX_REFRESH_ENTRIES {
+            state.retain(|_, v| now < v.expires_at);
+        }
+        bump_refresh_counter(
+            &mut state,
+            &state_key,
+            "playbackinfo",
+            now,
+            PLAYBACK_INFO_REFRESH_WINDOW,
+            PLAYBACK_INFO_REFRESH_COUNT,
+        )
+    }
+
     pub fn snapshot(&self) -> PlaybackStateSnapshot {
         self.sweep_expired();
         let (active_leases, active_sources, active_accounts) = self
@@ -867,5 +905,44 @@ mod tests {
         svc.record_detail_preheat_miss("item-missing");
         assert!(svc.is_detail_preheat_missed("item-missing"));
         assert!(!svc.schedule_detail_preheat("10.0.0.1", "item-missing", Some(Duration::from_millis(1)), || async {}));
+    }
+
+    #[test]
+    fn p2_playback_info_cdn_refresh_is_isolated_from_reopen_counter() {
+        let svc = PlaybackStateService::new();
+        let t0 = Instant::now();
+
+        // Empty key never triggers
+        assert!(!svc.should_refresh_playback_info_cdn_at(t0, "   "));
+
+        // 3x PlaybackInfo requests within 5s triggers refresh
+        let key = "src1|Infuse";
+        assert!(!svc.should_refresh_playback_info_cdn_at(t0, key));
+        assert!(!svc.should_refresh_playback_info_cdn_at(t0 + Duration::from_secs(2), key));
+        assert!(svc.should_refresh_playback_info_cdn_at(t0 + Duration::from_secs(4), key));
+
+        // Window expiry resets counter (>5s gap does not trigger)
+        let t_gap = t0 + Duration::from_secs(10);
+        assert!(!svc.should_refresh_playback_info_cdn_at(t_gap, key));
+        assert!(!svc.should_refresh_playback_info_cdn_at(t_gap + Duration::from_secs(2), key));
+        assert!(!svc.should_refresh_playback_info_cdn_at(t_gap + Duration::from_secs(6), key));
+
+        // Isolation: PlaybackInfo hits must NOT increment or enter cooldown for reopen counter,
+        // and reopen 60s cooldown must NOT block PlaybackInfo self-refresh.
+        let t_iso = t0 + Duration::from_secs(30);
+        // Trigger reopen cooldown on src1|Infuse
+        assert!(!svc.should_refresh_on_playback_reopen_at(t_iso, "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
+        assert!(!svc.should_refresh_on_playback_reopen_at(t_iso + Duration::from_secs(1), "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
+        assert!(svc.should_refresh_on_playback_reopen_at(t_iso + Duration::from_secs(2), "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
+
+        // Reopen is now in 60s cooldown, but PlaybackInfo must still trigger independently
+        assert!(!svc.should_refresh_playback_info_cdn_at(t_iso + Duration::from_secs(3), key));
+        assert!(!svc.should_refresh_playback_info_cdn_at(t_iso + Duration::from_secs(4), key));
+        assert!(svc.should_refresh_playback_info_cdn_at(t_iso + Duration::from_secs(5), key));
+
+        // Conversely, 2 PlaybackInfo calls on src2 must not make a single reopen on src2 trigger
+        assert!(!svc.should_refresh_playback_info_cdn_at(t_iso, "src2|Infuse"));
+        assert!(!svc.should_refresh_playback_info_cdn_at(t_iso + Duration::from_secs(1), "src2|Infuse"));
+        assert!(!svc.should_refresh_on_playback_reopen_at(t_iso + Duration::from_secs(2), "1.1.1.1", "src2", "Infuse", "GET", "bytes=0-"));
     }
 }

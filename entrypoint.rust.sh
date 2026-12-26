@@ -57,15 +57,27 @@ export CONFIG_PATH \
     HEXGATE_PLUGIN_STATE_DIR \
     RUST_LOG
 
+HEXGATE_LOG_FILE_LOWER="$(printf '%s' "${HEXGATE_LOG_FILE}" | tr '[:upper:]' '[:lower:]')"
+HEXGATE_LOG_FILE_IS_SPECIAL=0
+case "${HEXGATE_LOG_FILE_LOWER}" in
+    ""|"none"|"off"|"stdout"|"-")
+        HEXGATE_LOG_FILE_IS_SPECIAL=1
+        ;;
+esac
+
 # 3. 自动创建核心持久化目录
-mkdir -p \
-    "${HEXGATE_DATA_DIR}" \
-    "$(dirname "${CONFIG_PATH}")" \
-    "$(dirname "${HEXGATE_DB}")" \
-    "${HEXGATE_AVATARS_DIR}" \
-    "${HEXGATE_LOG_DIR}" \
-    "$(dirname "${HEXGATE_LOG_FILE}")" \
+mkdir_dirs=(
+    "${HEXGATE_DATA_DIR}"
+    "$(dirname "${CONFIG_PATH}")"
+    "$(dirname "${HEXGATE_DB}")"
+    "${HEXGATE_AVATARS_DIR}"
+    "${HEXGATE_LOG_DIR}"
     "${HEXGATE_PLUGIN_STATE_DIR}"
+)
+if [ "${HEXGATE_LOG_FILE_IS_SPECIAL}" -eq 0 ]; then
+    mkdir_dirs+=("$(dirname "${HEXGATE_LOG_FILE}")")
+fi
+mkdir -p "${mkdir_dirs[@]}"
 
 # 挂载点目录尽力创建（非 root 或只读根文件系统时不阻断启动）
 mkdir -p /data /strm /media 2>/dev/null || true
@@ -114,9 +126,11 @@ if [ "${CURRENT_UID}" -eq 0 ] && { [ "${PUID}" != "0" ] || [ "${PGID}" != "0" ];
         "$(dirname "${HEXGATE_DB}")"
         "${HEXGATE_AVATARS_DIR}"
         "${HEXGATE_LOG_DIR}"
-        "$(dirname "${HEXGATE_LOG_FILE}")"
         "${HEXGATE_PLUGIN_STATE_DIR}"
     )
+    if [ "${HEXGATE_LOG_FILE_IS_SPECIAL}" -eq 0 ]; then
+        fix_dirs+=("$(dirname "${HEXGATE_LOG_FILE}")")
+    fi
     if [ "${HEXGATE_DATA_DIR}" != "/data" ]; then
         fix_dirs=("/data" "${fix_dirs[@]}")
     fi

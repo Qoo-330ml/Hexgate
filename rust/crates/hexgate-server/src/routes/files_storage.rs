@@ -30,7 +30,9 @@ use hexgate_services::{
     normalize_storage_id, P115RapidTransferRequest, TransferCancelToken, TransferEndpoint,
     TransferProgress,
 };
-use hexgate_strm::{resolve_strm_output_path, StrmRunOptions};
+use hexgate_strm::{
+    resolve_effective_task_for_driver, resolve_strm_output_path, StrmRunOptions,
+};
 use hexgate_subscription::{extract_115_share_code, inspect_resource_links};
 use hexgate_upload::TaskKind;
 use serde::{Deserialize, Serialize};
@@ -600,11 +602,12 @@ async fn test_storage(
                     let proxy = (!cfg.system.proxy.trim().is_empty())
                         .then_some(cfg.system.proxy.as_str());
                     let qps = cfg.cookies.qps.max(0.5);
-                    let drv = match Driver115::new(
+                    let drv = match Driver115::new_with_pacer_registry(
                         display_name.clone(),
                         &cookie,
                         proxy,
                         state.budgets.clone(),
+                        Some(state.pool115.pacers()),
                         qps,
                         qps,
                         0,
@@ -631,6 +634,7 @@ async fn test_storage(
                     let cfg = state.config_snapshot();
                     let mut acc = OpenPlatformAccount {
                         name: display_name.clone(),
+                        user_id: json_extra_str(&req.extra, "user_id"),
                         enabled: true,
                         access_token: open_access,
                         refresh_token: json_extra_str(&req.extra, "refresh_token"),
@@ -639,11 +643,27 @@ async fn test_storage(
                     for (k, v) in &inst.extra {
                         acc.extra.insert(k.clone(), v.clone());
                     }
-                    if !req.base_url.trim().is_empty() && !acc.extra.contains_key("api_base") {
+                    let custom_base = if !req.base_url.trim().is_empty() {
+                        req.base_url.trim().to_owned()
+                    } else {
+                        let from_api = json_extra_str(&req.extra, "api_base");
+                        if !from_api.is_empty() {
+                            from_api
+                        } else {
+                            json_extra_str(&req.extra, "base_url")
+                        }
+                    };
+                    if !custom_base.is_empty() {
                         acc.extra.insert(
                             "api_base".into(),
-                            serde_yaml_ng::Value::String(req.base_url.trim().to_owned()),
+                            serde_yaml_ng::Value::String(custom_base.clone()),
                         );
+                        if json_extra_str(&req.extra, "auth_base").is_empty() {
+                            acc.extra.insert(
+                                "auth_base".into(),
+                                serde_yaml_ng::Value::String(custom_base),
+                            );
+                        }
                     }
                     let client = match state.build_open115_client(&acc, &cfg) {
                         Ok(c) => c,
@@ -1310,6 +1330,12 @@ fn looks_like_cloud_dir_id(raw: &str, kind: Option<VfsKind>) -> bool {
     if t.is_empty() || t.contains('/') || t.contains('\\') {
         return false;
     }
+    if matches!(
+        kind,
+        Some(VfsKind::OpenList | VfsKind::WebDav | VfsKind::Local)
+    ) {
+        return false;
+    }
     if t.bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
@@ -1432,7 +1458,6 @@ fn resolve_cloud_driver(state: &AppState, storage_name: &str) -> Option<Arc<dyn 
     }
     let pool_name = clean
         .strip_prefix("115:")
-        .or_else(|| clean.strip_prefix("115:"))
         .or_else(|| clean.strip_prefix("p115:"))
         .or_else(|| clean.strip_prefix("P115:"))
         .unwrap_or(clean)
@@ -1442,16 +1467,20 @@ fn resolve_cloud_driver(state: &AppState, storage_name: &str) -> Option<Arc<dyn 
     {
         return Some(d);
     }
-    if let Some(d) = state.pool115.driver_by_name(pool_name) {
-        return Some(d as Arc<dyn StorageDriver>);
-    }
-    if clean.eq_ignore_ascii_case("115") {
+    if clean.eq_ignore_ascii_case("115")
+        || clean.eq_ignore_ascii_case("p115")
+        || clean.eq_ignore_ascii_case("dual115")
+        || clean.eq_ignore_ascii_case("115open")
+    {
         return state.drivers.default_115().or_else(|| {
             state
                 .pool115
                 .primary_driver()
                 .map(|d| d as Arc<dyn StorageDriver>)
         });
+    }
+    if let Some(d) = state.resolve_115_driver_strict(pool_name) {
+        return Some(d as Arc<dyn StorageDriver>);
     }
     None
 }
@@ -1833,7 +1862,12 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
         && !req.name.trim().is_empty()
         && req.path.trim().is_empty()
     {
-        Some(req.parent_id.trim().to_owned())
+        let pid = req.parent_id.trim();
+        if pid == "0" && matches!(driver_kind, Some(VfsKind::OpenList | VfsKind::WebDav)) {
+            Some("/".to_owned())
+        } else {
+            Some(pid.to_owned())
+        }
     } else if req.parent_id.trim().is_empty()
         && !req.name.trim().is_empty()
         && looks_like_cloud_dir_id(req.path.trim(), driver_kind)
@@ -2125,7 +2159,10 @@ async fn files_transfer_inner(
     let driver_opt = resolve_cloud_driver(state, &storage);
     let driver_kind = driver_opt.as_ref().map(|d| d.kind());
     let raw_target = req.target_dir_id.trim();
-    let target_dir = if raw_target.is_empty() || raw_target == "/" {
+    let target_dir = if raw_target.is_empty()
+        || raw_target == "/"
+        || (raw_target == "0" && matches!(driver_kind, Some(VfsKind::OpenList | VfsKind::WebDav)))
+    {
         if let Some(ref drv) = driver_opt
             && matches!(
                 drv.kind(),
@@ -3263,19 +3300,10 @@ async fn trigger_targeted_strm_for_paths(
         } else {
             driver_name
         };
-        let driver = state
-            .drivers
-            .get(pref_drv)
-            .or_else(|| {
-                state
-                    .pool115
-                    .driver_by_name(pref_drv)
-                    .map(|d| d as Arc<dyn StorageDriver>)
-            })
-            .or_else(|| state.drivers.default_115());
-        let Some(driver) = driver else {
+        let Some(driver) = resolve_cloud_driver(state, pref_drv) else {
             continue;
         };
+        let effective_strm_task = resolve_effective_task_for_driver(&strm_task, driver.as_ref());
         let scope = binding_scope_for_strm_task(idx);
         let binding_gen = state
             .store
@@ -3288,7 +3316,7 @@ async fn trigger_targeted_strm_for_paths(
             .apply_targeted_paths_with_options(
                 driver,
                 &cfg.strm,
-                &strm_task,
+                &effective_strm_task,
                 organized_paths,
                 binding_gen,
                 opts,
@@ -3296,21 +3324,15 @@ async fn trigger_targeted_strm_for_paths(
             .await
         {
             total_written += report.strm_written;
-            let out_dir = if !strm_task.output_dir.trim().is_empty() {
-                strm_task.output_dir.trim()
-            } else if !cfg.strm.output_dir.trim().is_empty() {
-                cfg.strm.output_dir.trim()
-            } else {
-                "./data/strm"
-            };
-            let output_root = PathBuf::from(out_dir);
-            let task_root = normalize_cloud_path(&strm_task.path);
+            let out_dir = cfg.strm.effective_output_dir(&effective_strm_task);
+            let output_root = PathBuf::from(&out_dir);
+            let task_root = normalize_cloud_path(&effective_strm_task.path);
             for obs in &report.observed_files {
                 if let Ok(Some((_, local_p))) = resolve_strm_output_path(
                     &output_root,
                     &obs.path,
                     &task_root,
-                    strm_task.strip_prefix,
+                    effective_strm_task.strip_prefix,
                 ) {
                     let s = local_p.to_string_lossy().into_owned();
                     if seen_local.insert(s.clone()) {
@@ -3502,17 +3524,7 @@ async fn files_organize(
         },
         "",
     );
-    let driver = state
-        .drivers
-        .get(&storage)
-        .or_else(|| {
-            state
-                .pool115
-                .driver_by_name(&storage)
-                .map(|d| d as Arc<dyn StorageDriver>)
-        })
-        .or_else(|| state.drivers.default_115());
-    let Some(driver) = driver else {
+    let Some(driver) = resolve_cloud_driver(&state, &storage) else {
         return api_err(
             StatusCode::BAD_REQUEST,
             format!("未找到云端存储驱动: {storage}"),
@@ -3677,7 +3689,7 @@ async fn files_organize(
 // Cross-Account 115 Rapid Transfer (Async + runtime_tasks + Cancel)
 // =============================================================================
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RapidTransferReq {
     #[serde(default, alias = "source_account")]
     source_driver_name: String,
@@ -3737,18 +3749,19 @@ fn resolve_115_account_uid(state: &AppState, account_name: &str) -> Option<Strin
         return None;
     }
 
-    // 1. Live pool115 driver credential (authoritative numeric 115 UID)
-    if let Some(drv) = state.pool115.driver_by_name(&clean)
-        && let Some(cred) = drv.client().credential()
-    {
-        if let Some(uid) = cred.numeric_user_id() {
-            return Some(uid.to_string());
-        }
-        let prefix = cred.uid.split('_').next().unwrap_or("").trim();
-        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(prefix.to_owned());
-        }
+    // 1. Live pool115 authoritative resolution (supports exact slot name, cookie:uid:<uid>,
+    //    uid:<uid>, and terminal-suffix-stripped logical names)
+    if let Some(uid) = state.pool115.resolve_uid_by_account_ref(&clean) {
+        return Some(uid);
     }
+
+    let explicit_uid_ref = clean
+        .strip_prefix("cookie:uid:")
+        .or_else(|| clean.strip_prefix("COOKIE:UID:"))
+        .or_else(|| clean.strip_prefix("uid:"))
+        .or_else(|| clean.strip_prefix("UID:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
 
     // 2. Configured main & guest 115 cookies in config.yaml
     let cfg = state.config.read();
@@ -3759,17 +3772,17 @@ fn resolve_115_account_uid(state: &AppState, account_name: &str) -> Option<Strin
             c.name.trim().to_owned()
         };
         let fallback_id = format!("115-main-{}", idx + 1);
-        let uid_str = c.uid().map(|u| u.to_string());
-        if label.eq_ignore_ascii_case(&clean)
+        let uid_str = c
+            .uid()
+            .map(|u| u.to_string())
+            .or_else(|| extract_uid_from_cookie_str(&c.cookie));
+        if (label.eq_ignore_ascii_case(&clean)
             || fallback_id.eq_ignore_ascii_case(&clean)
             || uid_str.as_deref() == Some(clean.as_str())
+            || (explicit_uid_ref.is_some() && uid_str.as_deref() == explicit_uid_ref))
+            && let Some(u) = uid_str
         {
-            if let Some(u) = uid_str {
-                return Some(u);
-            }
-            if let Some(u) = extract_uid_from_cookie_str(&c.cookie) {
-                return Some(u);
-            }
+            return Some(u);
         }
     }
     for (idx, c) in cfg.cookies.guest_cookies.iter().enumerate() {
@@ -3779,17 +3792,17 @@ fn resolve_115_account_uid(state: &AppState, account_name: &str) -> Option<Strin
             c.name.trim().to_owned()
         };
         let fallback_id = format!("115-guest-{}", idx + 1);
-        let uid_str = c.uid().map(|u| u.to_string());
-        if label.eq_ignore_ascii_case(&clean)
+        let uid_str = c
+            .uid()
+            .map(|u| u.to_string())
+            .or_else(|| extract_uid_from_cookie_str(&c.cookie));
+        if (label.eq_ignore_ascii_case(&clean)
             || fallback_id.eq_ignore_ascii_case(&clean)
             || uid_str.as_deref() == Some(clean.as_str())
+            || (explicit_uid_ref.is_some() && uid_str.as_deref() == explicit_uid_ref))
+            && let Some(u) = uid_str
         {
-            if let Some(u) = uid_str {
-                return Some(u);
-            }
-            if let Some(u) = extract_uid_from_cookie_str(&c.cookie) {
-                return Some(u);
-            }
+            return Some(u);
         }
     }
 
@@ -3836,10 +3849,11 @@ async fn resolve_rapid_transfer_files(
             .collect());
     }
     let clean_src = strip_115_account_prefix(&req.source_driver_name);
+    if clean_src.is_empty() {
+        return Err("请指定源 115 账号".into());
+    }
     let src_driver = state
-        .pool115
-        .driver_by_name(&clean_src)
-        .or_else(|| state.pool115.primary_driver())
+        .resolve_115_driver_strict(&clean_src)
         .ok_or_else(|| format!("未找到源 115 账号: {}", req.source_driver_name))?;
 
     let dir_path = if req.source_path.trim().is_empty() {
@@ -3999,12 +4013,10 @@ async fn rapid_transfer_recursive_sha1_fallback(
     let clean_src = strip_115_account_prefix(source_account);
     let clean_dst = strip_115_account_prefix(target_account);
     let source = state
-        .pool115
-        .driver_by_name(&clean_src)
+        .resolve_115_driver_strict(&clean_src)
         .ok_or_else(|| format!("未找到源 115 账号: {source_account}"))?;
     let target = state
-        .pool115
-        .driver_by_name(&clean_dst)
+        .resolve_115_driver_strict(&clean_dst)
         .ok_or_else(|| format!("未找到目标 115 账号: {target_account}"))?;
 
     let base_dir_id = target
@@ -4426,6 +4438,23 @@ async fn files_rapid_transfer(
         return api_err(
             StatusCode::BAD_REQUEST,
             format!("源账号与目标账号属于同一个 115 账号（UID {src_uid}），无需跨账号秒传"),
+        );
+    }
+
+    // Strict account existence guard (P0-2): explicit unknown 115 account names must fail
+    // immediately rather than silently falling back to the primary account.
+    let clean_src = strip_115_account_prefix(&source_name);
+    let clean_dst = strip_115_account_prefix(&target_name);
+    if state.resolve_115_driver_strict(&clean_src).is_none() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("未找到源 115 账号: {source_name}"),
+        );
+    }
+    if state.resolve_115_driver_strict(&clean_dst).is_none() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("未找到目标 115 账号: {target_name}"),
         );
     }
 
@@ -4852,17 +4881,7 @@ async fn execute_share_transfer_pipeline(
         "115".to_owned()
     };
 
-    let driver = state
-        .drivers
-        .get(&storage_name)
-        .or_else(|| {
-            state
-                .pool115
-                .driver_by_name(&storage_name)
-                .map(|d| d as Arc<dyn StorageDriver>)
-        })
-        .or_else(|| state.drivers.default_115());
-    let Some(driver) = driver else {
+    let Some(driver) = resolve_cloud_driver(state, &storage_name) else {
         return api_err(
             StatusCode::BAD_GATEWAY,
             format!("未找到支持分享转存的存储驱动: {storage_name}"),
@@ -5369,6 +5388,83 @@ fn parse_force_flag(query_val: Option<&str>, body_val: Option<bool>) -> bool {
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
 }
 
+fn collect_allowed_local_deletion_roots(
+    state: &AppState,
+    cfg: &HexgateConfig,
+) -> Vec<PathBuf> {
+    let mut raw_roots: Vec<PathBuf> = Vec::new();
+    if !cfg.strm.output_dir.trim().is_empty() {
+        raw_roots.push(PathBuf::from(cfg.strm.output_dir.trim()));
+    }
+    if !cfg.emby.hexgate_strm_path.trim().is_empty() {
+        raw_roots.push(PathBuf::from(cfg.emby.hexgate_strm_path.trim()));
+    }
+    for strm_task in &cfg.strm.tasks {
+        if !strm_task.output_dir.trim().is_empty() {
+            raw_roots.push(PathBuf::from(strm_task.output_dir.trim()));
+        }
+    }
+    for root in state.services.filemanager.local().roots() {
+        if !root.path.as_os_str().is_empty() {
+            raw_roots.push(root.path);
+        }
+    }
+    for root in &cfg.file_manager.local_roots {
+        if !root.path.trim().is_empty() {
+            raw_roots.push(PathBuf::from(root.path.trim()));
+        }
+    }
+    for org_task in &cfg.organizer.tasks {
+        if org_task.task_type.trim().eq_ignore_ascii_case("local") {
+            for p in [
+                org_task.source_path.trim(),
+                org_task.movie_dest_path.trim(),
+                org_task.tv_dest_path.trim(),
+            ] {
+                if !p.is_empty() {
+                    raw_roots.push(PathBuf::from(p));
+                }
+            }
+        }
+    }
+
+    let mut allowed = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_roots {
+        if let Ok(canon) = std::fs::canonicalize(&raw)
+            && canon.is_dir()
+            && canon.parent().is_some()
+            && seen.insert(canon.clone())
+        {
+            allowed.push(canon);
+        }
+    }
+    allowed
+}
+
+/// Canonicalize `candidate` and verify it resolves strictly inside one of `allowed_roots`
+/// (blocking `..` traversal, symlinks escaping root boundaries, and root-directory deletion).
+fn resolve_safe_local_deletion_path(
+    candidate: &StdPath,
+    allowed_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(candidate).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    if allowed_roots
+        .iter()
+        .any(|root| canon.starts_with(root) && canon != *root)
+    {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
 async fn cleanup_purged_deletion_artifacts(
     state: &AppState,
     cfg: &HexgateConfig,
@@ -5405,14 +5501,11 @@ async fn cleanup_purged_deletion_artifacts(
             {
                 continue;
             }
-            let out_dir = if !strm_task.output_dir.trim().is_empty() {
-                strm_task.output_dir.trim()
-            } else if !cfg.strm.output_dir.trim().is_empty() {
-                cfg.strm.output_dir.trim()
-            } else {
+            let out_dir = cfg.strm.effective_output_dir(strm_task);
+            if out_dir.trim().is_empty() {
                 continue;
-            };
-            let output_root = PathBuf::from(out_dir);
+            }
+            let output_root = PathBuf::from(&out_dir);
             let task_root = normalize_cloud_path(&strm_task.path);
             if let Ok(Some((_, local_p))) = resolve_strm_output_path(
                 &output_root,
@@ -5470,6 +5563,7 @@ async fn cleanup_purged_deletion_artifacts(
             .await;
     }
 
+    let allowed_roots = collect_allowed_local_deletion_roots(state, cfg);
     let mut removed_strm_paths = Vec::new();
     for strm_path in candidate_strm_paths {
         let is_strm = StdPath::new(&strm_path)
@@ -5479,7 +5573,18 @@ async fn cleanup_purged_deletion_artifacts(
         if !is_strm && !item.local_path.contains(&strm_path) {
             continue;
         }
-        if tokio::fs::remove_file(&strm_path).await.is_ok() && is_strm {
+        let Some(safe_path) =
+            resolve_safe_local_deletion_path(StdPath::new(&strm_path), &allowed_roots)
+        else {
+            if std::fs::symlink_metadata(&strm_path).is_ok() {
+                tracing::warn!(
+                    path = %strm_path,
+                    "blocked pending deletion local artifact outside allowed roots"
+                );
+            }
+            continue;
+        };
+        if tokio::fs::remove_file(&safe_path).await.is_ok() && is_strm {
             removed_strm_paths.push(strm_path);
         }
     }
@@ -5599,20 +5704,7 @@ async fn purge_due_deletions(
                 continue;
             }
 
-            let driver_opt = if !driver_name.trim().is_empty() {
-                state
-                    .drivers
-                    .get(driver_name.trim())
-                    .or_else(|| {
-                        state
-                            .pool115
-                            .driver_by_name(driver_name.trim())
-                            .map(|d| d as Arc<dyn StorageDriver>)
-                    })
-                    .or_else(|| state.drivers.default_115())
-            } else {
-                state.drivers.default_115()
-            };
+            let driver_opt = resolve_cloud_driver(&state, driver_name.trim());
 
             let Some(driver) = driver_opt else {
                 let msg = format!("storage driver unavailable: {driver_name}");
@@ -7327,5 +7419,283 @@ mod tests {
             json!(["Arrival.2016.2160p.mkv"])
         );
         assert!(body_ok["pipeline_job_id"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn rapid_transfer_rejects_unknown_explicit_account_without_primary_fallback() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "张三 115 Android".into(),
+                cookie: "UID=111222_A1_1700000000; CID=cid1; SEID=seid1; KID=kid1".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+            cfg.cookies.guest_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "李四 TV".into(),
+                cookie: "UID=333444_T1_1700000001; CID=cid2; SEID=seid2; KID=kid2".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert!(state.pool115.primary_driver().is_some());
+
+        // 1. resolve_rapid_transfer_files MUST reject an unknown explicit account (never fall back to primary!)
+        let bad_req = RapidTransferReq {
+            source_driver_name: "cookie:uid:999999".into(),
+            target_driver_name: "cookie:uid:333444".into(),
+            source_ids: vec!["file_1".into()],
+            ..Default::default()
+        };
+        let err = resolve_rapid_transfer_files(&state, &bad_req)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("999999"),
+            "expected explicit unknown account error, got: {err}"
+        );
+
+        // 2. HTTP endpoint rejects unknown explicit source or target account with 400 (even when files[] is supplied)
+        let (st_src_bad, body_src_bad) = post_json(
+            &app,
+            "/api/files/115/rapid-transfer",
+            Some(&tok),
+            json!({
+                "source_driver_name": "cookie:uid:999999",
+                "target_driver_name": "cookie:uid:333444",
+                "files": [{ "id": "f1", "name": "movie.mkv", "size": 100, "sha1": "AABBCC" }],
+                "destination": "/Movies"
+            }),
+        )
+        .await;
+        assert_eq!(st_src_bad, StatusCode::BAD_REQUEST, "body={body_src_bad}");
+        assert!(body_src_bad["error"].as_str().unwrap_or("").contains("999999"));
+
+        let (st_dst_bad, body_dst_bad) = post_json(
+            &app,
+            "/api/files/115/rapid-transfer",
+            Some(&tok),
+            json!({
+                "source_driver_name": "cookie:uid:111222",
+                "target_driver_name": "不存在的账号",
+                "files": [{ "id": "f1", "name": "movie.mkv", "size": 100, "sha1": "AABBCC" }],
+                "destination": "/Movies"
+            }),
+        )
+        .await;
+        assert_eq!(st_dst_bad, StatusCode::BAD_REQUEST, "body={body_dst_bad}");
+        assert!(
+            body_dst_bad["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("不存在的账号")
+        );
+
+        // 3. Same-UID guard recognizes cookie:uid:<uid> and suffix-stripped logical name as the same UID
+        assert_eq!(
+            resolve_115_account_uid(&state, "cookie:uid:111222").as_deref(),
+            Some("111222")
+        );
+        assert_eq!(
+            resolve_115_account_uid(&state, "张三").as_deref(),
+            Some("111222")
+        );
+        let (st_same, body_same) = post_json(
+            &app,
+            "/api/files/115/rapid-transfer",
+            Some(&tok),
+            json!({
+                "source_driver_name": "cookie:uid:111222",
+                "target_driver_name": "张三",
+                "files": [{ "id": "f1", "name": "movie.mkv", "size": 100, "sha1": "AABBCC" }],
+                "destination": "/Movies"
+            }),
+        )
+        .await;
+        assert_eq!(st_same, StatusCode::BAD_REQUEST, "body={body_same}");
+        assert!(body_same["error"].as_str().unwrap_or("").contains("111222"));
+
+        // 4. resolve_cloud_driver never silently falls back to primary for unknown explicit names
+        assert!(resolve_cloud_driver(&state, "cookie:uid:111222").is_some());
+        assert!(resolve_cloud_driver(&state, "张三").is_some());
+        assert!(resolve_cloud_driver(&state, "cookie:uid:999999").is_none());
+    }
+
+    #[tokio::test]
+    async fn openlist_transfer_preserves_root_slash_and_rejects_zero_mapping() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let ol = Arc::new(RecordingCloudDriver::new(
+            VfsKind::OpenList,
+            "ol-root-test",
+            "/",
+        ));
+        state.drivers.register("ol-root-test", ol.clone());
+
+        for target in ["/", "", "0"] {
+            let (st, body) = post_json(
+                &app,
+                "/api/files/cloud/move",
+                Some(&tok),
+                json!({
+                    "driver_name": "storage:ol-root-test",
+                    "file_ids": ["/Sub/demo.mkv"],
+                    "target_dir_id": target
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "target={target} body={body}");
+        }
+
+        let (st_cp, body_cp) = post_json(
+            &app,
+            "/api/files/storage:ol-root-test/copy",
+            Some(&tok),
+            json!({
+                "ids": ["/Sub/demo.mkv"],
+                "destination": "/"
+            }),
+        )
+        .await;
+        assert_eq!(st_cp, StatusCode::OK, "body_cp={body_cp}");
+
+        let moves = ol.move_calls.lock().unwrap().clone();
+        assert_eq!(moves.len(), 3);
+        for (dst, files) in &moves {
+            assert_eq!(dst, "/", "OpenList root must stay '/', never '0' or '/0'");
+            assert_eq!(files, &vec!["/Sub/demo.mkv".to_owned()]);
+        }
+        assert_eq!(
+            ol.copy_calls.lock().unwrap().as_slice(),
+            &[("/".to_owned(), vec!["/Sub/demo.mkv".to_owned()])]
+        );
+        assert!(!looks_like_cloud_dir_id("2024", Some(VfsKind::OpenList)));
+    }
+
+    #[tokio::test]
+    async fn cleanup_purged_deletion_artifacts_blocks_path_traversal_and_outside_files() {
+        let (dir, state, _app, _tok) = test_app_and_token().await;
+        let allowed_strm = dir.path().join("allowed_strm");
+        let outside_dir = dir.path().join("outside_secret");
+        std::fs::create_dir_all(allowed_strm.join("Movies")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let good_strm = allowed_strm.join("Movies/Safe.strm");
+        let outside_secret = outside_dir.join("KeepMe.strm");
+        std::fs::write(&good_strm, "http://127.0.0.1/strm/api/302?path=Safe.mkv").unwrap();
+        std::fs::write(&outside_secret, "sensitive-do-not-delete").unwrap();
+
+        let traversal_path = allowed_strm
+            .join("Movies")
+            .join("..")
+            .join("..")
+            .join("outside_secret")
+            .join("KeepMe.strm");
+
+        #[cfg(unix)]
+        let symlink_escape = {
+            let link = allowed_strm.join("Movies/escape.strm");
+            std::os::unix::fs::symlink(&outside_secret, &link).unwrap();
+            link
+        };
+
+        {
+            let mut cfg = state.config.write();
+            cfg.strm.output_dir = allowed_strm.to_string_lossy().into_owned();
+            cfg.emby.hexgate_strm_path = String::new();
+            cfg.file_manager.local_roots = vec![];
+        }
+        let cfg = state.config_snapshot();
+
+        #[cfg(unix)]
+        let combined_local = format!(
+            "{}|{}|{}|{}",
+            good_strm.to_string_lossy(),
+            traversal_path.to_string_lossy(),
+            outside_secret.to_string_lossy(),
+            symlink_escape.to_string_lossy()
+        );
+        #[cfg(not(unix))]
+        let combined_local = format!(
+            "{}|{}|{}",
+            good_strm.to_string_lossy(),
+            traversal_path.to_string_lossy(),
+            outside_secret.to_string_lossy()
+        );
+
+        let item = PendingDeletionRow {
+            id: 1,
+            source: "emby".into(),
+            driver_name: "115".into(),
+            remote_file_id: String::new(),
+            remote_path: String::new(),
+            local_path: combined_local,
+            size_bytes: 0,
+            reason: "test".into(),
+            status: "pending".into(),
+            purge_after: String::new(),
+            error_message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let removed = cleanup_purged_deletion_artifacts(&state, &cfg, &item).await;
+        assert_eq!(removed, vec![good_strm.to_string_lossy().into_owned()]);
+        assert!(!good_strm.exists(), "file inside allowed root should be deleted");
+        assert!(
+            outside_secret.exists(),
+            "file outside allowed root must NEVER be deleted via direct path, .. traversal, or symlink escape"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_storage_open115_passes_custom_base_url() {
+        use tokio::net::TcpListener;
+
+        let (_dir, _state, app, tok) = test_app_and_token().await;
+        let mock_router = Router::new().route(
+            "/open/user/info",
+            get(|| async {
+                Json(json!({
+                    "state": true,
+                    "code": 0,
+                    "data": {
+                        "user_id": "556677",
+                        "user_name": "OpenProxyUser",
+                        "rt_space_info": {
+                            "all_total": { "size": 2000 },
+                            "all_use": { "size": 500 },
+                            "all_remain": { "size": 1500 }
+                        }
+                    }
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        let (st, body) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "open115-custom",
+                "type": "115",
+                "base_url": base_url,
+                "extra": {
+                    "access_token": "custom-open-token"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["user_id"], "556677");
+        assert_eq!(body["user_name"], "OpenProxyUser");
     }
 }

@@ -12,6 +12,8 @@ use crate::error::{HexError, Result};
 use crate::trusted_proxy::{IpPrefix, normalize_trusted_proxies, parse_trusted_proxy_prefixes, validate_trusted_proxies};
 
 pub const MASKED_SECRET_SENTINEL: &str = "********";
+pub const BULLET_SECRET_SENTINEL: &str = "••••••••";
+pub const CLEAR_SECRET_SENTINEL: &str = "__CLEAR__";
 pub const DEFAULT_TRANSFER_INBOX_DIR: &str = "/HexGate收件箱";
 
 pub const TRANSFER_FALLBACK_MAIN: &str = "fallback_main";
@@ -443,6 +445,12 @@ impl Default for OpenPlatformConfig {
 pub struct OpenPlatformAccount {
     #[serde(default)]
     pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_string_or_int"
+    )]
+    pub user_id: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_open_role")]
@@ -463,6 +471,7 @@ impl Default for OpenPlatformAccount {
     fn default() -> Self {
         Self {
             name: String::new(),
+            user_id: String::new(),
             enabled: true,
             role: default_open_role(),
             refresh_token: String::new(),
@@ -470,6 +479,22 @@ impl Default for OpenPlatformAccount {
             expires_in: 0,
             token_obtained_at: 0,
             extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl OpenPlatformAccount {
+    /// Return the persisted 115 user ID, falling back to legacy `extra["user_id"]`
+    /// when the structured `user_id` field is empty.
+    pub fn effective_user_id(&self) -> String {
+        let direct = self.user_id.trim();
+        if !direct.is_empty() {
+            return direct.to_owned();
+        }
+        match self.extra.get("user_id") {
+            Some(serde_yaml_ng::Value::String(s)) => s.trim().to_owned(),
+            Some(serde_yaml_ng::Value::Number(n)) => n.to_string(),
+            _ => String::new(),
         }
     }
 }
@@ -819,6 +844,22 @@ impl Default for StrmConfig {
 }
 
 impl StrmConfig {
+    /// Resolve the effective STRM output directory for `task`, dynamically inheriting
+    /// `self.output_dir` (or `default_strm_dir()` if both are blank) whenever `task.output_dir`
+    /// is empty (aligned with Go `internal/server/strm.go:258-261`).
+    pub fn effective_output_dir(&self, task: &StrmTaskConfig) -> String {
+        let task_dir = task.output_dir.trim();
+        if !task_dir.is_empty() {
+            return task_dir.to_owned();
+        }
+        let global_dir = self.output_dir.trim();
+        if !global_dir.is_empty() {
+            global_dir.to_owned()
+        } else {
+            default_strm_dir()
+        }
+    }
+
     /// Resolve the effective STRM redirect host for `task`, falling back to `system_host`
     /// with `task.effective_redirect_port()` (default `2083`) when `self.redirect_host` is empty.
     pub fn effective_redirect_host(&self, system_host: &str, task: &StrmTaskConfig) -> String {
@@ -836,7 +877,7 @@ pub struct StrmTaskConfig {
     pub mode: String,
     #[serde(default = "default_strm_mode")]
     pub conflict_mode: String,
-    #[serde(default = "default_strm_dir")]
+    #[serde(default)]
     pub output_dir: String,
     #[serde(default)]
     pub strip_prefix: usize,
@@ -873,7 +914,7 @@ impl Default for StrmTaskConfig {
             path: String::new(),
             mode: default_strm_mode(),
             conflict_mode: default_strm_mode(),
-            output_dir: default_strm_dir(),
+            output_dir: String::new(),
             strip_prefix: 0,
             strm_format: default_strm_format(),
             storage_name: String::new(),
@@ -2825,6 +2866,9 @@ impl HexgateConfig {
             if acc.role.trim().is_empty() {
                 acc.role = default_open_role();
             }
+            let effective_uid = acc.effective_user_id();
+            acc.user_id = effective_uid;
+            acc.extra.remove("user_id");
         }
 
         // Emby defaults
@@ -2898,16 +2942,8 @@ impl HexgateConfig {
         if self.strm.metadata_exts.is_empty() {
             self.strm.metadata_exts = default_metadata_exts();
         }
-        let default_strm_root = self.strm.output_dir.clone();
-        for (i, task) in self.strm.tasks.iter_mut().enumerate() {
-            if task.output_dir.trim().is_empty() {
-                let leaf = if task.name.trim().is_empty() {
-                    format!("task_{}", i + 1)
-                } else {
-                    task.name.trim().to_owned()
-                };
-                task.output_dir = format!("{}/{}", default_strm_root.trim_end_matches('/'), leaf);
-            }
+        for task in &mut self.strm.tasks {
+            task.output_dir = task.output_dir.trim().to_owned();
             let raw_mode = task.mode.trim().to_ascii_lowercase();
             let raw_conflict = task.conflict_mode.trim().to_ascii_lowercase();
             match raw_mode.as_str() {
@@ -3517,7 +3553,14 @@ impl HexgateConfig {
             if let Some(old) = old {
                 restore_secret(&mut acc.refresh_token, &old.refresh_token);
                 restore_secret(&mut acc.access_token, &old.access_token);
+                if acc.user_id.trim().is_empty() {
+                    let old_uid = old.effective_user_id();
+                    if !old_uid.is_empty() {
+                        acc.user_id = old_uid;
+                    }
+                }
                 restore_extra_map(&mut acc.extra, &old.extra);
+                acc.extra.remove("user_id");
             }
         }
         restore_extra_map(&mut self.open_platform.extra, &existing.open_platform.extra);
@@ -4113,6 +4156,72 @@ fn restore_yaml_entry(
     }
 }
 
+fn deserialize_string_or_int<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StringOrIntVisitor;
+
+    impl<'de> Visitor<'de> for StringOrIntVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string, integer, or null")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<String, E> {
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<String, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<String, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<String, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<String, E> {
+            Ok(String::new())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<String, E> {
+            Ok(String::new())
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> std::result::Result<String, D2::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrIntVisitor)
+}
+
+/// Return `true` if `val` (trimmed) matches either secret mask sentinel (`"********"` or
+/// `"••••••••"`).
+pub fn is_secret_mask_sentinel(val: &str) -> bool {
+    let t = val.trim();
+    t == MASKED_SECRET_SENTINEL || t == BULLET_SECRET_SENTINEL
+}
+
+/// Restore `old_val` into `new_val` when `new_val` is empty or matches any secret mask sentinel
+/// (`"********"` / `"••••••••"`), while clearing `new_val` to `""` when explicitly set to
+/// `"__CLEAR__"`. Used by plugin instance partial updates (`PUT /api/plugins/.../instances/...`).
+pub fn restore_secret_keep_empty(new_val: &mut String, old_val: &str) {
+    let trimmed = new_val.trim();
+    if trimmed == CLEAR_SECRET_SENTINEL {
+        new_val.clear();
+        return;
+    }
+    if trimmed.is_empty() || is_secret_mask_sentinel(trimmed) {
+        *new_val = old_val.to_owned();
+    }
+}
+
 fn mask_if_nonempty(slot: &mut String) {
     if !slot.trim().is_empty() {
         *slot = MASKED_SECRET_SENTINEL.to_owned();
@@ -4120,18 +4229,19 @@ fn mask_if_nonempty(slot: &mut String) {
 }
 
 fn is_masked_sentinel(s: &str) -> bool {
-    s.trim() == MASKED_SECRET_SENTINEL
+    is_secret_mask_sentinel(s)
 }
 
 fn is_masked_or_empty(s: &str) -> bool {
     let t = s.trim();
-    t.is_empty() || t == MASKED_SECRET_SENTINEL
+    t.is_empty() || is_secret_mask_sentinel(t)
 }
 
-/// Restore `old` into `next` ONLY when `next` equals [`MASKED_SECRET_SENTINEL`].
-/// An explicit empty string `""` clears the secret instead of restoring `old`.
+/// Restore `old` into `next` ONLY when `next` matches a secret mask sentinel
+/// (`"********"` or `"••••••••"`). An explicit empty string `""` clears the secret instead of
+/// restoring `old`.
 fn restore_secret(next: &mut String, old: &str) {
-    if is_masked_sentinel(next) && !old.trim().is_empty() {
+    if is_secret_mask_sentinel(next) && !old.trim().is_empty() {
         *next = old.to_owned();
     }
 }
@@ -4221,8 +4331,10 @@ fn default_guest_cleanup_low() -> u32 {
 fn default_guest_cleanup_high() -> u32 {
     90
 }
+pub const DEFAULT_OPEN_CLIENT_ID: &str = "100195135";
+
 fn default_open_client_id() -> String {
-    "100195135".to_owned()
+    DEFAULT_OPEN_CLIENT_ID.to_owned()
 }
 fn default_open_role() -> String {
     "admin".to_owned()
@@ -5630,5 +5742,157 @@ upload:
         assert_eq!(cleared.server.admin_password, "real-admin-pw");
         assert_eq!(cleared.server.jwt_secret, "real-jwt");
         assert_eq!(cleared.pt_cookie_sync.extension_sync_token, "real-ext-tok");
+    }
+
+    #[test]
+    fn strm_task_output_dir_defaults_empty_and_inherits_global_strm_output_dir() {
+        assert_eq!(StrmTaskConfig::default().output_dir, "");
+
+        let raw = r#"
+strm:
+  output_dir: /data/custom-strm
+  tasks:
+    - name: Movies
+      path: /Media/Movies
+    - name: ExplicitTV
+      path: /Media/TV
+      output_dir: /data/override-tv
+"#;
+        let mut cfg: HexgateConfig = serde_yaml_ng::from_str(raw).unwrap();
+        cfg.normalize_legacy_fields();
+
+        // Task omitting output_dir stays empty and dynamically inherits global strm.output_dir
+        assert_eq!(cfg.strm.tasks[0].output_dir, "");
+        assert_eq!(
+            cfg.strm.effective_output_dir(&cfg.strm.tasks[0]),
+            "/data/custom-strm"
+        );
+        assert_eq!(
+            cfg.strm.effective_output_dir(&cfg.strm.tasks[1]),
+            "/data/override-tv"
+        );
+
+        // Changing global strm.output_dir dynamically updates inherited task output_dir
+        cfg.strm.output_dir = "/mnt/nas/strm".into();
+        assert_eq!(
+            cfg.strm.effective_output_dir(&cfg.strm.tasks[0]),
+            "/mnt/nas/strm"
+        );
+        assert_eq!(
+            cfg.strm.effective_output_dir(&cfg.strm.tasks[1]),
+            "/data/override-tv"
+        );
+    }
+
+    #[test]
+    fn open_platform_account_persists_user_id_and_preserves_across_mask_and_merge() {
+        let raw = r#"
+open_platform:
+  accounts:
+    - name: open-str
+      user_id: "123456"
+      access_token: at-1
+      refresh_token: rt-1
+    - name: open-int
+      user_id: 654321
+      access_token: at-2
+      refresh_token: rt-2
+"#;
+        let mut cfg: HexgateConfig = serde_yaml_ng::from_str(raw).unwrap();
+        cfg.normalize_legacy_fields();
+        assert_eq!(cfg.open_platform.accounts[0].user_id, "123456");
+        assert_eq!(cfg.open_platform.accounts[0].effective_user_id(), "123456");
+        assert_eq!(cfg.open_platform.accounts[1].user_id, "654321");
+        assert_eq!(cfg.open_platform.accounts[1].effective_user_id(), "654321");
+
+        // Legacy extra["user_id"] fallback when user_id field is empty
+        let mut legacy = OpenPlatformAccount {
+            name: "legacy".into(),
+            ..Default::default()
+        };
+        legacy
+            .extra
+            .insert("user_id".into(), serde_yaml_ng::Value::String("778899".into()));
+        assert_eq!(legacy.effective_user_id(), "778899");
+
+        // masked_for_api keeps user_id unmasked, and merge_secrets_from preserves user_id even if omitted by client
+        let masked = cfg.masked_for_api();
+        assert_eq!(masked.open_platform.accounts[0].user_id, "123456");
+        assert_eq!(
+            masked.open_platform.accounts[0].access_token,
+            MASKED_SECRET_SENTINEL
+        );
+
+        let mut submitted = masked.clone();
+        submitted.open_platform.accounts[0].user_id.clear();
+        submitted.merge_secrets_from(&cfg);
+        assert_eq!(submitted.open_platform.accounts[0].user_id, "123456");
+        assert_eq!(submitted.open_platform.accounts[0].access_token, "at-1");
+        assert_eq!(submitted.open_platform.accounts[0].refresh_token, "rt-1");
+
+        // Round-trip serialization preserves user_id cleanly without duplicate keys
+        let yaml = serde_yaml_ng::to_string(&submitted).unwrap();
+        let reloaded: HexgateConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.open_platform.accounts[0].user_id, "123456");
+        assert_eq!(reloaded.open_platform.accounts[1].user_id, "654321");
+    }
+
+    #[test]
+    fn secret_mask_sentinel_handles_asterisk_bullet_and_keep_empty_helper() {
+        assert!(is_secret_mask_sentinel("********"));
+        assert!(is_secret_mask_sentinel("  ********  "));
+        assert!(is_secret_mask_sentinel("••••••••"));
+        assert!(is_secret_mask_sentinel("  ••••••••  "));
+        assert!(!is_secret_mask_sentinel(""));
+        assert!(!is_secret_mask_sentinel("real-token"));
+
+        // restore_secret_keep_empty preserves on empty / asterisk / bullet, clears on __CLEAR__, replaces on new value
+        let mut v_empty = String::new();
+        restore_secret_keep_empty(&mut v_empty, "old-secret");
+        assert_eq!(v_empty, "old-secret");
+
+        let mut v_star = MASKED_SECRET_SENTINEL.to_owned();
+        restore_secret_keep_empty(&mut v_star, "old-secret");
+        assert_eq!(v_star, "old-secret");
+
+        let mut v_bullet = BULLET_SECRET_SENTINEL.to_owned();
+        restore_secret_keep_empty(&mut v_bullet, "old-secret");
+        assert_eq!(v_bullet, "old-secret");
+
+        let mut v_bullet_no_old = BULLET_SECRET_SENTINEL.to_owned();
+        restore_secret_keep_empty(&mut v_bullet_no_old, "");
+        assert_eq!(v_bullet_no_old, "");
+
+        let mut v_clear = CLEAR_SECRET_SENTINEL.to_owned();
+        restore_secret_keep_empty(&mut v_clear, "old-secret");
+        assert_eq!(v_clear, "");
+
+        let mut v_new = "new-secret".to_owned();
+        restore_secret_keep_empty(&mut v_new, "old-secret");
+        assert_eq!(v_new, "new-secret");
+
+        // Generic merge_secrets_from also recognizes bullet sentinel while keeping "" as clear
+        let mut existing = HexgateConfig::default();
+        existing.emby.api_key = "real-emby".into();
+        existing.organizer.tmdb_api_key = "real-tmdb".into();
+        existing.extra.insert(
+            "api_token".into(),
+            serde_yaml_ng::Value::String("real-extra-tok".into()),
+        );
+
+        let mut edited = HexgateConfig::default();
+        edited.emby.api_key = BULLET_SECRET_SENTINEL.to_owned();
+        edited.organizer.tmdb_api_key = String::new();
+        edited.extra.insert(
+            "api_token".into(),
+            serde_yaml_ng::Value::String(BULLET_SECRET_SENTINEL.to_owned()),
+        );
+        edited.merge_secrets_from(&existing);
+        assert_eq!(edited.emby.api_key, "real-emby");
+        assert_eq!(edited.organizer.tmdb_api_key, "");
+        assert_eq!(
+            edited.extra["api_token"],
+            serde_yaml_ng::Value::String("real-extra-tok".into())
+        );
     }
 }

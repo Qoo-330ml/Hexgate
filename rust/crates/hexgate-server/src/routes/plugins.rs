@@ -12,13 +12,16 @@ use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
-use hexgate_core::config::PluginInstanceConfig;
+use hexgate_core::config::{
+    BULLET_SECRET_SENTINEL, CLEAR_SECRET_SENTINEL, PluginInstanceConfig, is_secret_mask_sentinel,
+    restore_secret_keep_empty,
+};
 use hexgate_core::{HexError, HexgateConfig, StorageDriver};
 use hexgate_drivers::guangyapan::{DEFAULT_GUANGYA_ACCOUNT_BASE, GUANGYA_CLIENT_ID};
 use hexgate_drivers::pan123::DEFAULT_PAN123_API;
@@ -33,7 +36,6 @@ use hexgate_drivers::{
 use hexgate_p115::open_api::{DEFAULT_OPEN_CLIENT_ID, OPEN_PASSPORT_BASE};
 use hexgate_p115::{Credential, Driver115, OpenDeviceCodeSession, Pan115Client, QRCodeSession};
 use hexgate_sources::downloaders::DownloaderClient;
-use hexgate_sources::ptadapter::parse_package_json;
 use hexgate_sources::ptcatalog;
 use hexgate_sources::tg_index::preset_channel_groups;
 use hexgate_sources::tg_mtproto::{MtprotoManager, TgQrAuthStartParams};
@@ -58,9 +60,11 @@ use crate::state::{AppState, PluginOAuthPendingState};
 
 const PLUGIN_OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 const COOKIE_QR_META_TTL: Duration = Duration::from_secs(15 * 60);
+const OPEN115_AUTH_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+const OAUTH_CALLBACK_RESULT_TTL: Duration = Duration::from_secs(15 * 60);
 const PLUGIN_UI_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_UI_TICKETS: usize = 512;
-const PLUGIN_SECRET_MASK: &str = "••••••••";
+const PLUGIN_SECRET_MASK: &str = BULLET_SECRET_SENTINEL;
 const PLUGIN_SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'";
 
 // =============================================================================
@@ -89,6 +93,13 @@ struct AlipanAuthEntry {
 struct Open115AuthEntry {
     client_id: String,
     session: OpenDeviceCodeSession,
+    created_at: Instant,
+}
+
+#[derive(Clone)]
+struct OAuthCallbackResultEntry {
+    payload: Value,
+    created_at: Instant,
 }
 
 #[derive(Clone)]
@@ -123,7 +134,8 @@ static ALIPAN_AUTH_SESSIONS: LazyLock<DashMap<String, AlipanAuthEntry>> =
 static OPEN115_AUTH_SESSIONS: LazyLock<DashMap<String, Open115AuthEntry>> =
     LazyLock::new(DashMap::new);
 static COOKIE_QR_META: LazyLock<DashMap<String, CookieQrMeta>> = LazyLock::new(DashMap::new);
-static OAUTH_CALLBACK_RESULTS: LazyLock<DashMap<String, Value>> = LazyLock::new(DashMap::new);
+static OAUTH_CALLBACK_RESULTS: LazyLock<DashMap<String, OAuthCallbackResultEntry>> =
+    LazyLock::new(DashMap::new);
 static OAUTH_START_META: LazyLock<DashMap<String, OAuthStartMeta>> = LazyLock::new(DashMap::new);
 static PLUGIN_UI_TICKETS: LazyLock<DashMap<String, PluginUiTicketEntry>> =
     LazyLock::new(DashMap::new);
@@ -1339,7 +1351,8 @@ async fn list_plugins(
     let filter_cat = q.category.trim().to_ascii_lowercase();
     let use_filter = !filter_cat.is_empty() && filter_cat != "all";
 
-    let masked = state.config.read().masked_for_api();
+    let raw_cfg = state.config.read().clone();
+    let masked = raw_cfg.masked_for_api();
     let source_order: Vec<String> = masked
         .subscription
         .source_order
@@ -1356,20 +1369,24 @@ async fn list_plugins(
                     .is_some_and(|c| c == filter_cat)
         })
         .collect();
-    let mut instances: Vec<PluginInstanceConfig> = masked
+    let mut instances: Vec<PluginInstanceConfig> = raw_cfg
         .plugins
         .instances
-        .into_iter()
-        .filter(|inst| {
+        .iter()
+        .zip(masked.plugins.instances)
+        .filter(|(raw_inst, _)| {
             if !use_filter {
                 return true;
             }
-            let cat = if inst.category.trim().is_empty() {
-                infer_plugin_category(&inst.plugin_type)
+            let cat = if raw_inst.category.trim().is_empty() {
+                infer_plugin_category(&raw_inst.plugin_type)
             } else {
-                inst.category.trim()
+                raw_inst.category.trim()
             };
             cat.eq_ignore_ascii_case(&filter_cat)
+        })
+        .map(|(raw_inst, masked_inst)| {
+            mask_plugin_instance_with_bullets(&state, raw_inst, masked_inst)
         })
         .collect();
 
@@ -1569,14 +1586,19 @@ async fn create_plugin_instance(
             if created_is_pt && auto_fill_pt_rss_for_instance(&state, &created_id, false).await {
                 rev = state.config_revision();
             }
-            let masked_inst = state
-                .config
-                .read()
-                .masked_for_api()
-                .plugins
-                .instances
-                .into_iter()
-                .find(|i| i.id == created_id);
+            let masked_inst = {
+                let raw_cfg = state.config.read().clone();
+                let masked_cfg = raw_cfg.masked_for_api();
+                raw_cfg
+                    .plugins
+                    .instances
+                    .iter()
+                    .zip(masked_cfg.plugins.instances)
+                    .find(|(raw_i, _)| raw_i.id == created_id)
+                    .map(|(raw_i, masked_i)| {
+                        mask_plugin_instance_with_bullets(&state, raw_i, masked_i)
+                    })
+            };
             api_ok(json!({
                 "saved": true,
                 "revision": rev,
@@ -1625,29 +1647,10 @@ async fn update_plugin_instance(
     if inst.category.trim().is_empty() {
         inst.category = infer_plugin_category(&inst.plugin_type).to_owned();
     }
-    if inst.password.trim() == PLUGIN_SECRET_MASK {
-        inst.password = "********".into();
-    }
-    if inst.token.trim() == PLUGIN_SECRET_MASK {
-        inst.token = "********".into();
-    }
-    for v in inst.extra.values_mut() {
-        if v.as_str().is_some_and(|s| s.trim() == PLUGIN_SECRET_MASK) {
-            *v = serde_yaml_ng::Value::String("********".into());
-        }
-    }
+    restore_plugin_instance_secrets_keep_empty(&state, &mut inst, slot);
     if inst.plugin_type == "pt" {
         let old_pk = extra_str(slot, "passkey");
-        let new_pk_raw = extra_str(&inst, "passkey");
-        let effective_pk = if (new_pk_raw.is_empty() || is_secret_mask_sentinel(&new_pk_raw))
-            && !old_pk.is_empty()
-        {
-            inst.extra
-                .insert("passkey".into(), serde_yaml_ng::Value::String(old_pk.clone()));
-            old_pk.clone()
-        } else {
-            new_pk_raw
-        };
+        let effective_pk = extra_str(&inst, "passkey");
         let old_auto = extra_str(slot, "auto_rss_url");
         let new_auto = extra_str(&inst, "auto_rss_url");
         if new_auto.is_empty()
@@ -1670,14 +1673,19 @@ async fn update_plugin_instance(
             if updated_is_pt && auto_fill_pt_rss_for_instance(&state, &instance_id, false).await {
                 rev = state.config_revision();
             }
-            let masked_inst = state
-                .config
-                .read()
-                .masked_for_api()
-                .plugins
-                .instances
-                .into_iter()
-                .find(|i| i.id == instance_id);
+            let masked_inst = {
+                let raw_cfg = state.config.read().clone();
+                let masked_cfg = raw_cfg.masked_for_api();
+                raw_cfg
+                    .plugins
+                    .instances
+                    .iter()
+                    .zip(masked_cfg.plugins.instances)
+                    .find(|(raw_i, _)| raw_i.id == instance_id)
+                    .map(|(raw_i, masked_i)| {
+                        mask_plugin_instance_with_bullets(&state, raw_i, masked_i)
+                    })
+            };
             api_ok(json!({
                 "updated": true,
                 "revision": rev,
@@ -1720,54 +1728,71 @@ struct PluginSecretQuery {
     instance_id: String,
 }
 
-fn is_known_plugin_secret_key(key: &str, plugin_id: &str) -> bool {
-    let clean = key
-        .trim()
-        .strip_prefix("extra.")
-        .unwrap_or(key.trim())
-        .to_ascii_lowercase();
-    if clean.is_empty() {
-        return false;
-    }
-    if matches!(
-        clean.as_str(),
-        "password"
-            | "token"
-            | "passkey"
-            | "api_key"
-            | "apikey"
-            | "api_hash"
-            | "secret"
-            | "client_secret"
-            | "cookie"
-            | "access_token"
-            | "refresh_token"
-            | "turnstile_solver_key"
-            | "accounts"
-            | "accounts_text"
-    ) {
-        return true;
-    }
-    if let Some(manifest) = find_builtin_manifest(plugin_id)
-        && let Some(fields) = manifest
-            .pointer("/config_schema/fields")
-            .and_then(Value::as_array)
-    {
-        for f in fields {
-            let fkey = f
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let is_sec = f.get("secret").and_then(Value::as_bool).unwrap_or(false)
-                || f.get("type").and_then(Value::as_str) == Some("password");
-            if is_sec && fkey == clean {
-                return true;
+fn restore_plugin_instance_secrets_keep_empty(
+    state: &AppState,
+    inst: &mut PluginInstanceConfig,
+    old: &PluginInstanceConfig,
+) {
+    let norm_plugin = normalize_plugin_type(&inst.plugin_type);
+    restore_secret_keep_empty(&mut inst.password, &old.password);
+    restore_secret_keep_empty(&mut inst.token, &old.token);
+
+    for (k, old_val) in &old.extra {
+        if !is_ui_config_secret_key(state, k, &norm_plugin) {
+            continue;
+        }
+        let old_non_empty = yaml_value_is_non_empty(old_val);
+        match inst.extra.get(k) {
+            None | Some(serde_yaml_ng::Value::Null) => {
+                if old_non_empty {
+                    inst.extra.insert(k.clone(), old_val.clone());
+                }
             }
+            Some(serde_yaml_ng::Value::String(new_s)) => {
+                if let Some(old_s) = old_val.as_str() {
+                    let mut merged = new_s.clone();
+                    restore_secret_keep_empty(&mut merged, old_s);
+                    inst.extra
+                        .insert(k.clone(), serde_yaml_ng::Value::String(merged));
+                } else {
+                    let trimmed = new_s.trim();
+                    if trimmed == CLEAR_SECRET_SENTINEL {
+                        inst.extra
+                            .insert(k.clone(), serde_yaml_ng::Value::String(String::new()));
+                    } else if trimmed.is_empty() || is_secret_mask_sentinel(trimmed) {
+                        if old_non_empty {
+                            inst.extra.insert(k.clone(), old_val.clone());
+                        } else {
+                            inst.extra
+                                .insert(k.clone(), serde_yaml_ng::Value::String(String::new()));
+                        }
+                    }
+                }
+            }
+            Some(_) => {}
         }
     }
-    false
+
+    let keys_to_normalize: Vec<String> = inst
+        .extra
+        .iter()
+        .filter(|(k, v)| {
+            is_ui_config_secret_key(state, k, &norm_plugin)
+                && v.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t == CLEAR_SECRET_SENTINEL || is_secret_mask_sentinel(t)
+                })
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in keys_to_normalize {
+        inst.extra
+            .insert(k, serde_yaml_ng::Value::String(String::new()));
+    }
+}
+
+fn is_known_plugin_secret_key(state: &AppState, key: &str, plugin_id: &str) -> bool {
+    is_ui_config_secret_key(state, key, plugin_id)
 }
 
 fn yaml_scalar_to_string(v: &serde_yaml_ng::Value) -> String {
@@ -1828,7 +1853,7 @@ async fn get_plugin_secret_status(
     if norm.is_empty() || clean_key.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 和字段键名不能为空");
     }
-    if !is_known_plugin_secret_key(clean_key, &norm) {
+    if !is_known_plugin_secret_key(&state, clean_key, &norm) {
         return api_err(
             StatusCode::FORBIDDEN,
             format!("字段 \"{clean_key}\" 非声明的敏感密钥字段，拒绝读取"),
@@ -2302,32 +2327,16 @@ fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig
 
 fn build_pt_source(state: &AppState, inst: &PluginInstanceConfig) -> hexgate_core::Result<PtSource> {
     let mut cfg = build_pt_cfg(state, inst);
-    let cached_custom = state.load_custom_pt_adapter(&cfg.site_id);
-    if cfg.driver.trim().is_empty() && cached_custom.is_some() {
+    if let Some((resolved_id, custom_pkg, custom_settings)) =
+        state.resolve_custom_pt_adapter_for_instance(inst)?
+    {
         cfg.driver = ptcatalog::DRIVER_CUSTOM_SCRIPT.to_owned();
-    }
-    if cfg.driver.eq_ignore_ascii_case(ptcatalog::DRIVER_CUSTOM_SCRIPT) {
-        let inline_json = extra_str(inst, "custom_adapter_json");
-        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
-            match parse_package_json(inline_json.as_bytes()) {
-                Ok(pkg) => {
-                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
-                    (Some(pkg), cached_settings)
-                }
-                Err(_) => match cached_custom {
-                    Some((pkg, settings)) => (Some(pkg), settings),
-                    None => (None, BTreeMap::new()),
-                },
-            }
-        } else {
-            match cached_custom {
-                Some((pkg, settings)) => (Some(pkg), settings),
-                None => (None, BTreeMap::new()),
-            }
-        };
+        if !resolved_id.is_empty() {
+            cfg.site_id = resolved_id;
+        }
         PtSource::from_config_with_custom_adapter(
             cfg,
-            custom_pkg,
+            Some(custom_pkg),
             custom_settings,
             extra_str(inst, "authorization"),
         )
@@ -2539,11 +2548,6 @@ fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, Str
         }
     }
     (api_id, api_hash, token, proxy_url)
-}
-
-fn is_secret_mask_sentinel(s: &str) -> bool {
-    let trimmed = s.trim();
-    trimmed == "********" || trimmed == "••••••••"
 }
 
 /// Merge masked secrets (`"********"` / `"••••••••"`) from an existing saved instance so testing a
@@ -3240,14 +3244,53 @@ fn build_p115_cookie_qr_result_payload(app: &str, cred: &Credential, account_nam
     })
 }
 
-async fn resolve_p115_cookie_account_name(client: &Pan115Client, fallback: &str) -> String {
-    if let Ok(user) = client.get_user().await {
-        let name = user.user_name.trim();
-        if !name.is_empty() {
-            return name.to_owned();
+async fn resolve_p115_cookie_account_name(
+    state: &AppState,
+    shared_client: &Pan115Client,
+    cred: &Credential,
+    fallback: &str,
+) -> String {
+    let (cookie_str, _) = format_p115_cookie_header_and_parts(cred);
+    let proxy = state.config.read().system.proxy.trim().to_owned();
+    let proxy_opt = (!proxy.is_empty()).then_some(proxy.as_str());
+    if let Ok(temp_client) = Pan115Client::from_cookie(&cookie_str, proxy_opt) {
+        temp_client.set_api_endpoints(shared_client.api_endpoints());
+        if let Ok(user) = temp_client.get_user().await {
+            let name = user.user_name.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
         }
     }
     fallback.trim().to_owned()
+}
+
+fn map_open115_qr_status(raw_status: i64) -> &'static str {
+    match raw_status {
+        0 => "pending",
+        1 => "scanned",
+        -1 | -2 => "expired",
+        _ => "pending",
+    }
+}
+
+fn prune_expired_open115_auth_sessions() {
+    OPEN115_AUTH_SESSIONS.retain(|_, v| v.created_at.elapsed() <= OPEN115_AUTH_SESSION_TTL);
+}
+
+fn prune_expired_oauth_callback_results() {
+    OAUTH_CALLBACK_RESULTS.retain(|_, v| v.created_at.elapsed() <= OAUTH_CALLBACK_RESULT_TTL);
+}
+
+fn record_oauth_callback_result(key: String, payload: Value) {
+    prune_expired_oauth_callback_results();
+    OAUTH_CALLBACK_RESULTS.insert(
+        key,
+        OAuthCallbackResultEntry {
+            payload,
+            created_at: Instant::now(),
+        },
+    );
 }
 
 fn resolve_open115_qr_client_id(params: &Value, cfg: &HexgateConfig) -> String {
@@ -3270,11 +3313,15 @@ async fn start_auth_flow_impl(
 ) -> Response {
     let norm = normalize_plugin_type(&plugin);
     if let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await {
-        let inner = params
+        let mut inner = params
             .get("params")
             .filter(|v| v.is_object())
             .cloned()
             .unwrap_or(params);
+        if !inner.is_object() {
+            inner = json!({});
+        }
+        inject_system_proxy_into_action_params(&state, &norm, &mut inner);
         return match client.start_auth_flow(&flow, inner).await {
             Ok(val) => api_ok(val),
             Err(e) => map_hex_error_response(e),
@@ -3311,11 +3358,13 @@ async fn start_auth_flow_impl(
                             "qrcode": session.qrcode,
                             "code_verifier": session.code_verifier,
                         });
+                        prune_expired_open115_auth_sessions();
                         OPEN115_AUTH_SESSIONS.insert(
                             sid.clone(),
                             Open115AuthEntry {
                                 client_id,
                                 session,
+                                created_at: Instant::now(),
                             },
                         );
                         api_ok(json!({
@@ -3531,7 +3580,11 @@ async fn poll_auth_flow_impl(
     let flow_low = flow.trim().to_ascii_lowercase();
 
     // Check if an OAuth browser redirect callback completed or failed for this session_id
-    if let Some(cb) = OAUTH_CALLBACK_RESULTS.get(sid).map(|e| e.value().clone()) {
+    prune_expired_oauth_callback_results();
+    if let Some(cb) = OAUTH_CALLBACK_RESULTS
+        .get(sid)
+        .map(|e| e.value().payload.clone())
+    {
         let ok = cb
             .get("ok")
             .and_then(Value::as_bool)
@@ -3567,6 +3620,7 @@ async fn poll_auth_flow_impl(
     match norm.as_str() {
         "115" => {
             if flow_low.contains("open") || flow_low.contains("pkce") {
+                prune_expired_open115_auth_sessions();
                 let Some(entry) = OPEN115_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
                     return api_err(StatusCode::NOT_FOUND, "open115 qr session not found or expired");
                 };
@@ -3609,13 +3663,7 @@ async fn poll_auth_flow_impl(
                         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
                     }
                 } else {
-                    let status_str = match raw_status {
-                        0 => "pending",
-                        1 => "scanned",
-                        -1 => "expired",
-                        -2 => "canceled",
-                        _ => "pending",
-                    };
+                    let status_str = map_open115_qr_status(raw_status);
                     if raw_status < 0 {
                         OPEN115_AUTH_SESSIONS.remove(sid);
                     }
@@ -3666,12 +3714,17 @@ async fn poll_auth_flow_impl(
                                 .map(|m| m.app.as_str())
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or("web");
-                            match client.qrcode_login_with_app(&session, app).await {
+                            match client
+                                .qrcode_login_with_app_detached(&session.uid, app)
+                                .await
+                            {
                                 Ok(cred) => {
                                     state.qr_sessions.remove(sid);
                                     COOKIE_QR_META.remove(sid);
-                                    let account_name =
-                                        resolve_p115_cookie_account_name(&client, "").await;
+                                    let account_name = resolve_p115_cookie_account_name(
+                                        &state, &client, &cred, "",
+                                    )
+                                    .await;
                                     api_ok(build_p115_cookie_qr_completion_payload(
                                         sid,
                                         st.status,
@@ -3823,6 +3876,7 @@ fn prune_expired_oauth_states(state: &AppState) {
         .plugin_oauth_states
         .retain(|_, v| v.created_at.elapsed() <= PLUGIN_OAUTH_STATE_TTL);
     OAUTH_START_META.retain(|_, v| v.created_at.elapsed() <= PLUGIN_OAUTH_STATE_TTL);
+    prune_expired_oauth_callback_results();
 }
 
 fn json_nested_str(raw: &Value, key: &str) -> String {
@@ -4256,6 +4310,7 @@ async fn oauth_callback_with_session(
 struct ExchangedOAuthTokens {
     access_token: String,
     refresh_token: String,
+    user_id: String,
     expires_in: i64,
     expires_at: i64,
     persist_extra: Option<Value>,
@@ -4436,6 +4491,20 @@ async fn exchange_oauth_authorization_code(
         })
         .unwrap_or_else(|| if expires_in > 0 { now_ts + expires_in } else { 0 });
 
+    let user_id = data
+        .get("user_id")
+        .or_else(|| data.get("uid"))
+        .or_else(|| data.get("open_id"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().filter(|n| *n > 0).map(|n| n.to_string()))
+                .or_else(|| v.as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+
     let persist_extra = data
         .get("persist_extra")
         .or_else(|| parsed.get("persist_extra"))
@@ -4445,6 +4514,7 @@ async fn exchange_oauth_authorization_code(
     Ok(ExchangedOAuthTokens {
         access_token,
         refresh_token,
+        user_id,
         expires_in,
         expires_at,
         persist_extra,
@@ -4743,7 +4813,7 @@ async fn handle_external_uds_oauth_callback(
                 "message": err_str,
             });
             if !cache_key.is_empty() {
-                OAUTH_CALLBACK_RESULTS.insert(cache_key, payload.clone());
+                record_oauth_callback_result(cache_key, payload.clone());
             }
             return Some(render_plugin_oauth_result_page(
                 StatusCode::BAD_REQUEST,
@@ -4774,7 +4844,7 @@ async fn handle_external_uds_oauth_callback(
             "message": msg,
         });
         if !cache_key.is_empty() {
-            OAUTH_CALLBACK_RESULTS.insert(cache_key, payload.clone());
+            record_oauth_callback_result(cache_key, payload.clone());
         }
         return Some(render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
@@ -4822,7 +4892,7 @@ async fn handle_external_uds_oauth_callback(
         obj.insert("received_at".into(), json!(Utc::now().to_rfc3339()));
     }
     if !cache_key.is_empty() {
-        OAUTH_CALLBACK_RESULTS.insert(cache_key, stored.clone());
+        record_oauth_callback_result(cache_key, stored.clone());
     }
 
     Some(render_plugin_oauth_result_page(
@@ -4918,6 +4988,9 @@ fn persist_oauth_tokens_to_config(
             if !tokens.refresh_token.is_empty() {
                 acc.refresh_token = tokens.refresh_token.clone();
             }
+            if !tokens.user_id.is_empty() {
+                acc.user_id = tokens.user_id.clone();
+            }
             if tokens.expires_in > 0 {
                 acc.expires_in = tokens.expires_in;
             }
@@ -4931,6 +5004,7 @@ fn persist_oauth_tokens_to_config(
                     } else {
                         target_name.to_owned()
                     },
+                    user_id: tokens.user_id.clone(),
                     enabled: true,
                     role: "main".into(),
                     refresh_token: tokens.refresh_token.clone(),
@@ -4963,8 +5037,68 @@ async fn handle_oauth_callback(
 ) -> Response {
     prune_expired_oauth_states(&state);
 
-    // Forward to external UDS plugin if `plugin_hint` matches a running/respawnable UDS plugin
-    if let Some(ref hint) = plugin_hint
+    // Forward to external UDS plugin if explicit `plugin_hint`, query `plugin_id`/`plugin`/`provider`,
+    // pending OAuth state, or a unique running OAuth-capable UDS plugin matches.
+    let resolved_uds_hint: Option<String> = if let Some(ref hint) = plugin_hint
+        && !hint.is_empty()
+        && hint != "oauth"
+    {
+        Some(hint.clone())
+    } else {
+        let from_query = first_non_empty(&[
+            query_val(&raw_query, "plugin_id"),
+            query_val(&raw_query, "plugin"),
+            query_val(&raw_query, "provider"),
+        ]);
+        if !from_query.is_empty() {
+            Some(normalize_plugin_type(&from_query))
+        } else {
+            let state_key = first_non_empty(&[
+                query_val(&raw_query, "state"),
+                session_id.as_deref().unwrap_or("").trim(),
+                query_val(&raw_query, "session_id"),
+            ]);
+            let from_pending = (!state_key.is_empty())
+                .then(|| {
+                    state
+                        .plugin_oauth_states
+                        .get(&state_key)
+                        .map(|e| e.value().plugin_id.clone())
+                })
+                .flatten();
+            if from_pending.is_some() {
+                from_pending
+            } else {
+                let uds_oauth_plugins: Vec<String> = state
+                    .plugin_host
+                    .list_running_plugins()
+                    .into_iter()
+                    .filter(|ext| {
+                        ext.running
+                            && ext
+                                .manifest
+                                .get("auth_flows")
+                                .and_then(Value::as_array)
+                                .is_some_and(|flows| {
+                                    flows.iter().any(|f| {
+                                        f.get("kind")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|k| k.trim().eq_ignore_ascii_case("oauth"))
+                                    })
+                                })
+                    })
+                    .map(|ext| ext.id)
+                    .collect();
+                if uds_oauth_plugins.len() == 1 {
+                    Some(uds_oauth_plugins[0].clone())
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    if let Some(ref hint) = resolved_uds_hint
         && !hint.is_empty()
         && hint != "oauth"
         && let Some(ext_resp) = handle_external_uds_oauth_callback(
@@ -5020,7 +5154,7 @@ async fn handle_oauth_callback(
             "message": "OAuth 授权会话已过期",
             "plugin_id": pending.plugin_id,
         });
-        OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
+        record_oauth_callback_result(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
             false,
@@ -5043,7 +5177,7 @@ async fn handle_oauth_callback(
             "message": "OAuth state 归属插件与回调路径不匹配",
             "plugin_id": pending.plugin_id,
         });
-        OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
+        record_oauth_callback_result(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
             false,
@@ -5075,7 +5209,7 @@ async fn handle_oauth_callback(
             "error_description": q_error_description,
             "message": detail,
         });
-        OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
+        record_oauth_callback_result(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
             false,
@@ -5095,7 +5229,7 @@ async fn handle_oauth_callback(
             "error": "missing_code",
             "message": "回调缺少 authorization code",
         });
-        OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
+        record_oauth_callback_result(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
             false,
@@ -5130,7 +5264,7 @@ async fn handle_oauth_callback(
                 "error": err,
                 "message": err,
             });
-            OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
+            record_oauth_callback_result(oauth_state, payload.clone());
             return render_plugin_oauth_result_page(
                 StatusCode::BAD_GATEWAY,
                 false,
@@ -5153,7 +5287,7 @@ async fn handle_oauth_callback(
                 "error": err,
                 "message": err,
             });
-            OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
+            record_oauth_callback_result(oauth_state, payload.clone());
             return render_plugin_oauth_result_page(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 false,
@@ -5204,7 +5338,7 @@ async fn handle_oauth_callback(
         "expires_at": tokens.expires_at,
         "received_at": Utc::now().to_rfc3339(),
     });
-    OAUTH_CALLBACK_RESULTS.insert(oauth_state, poll_payload);
+    record_oauth_callback_result(oauth_state, poll_payload);
 
     let post_payload = json!({
         "ok": true,
@@ -5441,11 +5575,15 @@ async fn handle_p115_qrcode_result(state: &AppState, raw: Value) -> Response {
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let app_trim = app.trim();
-    match client.qrcode_login_with_app(&session, app_trim).await {
+    match client
+        .qrcode_login_with_app_detached(&session.uid, app_trim)
+        .await
+    {
         Ok(cred) => {
             state.qr_sessions.remove(sid);
             COOKIE_QR_META.remove(sid);
-            let account_name = resolve_p115_cookie_account_name(&client, &display_name).await;
+            let account_name =
+                resolve_p115_cookie_account_name(state, &client, &cred, &display_name).await;
             api_ok(build_p115_cookie_qr_result_payload(
                 app_trim,
                 &cred,
@@ -5713,6 +5851,91 @@ fn clean_distinct_sorted_names(names: impl IntoIterator<Item = String>) -> Vec<S
     set
 }
 
+async fn fetch_root_share_snap_with_retry(
+    drv: &Driver115,
+    share_code: &str,
+    receive_code: &str,
+    max_attempts: usize,
+    base_backoff: Duration,
+) -> hexgate_core::Result<(Vec<hexgate_core::VfsFile>, Vec<String>)> {
+    let attempts = max_attempts.max(1);
+    let mut last_root: Option<Vec<hexgate_core::VfsFile>> = None;
+    let mut last_err: Option<HexError> = None;
+
+    for attempt in 1..=attempts {
+        let fetched = if attempt == 1 {
+            drv.list_share_files(share_code, receive_code, "0").await
+        } else {
+            // Bypass empty `share_snap_cache` entries on retry attempts while checking violation flags.
+            let mut page = drv
+                .client()
+                .share_snap_page(share_code, receive_code, "0", 0, 1000)
+                .await;
+            if let Ok(ref p) = page
+                && p.items.is_empty()
+                && p.forbid_reason.is_empty()
+                && p.have_vio_file == 0
+            {
+                page = drv
+                    .client()
+                    .share_snap_page(share_code, receive_code, "", 0, 1000)
+                    .await;
+            }
+            page.and_then(|p| {
+                if !p.forbid_reason.is_empty() || p.have_vio_file > 0 {
+                    return Err(HexError::RiskBlocked(format!(
+                        "share content forbidden or violated: {}",
+                        p.forbid_reason
+                    )));
+                }
+                Ok(p.items
+                    .into_iter()
+                    .map(|i| hexgate_core::VfsFile {
+                        id: i.file_id,
+                        parent_id: i.parent_id,
+                        name: i.name,
+                        size: i.size,
+                        is_dir: i.is_dir,
+                        sha1: i.sha1,
+                        ..Default::default()
+                    })
+                    .collect())
+            })
+        };
+
+        match fetched {
+            Ok(root) => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let ids: Vec<String> = root
+                    .iter()
+                    .map(|f| f.id.trim().to_owned())
+                    .filter(|id| !id.is_empty() && id != "0" && seen.insert(id.clone()))
+                    .collect();
+                if !ids.is_empty() {
+                    return Ok((root, ids));
+                }
+                last_root = Some(root);
+                last_err = None;
+            }
+            Err(err) => {
+                if matches!(err, HexError::RiskBlocked(_) | HexError::Auth(_)) {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+        }
+
+        if attempt < attempts && !base_backoff.is_zero() {
+            tokio::time::sleep(base_backoff * (attempt as u32)).await;
+        }
+    }
+
+    if let Some(root) = last_root {
+        return Ok((root, Vec::new()));
+    }
+    Err(last_err.unwrap_or_else(|| HexError::upstream("get share snap failed")))
+}
+
 async fn resolve_115_share_top_level(
     drv: &Driver115,
     share_code: &str,
@@ -5918,10 +6141,10 @@ async fn dispatch_p115_action(
                 return api_err(StatusCode::NOT_FOUND, "未找到可用的 115 Cookie 账号");
             };
             match drv
-                .list_share_files_recursive(&share_code, &receive_code, max_depth)
+                .list_share_files_recursive_with_title(&share_code, &receive_code, max_depth)
                 .await
             {
-                Ok(entries) => {
+                Ok((share_title, entries)) => {
                     let files: Vec<Value> = entries
                         .iter()
                         .map(|f| {
@@ -5950,7 +6173,7 @@ async fn dispatch_p115_action(
                         "data": {
                             "share_code": share_code,
                             "receive_code": receive_code,
-                            "share_title": "",
+                            "share_title": share_title,
                             "files": files,
                         },
                     }))
@@ -6005,16 +6228,18 @@ async fn dispatch_p115_action(
                 };
                 (root, requested_ids.clone())
             } else {
-                let root = match drv.list_share_files(&share_code, &receive_code, "0").await {
-                    Ok(v) => v,
+                let (root, ids) = match fetch_root_share_snap_with_retry(
+                    &drv,
+                    &share_code,
+                    &receive_code,
+                    4,
+                    Duration::from_millis(500),
+                )
+                .await
+                {
+                    Ok(pair) => pair,
                     Err(e) => return map_115_share_error_response("get share snap", e),
                 };
-                let mut seen: HashSet<String> = HashSet::new();
-                let ids: Vec<String> = root
-                    .iter()
-                    .map(|f| f.id.trim().to_owned())
-                    .filter(|id| !id.is_empty() && id != "0" && seen.insert(id.clone()))
-                    .collect();
                 if ids.is_empty() {
                     return api_err(
                         StatusCode::BAD_REQUEST,
@@ -6122,6 +6347,8 @@ async fn list_pt_site_catalog_response(state: &AppState) -> Response {
                 "driver": p.driver,
                 "auth_type": p.auth_type,
                 "base_url": p.base_url,
+                "api_url": p.api_url,
+                "domains": p.domains,
                 "builtin": true,
             })
         })
@@ -6136,16 +6363,47 @@ async fn list_pt_site_catalog_response(state: &AppState) -> Response {
             json!({
                 "id": a.id,
                 "name": a.name,
+                "driver": ptcatalog::DRIVER_CUSTOM_SCRIPT,
                 "enabled": a.enabled,
                 "builtin": false,
             })
         })
         .collect();
-    let total = presets.len() + custom.len();
+    let mut sites: Vec<Value> = Vec::with_capacity(presets.len() + custom.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for item in &presets {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            seen_ids.insert(id.to_ascii_lowercase());
+        }
+        sites.push(item.clone());
+    }
+    for item in &custom {
+        let key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !key.is_empty() && seen_ids.contains(&key) {
+            if let Some(slot) = sites.iter_mut().find(|s| {
+                s.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&key))
+            }) {
+                *slot = item.clone();
+            }
+        } else {
+            if !key.is_empty() {
+                seen_ids.insert(key);
+            }
+            sites.push(item.clone());
+        }
+    }
+    let total = sites.len();
     api_ok(json!({
         "ok": true,
         "message": format!("共加载 {total} 个 PT 站点适配配置"),
         "data": {
+            "sites": sites,
             "builtin": presets,
             "custom": custom,
             "total": total,
@@ -6517,47 +6775,6 @@ fn dian115_inline_share_link(obj: &Value) -> (String, String) {
         return (u, rc);
     }
     (String::new(), String::new())
-}
-
-fn dian115_membership_label(m: &str) -> &'static str {
-    match m.trim().to_ascii_lowercase().as_str() {
-        "permanent" => "永久会员",
-        "member" => "限期会员",
-        _ => "成长等级",
-    }
-}
-
-fn dian115_flatten_entitlements(raw: &Value) -> Value {
-    if raw.get("unlock_daily_remaining").is_some() {
-        return raw.clone();
-    }
-    let membership = dian115_json_str(raw.get("membership"));
-    let growth = raw.get("growth").unwrap_or(&Value::Null);
-    let benefits = raw.get("benefits").unwrap_or(&Value::Null);
-    let usage = raw.get("usage").unwrap_or(&Value::Null);
-    let remaining = raw.get("remaining").unwrap_or(&Value::Null);
-    json!({
-        "membership": membership,
-        "membership_label": dian115_membership_label(&membership),
-        "level": dian115_json_i64(growth.get("level")),
-        "level_name": dian115_json_str(growth.get("name")),
-        "xp": dian115_json_i64(growth.get("xp")),
-        "elder": dian115_json_bool(growth.get("elder")),
-        "signin_days": dian115_json_i64(growth.get("signin_days")),
-        "age_days": dian115_json_i64(growth.get("age_days")),
-        "date": dian115_json_str(usage.get("date")),
-        "resets_at": dian115_json_str(raw.get("resets_at")),
-        "unlock_daily_limit": dian115_json_i64(benefits.get("unlock_daily")),
-        "unlock_daily_used": dian115_json_i64(usage.get("unlocks")),
-        "unlock_daily_remaining": dian115_json_i64(remaining.get("unlock_daily")),
-        "big_package_daily_limit": dian115_json_i64(benefits.get("big_package_daily")),
-        "big_package_daily_used": dian115_json_i64(usage.get("big_package_unlocks")),
-        "big_package_daily_remaining": dian115_json_i64(remaining.get("big_package_daily")),
-        "api_daily_limit": dian115_json_i64(benefits.get("api_daily")),
-        "api_daily_used": dian115_json_i64(usage.get("api_calls")),
-        "api_daily_remaining": dian115_json_i64(remaining.get("api_daily")),
-        "api_minute_limit": dian115_json_i64(benefits.get("api_minute")),
-    })
 }
 
 fn dian115_base_url_for_inst(inst: &PluginInstanceConfig) -> String {
@@ -7148,150 +7365,14 @@ async fn execute_dian115_action_normalized(
     let act = action.trim().to_ascii_lowercase();
     let base_url = dian115_base_url_for_inst(inst);
     match act.as_str() {
-        "entitlements" => {
-            let ent_res = match src.execute_action("entitlements", params).await {
-                Ok(r) => r,
-                Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-            };
-            let acc_info_res = src.execute_action("account_info", &json!({})).await.ok();
-            let mut points_by_key: HashMap<String, (i64, String, bool)> = HashMap::new();
-            let mut today_spent_points = 0i64;
-            let mut daily_point_budget = 0i64;
-            let mut cached_unlocked_count = 0i64;
-            if let Some(ref ai) = acc_info_res {
-                today_spent_points = dian115_json_i64(ai.data.get("today_spent_points"));
-                daily_point_budget = dian115_json_i64(ai.data.get("daily_point_budget"));
-                cached_unlocked_count = dian115_json_i64(ai.data.get("cached_unlocked_count"));
-                if let Some(arr) = ai.data.get("accounts").and_then(Value::as_array) {
-                    for entry in arr {
-                        let k = dian115_json_str(entry.get("account_key"));
-                        if !k.is_empty() && dian115_json_bool(entry.get("ok")) {
-                            let user = entry.get("user").unwrap_or(&Value::Null);
-                            let pts = dian115_json_i64(user.get("points"));
-                            let nick = first_non_empty(&[
-                                &dian115_json_str(user.get("nickname")),
-                                &dian115_json_str(user.get("username")),
-                            ]);
-                            let vip = dian115_json_bool(user.get("vip"));
-                            points_by_key.insert(k, (pts, nick, vip));
-                        }
-                    }
-                }
-            }
-
-            let raw_accounts = ent_res
-                .data
-                .get("accounts")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-
-            let mut total_points = 0i64;
-            let mut total_unlock_rem = 0i64;
-            let mut total_unlock_limit = 0i64;
-            let mut total_unlock_used = 0i64;
-            let mut has_unlimited_unlock = false;
-            let mut total_bp_rem = 0i64;
-            let mut total_bp_limit = 0i64;
-            let mut total_bp_used = 0i64;
-            let mut has_unlimited_bp = false;
-            let mut ok_count = 0usize;
-            let mut normalized_accounts = Vec::with_capacity(raw_accounts.len());
-
-            for acc in &raw_accounts {
-                let key = dian115_json_str(acc.get("account_key"));
-                let ok = dian115_json_bool(acc.get("ok"));
-                let pts_info = points_by_key.get(&key);
-                let label = first_non_empty(&[
-                    &dian115_json_str(acc.get("account_label")),
-                    pts_info.map(|(_, n, _)| n.as_str()).unwrap_or(""),
-                    &key,
-                ]);
-                let mut item = json!({
-                    "account_key": key,
-                    "account_label": if label.is_empty() { "主账号".to_owned() } else { label },
-                    "in_risk_cooldown": dian115_json_bool(acc.get("in_risk_cooldown")),
-                    "ok": ok,
-                });
-                if let Some((pts, nick, vip)) = pts_info {
-                    total_points += *pts;
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("points".into(), json!(pts));
-                        obj.insert("vip".into(), json!(vip));
-                        if !nick.is_empty() {
-                            obj.insert("nickname".into(), json!(nick));
-                        }
-                    }
-                }
-                if !ok {
-                    if let Some(err) = acc.get("error")
-                        && let Some(obj) = item.as_object_mut()
-                    {
-                        obj.insert("error".into(), err.clone());
-                    }
-                    normalized_accounts.push(item);
-                    continue;
-                }
-                ok_count += 1;
-                if let Some(raw_ent) = acc.get("entitlements").filter(|v| v.is_object()) {
-                    let flat = dian115_flatten_entitlements(raw_ent);
-                    let u_lim = dian115_json_i64(flat.get("unlock_daily_limit"));
-                    let u_rem = dian115_json_i64(flat.get("unlock_daily_remaining"));
-                    let u_used = dian115_json_i64(flat.get("unlock_daily_used"));
-                    if u_lim < 0 {
-                        has_unlimited_unlock = true;
-                    } else {
-                        total_unlock_limit += u_lim;
-                        if u_rem > 0 {
-                            total_unlock_rem += u_rem;
-                        }
-                    }
-                    total_unlock_used += u_used;
-
-                    let bp_lim = dian115_json_i64(flat.get("big_package_daily_limit"));
-                    let bp_rem = dian115_json_i64(flat.get("big_package_daily_remaining"));
-                    let bp_used = dian115_json_i64(flat.get("big_package_daily_used"));
-                    if bp_lim < 0 {
-                        has_unlimited_bp = true;
-                    } else {
-                        total_bp_limit += bp_lim;
-                        if bp_rem > 0 {
-                            total_bp_rem += bp_rem;
-                        }
-                    }
-                    total_bp_used += bp_used;
-
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("entitlements".into(), flat);
-                    }
-                }
-                normalized_accounts.push(item);
-            }
-
-            let daily_unlock_reserve = extra_u64(inst, "daily_unlock_reserve", 0) as i64;
-            api_ok(json!({
-                "ok": true,
-                "message": ent_res.message,
-                "data": {
-                    "account_count": raw_accounts.len(),
-                    "available_account_count": ok_count,
-                    "total_points": total_points,
-                    "total_unlock_remaining": total_unlock_rem,
-                    "total_unlock_limit": total_unlock_limit,
-                    "total_unlock_used": total_unlock_used,
-                    "has_unlimited_unlock": has_unlimited_unlock,
-                    "total_big_package_remaining": total_bp_rem,
-                    "total_big_package_limit": total_bp_limit,
-                    "total_big_package_used": total_bp_used,
-                    "has_unlimited_big_package": has_unlimited_bp,
-                    "daily_unlock_reserve": daily_unlock_reserve,
-                    "today_spent_points": today_spent_points,
-                    "daily_point_budget": daily_point_budget,
-                    "cached_unlocked_count": cached_unlocked_count,
-                    "accounts": normalized_accounts,
-                },
-            }))
-        }
+        "entitlements" => match src.execute_action("entitlements", params).await {
+            Ok(res) => api_ok(json!({
+                "ok": res.ok,
+                "message": res.message,
+                "data": res.data,
+            })),
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        },
         "list_big_packages" => {
             let norm_params = dian115_normalize_list_big_packages_params(params);
             match src.execute_action("list_big_packages", &norm_params).await {
@@ -7402,10 +7483,10 @@ async fn dispatch_instance_action(
             };
             dispatch_p115_action(&state, hint, &action, &params).await
         }
-        // All 11+ Dian115 actions delegated natively to `Dian115Source::execute_action`
-        // with Go-canonical schema normalization for the full embedded sandbox UI console
+        // All 11+ Dian115 actions delegated natively to the long-lived `Arc<Dian115Source>`
+        // cached in `state.dian115_sources` so browser sessions, risk cooldowns, and caches persist
         "dian115" => {
-            let src = match build_dian115_source(&state, &inst) {
+            let src = match state.get_or_build_dian115_source(&inst) {
                 Ok(s) => s,
                 Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
             };
@@ -8687,6 +8768,23 @@ fn prune_expired_ui_tickets() {
     PLUGIN_UI_TICKETS.retain(|_, v| v.expires_at > now);
 }
 
+fn manifest_has_ui_entry(manifest: &Value) -> Option<(Value, String)> {
+    let ui_entry = manifest.get("ui_entry").filter(|v| v.is_object())?;
+    let enabled = ui_entry
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let raw_entry = ui_entry
+        .get("entry_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !enabled || raw_entry.is_empty() {
+        return None;
+    }
+    Some((ui_entry.clone(), raw_entry.to_owned()))
+}
+
 async fn issue_ui_ticket(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -8708,6 +8806,16 @@ async fn issue_ui_ticket(
             format!("未找到插件: {plugin_id}"),
         );
     };
+    let Some((ui_entry, raw_entry_path)) = manifest_has_ui_entry(&manifest) else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("插件 {plugin_id} 未启用自定义 UI 入口"),
+        );
+    };
+    let entry_path = match sanitize_ui_asset_path(&raw_entry_path) {
+        Ok(p) => p,
+        Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+    };
     let req = body.map(|b| b.0).unwrap_or_default();
 
     prune_expired_ui_tickets();
@@ -8726,27 +8834,6 @@ async fn issue_ui_ticket(
     let raw_ticket = hex::encode(raw_bytes);
     let now = Instant::now();
     let expires_at_dt = Utc::now() + chrono::Duration::seconds(PLUGIN_UI_TICKET_TTL.as_secs() as i64);
-
-    let entry_path = manifest
-        .pointer("/ui_entry/entry_path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("index.html")
-        .to_owned();
-    let ui_entry = manifest.get("ui_entry").cloned().unwrap_or_else(|| {
-        let title = manifest
-            .get("display_name")
-            .and_then(Value::as_str)
-            .unwrap_or(&plugin_id);
-        json!({
-            "enabled": true,
-            "title": format!("{title} 控制台"),
-            "entry_path": entry_path,
-            "width": "960px",
-            "height": 640,
-            "permissions": ["action"],
-        })
-    });
 
     PLUGIN_UI_TICKETS.insert(
         hash_ui_ticket(&raw_ticket),
@@ -9050,7 +9137,9 @@ fn render_generic_plugin_sandbox_html(manifest: &Value) -> String {
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{esc_display} - Hexgate 内置插件控制台</title>
-<link rel="stylesheet" href="./style.css" />
+<style>
+{inline_css}
+</style>
 </head>
 <body>
   <header class="header">
@@ -9074,13 +9163,17 @@ fn render_generic_plugin_sandbox_html(manifest: &Value) -> String {
       <pre>{manifest_pretty}</pre>
     </section>
   </main>
-  <script src="./app.js"></script>
+  <script>
+{inline_js}
+  </script>
 </body>
 </html>"#,
         esc_id = escape_html(id),
         esc_display = escape_html(display),
         esc_desc = escape_html(desc),
         esc_ver = escape_html(version),
+        inline_css = SANDBOX_COMMON_CSS,
+        inline_js = GENERIC_SANDBOX_JS,
     )
 }
 
@@ -9106,14 +9199,6 @@ fn build_sandbox_bytes_response(content_type: &str, body: Vec<u8>) -> Response {
     resp
 }
 
-fn has_valid_admin_auth(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(token) = crate::auth::extract_bearer_header(headers) else {
-        return false;
-    };
-    crate::auth::decode_token(&state.jwt_secret(), &token)
-        .is_ok_and(|claims| claims.role == "admin")
-}
-
 fn ui_asset_unauthorized(msg: &str) -> Response {
     let mut resp = api_err(StatusCode::UNAUTHORIZED, msg);
     resp.headers_mut()
@@ -9123,7 +9208,6 @@ fn ui_asset_unauthorized(msg: &str) -> Response {
 
 async fn serve_plugin_ui_asset_inner(
     state: &AppState,
-    headers: &HeaderMap,
     id: &str,
     raw_filepath: &str,
     ticket: &str,
@@ -9133,37 +9217,35 @@ async fn serve_plugin_ui_asset_inner(
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
 
-    // Strict authentication gate (aligned with Go plugin_ui.go + AdminAuth fallback):
-    // Unauthenticated requests with empty/missing `?ticket=` are ALWAYS rejected (401).
-    // Access is permitted ONLY when EITHER a valid single-use `?ticket=` matching `plugin_id`
-    // (and not expired) is presented OR a valid AdminAuth bearer JWT is authenticated.
+    // Strict ticket-only authentication gate (aligned with Go plugin_ui.go):
+    // Main-site Admin Bearer JWTs are intentionally NOT accepted here; access requires a
+    // valid, non-expired, single-use `?ticket=` scoped to `plugin_id`.
     let raw_ticket = ticket.trim();
-    if !raw_ticket.is_empty() {
-        prune_expired_ui_tickets();
-        let hashed = hash_ui_ticket(raw_ticket);
-        let now = Instant::now();
-        let consumed = PLUGIN_UI_TICKETS
-            .remove_if(&hashed, |_, entry| {
-                entry.plugin_id == plugin_id && entry.expires_at > now
-            })
-            .is_some();
-        if !consumed {
-            let reason = PLUGIN_UI_TICKETS
-                .get(&hashed)
-                .map(|entry| (entry.plugin_id.clone(), entry.expires_at));
-            return match reason {
-                None => ui_asset_unauthorized("UI 票据无效或已使用"),
-                Some((pid, _)) if pid != plugin_id => {
-                    ui_asset_unauthorized("UI 票据与目标插件不匹配")
-                }
-                Some(_) => {
-                    PLUGIN_UI_TICKETS.remove(&hashed);
-                    ui_asset_unauthorized("UI 票据已过期")
-                }
-            };
-        }
-    } else if !has_valid_admin_auth(state, headers) {
+    if raw_ticket.is_empty() {
         return ui_asset_unauthorized("缺少一次性 UI 票据");
+    }
+    prune_expired_ui_tickets();
+    let hashed = hash_ui_ticket(raw_ticket);
+    let now = Instant::now();
+    let consumed = PLUGIN_UI_TICKETS
+        .remove_if(&hashed, |_, entry| {
+            entry.plugin_id == plugin_id && entry.expires_at > now
+        })
+        .is_some();
+    if !consumed {
+        let reason = PLUGIN_UI_TICKETS
+            .get(&hashed)
+            .map(|entry| (entry.plugin_id.clone(), entry.expires_at));
+        return match reason {
+            None => ui_asset_unauthorized("UI 票据无效或已使用"),
+            Some((pid, _)) if pid != plugin_id => {
+                ui_asset_unauthorized("UI 票据与目标插件不匹配")
+            }
+            Some(_) => {
+                PLUGIN_UI_TICKETS.remove(&hashed);
+                ui_asset_unauthorized("UI 票据已过期")
+            }
+        };
     }
 
     let clean_path = match sanitize_ui_asset_path(raw_filepath) {
@@ -9229,38 +9311,34 @@ async fn serve_plugin_ui_asset_inner(
 
 async fn serve_ui_asset_root(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &headers, &id, "index.html", &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
 }
 
 async fn serve_ui_asset(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path((id, filepath)): Path<(String, String)>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &headers, &id, &filepath, &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &id, &filepath, &q.ticket).await
 }
 
 async fn serve_third_party_plugin_asset_root(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &headers, &id, "index.html", &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
 }
 
 async fn serve_third_party_plugin_asset(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path((id, filepath)): Path<(String, String)>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &headers, &id, &filepath, &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &id, &filepath, &q.ticket).await
 }
 
 fn find_plugin_instance_index(
@@ -9285,10 +9363,42 @@ fn find_plugin_instance_index(
         })
 }
 
-fn is_ui_config_secret_key(state: &AppState, key: &str, plugin_id: &str) -> bool {
-    if is_known_plugin_secret_key(key, plugin_id) {
+fn manifest_declares_secret_key(manifest: &Value, clean_lower: &str) -> bool {
+    let field_is_secret_match = |f: &Value| {
+        let fkey = f
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_sec = f.get("secret").and_then(Value::as_bool).unwrap_or(false)
+            || f.get("type").and_then(Value::as_str) == Some("password");
+        is_sec && fkey == clean_lower
+    };
+
+    if let Some(fields) = manifest
+        .pointer("/config_schema/fields")
+        .and_then(Value::as_array)
+        && fields.iter().any(field_is_secret_match)
+    {
         return true;
     }
+    if let Some(sections) = manifest
+        .pointer("/settings_schema/sections")
+        .and_then(Value::as_array)
+    {
+        for sec in sections {
+            if let Some(fields) = sec.get("fields").and_then(Value::as_array)
+                && fields.iter().any(field_is_secret_match)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_ui_config_secret_key(state: &AppState, key: &str, plugin_id: &str) -> bool {
     let clean = key
         .trim()
         .strip_prefix("extra.")
@@ -9297,7 +9407,26 @@ fn is_ui_config_secret_key(state: &AppState, key: &str, plugin_id: &str) -> bool
     if clean.is_empty() || clean == "token_obtained_at" || clean == "expires_in" {
         return false;
     }
-    if clean.contains("secret")
+    if matches!(
+        clean.as_str(),
+        "password"
+            | "token"
+            | "passkey"
+            | "api_key"
+            | "apikey"
+            | "api_hash"
+            | "secret"
+            | "client_secret"
+            | "cookie"
+            | "cookies"
+            | "access_token"
+            | "refresh_token"
+            | "turnstile_solver_key"
+            | "accounts"
+            | "accounts_text"
+            | "authorization"
+            | "pwd"
+    ) || clean.contains("secret")
         || clean.contains("password")
         || clean.contains("passwd")
         || clean.contains("passkey")
@@ -9310,36 +9439,62 @@ fn is_ui_config_secret_key(state: &AppState, key: &str, plugin_id: &str) -> bool
         || clean.contains("private_key")
         || clean.contains("access_key")
         || clean.contains("signing_key")
-        || clean == "authorization"
-        || clean == "pwd"
-        || clean == "cookie"
-        || clean == "cookies"
         || clean.ends_with("_cookie")
         || clean.ends_with("_cookies")
     {
         return true;
     }
-    if let Some(ext) = state.plugin_host.get_running_plugin(plugin_id)
-        && let Some(fields) = ext
-            .manifest
-            .pointer("/config_schema/fields")
-            .and_then(Value::as_array)
+    let norm = normalize_plugin_type(plugin_id);
+    if let Some(ext) = state.plugin_host.get_running_plugin(&norm)
+        && manifest_declares_secret_key(&ext.manifest, &clean)
     {
-        for f in fields {
-            let fkey = f
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let is_sec = f.get("secret").and_then(Value::as_bool).unwrap_or(false)
-                || f.get("type").and_then(Value::as_str) == Some("password");
-            if is_sec && fkey == clean {
-                return true;
+        return true;
+    }
+    if let Some(manifest) = find_builtin_manifest(&norm)
+        && manifest_declares_secret_key(&manifest, &clean)
+    {
+        return true;
+    }
+    false
+}
+
+fn mask_plugin_instance_with_bullets(
+    state: &AppState,
+    raw_inst: &PluginInstanceConfig,
+    mut masked_inst: PluginInstanceConfig,
+) -> PluginInstanceConfig {
+    let norm = normalize_plugin_type(&raw_inst.plugin_type);
+    if !raw_inst.password.trim().is_empty() || is_secret_mask_sentinel(&masked_inst.password) {
+        masked_inst.password = BULLET_SECRET_SENTINEL.to_owned();
+    }
+    if !raw_inst.token.trim().is_empty() || is_secret_mask_sentinel(&masked_inst.token) {
+        masked_inst.token = BULLET_SECRET_SENTINEL.to_owned();
+    }
+    for (k, v) in &raw_inst.extra {
+        if is_ui_config_secret_key(state, k, &norm) {
+            if yaml_value_is_non_empty(v) {
+                masked_inst.extra.insert(
+                    k.clone(),
+                    serde_yaml_ng::Value::String(BULLET_SECRET_SENTINEL.to_owned()),
+                );
+            } else {
+                masked_inst
+                    .extra
+                    .insert(k.clone(), serde_yaml_ng::Value::String(String::new()));
             }
         }
     }
-    false
+    for v in masked_inst.extra.values_mut() {
+        if v.as_str().is_some_and(is_secret_mask_sentinel) {
+            *v = serde_yaml_ng::Value::String(BULLET_SECRET_SENTINEL.to_owned());
+        }
+    }
+    for v in masked_inst.unknown_fields.values_mut() {
+        if v.as_str().is_some_and(is_secret_mask_sentinel) {
+            *v = serde_yaml_ng::Value::String(BULLET_SECRET_SENTINEL.to_owned());
+        }
+    }
+    masked_inst
 }
 
 fn yaml_value_is_non_empty(v: &serde_yaml_ng::Value) -> bool {
@@ -9927,12 +10082,52 @@ mod tests {
         let (st_reuse, _, _) = send_req(&app, "GET", &entry_url, None, None).await;
         assert_eq!(st_reuse, StatusCode::UNAUTHORIZED);
 
-        // 3. Static JS, CSS, SVG and /third-party-tools/plugin/* route return 200 with exact MIME types when AdminAuth is presented
-        let (st_js, hdr_js, js_body) = send_req(
+        // Bare AdminAuth JWT without a UI ticket MUST be rejected with 401
+        let (st_jwt_only, _, _) = send_req(
             &app,
             "GET",
             "/api/plugins/dian115/ui-assets/app.js",
             Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_jwt_only, StatusCode::UNAUTHORIZED);
+
+        // Plugins without `ui_entry` MUST return 404 when requesting a UI ticket
+        let (st_no_ui, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/alipan/ui-ticket",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_no_ui, StatusCode::NOT_FOUND);
+
+        // Helper to mint a fresh single-use ticket for dian115
+        let mint_dian115_ticket = || async {
+            let (st, _, b) = send_req(
+                &app,
+                "POST",
+                "/api/plugins/dian115/ui-ticket",
+                Some(&tok),
+                Some(json!({ "instance_id": "d115-1" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "body={b}");
+            serde_json::from_str::<Value>(&b).unwrap()["ticket"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        // 3. Static JS, CSS, SVG and /third-party-tools/plugin/* route return 200 with exact MIME types when a valid single-use UI ticket is presented
+        let tk_js = mint_dian115_ticket().await;
+        let (st_js, hdr_js, js_body) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/dian115/ui-assets/app.js?ticket={tk_js}"),
+            None,
             None,
         )
         .await;
@@ -9945,11 +10140,12 @@ mod tests {
             .starts_with("application/javascript"));
         assert!(js_body.contains("hexgate-plugin-bridge"));
 
+        let tk_css = mint_dian115_ticket().await;
         let (st_css, hdr_css, _) = send_req(
             &app,
             "GET",
-            "/api/plugins/dian115/ui-assets/style.css",
-            Some(&tok),
+            &format!("/api/plugins/dian115/ui-assets/style.css?ticket={tk_css}"),
+            None,
             None,
         )
         .await;
@@ -9961,36 +10157,28 @@ mod tests {
             .unwrap()
             .starts_with("text/css"));
 
+        let tk_svg = mint_dian115_ticket().await;
         let (st_svg, hdr_svg, _) = send_req(
             &app,
             "GET",
-            "/third-party-tools/plugin/115/icon.svg",
-            Some(&tok),
+            &format!("/third-party-tools/plugin/dian115/icon.svg?ticket={tk_svg}"),
+            None,
             None,
         )
         .await;
         assert_eq!(st_svg, StatusCode::OK);
         assert_eq!(hdr_svg.get(CONTENT_TYPE).unwrap(), "image/svg+xml");
 
-        let (st_gen, _, gen_html) = send_req(
-            &app,
-            "GET",
-            "/third-party-tools/plugin/alipan/index.html",
-            Some(&tok),
-            None,
-        )
-        .await;
-        assert_eq!(st_gen, StatusCode::OK);
-        assert!(gen_html.contains("阿里云盘"));
-
-        // 4. Path traversal attempts MUST be rejected with 400 Bad Request (even when authenticated)
+        // 4. Path traversal attempts MUST be rejected with 400 Bad Request (even with a valid ticket)
         for bad_uri in [
             "/api/plugins/dian115/ui-assets/..%2F..%2Fetc%2Fpasswd",
             "/api/plugins/dian115/ui-assets/sub/../../secret.txt",
             "/third-party-tools/plugin/dian115/%2e%2e/config.yaml",
             "/api/plugins/dian115/ui-assets/index.html%00.png",
         ] {
-            let (st_bad, _, _) = send_req(&app, "GET", bad_uri, Some(&tok), None).await;
+            let tk_bad = mint_dian115_ticket().await;
+            let (st_bad, _, _) =
+                send_req(&app, "GET", &format!("{bad_uri}?ticket={tk_bad}"), None, None).await;
             assert!(
                 st_bad == StatusCode::BAD_REQUEST || st_bad == StatusCode::FORBIDDEN,
                 "expected 400/403 for traversal URI {bad_uri}, got {st_bad}"
@@ -11278,8 +11466,8 @@ mod tests {
         .await;
         assert_eq!(st_reuse, StatusCode::UNAUTHORIZED);
 
-        // (d) Valid AdminAuth without ?ticket= -> 200 OK on both primary and alias routes
-        let (st_adm1, _, body_adm1) = send_req(
+        // (d) Valid AdminAuth WITHOUT ?ticket= MUST be rejected with 401 (strict ticket-only isolation)
+        let (st_adm1, _, _) = send_req(
             &app,
             "GET",
             "/api/plugins/dian115/ui-assets/index.html",
@@ -11287,18 +11475,17 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(st_adm1, StatusCode::OK);
-        assert!(body_adm1.contains("颠影资源与权益"));
+        assert_eq!(st_adm1, StatusCode::UNAUTHORIZED);
 
         let (st_adm2, _, _) = send_req(
             &app,
             "GET",
-            "/third-party-tools/plugin/115/icon.svg",
+            "/third-party-tools/plugin/dian115/icon.svg",
             Some(&tok),
             None,
         )
         .await;
-        assert_eq!(st_adm2, StatusCode::OK);
+        assert_eq!(st_adm2, StatusCode::UNAUTHORIZED);
     }
 
     #[test]
@@ -11547,6 +11734,7 @@ mod tests {
         assert_eq!(list_val["ok"], true);
         assert_eq!(list_val["data"]["share_code"], "swtest1");
         assert_eq!(list_val["data"]["receive_code"], "abcd");
+        assert_eq!(list_val["data"]["share_title"], "Test Share");
         let files = list_val["data"]["files"].as_array().unwrap();
         assert_eq!(files.len(), 3, "expected root dir + root file + nested file: {files:?}");
         assert!(files.iter().any(|f| f["id"] == "f200" && f["path"] == "/Season 01/Ep01.mkv"));
@@ -11962,15 +12150,21 @@ mod tests {
     async fn p1_30_dian115_full_ui_and_normalized_console_actions() {
         let (_dir, state, app, tok) = test_app_and_token().await;
 
-        // 1. Embedded dian115 UI is the complete 1,117-line Go console
-        let (st_ui, _, html_ui) = send_req(
+        // 1. Embedded dian115 UI is the complete 1,117-line Go console (ticket-gated)
+        let (st_tk, _, body_tk) = send_req(
             &app,
-            "GET",
-            "/api/plugins/dian115/ui-assets/index.html",
+            "POST",
+            "/api/plugins/dian115/ui-ticket",
             Some(&tok),
-            None,
+            Some(json!({})),
         )
         .await;
+        assert_eq!(st_tk, StatusCode::OK, "ticket={body_tk}");
+        let entry_url = serde_json::from_str::<Value>(&body_tk).unwrap()["entry_url"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st_ui, _, html_ui) = send_req(&app, "GET", &entry_url, None, None).await;
         assert_eq!(st_ui, StatusCode::OK);
         assert!(
             html_ui.lines().count() >= 1100,
@@ -12271,7 +12465,35 @@ mod tests {
             state.persist_config(None, cfg).unwrap();
         }
 
-        // entitlements
+        // account_info populates last_known_points on the cached long-lived Dian115Source
+        let (st_ai, _, body_ai) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/instances/dian115-ui-test/actions/account_info",
+            Some(&tok),
+            Some(json!({ "params": {} })),
+        )
+        .await;
+        assert_eq!(st_ai, StatusCode::OK, "account_info={body_ai}");
+        assert!(
+            state.get_live_dian115_source("dian115-ui-test").is_some(),
+            "dian115 action must cache and reuse a long-lived Dian115Source"
+        );
+
+        let before_ent_me_calls = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p == "/api/portal/me")
+            .count();
+        let before_ent_calls = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p == "/api/portal/me/entitlements")
+            .count();
+
+        // entitlements reuses cached points without duplicate account_info / entitlements upstream calls
         let (st_e, _, body_e) = send_req(
             &app,
             "POST",
@@ -12287,10 +12509,32 @@ mod tests {
         assert_eq!(ev["data"]["total_unlock_limit"], 20);
         assert_eq!(ev["data"]["total_big_package_remaining"], 1);
         assert_eq!(ev["data"]["total_big_package_limit"], 2);
+        assert_eq!(ev["data"]["accounts"][0]["in_risk_cooldown"], false);
         assert_eq!(ev["data"]["accounts"][0]["entitlements"]["level_name"], "影迷");
         assert_eq!(
             ev["data"]["accounts"][0]["entitlements"]["unlock_daily_remaining"],
             15
+        );
+        let after_ent_me_calls = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p == "/api/portal/me")
+            .count();
+        let after_ent_calls = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p == "/api/portal/me/entitlements")
+            .count();
+        assert_eq!(
+            after_ent_me_calls, before_ent_me_calls,
+            "entitlements MUST NOT trigger a redundant /api/portal/me call"
+        );
+        assert_eq!(
+            after_ent_calls,
+            before_ent_calls + 1,
+            "entitlements MUST hit /api/portal/me/entitlements exactly once"
         );
 
         // list_big_packages (including cost_range & size_range translation + flattened resource fields)
@@ -12327,7 +12571,7 @@ mod tests {
         let bpdv: Value = serde_json::from_str(&body_bpd).unwrap();
         assert_eq!(bpdv["data"]["resource"]["resource_id"], 88);
         assert_eq!(bpdv["data"]["shares"][0]["share_id"], 501);
-        assert_eq!(bpdv["data"]["shares"][0]["title"], "Ghibli 4K Pack");
+        assert_eq!(bpdv["data"]["shares"][0]["title"], "Ghibli 4K Pack [中字]");
         assert_eq!(bpdv["data"]["shares"][0]["is_big_package"], true);
 
         // list_collections (items_range translation)
@@ -12541,5 +12785,820 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("passkey=abcdef0123456789abcdef0123456789"));
+    }
+
+    #[tokio::test]
+    async fn w17_p0_5_update_plugin_instance_preserves_secrets_on_empty_or_mask_and_clears_only_on_sentinel() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        // Seed a source plugin instance with password, token, and secret extra fields
+        let (st_create, _, body_create) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-secret-keep",
+                "name": "PT Secret Keep",
+                "plugin_type": "pt",
+                "enabled": true,
+                "base_url": "https://tracker.example.com",
+                "password": "orig-password-1",
+                "token": "c_secure_uid=99; c_secure_pass=orig",
+                "extra": {
+                    "site_id": "hdsky",
+                    "passkey": "pk_original_12345",
+                    "api_key": "ak_original_67890"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::OK, "create={body_create}");
+        let created_val: Value = serde_json::from_str(&body_create).unwrap();
+        assert_eq!(created_val["instance"]["password"], BULLET_SECRET_SENTINEL);
+        assert_eq!(created_val["instance"]["token"], BULLET_SECRET_SENTINEL);
+        assert_eq!(
+            created_val["instance"]["extra"]["passkey"],
+            BULLET_SECRET_SENTINEL
+        );
+
+        // 1. Toggle enabled=false while omitting/blanking password, token, passkey, api_key -> MUST preserve all secrets
+        let (st_toggle, _, body_toggle) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/pt/instances/pt-secret-keep",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-secret-keep",
+                "name": "PT Secret Keep",
+                "plugin_type": "pt",
+                "enabled": false,
+                "base_url": "https://tracker.example.com",
+                "password": "",
+                "token": "",
+                "extra": {
+                    "site_id": "hdsky",
+                    "passkey": ""
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_toggle, StatusCode::OK, "toggle={body_toggle}");
+        {
+            let cfg = state.config.read().clone();
+            let inst = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "pt-secret-keep")
+                .unwrap();
+            assert!(!inst.enabled);
+            assert_eq!(inst.password, "orig-password-1");
+            assert_eq!(inst.token, "c_secure_uid=99; c_secure_pass=orig");
+            assert_eq!(extra_str(inst, "passkey"), "pk_original_12345");
+            assert_eq!(extra_str(inst, "api_key"), "ak_original_67890");
+        }
+
+        // 2. Echoing BOTH bullet sentinel ("••••••••") and star sentinel ("********") MUST preserve all secrets
+        let (st_mask, _, body_mask) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/pt/instances/pt-secret-keep",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-secret-keep",
+                "name": "PT Secret Keep",
+                "plugin_type": "pt",
+                "enabled": false,
+                "base_url": "https://tracker.example.com",
+                "password": BULLET_SECRET_SENTINEL,
+                "token": "********",
+                "extra": {
+                    "site_id": "hdsky",
+                    "passkey": BULLET_SECRET_SENTINEL,
+                    "api_key": "********"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_mask, StatusCode::OK, "mask={body_mask}");
+        {
+            let cfg = state.config.read().clone();
+            let inst = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "pt-secret-keep")
+                .unwrap();
+            assert_eq!(inst.password, "orig-password-1");
+            assert_eq!(inst.token, "c_secure_uid=99; c_secure_pass=orig");
+            assert_eq!(extra_str(inst, "passkey"), "pk_original_12345");
+            assert_eq!(extra_str(inst, "api_key"), "ak_original_67890");
+        }
+
+        // 3. Explicit CLEAR_SECRET_SENTINEL ("__CLEAR__") clears ONLY the targeted secrets
+        let (st_clear, _, body_clear) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/pt/instances/pt-secret-keep",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-secret-keep",
+                "name": "PT Secret Keep",
+                "plugin_type": "pt",
+                "enabled": false,
+                "base_url": "https://tracker.example.com",
+                "password": CLEAR_SECRET_SENTINEL,
+                "token": "",
+                "extra": {
+                    "site_id": "hdsky",
+                    "passkey": CLEAR_SECRET_SENTINEL,
+                    "api_key": ""
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_clear, StatusCode::OK, "clear={body_clear}");
+        {
+            let cfg = state.config.read().clone();
+            let inst = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "pt-secret-keep")
+                .unwrap();
+            assert_eq!(inst.password, "");
+            assert_eq!(inst.token, "c_secure_uid=99; c_secure_pass=orig");
+            assert_eq!(extra_str(inst, "passkey"), "");
+            assert_eq!(extra_str(inst, "api_key"), "ak_original_67890");
+        }
+    }
+
+    #[tokio::test]
+    async fn w17_p1_11_cookie_qr_account_name_uses_isolated_client_without_mutating_shared_client() {
+        let (_dir, state, _app, _tok) = test_app_and_token().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_user_info_url = format!("http://{addr}/user_info");
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let cookie_line = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                        .unwrap_or("");
+                    let body = if cookie_line.contains("UID=111_A1_1") {
+                        json!({
+                            "state": true,
+                            "data": { "user_id": 111, "user_name": "Alice" }
+                        })
+                        .to_string()
+                    } else if cookie_line.contains("UID=222_A1_2") {
+                        json!({
+                            "state": true,
+                            "data": { "user_id": 222, "user_name": "Bob" }
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "state": false, "error": "unknown cookie" }).to_string()
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(raw.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let shared = state.shared_qr_pan_client().unwrap();
+        let mut eps = shared.api_endpoints();
+        eps.user_info = mock_user_info_url;
+        shared.set_api_endpoints(eps);
+        assert!(shared.credential().is_none());
+
+        let cred_a = Credential {
+            uid: "111_A1_1".into(),
+            cid: "cid-a".into(),
+            seid: "seid-a".into(),
+            kid: "kid-a".into(),
+        };
+        let cred_b = Credential {
+            uid: "222_A1_2".into(),
+            cid: "cid-b".into(),
+            seid: "seid-b".into(),
+            kid: "kid-b".into(),
+        };
+
+        let (name_a, name_b) = tokio::join!(
+            resolve_p115_cookie_account_name(&state, &shared, &cred_a, "fallback-a"),
+            resolve_p115_cookie_account_name(&state, &shared, &cred_b, "fallback-b"),
+        );
+        assert_eq!(name_a, "Alice");
+        assert_eq!(name_b, "Bob");
+        assert!(
+            shared.credential().is_none(),
+            "shared_qr_pan_client must NEVER be mutated with a user credential"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn w17_p1_26_bullet_masking_across_crud_and_external_uds_secret_reveal() {
+        use tokio::net::UnixListener;
+
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let sock_path = dir.path().join("mock_extsec.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("GET /v1/health") {
+                        json!({
+                            "status": "ok",
+                            "plugin_id": "extsec",
+                            "api_version": "vfs.v1",
+                            "boot_id": "boot-extsec-1"
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("GET /v1/manifest") {
+                        json!({
+                            "id": "extsec",
+                            "category": "source",
+                            "display_name": "External Secret Schema Plugin",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1",
+                            "settings_schema": {
+                                "version": 1,
+                                "sections": [
+                                    {
+                                        "id": "vault",
+                                        "title": "Vault",
+                                        "fields": [
+                                            { "key": "vault_passphrase", "label": "Vault Passphrase", "type": "password", "secret": true },
+                                            { "key": "vault_region", "label": "Region", "type": "text" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "ok": true }).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        state
+            .plugin_host
+            .attach_socket("extsec", &sock_path)
+            .await
+            .unwrap();
+
+        // 1. Create instance with custom UDS manifest secret key -> masked as BULLET_SECRET_SENTINEL
+        let (st_c, _, body_c) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/extsec/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "extsec-1",
+                "name": "ExtSec 1",
+                "plugin_type": "extsec",
+                "enabled": false,
+                "password": "pw-1",
+                "token": "tk-1",
+                "extra": {
+                    "vault_passphrase": "my-custom-uds-secret",
+                    "vault_region": "ap-east"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK, "create={body_c}");
+        let cv: Value = serde_json::from_str(&body_c).unwrap();
+        assert_eq!(cv["instance"]["password"], BULLET_SECRET_SENTINEL);
+        assert_eq!(cv["instance"]["token"], BULLET_SECRET_SENTINEL);
+        assert_eq!(
+            cv["instance"]["extra"]["vault_passphrase"],
+            BULLET_SECRET_SENTINEL
+        );
+        assert_eq!(cv["instance"]["extra"]["vault_region"], "ap-east");
+
+        // 2. GET /api/plugins returns BULLET_SECRET_SENTINEL (never "********")
+        let (st_l, _, body_l) = send_req(&app, "GET", "/api/plugins", Some(&tok), None).await;
+        assert_eq!(st_l, StatusCode::OK, "list={body_l}");
+        let lv: Value = serde_json::from_str(&body_l).unwrap();
+        let inst_l = lv["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "extsec-1")
+            .unwrap();
+        assert_eq!(inst_l["password"], BULLET_SECRET_SENTINEL);
+        assert_eq!(inst_l["token"], BULLET_SECRET_SENTINEL);
+        assert_eq!(inst_l["extra"]["vault_passphrase"], BULLET_SECRET_SENTINEL);
+
+        // 3. PUT update leaving UDS manifest secret empty preserves it AND returns BULLET_SECRET_SENTINEL
+        let (st_u, _, body_u) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/extsec/instances/extsec-1",
+            Some(&tok),
+            Some(json!({
+                "id": "extsec-1",
+                "name": "ExtSec 1 Updated",
+                "plugin_type": "extsec",
+                "enabled": false,
+                "extra": {
+                    "vault_passphrase": "",
+                    "vault_region": "us-west"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::OK, "update={body_u}");
+        let uv: Value = serde_json::from_str(&body_u).unwrap();
+        assert_eq!(
+            uv["instance"]["extra"]["vault_passphrase"],
+            BULLET_SECRET_SENTINEL
+        );
+        assert_eq!(uv["instance"]["extra"]["vault_region"], "us-west");
+
+        // 4. GET /api/plugins/extsec/secrets/vault_passphrase succeeds (200) and reveals plaintext,
+        //    while non-secret field `vault_region` is rejected with 403
+        let (st_sec, _, body_sec) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/extsec/secrets/vault_passphrase?instance_id=extsec-1",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_sec, StatusCode::OK, "secret={body_sec}");
+        let sv: Value = serde_json::from_str(&body_sec).unwrap();
+        assert_eq!(sv["value"], "my-custom-uds-secret");
+
+        let (st_nonsec, _, _) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/extsec/secrets/vault_region?instance_id=extsec-1",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_nonsec, StatusCode::FORBIDDEN);
+
+        state.shutdown_runtime_plugins().await;
+    }
+
+    #[test]
+    fn w17_p1_27_generic_sandbox_html_inlines_css_and_js_without_external_subresources() {
+        let manifest = find_builtin_manifest("alipan").expect("alipan manifest must exist");
+        let html = render_generic_plugin_sandbox_html(&manifest);
+        assert!(html.contains("<style>"), "expected inline <style> block");
+        assert!(html.contains("--bg:"), "expected SANDBOX_COMMON_CSS inlined");
+        assert!(html.contains("<script>"), "expected inline <script> block");
+        assert!(
+            html.contains("hexgate-plugin-bridge"),
+            "expected GENERIC_SANDBOX_JS inlined"
+        );
+        assert!(
+            !html.contains("./style.css"),
+            "generic sandbox HTML must not reference external ./style.css"
+        );
+        assert!(
+            !html.contains("./app.js"),
+            "generic sandbox HTML must not reference external ./app.js"
+        );
+    }
+
+    #[tokio::test]
+    async fn w17_p1_28_build_pt_source_delegates_custom_adapter_id_and_fails_fast_when_missing() {
+        let (_dir, state, _app, _tok) = test_app_and_token().await;
+
+        let pkg_json = json!({
+            "format_version": 1,
+            "id": "custom_alpha",
+            "name": "Custom Alpha",
+            "version": "1.0.0",
+            "domains": ["alpha.example.com"],
+            "operations": ["latest", "search"],
+            "script": "function latest(ctx) { return []; } function search(ctx) { return []; }"
+        })
+        .to_string();
+        let pkg = hexgate_sources::ptadapter::parse_package_json(pkg_json.as_bytes()).unwrap();
+        state
+            .custom_pt_adapters_cache
+            .write()
+            .insert("custom_alpha".into(), (pkg, BTreeMap::new()));
+
+        // 1. `custom_adapter_id` takes priority over `site_id`
+        let mut extra_ok = BTreeMap::new();
+        extra_ok.insert("site_id".into(), serde_yaml_ng::Value::String("other_site".into()));
+        extra_ok.insert(
+            "custom_adapter_id".into(),
+            serde_yaml_ng::Value::String("custom_alpha".into()),
+        );
+        let inst_ok = PluginInstanceConfig {
+            id: "pt-custom-alpha".into(),
+            name: "PT Custom Alpha".into(),
+            category: "source".into(),
+            plugin_type: "pt".into(),
+            enabled: true,
+            base_url: "https://alpha.example.com".into(),
+            extra: extra_ok,
+            ..Default::default()
+        };
+        assert!(
+            build_pt_source(&state, &inst_ok).is_ok(),
+            "build_pt_source must resolve custom_adapter_id from state cache"
+        );
+
+        // 2. Missing `custom_adapter_id` MUST fail fast (no silent fallback)
+        let mut extra_missing = BTreeMap::new();
+        extra_missing.insert("site_id".into(), serde_yaml_ng::Value::String("hdsky".into()));
+        extra_missing.insert(
+            "custom_adapter_id".into(),
+            serde_yaml_ng::Value::String("nonexistent_adapter".into()),
+        );
+        let inst_missing = PluginInstanceConfig {
+            id: "pt-missing-custom".into(),
+            name: "PT Missing Custom".into(),
+            category: "source".into(),
+            plugin_type: "pt".into(),
+            enabled: true,
+            base_url: "https://missing.example.com".into(),
+            extra: extra_missing,
+            ..Default::default()
+        };
+        assert!(
+            build_pt_source(&state, &inst_missing).is_err(),
+            "build_pt_source must fail fast when custom_adapter_id is missing"
+        );
+
+        // 3. Explicit `driver = custom_script` without matching adapter MUST fail fast
+        let mut extra_drv = BTreeMap::new();
+        extra_drv.insert("site_id".into(), serde_yaml_ng::Value::String("uninstalled_site".into()));
+        extra_drv.insert(
+            "driver".into(),
+            serde_yaml_ng::Value::String(ptcatalog::DRIVER_CUSTOM_SCRIPT.into()),
+        );
+        let inst_drv = PluginInstanceConfig {
+            id: "pt-missing-drv".into(),
+            name: "PT Missing Driver".into(),
+            category: "source".into(),
+            plugin_type: "pt".into(),
+            enabled: true,
+            base_url: "https://uninstalled.example.com".into(),
+            extra: extra_drv,
+            ..Default::default()
+        };
+        assert!(
+            build_pt_source(&state, &inst_drv).is_err(),
+            "build_pt_source must fail fast when custom_script adapter is absent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn w17_p1_31_uds_auth_start_injects_system_proxy_and_pt_catalog_includes_sites() {
+        use tokio::net::UnixListener;
+
+        let (dir, state, app, tok) = test_app_and_token().await;
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.system.proxy = "http://127.0.0.1:7890".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        let sock_path = dir.path().join("mock_proxysrc.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_srv = captured.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let cap = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let body_val: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let resp_body = if first_line.starts_with("GET /v1/health") {
+                        json!({
+                            "status": "ok",
+                            "plugin_id": "proxysrc",
+                            "api_version": "vfs.v1",
+                            "boot_id": "boot-proxysrc-1"
+                        })
+                    } else if first_line.starts_with("GET /v1/manifest") {
+                        json!({
+                            "id": "proxysrc",
+                            "category": "source",
+                            "display_name": "Proxy Source",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1"
+                        })
+                    } else if first_line.starts_with("POST /v1/auth/qr_proxy/start") {
+                        cap.lock().unwrap().push(body_val);
+                        json!({ "session_id": "ps-1", "status": "pending" })
+                    } else {
+                        json!({ "ok": true })
+                    }
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        state
+            .plugin_host
+            .attach_socket("proxysrc", &sock_path)
+            .await
+            .unwrap();
+
+        // 1. External UDS auth flow start injects system.proxy into params
+        let (st_auth, _, body_auth) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/proxysrc/auth/qr_proxy/start",
+            Some(&tok),
+            Some(json!({ "params": {} })),
+        )
+        .await;
+        assert_eq!(st_auth, StatusCode::OK, "auth_start={body_auth}");
+        {
+            let got = captured.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0]["params"]["proxy_url"], "http://127.0.0.1:7890");
+            assert_eq!(got[0]["params"]["_proxy_source"], "system");
+        }
+
+        // 2. PT site catalog response includes `data.sites` aligned with Go/frontend
+        let (st_cat, _, body_cat) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/actions/list_site_catalog",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_cat, StatusCode::OK, "catalog={body_cat}");
+        let cat_val: Value = serde_json::from_str(&body_cat).unwrap();
+        let sites = cat_val["data"]["sites"]
+            .as_array()
+            .expect("data.sites must be an array");
+        assert!(sites.len() >= 20, "expected >= 20 sites, got {}", sites.len());
+        assert_eq!(cat_val["data"]["total"].as_u64().unwrap() as usize, sites.len());
+
+        state.shutdown_runtime_plugins().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn w17_p2_open115_status_ttl_share_retry_ui_ticket_404_and_generic_oauth_uds_forward() {
+        use tokio::net::UnixListener;
+
+        // 1. Open115 QR status -2 maps to "expired"
+        assert_eq!(map_open115_qr_status(0), "pending");
+        assert_eq!(map_open115_qr_status(1), "scanned");
+        assert_eq!(map_open115_qr_status(-1), "expired");
+        assert_eq!(map_open115_qr_status(-2), "expired");
+
+        // 2. 15-minute TTL pruning for OPEN115_AUTH_SESSIONS & OAUTH_CALLBACK_RESULTS
+        let fresh_open_key = format!("w17-open-fresh-{}", Uuid::now_v7().simple());
+        let expired_open_key = format!("w17-open-expired-{}", Uuid::now_v7().simple());
+        let fresh_cb_key = format!("w17-cb-fresh-{}", Uuid::now_v7().simple());
+        let expired_cb_key = format!("w17-cb-expired-{}", Uuid::now_v7().simple());
+        OPEN115_AUTH_SESSIONS.insert(
+            fresh_open_key.clone(),
+            Open115AuthEntry {
+                client_id: "cid".into(),
+                session: OpenDeviceCodeSession {
+                    uid: fresh_open_key.clone(),
+                    time: 1,
+                    qrcode: "qr".into(),
+                    sign: "sig".into(),
+                    code_verifier: "ver".into(),
+                },
+                created_at: Instant::now(),
+            },
+        );
+        record_oauth_callback_result(fresh_cb_key.clone(), json!({ "ok": true }));
+        if let Some(old_ts) = Instant::now().checked_sub(OPEN115_AUTH_SESSION_TTL + Duration::from_secs(5)) {
+            OPEN115_AUTH_SESSIONS.insert(
+                expired_open_key.clone(),
+                Open115AuthEntry {
+                    client_id: "cid".into(),
+                    session: OpenDeviceCodeSession {
+                        uid: expired_open_key.clone(),
+                        time: 1,
+                        qrcode: "qr".into(),
+                        sign: "sig".into(),
+                        code_verifier: "ver".into(),
+                    },
+                    created_at: old_ts,
+                },
+            );
+            OAUTH_CALLBACK_RESULTS.insert(
+                expired_cb_key.clone(),
+                OAuthCallbackResultEntry {
+                    payload: json!({ "ok": false }),
+                    created_at: old_ts,
+                },
+            );
+            prune_expired_open115_auth_sessions();
+            prune_expired_oauth_callback_results();
+            assert!(!OPEN115_AUTH_SESSIONS.contains_key(&expired_open_key));
+            assert!(!OAUTH_CALLBACK_RESULTS.contains_key(&expired_cb_key));
+        }
+        assert!(OPEN115_AUTH_SESSIONS.contains_key(&fresh_open_key));
+        assert!(OAUTH_CALLBACK_RESULTS.contains_key(&fresh_cb_key));
+        OPEN115_AUTH_SESSIONS.remove(&fresh_open_key);
+        OAUTH_CALLBACK_RESULTS.remove(&fresh_cb_key);
+
+        let (dir, state, app, tok) = test_app_and_token().await;
+
+        // 3. issue_ui_ticket returns 404 when plugin has no ui_entry
+        let (st_404, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/webdav/ui-ticket",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_404, StatusCode::NOT_FOUND);
+
+        // 4. share_transfer root snap retry recovers after transient empty snapshot
+        let snap_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let snap_calls_srv = snap_calls.clone();
+        let (mock_base, _) = spawn_mock_http(move |_m, path, _b| {
+            if path.starts_with("/share/snap") {
+                let n = snap_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // First two calls (cid="0" + cid="" fallback on attempt 1) return empty; retry succeeds
+                if n < 2 {
+                    return (
+                        200,
+                        "application/json",
+                        json!({ "state": true, "data": { "count": 0, "list": [] } }).to_string(),
+                    );
+                }
+                return (
+                    200,
+                    "application/json",
+                    json!({
+                        "state": true,
+                        "data": {
+                            "count": 1,
+                            "list": [
+                                { "fid": "f777", "pid": "0", "n": "Recovered.mkv", "s": 1024, "fc": 1 }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "application/json", json!({ "state": false }).to_string())
+        })
+        .await;
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.cookies.main_cookies.push(hexgate_core::config::CookieAccount {
+                name: "retry-main".into(),
+                cookie: "UID=2002_A1_1700; CID=c2; SEID=s2".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+            state.sync_runtime_from_config().unwrap();
+        }
+        let drv = state.pool115.primary_driver().unwrap();
+        let mut eps = drv.client().api_endpoints();
+        eps.share_snap = format!("{mock_base}/share/snap");
+        drv.client().set_api_endpoints(eps);
+        let (root_files, ids) = fetch_root_share_snap_with_retry(
+            &drv,
+            "swretry",
+            "abcd",
+            3,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("retry should recover after transient empty snap");
+        assert_eq!(ids, vec!["f777".to_owned()]);
+        assert_eq!(root_files.len(), 1);
+        assert!(snap_calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        // 5. Generic `/api/plugins/oauth/callback` forwards to external UDS plugin (with and without plugin_id query param)
+        let sock_path = dir.path().join("mock_genoauth.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let cb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cb_hits_srv = cb_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = cb_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let resp_body = if first_line.starts_with("GET /v1/health") {
+                        json!({
+                            "status": "ok",
+                            "plugin_id": "mockgenoauth",
+                            "api_version": "vfs.v1",
+                            "boot_id": "boot-mockgenoauth-1"
+                        })
+                    } else if first_line.starts_with("GET /v1/manifest") {
+                        json!({
+                            "id": "mockgenoauth",
+                            "category": "storage",
+                            "display_name": "Mock Generic OAuth",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1",
+                            "auth_flows": [
+                                {
+                                    "id": "web_oauth",
+                                    "title": "Web OAuth",
+                                    "kind": "oauth",
+                                    "callback_action": "complete_oauth_callback"
+                                }
+                            ]
+                        })
+                    } else if first_line.starts_with("POST /v1/actions/complete_oauth_callback") {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        json!({
+                            "ok": true,
+                            "message": "通用回调已转发外置插件",
+                            "data": {}
+                        })
+                    } else {
+                        json!({ "ok": true })
+                    }
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        state
+            .plugin_host
+            .attach_socket("mockgenoauth", &sock_path)
+            .await
+            .unwrap();
+
+        let (st_g1, _, html_g1) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/oauth/callback?plugin_id=mockgenoauth&code=c1&state=gen-s1",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_g1, StatusCode::OK, "html_g1={html_g1}");
+        assert!(html_g1.contains("通用回调已转发外置插件"));
+
+        let (st_g2, _, html_g2) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/oauth/callback?code=c2&state=gen-s2",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_g2, StatusCode::OK, "html_g2={html_g2}");
+        assert!(html_g2.contains("通用回调已转发外置插件"));
+        assert_eq!(cb_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        state.shutdown_runtime_plugins().await;
     }
 }
