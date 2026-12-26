@@ -9032,7 +9032,7 @@ struct AddTorrentJsonReq {
 
 const MAX_DOWNLOADER_TORRENT_FETCH_BYTES: usize = 8 * 1024 * 1024;
 
-enum DownloaderFetchedPayload {
+pub(crate) enum DownloaderFetchedPayload {
     Torrent {
         bytes: Vec<u8>,
         meta: TorrentMetadata,
@@ -9268,46 +9268,10 @@ fn build_remote_source_instance_json(
     plugin_id: &str,
     global_proxy: &str,
 ) -> Value {
-    let effective_proxy = {
-        let p = plugin_extra_str(inst, "proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            let p2 = plugin_extra_str(inst, "proxy");
-            if !p2.is_empty() {
-                p2
-            } else {
-                global_proxy.trim().to_owned()
-            }
-        }
-    };
-    let mut extra_map = match serde_json::to_value(&inst.extra) {
-        Ok(Value::Object(m)) => m,
-        _ => serde_json::Map::new(),
-    };
-    if !effective_proxy.is_empty()
-        && !extra_map.contains_key("proxy_url")
-        && !extra_map.contains_key("proxy")
-    {
-        extra_map.insert("proxy_url".to_owned(), Value::String(effective_proxy));
-    }
-    json!({
-        "id": id,
-        "name": inst.name,
-        "type": plugin_id,
-        "enabled": inst.enabled,
-        "base_url": inst.base_url,
-        "username": inst.username,
-        "password": inst.password,
-        "token": inst.token,
-        "root_path": inst.root_path,
-        "stream_mode": inst.stream_mode,
-        "insecure_tls": inst.insecure_tls,
-        "extra": Value::Object(extra_map),
-    })
+    crate::state::build_remote_plugin_instance_json(inst, id, plugin_id, global_proxy, Some("source"))
 }
 
-fn resolve_external_uds_source_for_payload(
+pub(crate) fn resolve_external_uds_source_for_payload(
     state: &AppState,
     cfg: &hexgate_core::HexgateConfig,
     source_id: &str,
@@ -9374,7 +9338,7 @@ fn resolve_external_uds_source_for_payload(
     None
 }
 
-fn convert_source_payload_to_downloader_payload(
+pub(crate) fn convert_source_payload_to_downloader_payload(
     payload: SourcePayload,
     label: &str,
 ) -> hexgate_core::Result<DownloaderFetchedPayload> {
@@ -19419,5 +19383,81 @@ function download(ctx) {
             .find(|s| s["instance_id"] == "pt-site-b")
             .unwrap();
         assert_eq!(status_b["last_item_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn wave21_b2_d4_p2_1_and_p2_2_remote_source_proxy_and_uds_resolver_export() {
+        let sys_proxy = "http://127.0.0.1:7890";
+
+        // 1. D4-P2-1: `build_remote_source_instance_json` delegates to unified builder:
+        //    empty `proxy_url: ""` inherits system.proxy on public URL, skips private/local URLs.
+        let mut extra_pub = BTreeMap::new();
+        extra_pub.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
+        let inst_pub = PluginInstanceConfig {
+            id: "ext-src-pub".into(),
+            name: "Ext Public".into(),
+            plugin_type: "ext_pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://public-tracker.example.com".into(),
+            extra: extra_pub,
+            ..Default::default()
+        };
+        let cfg_pub =
+            build_remote_source_instance_json(&inst_pub, "ext-src-pub", "ext_pt", sys_proxy);
+        assert_eq!(cfg_pub["extra"]["proxy_url"], sys_proxy);
+        assert_eq!(cfg_pub["extra"]["_proxy_source"], "system");
+
+        let mut extra_priv = BTreeMap::new();
+        extra_priv.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
+        extra_priv.insert(
+            "url".into(),
+            serde_yaml_ng::Value::String("http://nas.local:9117".into()),
+        );
+        let inst_priv = PluginInstanceConfig {
+            id: "ext-src-priv".into(),
+            name: "Ext Local".into(),
+            plugin_type: "ext_pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: String::new(),
+            extra: extra_priv,
+            ..Default::default()
+        };
+        let cfg_priv =
+            build_remote_source_instance_json(&inst_priv, "ext-src-priv", "ext_pt", sys_proxy);
+        assert_eq!(cfg_priv["extra"]["proxy_url"], "");
+        assert!(cfg_priv["extra"].get("_proxy_source").is_none());
+
+        // 2. D4-P2-2: Verify `pub(crate)` exports `resolve_external_uds_source_for_payload`
+        //    (preserving signature) and `convert_source_payload_to_downloader_payload`.
+        let (_dir, state, _app, _tok) = setup_test_app().await;
+        let cfg = state.config_snapshot();
+        let resolved: Option<RemoteSourceClient> = resolve_external_uds_source_for_payload(
+            &state,
+            &cfg,
+            "nonexistent-uds-source",
+            "https://example.com/1.torrent",
+            sys_proxy,
+        );
+        assert!(resolved.is_none());
+
+        let converted = convert_source_payload_to_downloader_payload(
+            SourcePayload {
+                kind: "magnet".into(),
+                magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+                info_hash: String::new(),
+                ..Default::default()
+            },
+            "外置源插件",
+        )
+        .expect("magnet payload should convert");
+        match converted {
+            DownloaderFetchedPayload::Magnet { info_hash, url } => {
+                assert_eq!(info_hash, "0123456789abcdef0123456789abcdef01234567");
+                assert!(url.starts_with("magnet:?"));
+            }
+            DownloaderFetchedPayload::Torrent { .. } => panic!("expected magnet payload"),
+        }
     }
 }

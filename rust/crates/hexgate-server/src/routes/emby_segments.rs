@@ -1610,6 +1610,80 @@ async fn resolve_cloud_deletion_target_from_strm(
     resolved.is_resolved().then_some(resolved)
 }
 
+async fn enrich_cloud_deletion_target_from_driver(
+    state: &AppState,
+    cloud: &mut ResolvedCloudDeletionTarget,
+) -> Option<Arc<dyn StorageDriver>> {
+    let driver_opt = resolve_delete_storage_driver(state, &cloud.driver_name);
+    if !cloud.remote_file_id.trim().is_empty() {
+        return driver_opt;
+    }
+
+    // 1. Resolve via cloud path (`remote_path` or path-like `pick_code`) using the storage driver
+    let path_candidate = if !cloud.remote_path.trim().is_empty() {
+        Some(cloud.remote_path.clone())
+    } else if cloud.pick_code.trim().starts_with('/') {
+        Some(cloud.pick_code.clone())
+    } else {
+        None
+    };
+    if let (Some(driver), Some(raw_path)) = (driver_opt.as_ref(), path_candidate.as_deref()) {
+        let norm = normalize_cloud_path(raw_path);
+        if let Some((parent, name)) = norm.rsplit_once('/') {
+            let parent_dir = if parent.is_empty() { "/" } else { parent };
+            if !name.is_empty()
+                && let Ok(dir) = driver.get_dir_by_path(parent_dir).await
+                && let Ok(Some(f)) = driver.search_file_in_dir(&dir.id, name).await
+            {
+                if !f.id.trim().is_empty() {
+                    cloud.remote_file_id = f.id.trim().to_owned();
+                }
+                if cloud.pick_code.trim().is_empty() && !f.pick_code.trim().is_empty() {
+                    cloud.pick_code = f.pick_code.trim().to_owned();
+                }
+                if cloud.remote_path.trim().is_empty() {
+                    cloud.remote_path = norm;
+                }
+                if cloud.size_bytes <= 0 && f.size > 0 {
+                    cloud.size_bytes = f.size;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: resolve via 115 pick_code when `remote_file_id` is still missing
+    if cloud.remote_file_id.trim().is_empty() && !cloud.pick_code.trim().is_empty() {
+        let trimmed = normalize_storage_id(&cloud.driver_name).trim().to_owned();
+        let is_generic_115 = trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("115")
+            || trimmed.eq_ignore_ascii_case("p115")
+            || trimmed.eq_ignore_ascii_case("pan115")
+            || trimmed.eq_ignore_ascii_case("default");
+        let p115_driver = if is_generic_115 {
+            state.pool115.primary_driver()
+        } else {
+            state.resolve_115_driver_strict(&trimmed)
+        };
+        if let Some(d115) = p115_driver
+            && let Ok(f) = d115
+                .get_file_info_by_pick_code(cloud.pick_code.trim())
+                .await
+        {
+            if !f.id.trim().is_empty() {
+                cloud.remote_file_id = f.id.trim().to_owned();
+            }
+            if cloud.remote_path.trim().is_empty() && !f.path.trim().is_empty() {
+                cloud.remote_path = normalize_cloud_path(&f.path);
+            }
+            if cloud.size_bytes <= 0 && f.size > 0 {
+                cloud.size_bytes = f.size;
+            }
+        }
+    }
+
+    driver_opt
+}
+
 fn resolve_delete_storage_driver(
     state: &AppState,
     driver_name: &str,
@@ -2385,7 +2459,28 @@ async fn emby_webhook_event(
         } else {
             "webhook_playback"
         };
-        if worker.enqueue(&meta, reason, priority, false).await.is_ok() {
+        let should_recheck_done = state
+            .services
+            .segments
+            .resolve_for_item(&meta, &[])
+            .await
+            .map(|r| {
+                r.has_expired_missing
+                    && (r.needs_backfill || (!meta.can_fetch_external() && r.segments.is_empty()))
+            })
+            .unwrap_or(false);
+        let enqueued_ok = if should_recheck_done {
+            let _ = worker.enqueue(&meta, reason, priority, false).await;
+            let prio = priority.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            state
+                .store
+                .enqueue_segment_backfill_recheck_done(&meta.item_id, prio)
+                .await
+                .is_ok()
+        } else {
+            worker.enqueue(&meta, reason, priority, false).await.is_ok()
+        };
+        if enqueued_ok {
             segment_enqueued = true;
             let bg_state = state.clone();
             let reason_owned = reason.to_owned();
@@ -2396,6 +2491,14 @@ async fn emby_webhook_event(
                     && enrich_segment_meta_with_parent_ids(&bg_state, &mut meta).await
                 {
                     let _ = worker.enqueue(&meta, &reason_owned, priority, false).await;
+                    if should_recheck_done {
+                        let prio =
+                            priority.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                        let _ = bg_state
+                            .store
+                            .enqueue_segment_backfill_recheck_done(&meta.item_id, prio)
+                            .await;
+                    }
                 }
                 let _ = worker.drain_once(2).await;
             });
@@ -2717,6 +2820,8 @@ async fn emby_webhook_event(
                     if let Some(mut cloud) =
                         resolve_cloud_deletion_target_from_strm(&state, &local_path).await
                     {
+                        let driver_opt =
+                            enrich_cloud_deletion_target_from_driver(&state, &mut cloud).await;
                         let remote_path_val = if !cloud.remote_path.is_empty() {
                             cloud.remote_path.clone()
                         } else if !cloud.pick_code.is_empty() {
@@ -2773,31 +2878,7 @@ async fn emby_webhook_event(
                             // `delayed_delete_enabled=false`): delete from cloud storage directly
                             // and ONLY remove local `.strm` after cloud deletion succeeds so we
                             // never leave orphaned cloud files.
-                            let driver_opt =
-                                resolve_delete_storage_driver(&state, &cloud.driver_name);
                             if let Some(driver) = driver_opt {
-                                if cloud.remote_file_id.trim().is_empty()
-                                    && !cloud.remote_path.trim().is_empty()
-                                {
-                                    let norm = normalize_cloud_path(&cloud.remote_path);
-                                    if let Some((parent, name)) = norm.rsplit_once('/') {
-                                        let parent_dir = if parent.is_empty() { "/" } else { parent };
-                                        if !name.is_empty()
-                                            && let Ok(dir) = driver.get_dir_by_path(parent_dir).await
-                                            && let Ok(Some(f)) =
-                                                driver.search_file_in_dir(&dir.id, name).await
-                                        {
-                                            if !f.id.trim().is_empty() {
-                                                cloud.remote_file_id = f.id.trim().to_owned();
-                                            }
-                                            if cloud.pick_code.is_empty()
-                                                && !f.pick_code.trim().is_empty()
-                                            {
-                                                cloud.pick_code = f.pick_code.trim().to_owned();
-                                            }
-                                        }
-                                    }
-                                }
                                 let remote_fid = cloud.remote_file_id.trim().to_owned();
                                 if remote_fid.is_empty() {
                                     let err_msg =
@@ -10490,5 +10571,376 @@ mod tests {
             "oldest entries must be evicted once cap is reached"
         );
         assert!(map.contains_key(&format!("live-{}", MAX_PLAYBACK_DEDUPE_ENTRIES + 24)));
+    }
+
+    #[tokio::test]
+    async fn wave21_b1_d1_p1_1_delayed_delete_enriches_missing_remote_file_id_from_driver() {
+        struct MockDelayedLookupDriver;
+
+        #[async_trait::async_trait]
+        impl StorageDriver for MockDelayedLookupDriver {
+            fn kind(&self) -> hexgate_core::VfsKind {
+                hexgate_core::VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(
+                &self,
+                path: &str,
+            ) -> hexgate_core::Result<hexgate_core::VfsFile> {
+                Ok(hexgate_core::VfsFile {
+                    id: "dir-movies-delayed".into(),
+                    name: path.to_owned(),
+                    path: path.to_owned(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(
+                &self,
+                _dir_id: &str,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                Ok(vec![hexgate_core::VfsFile {
+                    id: "fid-driver-resolved-99".into(),
+                    parent_id: "dir-movies-delayed".into(),
+                    name: "UncachedDelayed.mkv".into(),
+                    path: "/Movies/UncachedDelayed.mkv".into(),
+                    size: 4_294_967_296,
+                    is_dir: false,
+                    pick_code: "pc-driver-99".into(),
+                    ..Default::default()
+                }])
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_download(
+                &self,
+                _pick_code: &str,
+                _user_agent: &str,
+            ) -> hexgate_core::Result<hexgate_core::DownloadInfo> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn move_files(
+                &self,
+                _dst_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &Path,
+                _target_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+            async fn space_info(&self) -> hexgate_core::Result<hexgate_core::SpaceInfo> {
+                Ok(hexgate_core::SpaceInfo::default())
+            }
+        }
+
+        let (dir, state, app, _tok) = setup_test_app().await;
+        let strm_root = dir.path().join("strm_delayed");
+        std::fs::create_dir_all(&strm_root).unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-wave21-b1-del".into();
+            cfg.strm.output_dir = strm_root.to_string_lossy().into_owned();
+            cfg.emby.emby_strm_path = "/media/strm".into();
+            cfg.emby.hexgate_strm_path = strm_root.to_string_lossy().into_owned();
+            cfg.emby.delete_sync_enabled = true;
+            cfg.emby.delete_remote_115_enabled = true;
+            cfg.emby.delayed_delete_enabled = true;
+        }
+        state.sync_runtime_from_config().unwrap();
+        state
+            .drivers
+            .register("115", Arc::new(MockDelayedLookupDriver));
+
+        // Do NOT seed `remote_file_cache` or `files`: delayed branch must fall back to driver lookup
+        let strm_path = strm_root.join("UncachedDelayed.strm");
+        std::fs::write(
+            &strm_path,
+            "http://127.0.0.1:2083/strm/api/302?storage=115&path=/Movies/UncachedDelayed.mkv",
+        )
+        .unwrap();
+
+        let (st, res) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-wave21-b1-del",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "emby-del-delayed-1",
+                    "Name": "UncachedDelayed",
+                    "Path": "/media/strm/UncachedDelayed.strm"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "delayed delete webhook failed: {res}");
+        assert_eq!(res["delete_action"]["mode"], "delayed");
+        assert_eq!(
+            res["delete_action"]["remote_file_id"],
+            "fid-driver-resolved-99"
+        );
+        assert!(strm_path.exists(), "delayed delete must preserve local STRM until purge");
+
+        let rows = state.store.list_pending_deletions(20).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].remote_file_id, "fid-driver-resolved-99");
+        assert_eq!(rows[0].remote_path, "/Movies/UncachedDelayed.mkv");
+        assert_eq!(rows[0].size_bytes, 4_294_967_296);
+
+        // Also verify path-like pick_code enrichment when remote_path is empty
+        let mut target_by_pick = ResolvedCloudDeletionTarget {
+            driver_name: "115".into(),
+            remote_file_id: String::new(),
+            remote_path: String::new(),
+            pick_code: "/Movies/UncachedDelayed.mkv".into(),
+            size_bytes: 0,
+        };
+        let _ = enrich_cloud_deletion_target_from_driver(&state, &mut target_by_pick).await;
+        assert_eq!(target_by_pick.remote_file_id, "fid-driver-resolved-99");
+        assert_eq!(target_by_pick.remote_path, "/Movies/UncachedDelayed.mkv");
+        assert_eq!(target_by_pick.size_bytes, 4_294_967_296);
+    }
+
+    #[tokio::test]
+    async fn wave21_b1_d1_p1_2_webhook_expired_missing_rechecks_done_queue() {
+        let introdb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cl = introdb_hits.clone();
+        let mock_introdb = axum::Router::new().route(
+            "/segments",
+            get(move || {
+                let h = hits_cl.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "intro": {
+                            "start_ms": 15000,
+                            "end_ms": 95000,
+                            "confidence": 0.96
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let introdb_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_introdb).await;
+        });
+
+        let (_dir, state, app, _tok) = setup_test_app().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-wave21-b1-seg".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.introdb_enabled = true;
+            cfg.emby.media_segments.introdb_base_url = format!("http://{introdb_addr}");
+            cfg.emby.media_segments.todb_enabled = false;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let expired_ts = (Utc::now() - ChronoDuration::days(10)).to_rfc3339();
+        let fresh_ts = (Utc::now() - ChronoDuration::hours(2)).to_rfc3339();
+        let now_ts = Utc::now().to_rfc3339();
+
+        for (item_id, ep_num, checked_at, queue_status) in [
+            ("ep-wh-exp", 1_i64, expired_ts.clone(), "done"),
+            ("ep-wh-fresh", 2_i64, fresh_ts.clone(), "done"),
+            ("ep-wh-proc", 3_i64, expired_ts.clone(), "processing"),
+        ] {
+            state
+                .store
+                .replace_item_media_segments(
+                    item_id,
+                    &[hexgate_db::MediaSegmentRow {
+                        id: 0,
+                        item_id: item_id.into(),
+                        segment_type: "Intro".into(),
+                        series_id: "ser-wh-1".into(),
+                        series_key: "imdb:tt7654321".into(),
+                        series_name: "WebhookShow".into(),
+                        episode_name: item_id.into(),
+                        imdb_id: "tt7654321".into(),
+                        tmdb_id: 0,
+                        season_number: 1,
+                        episode_number: ep_num,
+                        start_ms: 0,
+                        end_ms: 0,
+                        source: "introdb".into(),
+                        confidence: 0.0,
+                        status: "missing".into(),
+                        anomaly_reason: String::new(),
+                        checked_at,
+                        created_at: now_ts.clone(),
+                        updated_at: now_ts.clone(),
+                    }],
+                )
+                .await
+                .unwrap();
+
+            state
+                .store
+                .enqueue_segment_backfill(
+                    &hexgate_db::SegmentBackfillQueueRow {
+                        item_id: item_id.into(),
+                        series_id: "ser-wh-1".into(),
+                        series_key: "imdb:tt7654321".into(),
+                        series_name: "WebhookShow".into(),
+                        episode_name: item_id.into(),
+                        imdb_id: "tt7654321".into(),
+                        tmdb_id: 0,
+                        season_number: 1,
+                        episode_number: ep_num,
+                        reason: "initial".into(),
+                        priority: 5,
+                        status: queue_status.into(),
+                        attempts: 1,
+                        next_retry_at: now_ts.clone(),
+                        last_error: String::new(),
+                        created_at: now_ts.clone(),
+                        updated_at: now_ts.clone(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+
+        // 1. Fresh (<7d) missing + 'done' must stay 'done' and NOT hit IntroDB
+        let (st_fresh, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-wave21-b1-seg",
+            None,
+            Some(json!({
+                "Event": "playback.start",
+                "User": { "Id": "u1", "Name": "alice" },
+                "Item": {
+                    "Id": "ep-wh-fresh",
+                    "Type": "Episode",
+                    "SeriesId": "ser-wh-1",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 2,
+                    "ProviderIds": { "Imdb": "tt7654321" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_fresh, StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            introdb_hits.load(Ordering::SeqCst),
+            0,
+            "fresh missing row with 'done' queue must NOT be rechecked"
+        );
+
+        // 2. Expired (>7d) missing + 'processing' must NOT overwrite 'processing'
+        let (st_proc, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-wave21-b1-seg",
+            None,
+            Some(json!({
+                "Event": "playback.start",
+                "User": { "Id": "u1", "Name": "alice" },
+                "Item": {
+                    "Id": "ep-wh-proc",
+                    "Type": "Episode",
+                    "SeriesId": "ser-wh-1",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 3,
+                    "ProviderIds": { "Imdb": "tt7654321" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_proc, StatusCode::OK);
+        let proc_row = state
+            .store
+            .list_segment_backfill_queue(20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.item_id == "ep-wh-proc")
+            .unwrap();
+        assert_eq!(proc_row.status, "processing");
+
+        // 3. Expired (>7d) missing + 'done' MUST reset 'done' -> 'pending' and drain_once fetches Intro!
+        let (st_exp, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-wave21-b1-seg",
+            None,
+            Some(json!({
+                "Event": "playback.start",
+                "User": { "Id": "u1", "Name": "alice" },
+                "Item": {
+                    "Id": "ep-wh-exp",
+                    "Type": "Episode",
+                    "SeriesId": "ser-wh-1",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 1,
+                    "ProviderIds": { "Imdb": "tt7654321" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::OK);
+
+        let mut persisted_intro = false;
+        for _ in 0..40 {
+            let segs = state
+                .store
+                .list_media_segments_for_items(&["ep-wh-exp".into()])
+                .await
+                .unwrap();
+            if segs.get("ep-wh-exp").is_some_and(|rows| {
+                rows.iter()
+                    .any(|s| s.status == "ok" && s.start_ms == 15000 && s.end_ms == 95000)
+            }) {
+                persisted_intro = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            persisted_intro,
+            "expired missing webhook must break 'done' deadlock and re-fetch Intro segment"
+        );
+        assert!(introdb_hits.load(Ordering::SeqCst) >= 1);
     }
 }

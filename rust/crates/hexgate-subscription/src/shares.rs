@@ -384,11 +384,29 @@ pub async fn load_pinned_shares(store: &Store, subscription_id: i64) -> Result<V
 }
 
 /// Matches video entries inside a share to pending wanted items, excluding samples/trailers/extras.
+///
+/// Preserves distinct variety/split-episode parts (`part_num >= 1`, e.g. `上/中/下`, `Part1/Part2`)
+/// per unit when no whole-episode file (`part_num == 0`) exists, prefers a whole-episode file over
+/// split parts for the same unit, and skips already-satisfied parts during follow-up.
 pub fn match_share_files_to_wanted(
     media_kind: &str,
     entries: &[ShareFileEntry],
     pending: &[SubscriptionWantedItemRow],
     seasons: &[MediaSeasonRow],
+) -> (Vec<String>, Vec<SubscriptionWantedItemRow>) {
+    let empty: HashMap<i64, Vec<i32>> = HashMap::new();
+    match_share_files_to_wanted_with_satisfied_parts(media_kind, entries, pending, seasons, &empty)
+}
+
+/// Variant of [`match_share_files_to_wanted`] accepting explicit `satisfied_parts_by_wanted`
+/// (e.g. from `WantedSelectionState.fulfilled_parts`) so multi-part follow-up skips parts
+/// already satisfied on disk/cloud while keeping all missing sibling parts.
+pub fn match_share_files_to_wanted_with_satisfied_parts(
+    media_kind: &str,
+    entries: &[ShareFileEntry],
+    pending: &[SubscriptionWantedItemRow],
+    seasons: &[MediaSeasonRow],
+    satisfied_parts_by_wanted: &HashMap<i64, Vec<i32>>,
 ) -> (Vec<String>, Vec<SubscriptionWantedItemRow>) {
     if pending.is_empty() || entries.is_empty() {
         return (Vec::new(), Vec::new());
@@ -408,10 +426,26 @@ pub fn match_share_files_to_wanted(
         HashMap::with_capacity(pending.len());
     let mut seasons_seen = HashSet::new();
     let mut single_season = 0_i32;
+    let default_part_opts = PartFollowupOptions::default();
+    let mut effective_satisfied: HashMap<i64, Vec<i32>> = HashMap::new();
     for w in pending {
         pending_map.insert((w.season_number as i32, w.episode_number as i32), w.clone());
         seasons_seen.insert(w.season_number as i32);
         single_season = w.season_number as i32;
+
+        let mut parts = satisfied_parts_by_wanted
+            .get(&w.id)
+            .cloned()
+            .unwrap_or_default();
+        if w.status.eq_ignore_ascii_case("fulfilled")
+            && !w.current_file_path.trim().is_empty()
+            && let Some(p) = detect_episode_part_from_title(&w.current_file_path, &default_part_opts)
+        {
+            parts = merge_unique_parts(&parts, &[p]);
+        }
+        if !parts.is_empty() {
+            effective_satisfied.insert(w.id, parts);
+        }
     }
     if seasons_seen.len() != 1 {
         single_season = 0;
@@ -423,7 +457,8 @@ pub fn match_share_files_to_wanted(
         .map(|s| (s.season_number as i32, s.episode_count as i32))
         .collect();
 
-    let mut best_by_unit: HashMap<i64, (&ShareFileEntry, SubscriptionWantedItemRow)> = HashMap::new();
+    let mut best_by_unit_part: HashMap<(i64, i32), (&ShareFileEntry, SubscriptionWantedItemRow)> =
+        HashMap::new();
     for e in entries {
         if e.is_dir || !is_video_file(&e.name) || is_ignored_sample_or_extra(&e.name) {
             continue;
@@ -440,6 +475,11 @@ pub fn match_share_files_to_wanted(
         if parsed.is_variety_extra || parsed.episodes.is_empty() {
             continue;
         }
+        let part_num = if parsed.episode_part_num > 0 {
+            parsed.episode_part_num
+        } else {
+            detect_episode_part_from_title(target_str, &default_part_opts).unwrap_or(0)
+        };
         let mut sn = parsed.season;
         if !parsed.season_explicit && sn <= 0 {
             sn = if single_season > 0 { single_season } else { 1 };
@@ -451,8 +491,14 @@ pub fn match_share_files_to_wanted(
                 .get(&(mapped_s, mapped_e))
                 .or_else(|| pending_map.get(&(sn, ep)));
             if let Some(u) = matched {
-                best_by_unit
-                    .entry(u.id)
+                if part_num > 0
+                    && let Some(sat) = effective_satisfied.get(&u.id)
+                    && has_part_num(sat, part_num)
+                {
+                    continue;
+                }
+                best_by_unit_part
+                    .entry((u.id, part_num))
                     .and_modify(|(prev, _)| {
                         if e.size > prev.size {
                             *prev = e;
@@ -463,16 +509,35 @@ pub fn match_share_files_to_wanted(
         }
     }
 
+    // If a unit has a whole-episode file (`part_num == 0`), prefer it over split parts (`part_num > 0`).
+    let units_with_whole: HashSet<i64> = best_by_unit_part
+        .keys()
+        .filter_map(|&(uid, pnum)| (pnum == 0).then_some(uid))
+        .collect();
+
+    let mut retained: Vec<(i32, &ShareFileEntry, SubscriptionWantedItemRow)> = best_by_unit_part
+        .into_iter()
+        .filter_map(|((uid, pnum), (entry, unit))| {
+            if pnum > 0 && units_with_whole.contains(&uid) {
+                None
+            } else {
+                Some((pnum, entry, unit))
+            }
+        })
+        .collect();
+    retained.sort_by_key(|(pnum, _, u)| (u.season_number, u.episode_number, *pnum, u.id));
+
     let mut file_ids = Vec::new();
     let mut seen_fids = HashSet::new();
     let mut matched_units = Vec::new();
-    let mut sorted_items: Vec<_> = best_by_unit.into_values().collect();
-    sorted_items.sort_by_key(|(_, u)| (u.season_number, u.episode_number));
-    for (entry, unit) in sorted_items {
+    let mut seen_uids = HashSet::new();
+    for (_, entry, unit) in retained {
         if seen_fids.insert(entry.id.clone()) {
             file_ids.push(entry.id.clone());
         }
-        matched_units.push(unit);
+        if seen_uids.insert(unit.id) {
+            matched_units.push(unit);
+        }
     }
     (file_ids, matched_units)
 }
@@ -644,8 +709,22 @@ impl PinnedShareWatcher {
                 }
             };
 
-            let (selected_fids, matched_units) =
-                match_share_files_to_wanted(&media.kind, &entries, &pending, &seasons);
+            let mut satisfied_parts: HashMap<i64, Vec<i32>> = HashMap::new();
+            for w in &pending {
+                if let Some(st) =
+                    crate::orchestrator::load_wanted_selection_state(&self.store, w.id).await?
+                    && !st.fulfilled_parts.is_empty()
+                {
+                    satisfied_parts.insert(w.id, st.fulfilled_parts);
+                }
+            }
+            let (selected_fids, matched_units) = match_share_files_to_wanted_with_satisfied_parts(
+                &media.kind,
+                &entries,
+                &pending,
+                &seasons,
+                &satisfied_parts,
+            );
             if selected_fids.is_empty() || matched_units.is_empty() {
                 if !share_code.is_empty() {
                     self.cache
@@ -875,7 +954,8 @@ impl PinnedShareWatcher {
         } else {
             candidates
         };
-        if cand_slice.is_empty() {
+        let filtered_cands = filter_candidates_for_subscription(&sub.source_ids_json, cand_slice);
+        if filtered_cands.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -912,7 +992,7 @@ impl PinnedShareWatcher {
             &ident,
             &seasons,
             &fulfilled_units,
-            cand_slice,
+            &filtered_cands,
             &blacklisted,
             &delivered_fps,
             opts,
@@ -944,6 +1024,65 @@ impl PinnedShareWatcher {
             part_followup_plans,
         })
     }
+}
+
+// =============================================================================
+// Subscription Source Whitelist Filtering (Go `filterCandidatesForSubscription`)
+// =============================================================================
+
+/// Restricts candidates to sources bound in `sub.source_ids_json` when an explicit non-empty
+/// whitelist is configured (including explicit allow/deny handling for HexPool candidates).
+pub fn filter_candidates_for_subscription(
+    source_ids_json: &str,
+    candidates: &[ResourceCandidateRow],
+) -> Vec<ResourceCandidateRow> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let bound: Vec<String> = serde_json::from_str::<Vec<String>>(source_ids_json.trim())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if bound.is_empty() {
+        return candidates.to_vec();
+    }
+
+    let allow_hexpool = bound
+        .iter()
+        .any(|s| s == "hexpool" || s == "hexpool_rapid");
+    let allowed_ids: HashSet<&str> = bound.iter().map(String::as_str).collect();
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let src_id = cand.source_instance_id.trim().to_ascii_lowercase();
+        let src_kind = cand.source_kind.trim().to_ascii_lowercase();
+        let prov = cand.provider.trim().to_ascii_lowercase();
+
+        let is_hexpool = src_id == "hexpool"
+            || src_id == "hexpool_rapid"
+            || src_kind == "hexpool"
+            || src_kind == "hexpool_rapid"
+            || prov == "hexpool"
+            || prov == "hexpool_rapid";
+        if is_hexpool {
+            if allow_hexpool || (!src_id.is_empty() && allowed_ids.contains(src_id.as_str())) {
+                out.push(cand.clone());
+            }
+            continue;
+        }
+        if !src_id.is_empty() {
+            if allowed_ids.contains(src_id.as_str()) {
+                out.push(cand.clone());
+            }
+            continue;
+        }
+        if !prov.is_empty() && allowed_ids.contains(prov.as_str()) {
+            out.push(cand.clone());
+        }
+    }
+    out
 }
 
 // =============================================================================
@@ -1874,5 +2013,268 @@ mod tests {
         assert_eq!(plan.candidates[0].source_instance_id, "src-a");
         assert_eq!(plan.candidates[1].source_instance_id, "src-b");
         assert_eq!(plan.candidates[2].source_instance_id, "src-c");
+    }
+
+    #[test]
+    fn match_share_files_to_wanted_keeps_multi_parts_prefers_whole_and_skips_satisfied_parts() {
+        let wanted_e1 = SubscriptionWantedItemRow {
+            id: 101,
+            subscription_id: 1,
+            media_item_id: 1,
+            kind: "tv".into(),
+            season_number: 9,
+            episode_number: 1,
+            in_scope: true,
+            air_date: "2024-03-01".into(),
+            status: "wanted".into(),
+            search_attempts: 0,
+            current_file_path: String::new(),
+            current_storage_id: String::new(),
+            active_info_hash: String::new(),
+            emby_synced: false,
+            grabbed_at: None,
+            fulfilled_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // 1. Same share has S09E01(上) in two qualities + S09E01(下) -> keeps best (上) AND (下), dedupes unit
+        let split_entries = vec![
+            ShareFileEntry {
+                id: "f-up-1080".into(),
+                name: "大侦探.S09E01(上).1080p.mkv".into(),
+                path: "/大侦探/大侦探.S09E01(上).1080p.mkv".into(),
+                size: 2_000_000_000,
+                is_dir: false,
+            },
+            ShareFileEntry {
+                id: "f-up-2160".into(),
+                name: "大侦探.S09E01(上).2160p.mkv".into(),
+                path: "/大侦探/大侦探.S09E01(上).2160p.mkv".into(),
+                size: 4_500_000_000,
+                is_dir: false,
+            },
+            ShareFileEntry {
+                id: "f-down-2160".into(),
+                name: "大侦探.S09E01(下).2160p.mkv".into(),
+                path: "/大侦探/大侦探.S09E01(下).2160p.mkv".into(),
+                size: 3_200_000_000,
+                is_dir: false,
+            },
+        ];
+        let (fids, units) = match_share_files_to_wanted(
+            "tv",
+            &split_entries,
+            std::slice::from_ref(&wanted_e1),
+            &[],
+        );
+        assert_eq!(fids, vec!["f-up-2160", "f-down-2160"]);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].id, 101);
+
+        // 2. Same share also contains a whole episode (part_num == 0) -> prefers whole episode over split parts
+        let mut with_whole = split_entries.clone();
+        with_whole.push(ShareFileEntry {
+            id: "f-whole".into(),
+            name: "大侦探.S09E01.2160p.mkv".into(),
+            path: "/大侦探/大侦探.S09E01.2160p.mkv".into(),
+            size: 3_000_000_000, // even if smaller than sum or single part, whole episode wins
+            is_dir: false,
+        });
+        let (whole_fids, whole_units) = match_share_files_to_wanted(
+            "tv",
+            &with_whole,
+            std::slice::from_ref(&wanted_e1),
+            &[],
+        );
+        assert_eq!(whole_fids, vec!["f-whole"]);
+        assert_eq!(whole_units.len(), 1);
+
+        // 3. Part follow-up with explicit satisfied_parts=[1] -> skips (上) and returns only (下)
+        let mut satisfied = HashMap::new();
+        satisfied.insert(101_i64, vec![1]);
+        let (followup_fids, followup_units) = match_share_files_to_wanted_with_satisfied_parts(
+            "tv",
+            &split_entries,
+            std::slice::from_ref(&wanted_e1),
+            &[],
+            &satisfied,
+        );
+        assert_eq!(followup_fids, vec!["f-down-2160"]);
+        assert_eq!(followup_units.len(), 1);
+
+        // 4. Part follow-up via fulfilled wanted row carrying current_file_path of (上) -> also skips (上)
+        let mut fulfilled_e1 = wanted_e1.clone();
+        fulfilled_e1.status = "fulfilled".into();
+        fulfilled_e1.current_file_path = "/tv/大侦探/Season 9/大侦探.S09E01(上).2160p.mkv".into();
+        let (inferred_fids, inferred_units) = match_share_files_to_wanted(
+            "tv",
+            &split_entries,
+            std::slice::from_ref(&fulfilled_e1),
+            &[],
+        );
+        assert_eq!(inferred_fids, vec!["f-down-2160"]);
+        assert_eq!(inferred_units.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scan_part_followup_filters_unbound_sources_and_hexpool_by_source_ids_json() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 777009,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "大侦探".into(),
+                original_title: "大侦探".into(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: "2024-03-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // Subscription bound strictly to `["dian115-main"]` (excludes `tg-other` and `hexpool`)
+        let sub_bound = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[9]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: r#"["dian115-main"]"#.into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_bound,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 9,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2024-03-01".into(),
+                status: "fulfilled".into(),
+                search_attempts: 1,
+                current_file_path: "/tv/大侦探/Season 9/大侦探.S09E01(上).mkv".into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: true,
+                grabbed_at: None,
+                fulfilled_at: Some(now.to_rfc3339()),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let opts = PartFollowupOptions {
+            include_jiageng: true,
+        };
+        let e1_id = store.list_wanted_items(sub_bound).await.unwrap()[0].id;
+        let st1 = commit_part_state_on_fulfilled(None, "大侦探.S09E01(上).2160p.mkv", now, &opts)
+            .unwrap();
+        crate::orchestrator::save_wanted_selection_state(&store, e1_id, Some(&st1))
+            .await
+            .unwrap();
+
+        // Persist 3 candidates in DB: bound `dian115-main`, unbound `tg-other`, and `hexpool`
+        let db_cands = vec![
+            ResourceCandidateRow {
+                fingerprint: "fp-bound-dian".into(),
+                source_instance_id: "dian115-main".into(),
+                source_kind: "cloud_share".into(),
+                provider: "115".into(),
+                tmdb_id: 777009,
+                title: "大侦探.S09E01(下).2160p.WEB-DL.mkv".into(),
+                download_url: "https://115cdn.com/s/swbound".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-unbound-tg".into(),
+                source_instance_id: "tg-other".into(),
+                source_kind: "cloud_share".into(),
+                provider: "115".into(),
+                tmdb_id: 777009,
+                title: "大侦探.S09E01(下).2160p.TG.mkv".into(),
+                download_url: "https://115cdn.com/s/swtg".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "hexpool:0123456789abcdef0123456789abcdef01234567".into(),
+                source_instance_id: "hexpool".into(),
+                source_kind: "hexpool_rapid".into(),
+                provider: "hexpool".into(),
+                tmdb_id: 777009,
+                title: "大侦探.S09E01(下).2160p.HexPool.mkv".into(),
+                download_url: "hexpool:0123456789abcdef0123456789abcdef01234567".into(),
+                ..Default::default()
+            },
+        ];
+        for c in &db_cands {
+            store.upsert_resource_candidate(c).await.unwrap();
+        }
+
+        let watcher = PinnedShareWatcher::new(store.clone());
+
+        // 1. DB-loaded scan (`candidates = &[]`) MUST keep ONLY `dian115-main`
+        let db_plans = watcher
+            .scan_part_followup_for_subscription(
+                sub_bound,
+                &[],
+                &opts,
+                now + ChronoDuration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(db_plans.len(), 1);
+        assert_eq!(db_plans[0].candidate_fingerprints, vec!["fp-bound-dian"]);
+
+        // 2. Explicitly-passed `candidates` MUST also filter out unbound & hexpool candidates
+        let ext_plans = watcher
+            .scan_part_followup_for_subscription(
+                sub_bound,
+                &db_cands,
+                &opts,
+                now + ChronoDuration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_plans.len(), 1);
+        assert_eq!(ext_plans[0].candidate_fingerprints, vec!["fp-bound-dian"]);
+
+        // 3. Direct helper check: explicitly adding `"hexpool"` allows HexPool while still blocking `tg-other`
+        let with_hp = filter_candidates_for_subscription(r#"["dian115-main","hexpool"]"#, &db_cands);
+        let fps: Vec<&str> = with_hp.iter().map(|c| c.fingerprint.as_str()).collect();
+        assert_eq!(
+            fps,
+            vec![
+                "fp-bound-dian",
+                "hexpool:0123456789abcdef0123456789abcdef01234567"
+            ]
+        );
     }
 }

@@ -847,7 +847,7 @@ async fn my_shop(UserAuth(claims): UserAuth, State(state): State<AppState>) -> R
     };
 
     let used_rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT item_id, COUNT(*) FROM points_redeem_orders WHERE emby_user_id = ? GROUP BY item_id",
+        "SELECT item_id, COUNT(*) FROM points_redeem_orders WHERE emby_user_id = ? AND status IN ('done', 'active', 'reverted', 'pending') GROUP BY item_id",
     )
     .bind(&claims.emby_user_id)
     .fetch_all(state.store.pool())
@@ -4728,5 +4728,71 @@ mod tests {
         assert_eq!(st2, StatusCode::OK, "res2={res2}");
         assert_eq!(res2["data"]["is_expired"], true);
         assert_eq!(res2["data"]["days_left"], 0);
+    }
+
+    #[tokio::test]
+    async fn wave21_my_shop_user_redeemed_excludes_failed_orders() {
+        let (_dir, state, app, _admin_tok) = setup_pay_test_app().await;
+        let now_iso = Utc::now().to_rfc3339();
+
+        // Create a shop item with per_user_limit = 5
+        sqlx::query(
+            r#"INSERT INTO points_shop_items
+               (id, name, description, item_type, cost_granules, duration_days, ip_delta,
+                group_id, valid_days, stock, sold, per_user_limit, enabled, sort_order,
+                badge, features_json, created_at, updated_at)
+               VALUES ('shop-item-w21', 'Wave21 Pass', 'test', 'membership_days', 100, 7, 0,
+                       0, 0, 100, 0, 5, 1, 1, '', '[]', ?, ?)"#,
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        // Insert orders across all statuses for user `u-shop-w21` plus another user's done order.
+        let rows = [
+            ("ord-done", "u-shop-w21", "done"),
+            ("ord-active", "u-shop-w21", "active"),
+            ("ord-reverted", "u-shop-w21", "reverted"),
+            ("ord-pending", "u-shop-w21", "pending"),
+            ("ord-failed-1", "u-shop-w21", "failed"),
+            ("ord-failed-2", "u-shop-w21", "failed"),
+            ("ord-cancelled", "u-shop-w21", "cancelled"),
+            ("ord-other-user", "u-other", "done"),
+        ];
+        for (oid, uid, status) in rows {
+            sqlx::query(
+                r#"INSERT INTO points_redeem_orders
+                   (id, emby_user_id, emby_user_name, item_id, item_name, item_type,
+                    cost_granules, status, created_at, updated_at)
+                   VALUES (?, ?, 'tester', 'shop-item-w21', 'Wave21 Pass', 'membership_days',
+                           100, ?, ?, ?)"#,
+            )
+            .bind(oid)
+            .bind(uid)
+            .bind(status)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        }
+
+        let user_tok =
+            issue_user_token(&state.jwt_secret(), "u-shop-w21", "tester", 24).unwrap();
+        let (st, resp) = send_json(&app, "GET", "/api/my/shop", Some(&user_tok), None).await;
+        assert_eq!(st, StatusCode::OK, "GET /api/my/shop failed: {resp}");
+
+        let item = resp["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "shop-item-w21")
+            .expect("shop-item-w21 must appear in /api/my/shop");
+        assert_eq!(
+            item["user_redeemed"], 4,
+            "user_redeemed must count done/active/reverted/pending and exclude failed/cancelled/other users: {item}"
+        );
     }
 }

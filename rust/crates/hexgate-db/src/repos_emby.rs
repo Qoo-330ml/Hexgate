@@ -1595,6 +1595,83 @@ impl Store {
         .await
     }
 
+    /// Re-enqueue a `segment_backfill_queue` entry for expired-`missing` negative-cache recheck:
+    /// - If no row exists for `item_id`, inserts a fresh `'pending'` row and returns `Ok(true)`.
+    /// - If the existing row is `status = 'done'`, resets it to `'pending'` with updated
+    ///   `priority`, `next_retry_at`, and `updated_at` and returns `Ok(true)`.
+    /// - Never overwrites `'pending'`, `'processing'`, or any other non-`'done'` row; returns `Ok(false)`.
+    pub async fn enqueue_segment_backfill_recheck_done(
+        &self,
+        item_id: &str,
+        priority: i32,
+    ) -> Result<bool> {
+        let item_id = item_id.trim();
+        if item_id.is_empty() {
+            return Err(HexError::InvalidInput("item_id is required".into()));
+        }
+        let now = now_iso();
+        let prio = i64::from(priority);
+        with_busy_retry(|| {
+            let now = now.clone();
+            async move {
+                let mut tx = self.begin_immediate().await?;
+                let existing: Option<(String,)> =
+                    sqlx::query_as("SELECT status FROM segment_backfill_queue WHERE item_id = ?")
+                        .bind(item_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+
+                let enqueued = match existing {
+                    None => {
+                        sqlx::query(
+                            r#"INSERT INTO segment_backfill_queue
+                               (item_id, series_id, series_key, series_name, episode_name, imdb_id,
+                                tmdb_id, season_number, episode_number, reason, priority, status,
+                                attempts, next_retry_at, last_error, created_at, updated_at)
+                               VALUES (?, '', '', '', '', '', 0, 0, 0, 'expired_missing_recheck', ?, 'pending', 0, ?, '', ?, ?)"#,
+                        )
+                        .bind(item_id)
+                        .bind(prio)
+                        .bind(&now)
+                        .bind(&now)
+                        .bind(&now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        true
+                    }
+                    Some((status,)) if status == "done" => {
+                        let res = sqlx::query(
+                            r#"UPDATE segment_backfill_queue
+                               SET status = 'pending',
+                                   reason = 'expired_missing_recheck',
+                                   priority = ?,
+                                   attempts = 0,
+                                   next_retry_at = ?,
+                                   last_error = '',
+                                   updated_at = ?
+                               WHERE item_id = ? AND status = 'done'"#,
+                        )
+                        .bind(prio)
+                        .bind(&now)
+                        .bind(&now)
+                        .bind(item_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        res.rows_affected() > 0
+                    }
+                    Some(_) => false,
+                };
+
+                tx.commit().await.map_err(db_err)?;
+                Ok(enqueued)
+            }
+        })
+        .await
+    }
+
     pub async fn claim_next_segment_backfill(&self) -> Result<Option<SegmentBackfillQueueRow>> {
         let now = now_iso();
         with_busy_retry(|| async {
@@ -1698,5 +1775,83 @@ impl Store {
         .fetch_all(self.pool())
         .await
         .map_err(db_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    #[tokio::test]
+    async fn d1_p1_2_enqueue_segment_backfill_recheck_done_respects_status_guards() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // 1. Non-existent item -> inserts 'pending' and returns true.
+        assert!(store
+            .enqueue_segment_backfill_recheck_done("ep-new", 80)
+            .await
+            .unwrap());
+        let row_new: SegmentBackfillQueueRow =
+            sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(row_new.status, "pending");
+        assert_eq!(row_new.priority, 80);
+
+        // 2. Existing 'pending' row -> MUST NOT overwrite priority or status, returns false.
+        assert!(!store
+            .enqueue_segment_backfill_recheck_done("ep-new", 10)
+            .await
+            .unwrap());
+        let row_still_pending: SegmentBackfillQueueRow =
+            sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(row_still_pending.status, "pending");
+        assert_eq!(row_still_pending.priority, 80);
+
+        // 3. Existing 'processing' row -> MUST NOT overwrite status/priority, returns false.
+        let claimed = store.claim_next_segment_backfill().await.unwrap().unwrap();
+        assert_eq!(claimed.item_id, "ep-new");
+        assert_eq!(claimed.status, "processing");
+        assert!(!store
+            .enqueue_segment_backfill_recheck_done("ep-new", 100)
+            .await
+            .unwrap());
+        let row_still_proc: SegmentBackfillQueueRow =
+            sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(row_still_proc.status, "processing");
+        assert_eq!(row_still_proc.priority, 80);
+
+        // 4. Mark 'done' -> recheck_done MUST reset to 'pending', update priority/updated_at, and return true.
+        store
+            .complete_segment_backfill("ep-new", "done", "", None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE segment_backfill_queue SET updated_at = '2020-01-01T00:00:00Z' WHERE item_id = 'ep-new'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        assert!(store
+            .enqueue_segment_backfill_recheck_done("ep-new", 95)
+            .await
+            .unwrap());
+        let row_requeued: SegmentBackfillQueueRow =
+            sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(row_requeued.status, "pending");
+        assert_eq!(row_requeued.priority, 95);
+        assert_eq!(row_requeued.attempts, 0);
+        assert_ne!(row_requeued.updated_at, "2020-01-01T00:00:00Z");
     }
 }

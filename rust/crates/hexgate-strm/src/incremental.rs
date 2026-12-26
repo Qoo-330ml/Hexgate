@@ -30,6 +30,8 @@ pub struct AccountSyncTarget {
     pub account_key: String,
     /// Configured storage/account display name matching `StrmTaskConfig::storage_name`.
     pub account_name: String,
+    /// Additional same-UID slot names and terminal-suffix-normalized logical aliases.
+    pub aliases: Vec<String>,
     /// Storage driver backing this account.
     pub driver: Arc<dyn StorageDriver>,
     /// Optional explicit binding generation; `<= 0` resolves from SQLite's high-water mark.
@@ -260,6 +262,60 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+const KNOWN_115_TERMINAL_SUFFIXES: &[&str] = &[
+    "115 Android",
+    "115 QAndroid",
+    "115 iOS",
+    "115 iPad",
+    "115 Web",
+    "115 App",
+    "115 PC",
+    "115 TV",
+    "115 Linux",
+    "115 Mac",
+    "115 macOS",
+    "115 Windows",
+    "115 客户端",
+    "115 桌面端",
+    "115 网页版",
+    "115 网页",
+    "115 微信小程序",
+    "115 支付宝小程序",
+    "115 微信",
+    "115 支付宝",
+    "微信小程序",
+    "支付宝小程序",
+    "QAndroid",
+    "Android",
+    "网页版",
+    "iPad",
+    "iOS",
+    "TV",
+];
+
+const KNOWN_115_PAREN_TERMINAL_TAGS: &[&str] = &[
+    "Web",
+    "App",
+    "PC",
+    "Android",
+    "QAndroid",
+    "iOS",
+    "iPad",
+    "TV",
+    "Linux",
+    "Mac",
+    "macOS",
+    "Windows",
+    "客户端",
+    "桌面端",
+    "网页版",
+    "网页",
+    "微信",
+    "支付宝",
+    "微信小程序",
+    "支付宝小程序",
+];
+
 /// Iteratively strip known 115 storage/account prefixes (`storage:`, `plugin:`, `115:`, `p115:`,
 /// `dual115:`, `115open:`, `cookie:`) so task `storage_name` values normalize consistently.
 fn strip_115_account_prefixes(raw: &str) -> &str {
@@ -280,6 +336,99 @@ fn strip_115_account_prefixes(raw: &str) -> &str {
     }
 }
 
+fn is_uid_paren_inner(inner: &str) -> bool {
+    strip_ascii_prefix_ci(inner, "uid")
+        .filter(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with(':'))
+        .map(|rest| rest.trim_start_matches([':', ' ', '\t']).trim())
+        .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn strip_trailing_terminal_paren(s: &str, strip_uid_tag: bool) -> Option<&str> {
+    let (without_close, open_char) = if let Some(rest) = s.strip_suffix(')') {
+        (rest, '(')
+    } else {
+        (s.strip_suffix('）')?, '（')
+    };
+    let open_idx = without_close.rfind(open_char)?;
+    let before = &without_close[..open_idx];
+    let cleaned = before.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let inner = without_close[open_idx + open_char.len_utf8()..].trim();
+    let is_ssoent = {
+        let b = inner.as_bytes();
+        b.len() == 2 && b[0].is_ascii_alphabetic() && b[1].is_ascii_digit()
+    };
+    let is_uid_tag = strip_uid_tag && is_uid_paren_inner(inner);
+    let is_terminal_tag = KNOWN_115_TERMINAL_SUFFIXES
+        .iter()
+        .any(|tag| inner.eq_ignore_ascii_case(tag))
+        || KNOWN_115_PAREN_TERMINAL_TAGS
+            .iter()
+            .any(|tag| inner.eq_ignore_ascii_case(tag));
+    if is_ssoent || is_uid_tag || is_terminal_tag {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+fn strip_115_terminal_suffix_inner(name: &str, strip_uid_tag: bool) -> &str {
+    let mut cur = name.trim();
+    if cur.is_empty() {
+        return "";
+    }
+    for _ in 0..4 {
+        let mut changed = false;
+        if let Some(without_paren) = strip_trailing_terminal_paren(cur, strip_uid_tag) {
+            cur = without_paren;
+            changed = true;
+        }
+        if KNOWN_115_TERMINAL_SUFFIXES
+            .iter()
+            .any(|suffix| cur.eq_ignore_ascii_case(suffix))
+        {
+            break;
+        }
+        for suffix in KNOWN_115_TERMINAL_SUFFIXES {
+            if cur.len() <= suffix.len() {
+                continue;
+            }
+            let split_at = cur.len() - suffix.len();
+            if !cur.is_char_boundary(split_at) {
+                continue;
+            }
+            if !cur[split_at..].eq_ignore_ascii_case(suffix) {
+                continue;
+            }
+            let before = &cur[..split_at];
+            if !before.chars().last().is_some_and(char::is_whitespace) {
+                continue;
+            }
+            let cleaned = before.trim();
+            if !cleaned.is_empty() {
+                cur = cleaned;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+/// Normalize a 115 account/storage reference by stripping known storage prefixes (`storage:`,
+/// `plugin:`, `115:`, `p115:`, `dual115:`, `115open:`, `cookie:`) and trailing 115
+/// terminal/device suffixes (`115 Web`, `115 App`, `115 PC`, `115 Android`, `115 iOS`, `(A1)`,
+/// `(Web)`, `(UID 12345)`, etc.), aligned with `hexgate_p115::strip_115_terminal_suffix`.
+pub fn normalize_115_account_ref(name: &str) -> String {
+    let clean = strip_115_account_prefixes(name);
+    strip_115_terminal_suffix_inner(clean, true).to_owned()
+}
+
 fn is_generic_115_alias(raw: &str) -> bool {
     let s = raw.trim();
     s.is_empty()
@@ -298,9 +447,16 @@ fn extract_explicit_uid(raw: &str) -> Option<&str> {
             return Some(head);
         }
     }
-    let without_close = s.strip_suffix(')')?;
-    let open_idx = without_close.rfind('(')?;
-    let inner = without_close[open_idx + 1..].trim();
+    // Strip trailing non-UID terminal suffixes (e.g. `"主账号 (UID 12345) 115 Web"`) before
+    // extracting a trailing `(UID 12345)` / `（UID 12345）` tag.
+    let stripped = strip_115_terminal_suffix_inner(s, false);
+    let (without_close, open_char) = if let Some(rest) = stripped.strip_suffix(')') {
+        (rest, '(')
+    } else {
+        (stripped.strip_suffix('）')?, '（')
+    };
+    let open_idx = without_close.rfind(open_char)?;
+    let inner = without_close[open_idx + open_char.len_utf8()..].trim();
     let uid_rest = strip_ascii_prefix_ci(inner, "uid")?;
     if !uid_rest.starts_with(char::is_whitespace) && !uid_rest.starts_with(':') {
         return None;
@@ -320,6 +476,71 @@ pub fn scoped_task_life_event_key(account_key: &str, task_key: &str) -> String {
     format!("{}::task::{}", account_key.trim(), task_key.trim())
 }
 
+/// Returns `true` when `task_driver_name` explicitly matches a 115 account identified by
+/// `(account_name, account_key, aliases)` after storage-prefix stripping, 115 terminal-suffix
+/// normalization, and explicit UID matching (supporting same-UID multi-terminal slot aliases).
+///
+/// Generic 115 aliases (`""`, `"115"`, `"p115"`, `"dual115"`, `"115open"`) return `false`;
+/// callers handling default-account fallback should route generic aliases via `is_default`.
+pub fn task_belongs_to_account_with_aliases(
+    task_driver_name: &str,
+    account_name: &str,
+    account_key: &str,
+    aliases: &[String],
+) -> bool {
+    let raw_sname = task_driver_name.trim();
+    let clean_sname = strip_115_account_prefixes(raw_sname);
+    if is_generic_115_alias(clean_sname) {
+        return false;
+    }
+
+    if let Some(task_uid) = extract_explicit_uid(raw_sname) {
+        let mut saw_target_uid = false;
+        for cand in std::iter::once(account_key)
+            .chain(std::iter::once(account_name))
+            .chain(aliases.iter().map(String::as_str))
+        {
+            if let Some(cand_uid) = extract_explicit_uid(cand) {
+                saw_target_uid = true;
+                if task_uid.eq_ignore_ascii_case(cand_uid) {
+                    return true;
+                }
+            }
+        }
+        if saw_target_uid {
+            return false;
+        }
+    }
+
+    let norm_sname = normalize_115_account_ref(raw_sname);
+    if is_generic_115_alias(&norm_sname) {
+        return false;
+    }
+
+    let matches_candidate = |cand: &str| -> bool {
+        let raw_cand = cand.trim();
+        if raw_cand.is_empty() {
+            return false;
+        }
+        let clean_cand = strip_115_account_prefixes(raw_cand);
+        if !clean_cand.is_empty()
+            && !is_generic_115_alias(clean_cand)
+            && (clean_sname.eq_ignore_ascii_case(clean_cand)
+                || clean_sname.eq_ignore_ascii_case(raw_cand))
+        {
+            return true;
+        }
+        let norm_cand = normalize_115_account_ref(raw_cand);
+        !norm_cand.is_empty()
+            && !is_generic_115_alias(&norm_cand)
+            && norm_sname.eq_ignore_ascii_case(&norm_cand)
+    };
+
+    matches_candidate(account_name)
+        || matches_candidate(account_key)
+        || aliases.iter().any(|alias| matches_candidate(alias))
+}
+
 fn task_belongs_to_account(task: &StrmTaskConfig, target: &AccountSyncTarget) -> bool {
     let stype = task.storage_type.trim();
     if !stype.is_empty() && !is_generic_115_alias(stype) {
@@ -331,36 +552,30 @@ fn task_belongs_to_account(task: &StrmTaskConfig, target: &AccountSyncTarget) ->
         return target.is_default;
     }
 
-    let target_candidates = [
-        target.account_name.trim(),
-        strip_115_account_prefixes(&target.account_name),
-        target.account_key.trim(),
-        strip_115_account_prefixes(&target.account_key),
-        target.driver.account_name().trim(),
-        strip_115_account_prefixes(target.driver.account_name()),
-    ];
-    if target_candidates
-        .iter()
-        .any(|cand| !cand.is_empty() && clean_sname.eq_ignore_ascii_case(cand))
-    {
-        return true;
+    let driver_name = target.driver.account_name().trim();
+    let needs_driver_alias = !driver_name.is_empty()
+        && !driver_name.eq_ignore_ascii_case(target.account_name.trim())
+        && !target
+            .aliases
+            .iter()
+            .any(|a| a.trim().eq_ignore_ascii_case(driver_name));
+    if !needs_driver_alias {
+        task_belongs_to_account_with_aliases(
+            raw_sname,
+            &target.account_name,
+            &target.account_key,
+            &target.aliases,
+        )
+    } else {
+        let mut aliases = target.aliases.clone();
+        aliases.push(driver_name.to_owned());
+        task_belongs_to_account_with_aliases(
+            raw_sname,
+            &target.account_name,
+            &target.account_key,
+            &aliases,
+        )
     }
-
-    if let Some(task_uid) = extract_explicit_uid(raw_sname) {
-        for cand in [
-            target.account_key.as_str(),
-            target.account_name.as_str(),
-            target.driver.account_name(),
-        ] {
-            if let Some(cand_uid) = extract_explicit_uid(cand)
-                && task_uid.eq_ignore_ascii_case(cand_uid)
-            {
-                return true;
-            }
-        }
-    }
-
-    false
 }
 
 fn event_touches_snapshot(
@@ -2646,6 +2861,7 @@ mod tests {
             AccountSyncTarget {
                 account_key: "uid:10001".into(),
                 account_name: "acct_a".into(),
+                aliases: Vec::new(),
                 driver: drv_a.clone(),
                 binding_generation: 0,
                 is_default: true,
@@ -2653,6 +2869,7 @@ mod tests {
             AccountSyncTarget {
                 account_key: "uid:20002".into(),
                 account_name: "acct_b".into(),
+                aliases: Vec::new(),
                 driver: drv_b.clone(),
                 binding_generation: 0,
                 is_default: false,
@@ -3327,6 +3544,7 @@ mod tests {
         let target = AccountSyncTarget {
             account_key: "uid:12345".into(),
             account_name: "主账号".into(),
+            aliases: Vec::new(),
             driver: driver.clone(),
             binding_generation: 1,
             is_default: true,
@@ -3592,6 +3810,7 @@ mod tests {
         let default_target = AccountSyncTarget {
             account_key: "uid:12345".into(),
             account_name: "主账号".into(),
+            aliases: Vec::new(),
             driver: drv_main,
             binding_generation: 1,
             is_default: true,
@@ -3599,6 +3818,7 @@ mod tests {
         let secondary_target = AccountSyncTarget {
             account_key: "uid:67890".into(),
             account_name: "副账号".into(),
+            aliases: Vec::new(),
             driver: drv_sub,
             binding_generation: 1,
             is_default: false,
@@ -3670,6 +3890,162 @@ mod tests {
         for non_115 in ["webdav", "alist", "local", "openlist"] {
             let t = make_task(non_115, "115:主账号");
             assert!(!task_belongs_to_account(&t, &default_target));
+        }
+    }
+
+    #[test]
+    fn normalize_115_account_ref_strips_prefixes_and_terminal_suffixes() {
+        assert_eq!(normalize_115_account_ref("主账号 115 Web"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 115 App"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 115 PC"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 115 Android"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 115 iOS"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 (A1)"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 (Web)"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 (App)"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 (PC)"), "主账号");
+        assert_eq!(normalize_115_account_ref("主账号 115 Web (A1)"), "主账号");
+        assert_eq!(
+            normalize_115_account_ref("storage:115:主账号 115 android (a1)"),
+            "主账号"
+        );
+        assert_eq!(normalize_115_account_ref("p115:主账号 (UID 12345)"), "主账号");
+        // Standalone suffix, unspaced suffix, and unknown parenthesized tags remain intact
+        assert_eq!(normalize_115_account_ref("115 Android"), "115 Android");
+        assert_eq!(normalize_115_account_ref("张三Android"), "张三Android");
+        assert_eq!(normalize_115_account_ref("主号 (VIP)"), "主号 (VIP)");
+    }
+
+    #[test]
+    fn task_belongs_to_account_matches_terminal_suffixes_and_same_uid_slot_aliases() {
+        let drv_main = Arc::new(MockIncrementalDriver::new("主账号"));
+        let drv_main_web = Arc::new(MockIncrementalDriver::new("主账号 115 Web"));
+        let drv_other = Arc::new(MockIncrementalDriver::new("副账号"));
+
+        let main_target = AccountSyncTarget {
+            account_key: "uid:12345".into(),
+            account_name: "主账号".into(),
+            aliases: Vec::new(),
+            driver: drv_main,
+            binding_generation: 1,
+            is_default: true,
+        };
+        let main_web_target = AccountSyncTarget {
+            account_key: "uid:12345".into(),
+            account_name: "主账号 115 Web".into(),
+            aliases: vec!["家庭影音 115 App".into(), "家庭影音".into()],
+            driver: drv_main_web,
+            binding_generation: 1,
+            is_default: false,
+        };
+        let other_target = AccountSyncTarget {
+            account_key: "uid:67890".into(),
+            account_name: "副账号".into(),
+            aliases: Vec::new(),
+            driver: drv_other,
+            binding_generation: 1,
+            is_default: false,
+        };
+
+        let make_task = |storage_name: &str| StrmTaskConfig {
+            name: "t".into(),
+            path: "/Movies".into(),
+            storage_type: "115".into(),
+            storage_name: storage_name.into(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // `task_belongs_to_account`: `"主账号"` vs `"主账号 115 Web"` / `"主账号 (A1)"` / `"主账号 (Web)"` etc.
+        for variant in [
+            "主账号",
+            "主账号 115 Web",
+            "主账号 115 web",
+            "主账号 115 App",
+            "主账号 115 PC",
+            "主账号 115 Android",
+            "主账号 115 iOS",
+            "主账号 (A1)",
+            "主账号 (Web)",
+            "主账号 115 Web (A1)",
+            "115:主账号 115 Web",
+            "storage:p115:主账号 (a1)",
+            "主账号 (UID 12345) 115 Web",
+        ] {
+            let t = make_task(variant);
+            assert!(
+                task_belongs_to_account(&t, &main_target),
+                "expected `{variant}` to match main_target"
+            );
+            assert!(
+                task_belongs_to_account(&t, &main_web_target),
+                "expected `{variant}` to match main_web_target"
+            );
+            assert!(
+                !task_belongs_to_account(&t, &other_target),
+                "expected `{variant}` NOT to match other_target"
+            );
+        }
+
+        // Negative cases for `task_belongs_to_account`: different accounts, conflicting UID, unknown tag
+        for negative in [
+            "副账号 115 Web",
+            "副账号 (A1)",
+            "主账号 (UID 99999)",
+            "主账号 (UID 99999) 115 Web",
+            "主账号 (VIP)",
+            "主账号 2",
+            "115 Web",
+        ] {
+            let t = make_task(negative);
+            assert!(
+                !task_belongs_to_account(&t, &main_target),
+                "expected `{negative}` NOT to match main_target"
+            );
+        }
+
+        // `task_belongs_to_account_with_aliases`: same-UID multi-terminal slot aliases + case/prefix combos
+        let aliases = vec![
+            "主账号 115 App".to_owned(),
+            "客厅TV 115 TV".to_owned(),
+            "Alice 115 iOS".to_owned(),
+        ];
+        for matched in [
+            "主账号 115 App",
+            "115:主账号 115 APP",
+            "storage:p115:主账号 (A1)",
+            "主账号 (Web)",
+            "客厅TV",
+            "p115:客厅TV 115 Web",
+            "115:客厅TV (R1)",
+            "alice",
+            "COOKIE:ALICE 115 PC",
+            "cookie:uid:12345",
+            "任意显示名 (UID 12345)",
+        ] {
+            assert!(
+                task_belongs_to_account_with_aliases(matched, "主槽位", "uid:12345", &aliases),
+                "expected alias/normalized match for `{matched}`"
+            );
+        }
+
+        // Negative cases for `task_belongs_to_account_with_aliases`
+        for unmatched in [
+            "",
+            "115",
+            "p115",
+            "storage:115",
+            "副账号",
+            "副账号 115 App",
+            "Bob 115 iOS",
+            "客厅TV (UID 67890)",
+            "cookie:uid:67890",
+            "Alice (VIP)",
+        ] {
+            assert!(
+                !task_belongs_to_account_with_aliases(unmatched, "主槽位", "uid:12345", &aliases),
+                "expected `{unmatched}` NOT to match"
+            );
         }
     }
 }

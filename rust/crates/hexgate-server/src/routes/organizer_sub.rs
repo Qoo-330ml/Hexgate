@@ -768,6 +768,63 @@ async fn fetch_torrent_payload_bytes(
     let global_proxy = cfg.system.proxy.trim().to_owned();
     let state_dir = state.data_dir().join("plugins").join("state");
 
+    // 0. D4-P2-2: Prefer registered external UDS source plugins (`/v1/instances/{id}/source/payload`)
+    //    before falling back to ephemeral built-in PT/Anime builders or generic HTTP GET.
+    if let Some(remote_src) =
+        crate::routes::hexpool_pt_mcp::resolve_external_uds_source_for_payload(
+            state,
+            &cfg,
+            source_id,
+            trimmed,
+            &global_proxy,
+        )
+    {
+        match remote_src
+            .fetch_torrent_payload(external_id, trimmed, false)
+            .await
+        {
+            Ok(payload) => {
+                if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty()
+                {
+                    let mag = if !payload.magnet.trim().is_empty() {
+                        payload.magnet.trim().to_owned()
+                    } else {
+                        payload.url.trim().to_owned()
+                    };
+                    return Ok(FetchedTorrentPayload::Magnet {
+                        info_hash: if !payload.info_hash.trim().is_empty() {
+                            payload.info_hash.trim().to_owned()
+                        } else {
+                            extract_magnet_info_hash(&mag).unwrap_or_default()
+                        },
+                        url: mag,
+                    });
+                }
+                if !payload.payload_b64.trim().is_empty() {
+                    let bytes = decode_base64_std(&payload.payload_b64).ok_or_else(|| {
+                        HexError::Parse("外置源插件返回的种子 Base64 载荷无效".into())
+                    })?;
+                    let meta = parse_torrent_metadata(&bytes)?;
+                    return Ok(FetchedTorrentPayload::Torrent { bytes, meta });
+                }
+                if payload.url.trim().to_ascii_lowercase().starts_with("magnet:?") {
+                    let mag = payload.url.trim().to_owned();
+                    return Ok(FetchedTorrentPayload::Magnet {
+                        info_hash: if !payload.info_hash.trim().is_empty() {
+                            payload.info_hash.trim().to_owned()
+                        } else {
+                            extract_magnet_info_hash(&mag).unwrap_or_default()
+                        },
+                        url: mag,
+                    });
+                }
+                return Err(HexError::Parse("外置源插件返回的种子载荷为空".into()));
+            }
+            Err(HexError::Unsupported(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
     // 1. Prefer authoritative plugin-level fetch (handles M-Team API, site cookies, announcement confirm)
     if let Some(inst) = find_plugin_instance_for_source(&cfg, source_id, trimmed) {
         let kind = inst.plugin_type.trim().to_ascii_lowercase();
@@ -12586,8 +12643,10 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     } else {
         "115"
     };
-    let effective_inbox_path =
-        resolve_effective_inbox_path(&cfg, &cfg.subscription.default_save_dir);
+    // D3-P1-2: Cloud inbox path (for 115 cloud_share / cloud_offline / hexpool_rapid) resolves
+    // strictly from `organizer.share_transfer.save_path` (or default cloud inbox), never from
+    // `subscription.default_save_dir` which belongs exclusively to local downloaders.
+    let effective_inbox_path = resolve_effective_inbox_path(&cfg, "");
     let dl_save_dir_opt = (!cfg.subscription.default_save_dir.trim().is_empty())
         .then_some(cfg.subscription.default_save_dir.trim());
 
@@ -12713,8 +12772,6 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         .await?;
 
     let gaps_found = eval_report.decisions.len();
-    let now = Utc::now();
-    let expires_at = (now + ChronoDuration::hours(24)).to_rfc3339();
 
     let mut claimed_episodes: Vec<(i64, i64)> = Vec::new();
     let mut best_candidates: Vec<hexgate_subscription::ScoredCandidate> = Vec::new();
@@ -12737,16 +12794,27 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             continue;
         };
         let scope_key = format!("tmdb:{effective_tmdb_id}:s{}", decision.season_number);
+        let claim_ep = i32::try_from(decision.episode_number).unwrap_or(0);
+        let claim_wanted_id = (decision.wanted_id > 0)
+            .then_some(decision.wanted_id)
+            .or_else(|| {
+                all_wanted_rows
+                    .iter()
+                    .find(|w| {
+                        w.season_number == decision.season_number
+                            && w.episode_number == decision.episode_number
+                    })
+                    .map(|w| w.id)
+            });
         let claimed = state
             .store
-            .try_claim_episode(
+            .try_claim_episode_for_wanted(
                 &scope_key,
-                decision.episode_number,
+                claim_ep,
                 sub_id,
-                &scored.input.fingerprint,
-                &scored.input.source_kind,
-                "subscription_engine",
-                Some(&expires_at),
+                claim_wanted_id,
+                None,
+                24 * 3600,
             )
             .await?;
         if claimed {
@@ -20060,5 +20128,580 @@ mod tests {
         assert!(rx.iter().all(|(sc, rc)| sc == "sw_res500_ok" && rc == "abcd"));
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave21_b3_d3_p1_1_dispatch_claims_write_wanted_id_and_reselect_or_release_allows_redelivery() {
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(MockShareDriver::new(false));
+        state.drivers.register("115", drv.clone());
+
+        let sub_id = state
+            .subscription
+            .subscribe_media(
+                &test_media_row("tv", 210301, "Claim Release Test Show", 2025, "2025-01-01"),
+                &[(1, 2)],
+                "115",
+            )
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        assert_eq!(wanted.len(), 2);
+        let wid1 = wanted.iter().find(|w| w.episode_number == 1).unwrap().id;
+        let wid2 = wanted.iter().find(|w| w.episode_number == 2).unwrap().id;
+
+        let initial_candidates = vec![
+            CandidateInput {
+                fingerprint: "fp-b3-ep1-v1".into(),
+                source_kind: "magnet".into(),
+                provider: "public_bt".into(),
+                tmdb_id: 210301,
+                title: "Claim.Release.Test.Show.S01E01.1080p.WEB-DL.H265.CHS.mkv".into(),
+                download_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into(),
+                size_bytes: 1_800_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-b3-ep2-v1".into(),
+                source_kind: "magnet".into(),
+                provider: "public_bt".into(),
+                tmdb_id: 210301,
+                title: "Claim.Release.Test.Show.S01E02.1080p.WEB-DL.H265.CHS.mkv".into(),
+                download_url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222".into(),
+                size_bytes: 1_800_000_000,
+                ..Default::default()
+            },
+        ];
+
+        let out1 = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            210301,
+            &initial_candidates,
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.delivered_count, 2);
+        assert_eq!(out1.claimed_episodes.len(), 2);
+
+        // Claims must record non-null `wanted_item_id` and bound `attempt_id` for both episodes!
+        let claim_rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT episode, wanted_item_id, attempt_id FROM download_episode_claims WHERE subscription_id = ? ORDER BY episode ASC",
+        )
+        .bind(sub_id)
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(claim_rows.len(), 2, "claim_rows={claim_rows:?}");
+        assert_eq!(claim_rows[0].0, 1);
+        assert_eq!(claim_rows[0].1, Some(wid1));
+        assert!(claim_rows[0].2.is_some());
+        assert_eq!(claim_rows[1].0, 2);
+        assert_eq!(claim_rows[1].1, Some(wid2));
+        assert!(claim_rows[1].2.is_some());
+
+        // 1. Trigger `reselect_wanted_now` on E01 -> must delete E01's claim while keeping E02's
+        let (st, res) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{wid1}/reselect"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "reselect failed: {res}");
+
+        let claim_rows_after: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT episode, wanted_item_id FROM download_episode_claims WHERE subscription_id = ? ORDER BY episode ASC",
+        )
+        .bind(sub_id)
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(claim_rows_after, vec![(2, Some(wid2))]);
+
+        // Re-dispatching E01 immediately with a new candidate must NOT be blocked by stale 24h claim!
+        let retry_ep1 = vec![CandidateInput {
+            fingerprint: "fp-b3-ep1-v2".into(),
+            source_kind: "magnet".into(),
+            provider: "public_bt".into(),
+            tmdb_id: 210301,
+            title: "Claim.Release.Test.Show.S01E01.2160p.WEB-DL.H265.CHS.mkv".into(),
+            download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".into(),
+            size_bytes: 4_200_000_000,
+            ..Default::default()
+        }];
+        let out2 = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            210301,
+            &retry_ep1,
+            &QualityPreference::default(),
+            Some(wid1),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.skipped_already_claimed, 0);
+        assert_eq!(out2.delivered_count, 1);
+        assert_eq!(out2.claimed_episodes, vec![(1, 1)]);
+
+        // 2. Direct `release_episode_claims_by_wanted_ids` on E02 (used by failure/24h wash paths)
+        let released = state
+            .store
+            .release_episode_claims_by_wanted_ids(&[wid2])
+            .await
+            .unwrap();
+        assert_eq!(released, 1, "release_episode_claims_by_wanted_ids must delete E02 claim");
+
+        // E02 can now be re-claimed immediately within 24h!
+        let reclaimed = state
+            .store
+            .try_claim_episode_for_wanted("tmdb:210301:s1", 2, sub_id, Some(wid2), None, 24 * 3600)
+            .await
+            .unwrap();
+        assert!(reclaimed, "E02 must be re-claimable immediately after release_episode_claims_by_wanted_ids");
+    }
+
+    #[tokio::test]
+    async fn wave21_b3_d3_p1_2_default_save_dir_isolated_from_cloud_inbox_path() {
+        struct RecordingSavePathDownloader {
+            id: String,
+            save_paths: StdMutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait]
+        impl hexgate_sources::DownloaderClient for RecordingSavePathDownloader {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> HexResult<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(Vec::new())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> HexResult<()> {
+                self.save_paths
+                    .lock()
+                    .unwrap()
+                    .push(save_path.map(str::to_owned));
+                Ok(())
+            }
+            async fn add_url_with_options(
+                &self,
+                url: &str,
+                opts: &AddTorrentOptions,
+            ) -> HexResult<hexgate_sources::downloaders::SubmitTorrentResult> {
+                self.save_paths.lock().unwrap().push(opts.save_path.clone());
+                Ok(hexgate_sources::downloaders::SubmitTorrentResult {
+                    info_hash: extract_magnet_info_hash(url)
+                        .unwrap_or_else(|| "4444444444444444444444444444444444444444".into()),
+                    name: "LocalDlTest".into(),
+                    already_exists: false,
+                })
+            }
+            async fn pause(&self, _hashes: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn delete(&self, _hashes: &[String], _delete_files: bool) -> HexResult<()> {
+                Ok(())
+            }
+        }
+
+        let mk_movie = |tmdb_id: i64, title: &str| MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: title.to_owned(),
+            original_title: String::new(),
+            year: 2025,
+            status: String::new(),
+            release_date: String::new(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(MockShareDriver::new(false));
+        drv.dirs
+            .lock()
+            .unwrap()
+            .insert("/CloudInbox".into(), "cid_cloud_inbox".into());
+        drv.dirs
+            .lock()
+            .unwrap()
+            .insert("/downloads".into(), "cid_wrong_local_downloads".into());
+        state.drivers.register("115", drv.clone());
+
+        let dl = Arc::new(RecordingSavePathDownloader {
+            id: "qb-local".into(),
+            save_paths: StdMutex::new(Vec::new()),
+        });
+        state.downloaders.insert("qb-local".into(), dl.clone());
+
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.share_transfer.save_path = "/CloudInbox".into();
+            cfg.subscription.default_save_dir = "/downloads".into();
+            cfg.subscription.default_downloader_id = "qb-local".into();
+        }
+
+        // 1. `cloud_offline` must use `/CloudInbox` (`cid_cloud_inbox`), NOT `/downloads`
+        let sub_off = state
+            .subscription
+            .subscribe_media(&mk_movie(210302, "Cloud Offline Inbox Isolation"), &[], "115")
+            .await
+            .unwrap();
+        let off_cand = vec![CandidateInput {
+            fingerprint: "fp-b3-off".into(),
+            source_kind: "magnet".into(),
+            provider: "public_bt".into(),
+            tmdb_id: 210302,
+            title: "Cloud.Offline.Inbox.Isolation.2025.2160p.WEB-DL.H265.CHS.mkv".into(),
+            download_url: "magnet:?xt=urn:btih:5555555555555555555555555555555555555555".into(),
+            size_bytes: 8_000_000_000,
+            ..Default::default()
+        }];
+        let out_off = execute_subscription_dispatch_with_options(
+            &state,
+            sub_off,
+            210302,
+            &off_cand,
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_off.delivered_count, 1, "out_off={out_off:?}");
+        let off_calls = drv.offline_calls.lock().unwrap().clone();
+        assert_eq!(off_calls.len(), 1);
+        assert_eq!(
+            off_calls[0].1, "cid_cloud_inbox",
+            "cloud_offline must target organizer.share_transfer.save_path, not subscription.default_save_dir"
+        );
+
+        // 2. `cloud_share` must also target `/CloudInbox` (`cid_cloud_inbox`) and record snapshot with `/CloudInbox`
+        let sub_share = state
+            .subscription
+            .subscribe_media(&mk_movie(210303, "Cloud Share Inbox Isolation"), &[], "115")
+            .await
+            .unwrap();
+        let share_cand = vec![CandidateInput {
+            fingerprint: "fp-b3-share".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            tmdb_id: 210303,
+            title: "Cloud.Share.Inbox.Isolation.2025.2160p.WEB-DL.H265.CHS.mkv".into(),
+            download_url: "https://115cdn.com/s/swb3inbox01?password=abcd".into(),
+            size_bytes: 9_000_000_000,
+            ..Default::default()
+        }];
+        let out_share = execute_subscription_dispatch_with_options(
+            &state,
+            sub_share,
+            210303,
+            &share_cand,
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_share.delivered_count, 1, "out_share={out_share:?}");
+        let share_rx = drv.received.lock().unwrap().clone();
+        assert_eq!(share_rx.len(), 1);
+        assert_eq!(
+            share_rx[0].2, "cid_cloud_inbox",
+            "cloud_share must receive into organizer.share_transfer.save_path, not subscription.default_save_dir"
+        );
+        let share_attempts = state
+            .store
+            .list_subscription_attempts(sub_share, 10)
+            .await
+            .unwrap();
+        assert_eq!(share_attempts[0].remote_path, "/CloudInbox");
+
+        // 3. Local downloader (`pt_upload`) must STILL receive `subscription.default_save_dir = "/downloads"`
+        let sub_dl = state
+            .subscription
+            .subscribe_media(&mk_movie(210304, "Local Downloader Save Dir"), &[], "115")
+            .await
+            .unwrap();
+        let pt_cand = vec![CandidateInput {
+            fingerprint: "fp-b3-pt".into(),
+            source_kind: "pt".into(),
+            provider: "pt".into(),
+            tmdb_id: 210304,
+            title: "Local.Downloader.Save.Dir.2025.2160p.REMUX.H265.CHS.mkv".into(),
+            download_url: "magnet:?xt=urn:btih:6666666666666666666666666666666666666666".into(),
+            size_bytes: 20_000_000_000,
+            ..Default::default()
+        }];
+        let out_dl = execute_subscription_dispatch_with_options(
+            &state,
+            sub_dl,
+            210304,
+            &pt_cand,
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_dl.delivered_count, 1, "out_dl={out_dl:?}");
+        let dl_paths = dl.save_paths.lock().unwrap().clone();
+        assert_eq!(dl_paths, vec![Some("/downloads".to_owned())]);
+        let dl_attempts = state
+            .store
+            .list_subscription_attempts(sub_dl, 10)
+            .await
+            .unwrap();
+        assert_eq!(dl_attempts[0].save_path, "/downloads");
+    }
+
+    #[tokio::test]
+    async fn wave21_b3_d4_p2_2_fetch_torrent_payload_prefers_external_uds_and_falls_back_on_unsupported() {
+        fn b64_encode(data: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+            for chunk in data.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(triple & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+
+        let (_dir, state, _app, _tok) = setup().await;
+
+        let (uds_torrent_bytes, uds_hash) = hexgate_sources::bencode::build_probe_torrent(
+            "Wave21.B3.UDS.Payload.2025.1080p",
+            16 * 1024,
+            &[hexgate_sources::bencode::ProbeTorrentFile {
+                name: "uds.mkv".into(),
+                payload: hexgate_sources::bencode::build_probe_file_payload("w21uds", 0, 16 * 1024),
+            }],
+        );
+        let uds_b64 = b64_encode(&uds_torrent_bytes);
+        let uds_hash_srv = uds_hash.clone();
+
+        let (http_torrent_bytes, http_hash) = hexgate_sources::bencode::build_probe_torrent(
+            "Wave21.B3.HTTP.Fallback.2025.1080p",
+            16 * 1024,
+            &[hexgate_sources::bencode::ProbeTorrentFile {
+                name: "fallback.mkv".into(),
+                payload: hexgate_sources::bencode::build_probe_file_payload("w21http", 0, 16 * 1024),
+            }],
+        );
+        let http_torrent_srv = http_torrent_bytes.clone();
+
+        let rpc_calls = Arc::new(StdMutex::new(Vec::<(String, String, String)>::new()));
+        let rpc_calls_srv = rpc_calls.clone();
+
+        let uds_router = axum::Router::new()
+            .route(
+                "/v1/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "plugin_id": "mockw21src",
+                        "api_version": "vfs.v1",
+                        "boot_id": "boot-w21-1",
+                        "instances": 1
+                    }))
+                }),
+            )
+            .route(
+                "/v1/manifest",
+                get(|| async {
+                    Json(json!({
+                        "id": "mockw21src",
+                        "category": "source",
+                        "display_name": "Mock Wave21 External Source",
+                        "version": "1.0.0",
+                        "api_version": "vfs.v1",
+                        "capabilities": ["source_search", "source_payload"]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/instances/{id}",
+                axum::routing::put(|Path(id): Path<String>, Json(_cfg): Json<Value>| async move {
+                    Json(json!({ "ok": true, "instance_id": id }))
+                }),
+            )
+            .route(
+                "/v1/instances/{id}/source/payload",
+                post(
+                    move |Path(id): Path<String>,
+                          Json(req): Json<crate::pluginhost::PluginSourcePayloadRequest>| {
+                        let calls = rpc_calls_srv.clone();
+                        let b64 = uds_b64.clone();
+                        let hash = uds_hash_srv.clone();
+                        async move {
+                            calls.lock().unwrap().push((
+                                id,
+                                req.external_id.clone(),
+                                req.download_url.clone(),
+                            ));
+                            if req.external_id == "ext-unsupported" {
+                                return (
+                                    StatusCode::NOT_IMPLEMENTED,
+                                    Json(json!({
+                                        "error": {
+                                            "code": "unsupported",
+                                            "message": "fallback to http"
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            if req.external_id == "ext-magnet" {
+                                return Json(json!({
+                                    "kind": "magnet",
+                                    "magnet": "magnet:?xt=urn:btih:7777777777777777777777777777777777777777"
+                                }))
+                                .into_response();
+                            }
+                            Json(json!({
+                                "kind": "torrent",
+                                "payload_b64": b64,
+                                "info_hash": hash
+                            }))
+                            .into_response()
+                        }
+                    },
+                ),
+            );
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let sock_tmp = tempfile::tempdir_in(base).unwrap();
+        let sock_path = sock_tmp.path().join("w21_b3_src.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind mock source UDS");
+        let uds_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, uds_router).await;
+        });
+
+        // Also spin up a local HTTP server for the Unsupported fallback case
+        let http_router = axum::Router::new().route(
+            "/fallback.torrent",
+            get(move || {
+                let bytes = http_torrent_srv.clone();
+                async move { (StatusCode::OK, bytes) }
+            }),
+        );
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_base = format!("http://{}", http_listener.local_addr().unwrap());
+        let http_handle = tokio::spawn(async move {
+            let _ = axum::serve(http_listener, http_router).await;
+        });
+
+        state
+            .plugin_host
+            .attach_socket("mockw21src", &sock_path)
+            .await
+            .expect("attach external source UDS");
+        {
+            let mut next = state.config.read().clone();
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "w21-ext-src".into(),
+                plugin_type: "mockw21src".into(),
+                category: "source".into(),
+                name: "Wave21 Ext Source".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 1. Torrent payload_b64 via external UDS RPC (must NOT hit HTTP)
+        let res_tor = fetch_torrent_payload_bytes(
+            &state,
+            "w21-ext-src",
+            "ext-tor-1",
+            "https://uds-only.invalid/1.torrent",
+        )
+        .await
+        .expect("UDS torrent payload must succeed");
+        match res_tor {
+            FetchedTorrentPayload::Torrent { bytes, meta } => {
+                assert_eq!(bytes, uds_torrent_bytes);
+                assert_eq!(meta.info_hash.to_ascii_lowercase(), uds_hash.to_ascii_lowercase());
+            }
+            FetchedTorrentPayload::Magnet { .. } => panic!("expected Torrent payload"),
+        }
+
+        // 2. Magnet payload via external UDS RPC
+        let res_mag = fetch_torrent_payload_bytes(
+            &state,
+            "w21-ext-src",
+            "ext-magnet",
+            "https://uds-only.invalid/2.torrent",
+        )
+        .await
+        .expect("UDS magnet payload must succeed");
+        match res_mag {
+            FetchedTorrentPayload::Magnet { url, info_hash } => {
+                assert_eq!(url, "magnet:?xt=urn:btih:7777777777777777777777777777777777777777");
+                assert_eq!(info_hash.to_ascii_lowercase(), "7777777777777777777777777777777777777777");
+            }
+            FetchedTorrentPayload::Torrent { .. } => panic!("expected Magnet payload"),
+        }
+
+        // 3. `HexError::Unsupported` from UDS plugin must fall back to HTTP GET
+        let fallback_url = format!("{http_base}/fallback.torrent");
+        let res_fb = fetch_torrent_payload_bytes(
+            &state,
+            "w21-ext-src",
+            "ext-unsupported",
+            &fallback_url,
+        )
+        .await
+        .expect("Unsupported from UDS must fall back to HTTP GET");
+        match res_fb {
+            FetchedTorrentPayload::Torrent { bytes, meta } => {
+                assert_eq!(bytes, http_torrent_bytes);
+                assert_eq!(meta.info_hash.to_ascii_lowercase(), http_hash.to_ascii_lowercase());
+            }
+            FetchedTorrentPayload::Magnet { .. } => panic!("expected fallback Torrent payload"),
+        }
+
+        assert_eq!(rpc_calls.lock().unwrap().len(), 3);
+        uds_handle.abort();
+        http_handle.abort();
     }
 }

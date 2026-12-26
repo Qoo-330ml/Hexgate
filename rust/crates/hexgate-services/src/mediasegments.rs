@@ -230,6 +230,8 @@ pub struct ResolveSegmentsResult {
     /// `manual` | `local` | `merged` | `upstream` | `empty`
     pub source_tag: String,
     pub needs_backfill: bool,
+    #[serde(default)]
+    pub has_expired_missing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -620,6 +622,7 @@ impl MediaSegmentsService {
         let mut has_local = false;
         let mut has_non_missing_row = false;
         let mut has_fresh_missing = false;
+        let mut has_expired_missing = false;
 
         // 1. Manual season intro mark (highest priority)
         if meta.season_number > 0
@@ -656,10 +659,14 @@ impl MediaSegmentsService {
             let rows = self.load_item_segments_cached(&meta.item_id).await?;
             for row in rows {
                 if row.status == STATUS_MISSING {
-                    if parse_compat_timestamp(&row.checked_at)
-                        .is_some_and(|ts| (now - ts).num_seconds() < MISSING_RECHECK_TTL_SECS)
-                    {
-                        has_fresh_missing = true;
+                    if let Some(ts) = parse_compat_timestamp(&row.checked_at) {
+                        if (now - ts).num_seconds() < MISSING_RECHECK_TTL_SECS {
+                            has_fresh_missing = true;
+                        } else {
+                            has_expired_missing = true;
+                        }
+                    } else {
+                        has_expired_missing = true;
                     }
                     continue;
                 }
@@ -760,6 +767,7 @@ impl MediaSegmentsService {
             emby_items,
             source_tag,
             needs_backfill,
+            has_expired_missing,
         })
     }
 
@@ -2532,8 +2540,33 @@ mod tests {
             res_expired.needs_backfill,
             "expired (>7d) missing row must allow automatic recheck"
         );
+        assert!(
+            res_expired.has_expired_missing,
+            "expired (>7d) missing row must set has_expired_missing = true"
+        );
 
-        // 2. Fresh (<7d) missing row -> needs_backfill MUST stay false
+        // End-to-end check: a previously 'done' backfill queue entry is unblocked by recheck_done.
+        store
+            .enqueue_segment_backfill(
+                &SegmentBackfillQueueRow {
+                    item_id: "ep-expired-missing".into(),
+                    status: "done".into(),
+                    priority: 20,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .enqueue_segment_backfill_recheck_done("ep-expired-missing", 80)
+            .await
+            .unwrap());
+        let requeued = store.claim_next_segment_backfill().await.unwrap().unwrap();
+        assert_eq!(requeued.item_id, "ep-expired-missing");
+        assert_eq!(requeued.priority, 80);
+
+        // 2. Fresh (<7d) missing row -> needs_backfill MUST stay false, has_expired_missing false
         store
             .upsert_media_segment(&MediaSegmentRow {
                 id: 0,
@@ -2573,8 +2606,12 @@ mod tests {
             !res_fresh.needs_backfill,
             "fresh (<7d) missing row must suppress backfill"
         );
+        assert!(
+            !res_fresh.has_expired_missing,
+            "fresh (<7d) missing row must keep has_expired_missing = false"
+        );
 
-        // 3. Anomaly row (even older than 7d) -> needs_backfill MUST stay false
+        // 3. Anomaly row (even older than 7d) -> needs_backfill & has_expired_missing MUST stay false
         store
             .upsert_media_segment(&MediaSegmentRow {
                 id: 0,
@@ -2613,6 +2650,10 @@ mod tests {
         assert!(
             !res_anomaly.needs_backfill,
             "anomaly row must still suppress automatic backfill"
+        );
+        assert!(
+            !res_anomaly.has_expired_missing,
+            "anomaly row must keep has_expired_missing = false"
         );
     }
 }

@@ -2388,34 +2388,7 @@ fn build_remote_instance_config_json(
     effective_id: &str,
     plugin_id: &str,
 ) -> Value {
-    let eff_proxy = effective_proxy(state, inst);
-    let mut extra_map = match serde_json::to_value(&inst.extra) {
-        Ok(Value::Object(m)) => m,
-        _ => serde_json::Map::new(),
-    };
-    if !eff_proxy.trim().is_empty()
-        && !extra_map.contains_key("proxy_url")
-        && !extra_map.contains_key("proxy")
-    {
-        extra_map.insert(
-            "proxy_url".to_owned(),
-            Value::String(eff_proxy.trim().to_owned()),
-        );
-    }
-    json!({
-        "id": effective_id,
-        "name": inst.name,
-        "type": plugin_id,
-        "enabled": inst.enabled,
-        "base_url": inst.base_url,
-        "username": inst.username,
-        "password": inst.password,
-        "token": inst.token,
-        "root_path": inst.root_path,
-        "stream_mode": inst.stream_mode,
-        "insecure_tls": inst.insecure_tls,
-        "extra": Value::Object(extra_map),
-    })
+    state.build_remote_plugin_instance_config_json(inst, effective_id, plugin_id)
 }
 
 fn map_hex_error_response(err: HexError) -> Response {
@@ -3355,15 +3328,23 @@ fn prune_expired_oauth_callback_results() {
     OAUTH_CALLBACK_RESULTS.retain(|_, v| v.created_at.elapsed() <= OAUTH_CALLBACK_RESULT_TTL);
 }
 
-fn record_oauth_callback_result(key: String, payload: Value) {
-    prune_expired_oauth_callback_results();
-    OAUTH_CALLBACK_RESULTS.insert(
+fn record_oauth_callback_result_at(key: String, payload: Value, now: Instant) {
+    prune_and_insert_timed_session(
+        &OAUTH_CALLBACK_RESULTS,
         key,
         OAuthCallbackResultEntry {
             payload,
-            created_at: Instant::now(),
+            created_at: now,
         },
+        now,
+        OAUTH_CALLBACK_RESULT_TTL,
+        MAX_PLUGIN_AUTH_SESSIONS,
+        |e| e.created_at,
     );
+}
+
+fn record_oauth_callback_result(key: String, payload: Value) {
+    record_oauth_callback_result_at(key, payload, Instant::now());
 }
 
 fn resolve_open115_qr_client_id(params: &Value, cfg: &HexgateConfig) -> String {
@@ -4816,8 +4797,17 @@ fn inject_system_proxy_into_action_params(state: &AppState, plugin_id: &str, par
         let has_proxy = obj
             .get("proxy_url")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_proxy {
+            .is_some_and(|s| !s.trim().is_empty())
+            || obj
+                .get("proxy")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        let base_url = obj
+            .get("base_url")
+            .or_else(|| obj.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !has_proxy && !crate::state::is_private_or_local_base_url(base_url) {
             obj.insert("proxy_url".into(), Value::String(sys_proxy));
             obj.insert("_proxy_source".into(), Value::String("system".into()));
         }
@@ -14672,5 +14662,127 @@ mod tests {
         assert!(!ali_map.contains_key("ali-cap-0"));
         assert!(ali_map.contains_key("ali-cap-1"));
         assert!(ali_map.contains_key("ali-cap-4"));
+    }
+
+    #[tokio::test]
+    async fn wave21_b2_d4_p2_1_remote_instance_config_delegates_unified_proxy_rules() {
+        let (_dir, state, _app, _tok) = test_app_and_token().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "http://127.0.0.1:7890".into();
+        }
+
+        // 1. Empty string `proxy_url: ""` on public source plugin inherits system.proxy
+        let mut extra_empty = BTreeMap::new();
+        extra_empty.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
+        let src_public = PluginInstanceConfig {
+            id: "src-pub".into(),
+            name: "Public Source".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://tracker.example.org".into(),
+            extra: extra_empty,
+            ..Default::default()
+        };
+        let out_pub = build_remote_instance_config_json(&state, &src_public, "src-pub", "pt");
+        assert_eq!(out_pub["extra"]["proxy_url"], "http://127.0.0.1:7890");
+        assert_eq!(out_pub["extra"]["_proxy_source"], "system");
+
+        // 2. Private `base_url` does NOT inherit system.proxy
+        let mut extra_lan = BTreeMap::new();
+        extra_lan.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
+        let src_lan = PluginInstanceConfig {
+            id: "src-lan".into(),
+            name: "LAN Source".into(),
+            plugin_type: "pansou".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://192.168.1.50:8888".into(),
+            extra: extra_lan,
+            ..Default::default()
+        };
+        let out_lan = build_remote_instance_config_json(&state, &src_lan, "src-lan", "pansou");
+        assert_eq!(out_lan["extra"]["proxy_url"], "");
+        assert!(out_lan["extra"].get("_proxy_source").is_none());
+
+        // 3. Storage plugin does NOT inherit system.proxy
+        let storage_inst = PluginInstanceConfig {
+            id: "stor-1".into(),
+            name: "WebDAV".into(),
+            plugin_type: "webdav".into(),
+            category: "storage".into(),
+            enabled: true,
+            base_url: "https://dav.example.org".into(),
+            ..Default::default()
+        };
+        let out_stor =
+            build_remote_instance_config_json(&state, &storage_inst, "stor-1", "webdav");
+        assert!(out_stor["extra"].get("proxy_url").is_none());
+        assert!(out_stor["extra"].get("_proxy_source").is_none());
+    }
+
+    #[test]
+    fn wave21_b2_d6_p2_1_oauth_callback_results_enforces_256_hard_cap() {
+        let prefix = format!("wave21-b2-oauth-cb-{}-", Uuid::now_v7().simple());
+        let now = Instant::now();
+        // Use timestamps strictly older than `now` for the test flood so oldest entries are
+        // deterministic and never evict any unrelated concurrent test's fresh entries.
+        let base_ts = now - Duration::from_secs(600);
+        let mut inserted_keys = Vec::new();
+
+        // Insert 1 expired entry (> 15 min TTL)
+        let expired_key = format!("{prefix}expired");
+        OAUTH_CALLBACK_RESULTS.insert(
+            expired_key.clone(),
+            OAuthCallbackResultEntry {
+                payload: json!({ "ok": false }),
+                created_at: now - (OAUTH_CALLBACK_RESULT_TTL + Duration::from_secs(30)),
+            },
+        );
+        inserted_keys.push(expired_key.clone());
+
+        // Insert MAX_PLUGIN_AUTH_SESSIONS + 10 entries with monotonically increasing timestamps
+        let total = MAX_PLUGIN_AUTH_SESSIONS + 10;
+        for i in 0..total {
+            let key = format!("{prefix}{i:04}");
+            let ts = base_ts + Duration::from_millis(i as u64 + 1);
+            record_oauth_callback_result_at(key.clone(), json!({ "idx": i }), ts);
+            inserted_keys.push(key);
+        }
+
+        // Also invoke the real `record_oauth_callback_result` entrypoint to verify it enforces
+        // both TTL pruning and the MAX_PLUGIN_AUTH_SESSIONS hard cap.
+        let newest_key = format!("{prefix}newest");
+        record_oauth_callback_result(newest_key.clone(), json!({ "ok": true }));
+        inserted_keys.push(newest_key.clone());
+
+        assert!(
+            OAUTH_CALLBACK_RESULTS.len() <= MAX_PLUGIN_AUTH_SESSIONS,
+            "OAUTH_CALLBACK_RESULTS len {} exceeded hard cap {}",
+            OAUTH_CALLBACK_RESULTS.len(),
+            MAX_PLUGIN_AUTH_SESSIONS
+        );
+        assert!(
+            !OAUTH_CALLBACK_RESULTS.contains_key(&expired_key),
+            "expired OAuth callback entry must be pruned"
+        );
+        // The oldest 11 test entries (0000..=0010) must have been evicted to stay within 256
+        for i in 0..11 {
+            let old_key = format!("{prefix}{i:04}");
+            assert!(
+                !OAUTH_CALLBACK_RESULTS.contains_key(&old_key),
+                "oldest OAuth callback key {old_key} must be evicted once >256 entries are stored"
+            );
+        }
+        assert!(
+            OAUTH_CALLBACK_RESULTS.contains_key(&newest_key),
+            "newest OAuth callback key must be retained"
+        );
+
+        // Cleanup all test keys from global static map
+        for k in inserted_keys {
+            OAUTH_CALLBACK_RESULTS.remove(&k);
+        }
     }
 }

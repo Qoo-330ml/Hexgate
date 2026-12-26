@@ -23,6 +23,16 @@ pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
+fn escape_sql_like(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn task_scoped_life_event_like_pattern(account_key: &str) -> String {
+    format!("{}::task::%", escape_sql_like(account_key))
+}
+
 /// Unified repository facade backed by a single WAL-tuned `SqlitePool`.
 #[derive(Clone)]
 pub struct Store {
@@ -419,17 +429,21 @@ impl Store {
 
     /// Fully reset incremental life-event cursor, processed event dedupe log, and baselines for an account.
     pub async fn reset_life_event_state(&self, account_key: &str) -> Result<()> {
+        let task_like = task_scoped_life_event_like_pattern(account_key);
         let mut tx = self.begin_immediate().await?;
         sqlx::query("DELETE FROM strm_life_event_state WHERE account_key = ?")
             .bind(account_key)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query("DELETE FROM strm_life_event_processed WHERE account_key = ?")
-            .bind(account_key)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM strm_life_event_processed WHERE account_key = ? OR account_key LIKE ? ESCAPE '\\'",
+        )
+        .bind(account_key)
+        .bind(&task_like)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         sqlx::query("DELETE FROM strm_incremental_baselines WHERE account_key = ?")
             .bind(account_key)
             .execute(&mut *tx)
@@ -437,6 +451,21 @@ impl Store {
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
+    }
+
+    /// Delete processed life-event dedupe rows for an exact key (e.g. account key or
+    /// task-scoped key `{account_key}::task::{baseline_key}`).
+    pub async fn clear_life_event_processed_for_key(&self, key: &str) -> Result<u64> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query("DELETE FROM strm_life_event_processed WHERE account_key = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
     }
 
     /// Reset an account's life-event sync cursor and advance its `binding_generation`, clearing
@@ -451,15 +480,19 @@ impl Store {
         if account_key.is_empty() {
             return Ok(());
         }
+        let task_like = task_scoped_life_event_like_pattern(account_key);
         let effective_gen = generation.max(1);
         let now = now_iso();
         crate::with_busy_retry(|| async {
             let mut tx = self.begin_immediate().await?;
-            sqlx::query("DELETE FROM strm_life_event_processed WHERE account_key = ?")
-                .bind(account_key)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            sqlx::query(
+                "DELETE FROM strm_life_event_processed WHERE account_key = ? OR account_key LIKE ? ESCAPE '\\'",
+            )
+            .bind(account_key)
+            .bind(&task_like)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
             sqlx::query("DELETE FROM strm_incremental_baselines WHERE account_key = ?")
                 .bind(account_key)
                 .execute(&mut *tx)
@@ -1076,6 +1109,95 @@ impl Store {
         .await
         .map_err(db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Atomic UNIQUE(scope_key, episode) episode claim lock that also records `wanted_item_id`
+    /// and optional `attempt_id` so downstream `release_episode_claims_by_wanted_ids` and
+    /// `release_episode_claims_by_attempt` release the claim cleanly.
+    pub async fn try_claim_episode_for_wanted(
+        &self,
+        scope_key: &str,
+        episode: i32,
+        subscription_id: i64,
+        wanted_item_id: Option<i64>,
+        attempt_id: Option<i64>,
+        ttl_secs: i64,
+    ) -> Result<bool> {
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let expires_at = (ttl_secs > 0)
+            .then(|| (now_dt + chrono::Duration::seconds(ttl_secs)).to_rfc3339());
+        let episode_i64 = i64::from(episode);
+        crate::with_busy_retry(|| {
+            let now = now.clone();
+            let expires_at = expires_at.clone();
+            async move {
+                let mut tx = self.begin_immediate().await?;
+                sqlx::query(
+                    "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
+                )
+                .bind(scope_key)
+                .bind(episode_i64)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                let res = sqlx::query(
+                    r#"INSERT OR IGNORE INTO download_episode_claims
+                       (scope_key, episode, subscription_id, wanted_item_id, attempt_id,
+                        task_id, source_type, owner, status, expires_at, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, '', '', '', 'active', ?, ?, ?)"#,
+                )
+                .bind(scope_key)
+                .bind(episode_i64)
+                .bind(subscription_id)
+                .bind(wanted_item_id)
+                .bind(attempt_id)
+                .bind(expires_at.as_deref())
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
+                Ok(res.rows_affected() > 0)
+            }
+        })
+        .await
+    }
+
+    /// Bind `attempt_id` to episode claims belonging to `subscription_id` and any of `wanted_ids`.
+    pub async fn bind_episode_claims_attempt_for_wanted_ids(
+        &self,
+        subscription_id: i64,
+        wanted_ids: &[i64],
+        attempt_id: i64,
+    ) -> Result<u64> {
+        if wanted_ids.is_empty() || attempt_id <= 0 {
+            return Ok(0);
+        }
+        let now = now_iso();
+        let mut total = 0u64;
+        for chunk in wanted_ids.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "UPDATE download_episode_claims SET attempt_id = ",
+            );
+            qb.push_bind(attempt_id);
+            qb.push(", updated_at = ");
+            qb.push_bind(now.as_str());
+            qb.push(" WHERE subscription_id = ");
+            qb.push_bind(subscription_id);
+            qb.push(" AND wanted_item_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            sep.push_unseparated(")");
+            let res = qb.build().execute(&self.pool).await.map_err(db_err)?;
+            total += res.rows_affected();
+        }
+        Ok(total)
     }
 
     pub async fn release_episode_claim(&self, scope_key: &str, episode: i64) -> Result<()> {
@@ -2303,5 +2425,197 @@ impl Store {
             .await
             .map_err(db_err)?;
         Ok(res.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Database;
+
+    #[tokio::test]
+    async fn d2_p2_1_reset_life_event_cleans_task_scoped_keys_and_escapes_wildcards() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // Account key deliberately contains SQL LIKE metacharacters `_`, `%`, and `\`.
+        let acct = r"acc_1%a\b";
+        let acct_task_1 = format!("{acct}::task::baseline_1");
+        let acct_task_2 = format!("{acct}::task::baseline_2");
+        // Look-alike account keys that would falsely match an unescaped LIKE pattern.
+        let decoy_underscore = r"accX1%a\b::task::baseline_1";
+        let decoy_percent = r"acc_1XYZ%a\b::task::baseline_1";
+        let other_acct = "other_acc";
+        let other_task = "other_acc::task::baseline_1";
+
+        for (k, ev) in [
+            (acct, "ev-root"),
+            (acct_task_1.as_str(), "ev-t1"),
+            (acct_task_2.as_str(), "ev-t2"),
+            (decoy_underscore, "ev-decoy-u"),
+            (decoy_percent, "ev-decoy-p"),
+            (other_acct, "ev-other"),
+            (other_task, "ev-other-t"),
+        ] {
+            assert!(store
+                .mark_life_event_processed(k, ev, "add", "fid", "f.mkv")
+                .await
+                .unwrap());
+        }
+
+        // 1. Single-key helper clears only the targeted task key.
+        let cleared = store
+            .clear_life_event_processed_for_key(&acct_task_2)
+            .await
+            .unwrap();
+        assert_eq!(cleared, 1);
+        let remaining_t2: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key = ?",
+        )
+        .bind(&acct_task_2)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(remaining_t2.0, 0);
+
+        // Re-insert task 2 to test full account reset via `reset_life_event_state`.
+        assert!(store
+            .mark_life_event_processed(&acct_task_2, "ev-t2", "add", "fid", "f.mkv")
+            .await
+            .unwrap());
+
+        store.reset_life_event_state(acct).await.unwrap();
+
+        let acct_rows: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key IN (?, ?, ?)",
+        )
+        .bind(acct)
+        .bind(&acct_task_1)
+        .bind(&acct_task_2)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            acct_rows.0, 0,
+            "reset_life_event_state must remove both account_key and account_key::task::* rows"
+        );
+
+        let preserved_rows: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key IN (?, ?, ?, ?)",
+        )
+        .bind(decoy_underscore)
+        .bind(decoy_percent)
+        .bind(other_acct)
+        .bind(other_task)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            preserved_rows.0, 4,
+            "SQL LIKE wildcard escaping must protect look-alike and unrelated accounts"
+        );
+
+        // 2. Re-populate and verify `reset_cursor_for_generation` also clears both account & task keys.
+        assert!(store
+            .mark_life_event_processed(acct, "ev-root-2", "add", "fid", "f.mkv")
+            .await
+            .unwrap());
+        assert!(store
+            .mark_life_event_processed(&acct_task_1, "ev-t1-2", "add", "fid", "f.mkv")
+            .await
+            .unwrap());
+
+        store.reset_cursor_for_generation(acct, 3).await.unwrap();
+
+        let after_gen_reset: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key IN (?, ?)",
+        )
+        .bind(acct)
+        .bind(&acct_task_1)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            after_gen_reset.0, 0,
+            "reset_cursor_for_generation must remove both account_key and account_key::task::* rows"
+        );
+        let state = store.get_life_event_state(acct).await.unwrap().unwrap();
+        assert_eq!(state.binding_generation, 3);
+
+        let still_preserved: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key IN (?, ?, ?, ?)",
+        )
+        .bind(decoy_underscore)
+        .bind(decoy_percent)
+        .bind(other_acct)
+        .bind(other_task)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(still_preserved.0, 4);
+    }
+
+    #[tokio::test]
+    async fn d3_p1_1_try_claim_episode_for_wanted_bind_and_release() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // Claim episodes 1 and 2 with wanted_item_id populated and attempt_id initially None.
+        assert!(store
+            .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), None, 3600)
+            .await
+            .unwrap());
+        assert!(store
+            .try_claim_episode_for_wanted("tmdb:42:s1", 2, 10, Some(102), None, 3600)
+            .await
+            .unwrap());
+        // Duplicate claim on episode 1 must be rejected.
+        assert!(!store
+            .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), None, 3600)
+            .await
+            .unwrap());
+
+        // Claim episode 3 for a different subscription with the same wanted_id (defensive check)
+        // and episode 4 for sub 10 that won't be bound to attempt 9001.
+        assert!(store
+            .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
+            .await
+            .unwrap());
+        assert!(store
+            .try_claim_episode_for_wanted("tmdb:42:s1", 4, 10, Some(104), None, 3600)
+            .await
+            .unwrap());
+
+        // Bind attempt 9001 to wanted_ids [101, 102] for subscription 10 only.
+        let bound = store
+            .bind_episode_claims_attempt_for_wanted_ids(10, &[101, 102], 9001)
+            .await
+            .unwrap();
+        assert_eq!(bound, 2);
+
+        // Verify attempt_id=9001 releases episodes 1 and 2 cleanly.
+        let released_by_attempt = store
+            .release_episode_claims_by_attempt(9001)
+            .await
+            .unwrap();
+        assert_eq!(released_by_attempt, 2);
+
+        // Episode 1 can now be re-claimed cleanly.
+        assert!(store
+            .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), Some(9002), 3600)
+            .await
+            .unwrap());
+
+        // Release by wanted_item_ids [104] deletes episode 4 without affecting others.
+        let released_by_wanted = store
+            .release_episode_claims_by_wanted_ids(&[104])
+            .await
+            .unwrap();
+        assert_eq!(released_by_wanted, 1);
+
+        // Sub 20's claim on episode 3 was untouched by sub 10's attempt bind/release.
+        assert!(!store
+            .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
+            .await
+            .unwrap());
     }
 }

@@ -543,6 +543,10 @@ async fn test_storage(
             return test_ephemeral_driver(drv, &display_name, canonical_type).await;
         }
 
+        let cfg = state.config_snapshot();
+        let global_proxy = (!cfg.system.proxy.trim().is_empty())
+            .then_some(cfg.system.proxy.trim());
+
         match canonical_type {
             "webdav" => {
                 if inst.base_url.trim().is_empty() {
@@ -550,7 +554,8 @@ async fn test_storage(
                 }
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::WebDavDriver::new_with_config(
-                        hexgate_drivers::WebDavConfig::from_plugin_instance(&inst),
+                        hexgate_drivers::WebDavConfig::from_plugin_instance(&inst)
+                            .with_proxy_fallback(global_proxy),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -561,7 +566,8 @@ async fn test_storage(
                 }
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::OpenListDriver::new_with_config(
-                        hexgate_drivers::OpenListConfig::from_plugin_instance(&inst),
+                        hexgate_drivers::OpenListConfig::from_plugin_instance(&inst)
+                            .with_proxy_fallback(global_proxy),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -569,7 +575,8 @@ async fn test_storage(
             "123pan" => {
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::Pan123Driver::new_with_config(
-                        hexgate_drivers::Pan123Config::from_plugin_instance(&inst, state_dir),
+                        hexgate_drivers::Pan123Config::from_plugin_instance(&inst, state_dir)
+                            .with_proxy_fallback(global_proxy),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -577,7 +584,8 @@ async fn test_storage(
             "alipan" => {
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::AlipanDriver::new_with_config(
-                        hexgate_drivers::AlipanConfig::from_plugin_instance(&inst, state_dir),
+                        hexgate_drivers::AlipanConfig::from_plugin_instance(&inst, state_dir)
+                            .with_proxy_fallback(global_proxy),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -585,7 +593,8 @@ async fn test_storage(
             "cloud189" => {
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::Cloud189Driver::new_with_config(
-                        hexgate_drivers::Cloud189Config::from_plugin_instance(&inst, state_dir),
+                        hexgate_drivers::Cloud189Config::from_plugin_instance(&inst, state_dir)
+                            .with_proxy_fallback(global_proxy),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -593,7 +602,8 @@ async fn test_storage(
             "guangyapan" => {
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::GuangyaDriver::new_with_config(
-                        hexgate_drivers::GuangyaConfig::from_plugin_instance(&inst, state_dir),
+                        hexgate_drivers::GuangyaConfig::from_plugin_instance(&inst, state_dir)
+                            .with_proxy_fallback(global_proxy),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -5833,9 +5843,13 @@ async fn purge_due_deletions(
         }
 
         for (driver_name, rows) in by_driver {
-            let (remote_rows, local_only): (Vec<_>, Vec<_>) = rows
-                .into_iter()
-                .partition(|r| !r.remote_file_id.trim().is_empty());
+            // D1-P1-1: Only treat a row as `local_only` when BOTH `remote_file_id` and
+            // `remote_path` are empty. Rows with an empty `remote_file_id` but a non-empty
+            // `remote_path` must be resolved via the storage driver and deleted remotely,
+            // never silently marked "purged" while leaving the cloud file orphaned.
+            let (remote_rows, local_only): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
+                !r.remote_file_id.trim().is_empty() || !r.remote_path.trim().is_empty()
+            });
 
             for item in local_only {
                 let removed = cleanup_purged_deletion_artifacts(&state, &cfg, &item).await;
@@ -5866,7 +5880,67 @@ async fn purge_due_deletions(
             };
 
             let mut aborted_driver = false;
-            for chunk in remote_rows.chunks(CLOUD_DELETE_CHUNK) {
+            let mut resolved_remote_rows: Vec<PendingDeletionRow> =
+                Vec::with_capacity(remote_rows.len());
+            for mut item in remote_rows {
+                if !item.remote_file_id.trim().is_empty() {
+                    resolved_remote_rows.push(item);
+                    continue;
+                }
+                if aborted_driver {
+                    let _ = state
+                        .store
+                        .update_pending_deletion_status(
+                            item.id,
+                            "failed",
+                            "aborted due to upstream rate limit or auth error",
+                        )
+                        .await;
+                    failed += 1;
+                    continue;
+                }
+                let norm = normalize_cloud_path(&item.remote_path);
+                let lookup_res = match norm.rsplit_once('/') {
+                    Some((parent, name)) if !name.is_empty() => {
+                        let parent_dir = if parent.is_empty() { "/" } else { parent };
+                        match driver.get_dir_by_path(parent_dir).await {
+                            Ok(dir) => match driver.search_file_in_dir(&dir.id, name).await {
+                                Ok(Some(f)) if !f.id.trim().is_empty() => {
+                                    Ok(f.id.trim().to_owned())
+                                }
+                                Ok(_) => Err(HexError::NotFound(format!(
+                                    "failed to resolve remote_file_id from remote_path: {norm}"
+                                ))),
+                                Err(e) => Err(e),
+                            },
+                            Err(e) => Err(e),
+                        }
+                    }
+                    _ => Err(HexError::InvalidInput(format!(
+                        "invalid remote_path without filename: {}",
+                        item.remote_path.trim()
+                    ))),
+                };
+                match lookup_res {
+                    Ok(fid) => {
+                        item.remote_file_id = fid;
+                        resolved_remote_rows.push(item);
+                    }
+                    Err(e) => {
+                        if e.is_rate_limited_or_risk() || e.is_auth() {
+                            aborted_driver = true;
+                        }
+                        let msg = e.to_string();
+                        let _ = state
+                            .store
+                            .update_pending_deletion_status(item.id, "failed", &msg)
+                            .await;
+                        failed += 1;
+                    }
+                }
+            }
+
+            for chunk in resolved_remote_rows.chunks(CLOUD_DELETE_CHUNK) {
                 if aborted_driver {
                     for item in chunk {
                         let _ = state
@@ -8371,5 +8445,389 @@ mod tests {
             );
         }
         assert_eq!(tasks.len(), 3 + MAX_BRIDGE_COPY_FINISHED_TASKS);
+    }
+
+    #[tokio::test]
+    async fn wave21_test_storage_uses_global_proxy_fallback_for_non_115_drivers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Spin up a minimal HTTP forward proxy that handles OpenList JSON and WebDAV PROPFIND.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let seen_requests: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_srv = seen_requests.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req_text.lines().next().unwrap_or("").to_owned();
+                    seen.lock().unwrap().push(first_line.clone());
+
+                    let resp = if first_line.contains("openlist.proxy-test.invalid") {
+                        let body = if first_line.contains("/api/fs/list") {
+                            r#"{"code":200,"message":"success","data":{"content":[],"total":0}}"#
+                        } else {
+                            r#"{"code":200,"message":"success","data":{"name":"","size":0,"is_dir":true,"modified":"2026-01-01T00:00:00Z"}}"#
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if first_line.contains("webdav.proxy-test.invalid") {
+                        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+                        format!(
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let proxy_url = format!("http://{proxy_addr}");
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.system.proxy = proxy_url.clone();
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // 1. OpenList test with unresolvable host and NO per-instance proxy must route via `system.proxy`
+        let (st_ol, body_ol) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "ol-proxy",
+                "type": "openlist",
+                "base_url": "http://openlist.proxy-test.invalid:5244",
+                "token": "tok-ol"
+            }),
+        )
+        .await;
+        assert_eq!(st_ol, StatusCode::OK, "openlist proxy fallback failed: {body_ol}");
+        assert_eq!(body_ol["ok"], true);
+
+        // 2. WebDAV test with unresolvable host and NO per-instance proxy must route via `system.proxy`
+        let (st_wd, body_wd) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "wd-proxy",
+                "type": "webdav",
+                "base_url": "http://webdav.proxy-test.invalid:8080"
+            }),
+        )
+        .await;
+        assert_eq!(st_wd, StatusCode::OK, "webdav proxy fallback failed: {body_wd}");
+        assert_eq!(body_wd["ok"], true);
+
+        let recorded = seen_requests.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|l| l.contains("openlist.proxy-test.invalid")),
+            "expected mock HTTP proxy to receive OpenList requests, got: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|l| l.contains("webdav.proxy-test.invalid")),
+            "expected mock HTTP proxy to receive WebDAV requests, got: {recorded:?}"
+        );
+
+        // 3. Verify all 6 non-115 driver configs accept global proxy fallback when instance proxy is empty
+        let empty_inst = PluginInstanceConfig::default();
+        assert_eq!(
+            hexgate_drivers::WebDavConfig::from_plugin_instance(&empty_inst)
+                .with_proxy_fallback(Some(&proxy_url))
+                .proxy_url,
+            proxy_url
+        );
+        assert_eq!(
+            hexgate_drivers::OpenListConfig::from_plugin_instance(&empty_inst)
+                .with_proxy_fallback(Some(&proxy_url))
+                .proxy_url,
+            proxy_url
+        );
+        assert_eq!(
+            hexgate_drivers::Pan123Config::from_plugin_instance(&empty_inst, None)
+                .with_proxy_fallback(Some(&proxy_url))
+                .proxy_url,
+            proxy_url
+        );
+        assert_eq!(
+            hexgate_drivers::AlipanConfig::from_plugin_instance(&empty_inst, None)
+                .with_proxy_fallback(Some(&proxy_url))
+                .proxy_url,
+            proxy_url
+        );
+        assert_eq!(
+            hexgate_drivers::Cloud189Config::from_plugin_instance(&empty_inst, None)
+                .with_proxy_fallback(Some(&proxy_url))
+                .proxy_url,
+            proxy_url
+        );
+        assert_eq!(
+            hexgate_drivers::GuangyaConfig::from_plugin_instance(&empty_inst, None)
+                .with_proxy_fallback(Some(&proxy_url))
+                .proxy_url,
+            proxy_url
+        );
+    }
+
+    #[tokio::test]
+    async fn wave21_purge_due_deletions_resolves_remote_path_and_never_purges_unresolved() {
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let strm_root = dir.path().join("strm");
+        std::fs::create_dir_all(&strm_root).unwrap();
+        let resolvable_strm = strm_root.join("Resolvable.strm");
+        let missing_strm = strm_root.join("Missing.strm");
+        let local_only_strm = strm_root.join("LocalOnly.strm");
+        std::fs::write(&resolvable_strm, "http://127.0.0.1:2083/d/115/Movies/Resolvable.mkv")
+            .unwrap();
+        std::fs::write(&missing_strm, "http://127.0.0.1:2083/d/115/Movies/Missing.mkv").unwrap();
+        std::fs::write(&local_only_strm, "http://127.0.0.1:2083/d/local").unwrap();
+
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.emby.hexgate_strm_path = strm_root.to_string_lossy().into_owned();
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // Mock driver that resolves `/Movies/Resolvable.mkv` -> `fid_resolved_99` and fails to
+        // find `/Movies/Missing.mkv`, recording all cloud `delete_files` calls.
+        struct PathLookupDeleteDriver {
+            deleted_ids: StdMutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl StorageDriver for PathLookupDeleteDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "lookupdrv"
+            }
+            async fn list_dir(&self, dir_id: &str) -> HexResult<Vec<VfsFile>> {
+                if dir_id == "dir_movies" {
+                    return Ok(vec![VfsFile {
+                        id: "fid_resolved_99".into(),
+                        parent_id: "dir_movies".into(),
+                        name: "Resolvable.mkv".into(),
+                        path: "/Movies/Resolvable.mkv".into(),
+                        size: 2048,
+                        is_dir: false,
+                        ..Default::default()
+                    }]);
+                }
+                Ok(vec![])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+                if normalize_cloud_path(path) == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "dir_movies".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(format!("dir not found: {path}")))
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> HexResult<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _m: Option<u8>,
+            ) -> HexResult<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> HexResult<DownloadInfo> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> HexResult<()> {
+                Ok(())
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn copy_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> HexResult<()> {
+                self.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(file_ids.iter().cloned());
+                Ok(())
+            }
+            async fn list_changes(&self, _l: usize, _p: usize) -> HexResult<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _n: &str,
+            ) -> HexResult<UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn space_info(&self) -> HexResult<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let drv = Arc::new(PathLookupDeleteDriver {
+            deleted_ids: StdMutex::new(Vec::new()),
+        });
+        state.drivers.register("lookupdrv", drv.clone());
+
+        let past_due = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        // 1. Empty `remote_file_id` + resolvable `remote_path` -> must resolve & delete remotely
+        let id_resolvable = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "lookupdrv".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/Resolvable.mkv".into(),
+                local_path: resolvable_strm.to_string_lossy().into_owned(),
+                size_bytes: 2048,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past_due.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // 2. Empty `remote_file_id` + unresolvable `remote_path` -> MUST mark "failed" & preserve .strm
+        let id_missing = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "lookupdrv".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/Missing.mkv".into(),
+                local_path: missing_strm.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past_due.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // 3. Truly local-only (both `remote_file_id` and `remote_path` empty) -> clean local .strm & purge
+        let id_local = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "lookupdrv".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: local_only_strm.to_string_lossy().into_owned(),
+                size_bytes: 0,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past_due,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let (st, res) = post_json(
+            &app,
+            "/api/deletions/pending/purge-due",
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "purge-due failed: {res}");
+        assert_eq!(res["purged"], 2, "res={res}");
+        assert_eq!(res["failed"], 1, "res={res}");
+
+        assert_eq!(
+            *drv.deleted_ids.lock().unwrap(),
+            vec!["fid_resolved_99".to_owned()],
+            "resolvable remote_path must trigger cloud deletion with resolved file_id"
+        );
+
+        let row_res = state
+            .store
+            .get_pending_deletion(id_resolvable)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_res.status, "purged");
+        assert!(!resolvable_strm.exists());
+
+        let row_missing = state
+            .store
+            .get_pending_deletion(id_missing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row_missing.status, "failed",
+            "row with empty remote_file_id + non-empty unresolved remote_path must NEVER be marked purged"
+        );
+        assert!(!row_missing.error_message.trim().is_empty());
+        assert!(
+            missing_strm.exists(),
+            "local .strm must be preserved when remote_path lookup fails"
+        );
+
+        let row_local = state
+            .store
+            .get_pending_deletion(id_local)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_local.status, "purged");
+        assert!(!local_only_strm.exists());
     }
 }

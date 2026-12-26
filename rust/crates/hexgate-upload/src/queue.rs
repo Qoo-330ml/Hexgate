@@ -307,6 +307,10 @@ pub struct PostUploadEvent {
     /// Target STRM task index (`>= 0` explicit task, `-1` auto-match by remote path).
     #[serde(default = "default_auto_strm_task_index")]
     pub strm_task_index: i64,
+    /// Whether this upload originated from an ephemeral/ad-hoc run not bound to
+    /// `config.upload.tasks[task_index]`.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 impl PostUploadEvent {
@@ -433,8 +437,9 @@ pub struct UploadRunOptions {
     pub ignore_task_cooldown: bool,
     /// When `true`, executes as an isolated ad-hoc/ephemeral upload (e.g. PT Scheme A/B staging):
     /// never occupies `running_tasks[0]` or `progress_by_task[0]`, allows concurrent execution
-    /// alongside configured task `#0` and sibling ephemeral runs, and auto-registers in
-    /// `TaskRuntimeRegistry` under a unique `"upload:adhoc:{run_id}"` ID.
+    /// alongside configured task `#0` and sibling ephemeral runs, skips configured
+    /// [`PostUploadHook`] callbacks (preventing fabricated `task_index: 0` leakage), and
+    /// auto-registers in `TaskRuntimeRegistry` under a unique `"upload:adhoc:{run_id}"` ID.
     pub ephemeral: bool,
 }
 
@@ -497,6 +502,9 @@ pub struct UploadRetryOptions {
     pub generate_strm: Option<bool>,
     /// Explicit override for [`PostUploadEvent::strm_task_index`] (`-1` = auto-match).
     pub strm_task_index: Option<i64>,
+    /// When `true`, treats this retry as an ephemeral/ad-hoc upload and skips configured
+    /// [`PostUploadHook`] callbacks so it never leaks a fabricated `task_index: 0`.
+    pub ephemeral: bool,
 }
 
 impl UploadRetryOptions {
@@ -531,6 +539,11 @@ impl UploadRetryOptions {
 
     pub fn with_strm_task_index(mut self, strm_task_index: i64) -> Self {
         self.strm_task_index = Some(strm_task_index);
+        self
+    }
+
+    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
         self
     }
 }
@@ -1261,9 +1274,10 @@ impl UploadQueue {
     /// Upload a targeted batch of stabilized local paths as an isolated ephemeral/ad-hoc run
     /// (e.g. PT Scheme A/B staging or internal one-off uploads).
     ///
-    /// Never occupies `running_tasks[0]` / `progress_by_task[0]`, allowing concurrent execution
-    /// alongside configured upload task `#0` and sibling ephemeral uploads, and auto-registers in
-    /// `TaskRuntimeRegistry` under a unique `"upload:adhoc:{run_id}"` runtime ID.
+    /// Never occupies `running_tasks[0]` / `progress_by_task[0]`, allows concurrent execution
+    /// alongside configured upload task `#0` and sibling ephemeral uploads, skips configured
+    /// [`PostUploadHook`] callbacks (preventing fabricated `task_index: 0` leakage), and
+    /// auto-registers in `TaskRuntimeRegistry` under a unique `"upload:adhoc:{run_id}"` runtime ID.
     pub async fn run_ephemeral_task_for_paths(
         &self,
         driver: Arc<dyn StorageDriver>,
@@ -1953,25 +1967,31 @@ impl UploadQueue {
             }
         }
 
-        // Phase 4: Async post-upload hooks (STRM refresh / Organizer / Notification)
-        let hooks = self.current_post_hooks();
-        if !summary.uploaded_files.is_empty() && !hooks.is_empty() {
-            let event = PostUploadEvent {
-                task_index: effective_task_index,
-                task_name: task.name.clone(),
-                driver_name: driver.account_name().to_owned(),
-                remote_dir: remote_base,
-                uploaded_files: summary.uploaded_files.clone(),
-                generate_strm: task.generate_strm,
-                strm_task_index: task.strm_task_index,
-            };
-            for hook in hooks {
-                hook.on_upload_completed(event.clone()).await;
+        // Phase 4: Async post-upload hooks (STRM refresh / Organizer / Notification).
+        // Ephemeral/ad-hoc runs (e.g. PT Scheme A/B staging) handle their own post-processing
+        // and must never invoke configured post-upload hooks with a fabricated `task_index: 0`.
+        if !is_ephemeral && !summary.uploaded_files.is_empty() {
+            let hooks = self.current_post_hooks();
+            if !hooks.is_empty() {
+                let event = PostUploadEvent {
+                    task_index: effective_task_index,
+                    task_name: task.name.clone(),
+                    driver_name: driver.account_name().to_owned(),
+                    remote_dir: remote_base,
+                    uploaded_files: summary.uploaded_files.clone(),
+                    generate_strm: task.generate_strm,
+                    strm_task_index: task.strm_task_index,
+                    ephemeral: false,
+                };
+                for hook in hooks {
+                    hook.on_upload_completed(event.clone()).await;
+                }
             }
         }
 
         info!(
             task_index = effective_task_index,
+            ephemeral = is_ephemeral,
             task = %task.name,
             rapid = summary.uploaded_rapid,
             oss = summary.uploaded_oss,
@@ -2645,19 +2665,22 @@ impl UploadQueue {
         );
         progress_tracker.finish(false, None);
 
-        let hooks = self.current_post_hooks();
-        if !hooks.is_empty() {
-            let event = PostUploadEvent {
-                task_index: effective_task_index,
-                task_name: task.name.clone(),
-                driver_name: driver.account_name().to_owned(),
-                remote_dir: remote_base,
-                uploaded_files: vec![result.clone()],
-                generate_strm: task.generate_strm,
-                strm_task_index: task.strm_task_index,
-            };
-            for hook in hooks {
-                hook.on_upload_completed(event.clone()).await;
+        if !opts.ephemeral {
+            let hooks = self.current_post_hooks();
+            if !hooks.is_empty() {
+                let event = PostUploadEvent {
+                    task_index: effective_task_index,
+                    task_name: task.name.clone(),
+                    driver_name: driver.account_name().to_owned(),
+                    remote_dir: remote_base,
+                    uploaded_files: vec![result.clone()],
+                    generate_strm: task.generate_strm,
+                    strm_task_index: task.strm_task_index,
+                    ephemeral: false,
+                };
+                for hook in hooks {
+                    hook.on_upload_completed(event.clone()).await;
+                }
             }
         }
         Ok(result)
@@ -2960,27 +2983,30 @@ impl UploadQueue {
                     ed2k: hashes.ed2k_link,
                 };
 
-                let hooks = self.current_post_hooks();
-                if !hooks.is_empty() {
-                    let generate_strm = opts
-                        .generate_strm
-                        .or_else(|| opts.task_config.as_ref().map(|t| t.generate_strm))
-                        .unwrap_or(true);
-                    let strm_task_index = opts
-                        .strm_task_index
-                        .or_else(|| opts.task_config.as_ref().map(|t| t.strm_task_index))
-                        .unwrap_or(-1);
-                    let event = PostUploadEvent {
-                        task_index: opts.task_index.unwrap_or(0),
-                        task_name: effective_task_name,
-                        driver_name: driver.account_name().to_owned(),
-                        remote_dir: effective_remote_base,
-                        uploaded_files: vec![result.clone()],
-                        generate_strm,
-                        strm_task_index,
-                    };
-                    for hook in hooks {
-                        hook.on_upload_completed(event.clone()).await;
+                if !opts.ephemeral {
+                    let hooks = self.current_post_hooks();
+                    if !hooks.is_empty() {
+                        let generate_strm = opts
+                            .generate_strm
+                            .or_else(|| opts.task_config.as_ref().map(|t| t.generate_strm))
+                            .unwrap_or(true);
+                        let strm_task_index = opts
+                            .strm_task_index
+                            .or_else(|| opts.task_config.as_ref().map(|t| t.strm_task_index))
+                            .unwrap_or(-1);
+                        let event = PostUploadEvent {
+                            task_index: opts.task_index.unwrap_or(0),
+                            task_name: effective_task_name,
+                            driver_name: driver.account_name().to_owned(),
+                            remote_dir: effective_remote_base,
+                            uploaded_files: vec![result.clone()],
+                            generate_strm,
+                            strm_task_index,
+                            ephemeral: false,
+                        };
+                        for hook in hooks {
+                            hook.on_upload_completed(event.clone()).await;
+                        }
                     }
                 }
 
@@ -5263,5 +5289,153 @@ mod tests {
             "hot-updated concurrency=4 should run >=3 uploads in parallel, observed {}",
             drv2.max_concurrent_uploads.load(Ordering::SeqCst)
         );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_uploads_skip_post_upload_hooks_while_normal_tasks_preserve_task_index() {
+        struct CaptureHook(Arc<Mutex<Vec<PostUploadEvent>>>);
+
+        #[async_trait]
+        impl PostUploadHook for CaptureHook {
+            async fn on_upload_completed(&self, event: PostUploadEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let hook_events = Arc::new(Mutex::new(Vec::new()));
+        let queue = UploadQueue::new(db.store(), EventBus::new(32), 2)
+            .with_post_upload_hook(Arc::new(CaptureHook(hook_events.clone())));
+        let driver = Arc::new(MockUploadDriver::new());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let eph_path = tmp.path().join("pt_ephemeral.mkv");
+        let eph_single = tmp.path().join("pt_ephemeral_single.mkv");
+        let eph_retry = tmp.path().join("pt_ephemeral_retry.mkv");
+        let normal_path = tmp.path().join("normal_batch.mkv");
+        let normal_single = tmp.path().join("normal_single.mkv");
+        tokio::fs::write(&eph_path, b"ephemeral-batch-data")
+            .await
+            .unwrap();
+        tokio::fs::write(&eph_single, b"ephemeral-single-data")
+            .await
+            .unwrap();
+        tokio::fs::write(&eph_retry, b"ephemeral-retry-data")
+            .await
+            .unwrap();
+        tokio::fs::write(&normal_path, b"normal-batch-data")
+            .await
+            .unwrap();
+        tokio::fs::write(&normal_single, b"normal-single-data")
+            .await
+            .unwrap();
+
+        let task = UploadTaskConfig {
+            name: "pt-staging".into(),
+            local_dir: tmp.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/PT".into(),
+            generate_strm: true,
+            strm_task_index: -1,
+            ..Default::default()
+        };
+
+        // 1. `run_ephemeral_task_for_paths` must NOT invoke PostUploadHook (no `task_index: 0` leak)
+        let eph_summary = queue
+            .run_ephemeral_task_for_paths(driver.clone(), &task, &[eph_path], 1)
+            .await
+            .unwrap();
+        assert_eq!(eph_summary.uploaded_rapid, 1);
+        assert!(
+            hook_events.lock().unwrap().is_empty(),
+            "run_ephemeral_task_for_paths must not trigger PostUploadHook"
+        );
+
+        // 2. `upload_single_file_with_options` with `with_ephemeral(true)` must NOT invoke PostUploadHook
+        let eph_single_res = queue
+            .upload_single_file_with_options(
+                driver.clone(),
+                &task,
+                &eph_single,
+                1,
+                UploadRunOptions::default().with_ephemeral(true),
+            )
+            .await
+            .unwrap();
+        assert!(!eph_single_res.skipped_existing);
+        assert!(
+            hook_events.lock().unwrap().is_empty(),
+            "ephemeral upload_single_file_with_options must not trigger PostUploadHook"
+        );
+
+        // 3. `retry_record_with_options` with `with_ephemeral(true)` must NOT invoke PostUploadHook
+        let retry_rec_id = db
+            .store()
+            .insert_upload_record(&UploadRecordRow {
+                id: 0,
+                task_name: "pt-staging".into(),
+                driver_name: "mock115".into(),
+                binding_generation: 1,
+                file_name: "pt_ephemeral_retry.mkv".into(),
+                file_path: eph_retry.to_string_lossy().into_owned(),
+                remote_path: "/Uploads/PT/pt_ephemeral_retry.mkv".into(),
+                file_size: 20,
+                sha1: String::new(),
+                ed2k: String::new(),
+                status: "failed".into(),
+                upload_type: String::new(),
+                message: "network error".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let retry_res = queue
+            .retry_record_with_options(
+                driver.clone(),
+                retry_rec_id,
+                UploadRetryOptions::default().with_ephemeral(true),
+            )
+            .await
+            .unwrap();
+        assert!(!retry_res.skipped_existing);
+        assert!(
+            hook_events.lock().unwrap().is_empty(),
+            "ephemeral retry_record_with_options must not trigger PostUploadHook"
+        );
+
+        // 4. Non-ephemeral `run_task_for_paths_with_options` fires PostUploadHook with real task_index
+        let normal_summary = queue
+            .run_task_for_paths_with_options(
+                driver.clone(),
+                &task,
+                &[normal_path],
+                1,
+                UploadRunOptions::default().with_task_index(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(normal_summary.uploaded_rapid, 1);
+
+        // 5. Non-ephemeral `upload_single_file_with_options` fires PostUploadHook with real task_index
+        let normal_single_res = queue
+            .upload_single_file_with_options(
+                driver.clone(),
+                &task,
+                &normal_single,
+                1,
+                UploadRunOptions::default().with_task_index(4),
+            )
+            .await
+            .unwrap();
+        assert!(!normal_single_res.skipped_existing);
+
+        let events = hook_events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].task_index, 2);
+        assert!(!events[0].ephemeral);
+        assert_eq!(events[0].uploaded_files.len(), 1);
+        assert_eq!(events[1].task_index, 4);
+        assert!(!events[1].ephemeral);
+        assert_eq!(events[1].uploaded_files.len(), 1);
     }
 }

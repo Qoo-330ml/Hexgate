@@ -43,8 +43,8 @@ use dashmap::DashMap;
 use hexgate_core::{
     normalize_cloud_path, CookiesConfig, CronSchedule, DownloaderPathMapping, HexError,
     HexgateConfig, OrganizerTaskConfig, PluginInstanceConfig, PtCookieSyncConfig, Result,
-    StorageDriver, StrmConfig, StrmTaskConfig, SubscriptionConfig, UploadTaskConfig, VfsKind,
-    DEFAULT_TRANSFER_INBOX_DIR,
+    StorageDriver, StrmConfig, StrmTaskConfig, SubscriptionConfig, UploadTaskConfig, VfsFile,
+    VfsKind, DEFAULT_TRANSFER_INBOX_DIR,
 };
 use hexgate_db::{
     binding_scope_for_strm_task, parse_compat_timestamp, MediaItemRow, MediaPipelineJobRow,
@@ -1918,6 +1918,7 @@ pub(crate) async fn execute_scheduled_strm_task(
                 let target = AccountSyncTarget {
                     account_key: account_key.clone(),
                     account_name: target_account_name,
+                    aliases: Vec::new(),
                     driver: driver.clone(),
                     binding_generation: effective_gen,
                     is_default: true,
@@ -6075,8 +6076,51 @@ async fn execute_single_media_pipeline_job(
 // 5. 115 Multi-Account Incremental Life-Events & Hot-Reloadable Watchers
 // =============================================================================
 
+/// D2-P1-2 helper: Collect all enabled 115 `main_cookies` slot names sharing the same
+/// `quota_key() == account_key`, together with their terminal-suffix-normalized logical names
+/// (`hexgate_strm::incremental::normalize_115_account_ref`), deduplicated and non-empty.
+pub(crate) fn collect_same_uid_115_aliases(
+    cfg: &HexgateConfig,
+    account_key: &str,
+) -> Vec<String> {
+    let target_key = account_key.trim();
+    if target_key.is_empty() {
+        return Vec::new();
+    }
+    let mut aliases = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_alias = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            aliases.push(trimmed.to_owned());
+        }
+    };
+
+    for acct in &cfg.cookies.main_cookies {
+        if !acct.enabled || acct.cookie.trim().is_empty() {
+            continue;
+        }
+        if !acct.quota_key().eq_ignore_ascii_case(target_key) {
+            continue;
+        }
+        let raw_name = acct.name.trim();
+        if raw_name.is_empty() {
+            continue;
+        }
+        push_alias(raw_name);
+        let logical = hexgate_strm::incremental::normalize_115_account_ref(raw_name);
+        push_alias(&logical);
+    }
+
+    aliases
+}
+
 fn collect_multi_account_sync_targets(state: &AppState) -> Vec<AccountSyncTarget> {
-    let cookies_cfg = state.config.read().cookies.clone();
+    let cfg_snapshot = state.config.read().clone();
+    let cookies_cfg = &cfg_snapshot.cookies;
     let mut targets = Vec::new();
     let mut seen_keys = HashSet::new();
 
@@ -6116,9 +6160,11 @@ fn collect_multi_account_sync_targets(state: &AppState) -> Vec<AccountSyncTarget
             } else {
                 acct.name.trim().to_owned()
             };
+            let aliases = collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
             targets.push(AccountSyncTarget {
                 account_key,
                 account_name,
+                aliases,
                 driver: driver as Arc<dyn StorageDriver>,
                 binding_generation: 0,
                 is_default: targets.is_empty(),
@@ -6129,9 +6175,12 @@ fn collect_multi_account_sync_targets(state: &AppState) -> Vec<AccountSyncTarget
     if targets.is_empty()
         && let Some(primary) = state.pool115.primary_driver()
     {
+        let account_key = primary.quota_key().to_owned();
+        let aliases = collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
         targets.push(AccountSyncTarget {
-            account_key: primary.quota_key().to_owned(),
+            account_key,
             account_name: primary.account_name().to_owned(),
+            aliases,
             driver: primary as Arc<dyn StorageDriver>,
             binding_generation: 0,
             is_default: true,
@@ -7910,6 +7959,35 @@ pub(crate) struct ServerWashCleanupBackend {
     pub(crate) state: AppState,
 }
 
+/// Resolve a cloud file's live metadata (`VfsFile`, including `id` and `size`) via
+/// `driver.get_dir_by_path(parent)` + `driver.search_file_in_dir(&dir.id, filename)`.
+async fn resolve_remote_file_by_path(
+    driver: &dyn StorageDriver,
+    remote_path: &str,
+) -> Result<VfsFile> {
+    let norm = normalize_cloud_path(remote_path);
+    let Some((parent, name)) = norm.rsplit_once('/') else {
+        return Err(HexError::InvalidInput(format!(
+            "invalid remote_path without filename: {}",
+            remote_path.trim()
+        )));
+    };
+    if name.is_empty() {
+        return Err(HexError::InvalidInput(format!(
+            "invalid remote_path without filename: {}",
+            remote_path.trim()
+        )));
+    }
+    let parent_dir = if parent.is_empty() { "/" } else { parent };
+    let dir = driver.get_dir_by_path(parent_dir).await?;
+    match driver.search_file_in_dir(&dir.id, name).await? {
+        Some(f) if !f.id.trim().is_empty() => Ok(f),
+        _ => Err(HexError::NotFound(format!(
+            "failed to resolve remote file from path: {norm}"
+        ))),
+    }
+}
+
 impl WashCleanupBackend for ServerWashCleanupBackend {
     fn inspect_pipeline_job<'life0, 'async_trait>(
         &'life0 self,
@@ -7975,14 +8053,116 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
                 .await
                 .ok()
                 .flatten();
-            let (cached_file_id, size_bytes) = cached
+            let (cached_file_id, mut size_bytes) = cached
                 .map(|c| (c.file_id, c.size))
                 .unwrap_or_else(|| (String::new(), 0));
-            let remote_file_id = if !req.old_remote_file_id.trim().is_empty() {
+            let mut remote_file_id = if !req.old_remote_file_id.trim().is_empty() {
                 req.old_remote_file_id.trim().to_owned()
             } else {
-                cached_file_id
+                cached_file_id.trim().to_owned()
             };
+
+            let driver_opt = resolve_storage_driver(&state, &storage, "115");
+
+            // D3-P2-2: If `remote_file_id` is still empty after checking `remote_file_cache`,
+            // resolve the live file via the storage driver instead of enqueueing an invalid row
+            // with an empty `remote_file_id` and `size_bytes == 0`.
+            if remote_file_id.is_empty() {
+                if req.old_remote_path.trim().is_empty() || norm_path == "/" {
+                    return Err(HexError::InvalidInput(
+                        "旧云端文件路径为空，无法定位待回收文件".into(),
+                    ));
+                }
+                let Some(driver) = driver_opt.as_ref() else {
+                    return Err(HexError::NotFound(format!(
+                        "解析洗版回收存储驱动失败: {storage}"
+                    )));
+                };
+                let entry = resolve_remote_file_by_path(driver.as_ref(), &norm_path)
+                    .await
+                    .map_err(|e| {
+                        HexError::NotFound(format!(
+                            "定位待回收旧云端文件 {norm_path} 失败: {e}"
+                        ))
+                    })?;
+                remote_file_id = entry.id.trim().to_owned();
+                if entry.size > 0 {
+                    size_bytes = entry.size;
+                }
+            } else if size_bytes <= 0
+                && !req.old_remote_path.trim().is_empty()
+                && norm_path != "/"
+                && let Some(driver) = driver_opt.as_ref()
+                && let Ok(entry) = resolve_remote_file_by_path(driver.as_ref(), &norm_path).await
+                && entry.size > 0
+            {
+                size_bytes = entry.size;
+            }
+
+            if remote_file_id.trim().is_empty() {
+                return Err(HexError::InvalidInput(format!(
+                    "无法解析待回收旧云端文件 file_id: {norm_path}"
+                )));
+            }
+
+            // D3-P2-2: Guard against recycling the exact same physical cloud object (`old_file_id == new_file_id`)
+            // when old and new paths only differ by formatting/alias or in-place rename.
+            if !req.new_remote_path.trim().is_empty() {
+                let new_norm_path = normalize_cloud_path(&req.new_remote_path);
+                if !norm_path.is_empty() && norm_path != "/" && new_norm_path == norm_path {
+                    let msg = format!(
+                        "新旧文件为同一物理对象(id={remote_file_id})，跳过回收以保护唯一正本"
+                    );
+                    warn!(
+                        storage = %storage,
+                        old_path = %norm_path,
+                        new_path = %new_norm_path,
+                        file_id = %remote_file_id,
+                        "{msg}"
+                    );
+                    state.emit_system_log("warn", "subscription", msg.clone(), None);
+                    return Err(HexError::InvalidInput(msg));
+                }
+
+                let mut new_file_id: Option<String> = None;
+                if let Some(driver) = driver_opt.as_ref()
+                    && let Ok(new_entry) =
+                        resolve_remote_file_by_path(driver.as_ref(), &new_norm_path).await
+                {
+                    let nid = new_entry.id.trim().to_owned();
+                    if !nid.is_empty() {
+                        new_file_id = Some(nid);
+                    }
+                }
+                if new_file_id.is_none()
+                    && let Ok(Some(new_cached)) = state
+                        .store
+                        .get_remote_file_by_path(&storage, &new_norm_path)
+                        .await
+                {
+                    let nid = new_cached.file_id.trim().to_owned();
+                    if !nid.is_empty() {
+                        new_file_id = Some(nid);
+                    }
+                }
+                if new_file_id
+                    .as_deref()
+                    .is_some_and(|nid| nid == remote_file_id.as_str())
+                {
+                    let msg = format!(
+                        "新旧文件为同一物理对象(id={remote_file_id})，跳过回收以保护唯一正本"
+                    );
+                    warn!(
+                        storage = %storage,
+                        old_path = %norm_path,
+                        new_path = %new_norm_path,
+                        file_id = %remote_file_id,
+                        "{msg}"
+                    );
+                    state.emit_system_log("warn", "subscription", msg.clone(), None);
+                    return Err(HexError::InvalidInput(msg));
+                }
+            }
 
             let row = PendingDeletionRow {
                 id: 0,
@@ -9045,6 +9225,82 @@ async fn subscription_has_active_part_followup(
     false
 }
 
+fn is_hexpool_candidate_meta(source_instance_id: &str, source_kind: &str, provider: &str) -> bool {
+    let is_hp = |s: &str| {
+        let t = s.trim();
+        t.eq_ignore_ascii_case("hexpool") || t.eq_ignore_ascii_case("hexpool_rapid")
+    };
+    is_hp(source_instance_id) || is_hp(source_kind) || is_hp(provider)
+}
+
+fn candidate_allowed_for_subscription(
+    cfg: &HexgateConfig,
+    sub: &SubscriptionRow,
+    name_by_id: &HashMap<String, String>,
+    bound_ids: &[String],
+    source_instance_id: &str,
+    source_kind: &str,
+    provider: &str,
+) -> bool {
+    if is_hexpool_candidate_meta(source_instance_id, source_kind, provider) {
+        return hexpool_allowed_for_subscription(cfg, sub);
+    }
+    if bound_ids.is_empty() {
+        return true;
+    }
+    if source_allowed_by_bound(source_instance_id, source_kind, name_by_id, bound_ids) {
+        return true;
+    }
+    if source_instance_id.trim().is_empty() && !provider.trim().is_empty() {
+        return bound_ids
+            .iter()
+            .any(|tok| provider.trim().eq_ignore_ascii_case(tok.trim()));
+    }
+    false
+}
+
+fn filter_part_followup_plans_for_subscription(
+    cfg: &HexgateConfig,
+    sub: &SubscriptionRow,
+    name_by_id: &HashMap<String, String>,
+    plans: Vec<PartFollowupPlan>,
+) -> Vec<PartFollowupPlan> {
+    let bound_ids = parse_subscription_source_ids_ordered(&sub.source_ids_json);
+    let mut out = Vec::with_capacity(plans.len());
+    for mut plan in plans {
+        if !plan.candidates.is_empty() {
+            plan.candidates.retain(|c| {
+                candidate_allowed_for_subscription(
+                    cfg,
+                    sub,
+                    name_by_id,
+                    &bound_ids,
+                    &c.source_instance_id,
+                    &c.source_kind,
+                    &c.provider,
+                )
+            });
+            if plan.candidates.is_empty() {
+                continue;
+            }
+            plan.candidate_fingerprints = plan
+                .candidates
+                .iter()
+                .map(|c| c.fingerprint.clone())
+                .filter(|fp| !fp.trim().is_empty())
+                .collect();
+            if let Some(first) = plan.candidates.first() {
+                plan.candidate_fingerprint = first.fingerprint.clone();
+                if !first.title.trim().is_empty() {
+                    plan.candidate_title = first.title.clone();
+                }
+            }
+        }
+        out.push(plan);
+    }
+    out
+}
+
 /// Dispatch detected variety / multi-part follow-up plans (`Part1/2/3/上/中/下`) by staging each
 /// fulfilled unit into `part_followup` mode and routing the missing-part candidate through
 /// `execute_subscription_dispatch_with_options`, rolling back cleanly on failure (D3-P2-1).
@@ -9061,9 +9317,38 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
         return 0;
     }
 
+    let cfg = state.config_snapshot();
+    let (_, name_by_id) = plugin_instance_name_map(&cfg);
+    let sub_opt = state.store.get_subscription(sub_id).await.ok().flatten();
+    let bound_ids = sub_opt
+        .as_ref()
+        .map(|s| parse_subscription_source_ids_ordered(&s.source_ids_json))
+        .unwrap_or_default();
+    let cand_allowed = |src_id: &str, src_kind: &str, provider: &str| -> bool {
+        if let Some(sub) = sub_opt.as_ref() {
+            candidate_allowed_for_subscription(
+                &cfg,
+                sub,
+                &name_by_id,
+                &bound_ids,
+                src_id,
+                src_kind,
+                provider,
+            )
+        } else if is_hexpool_candidate_meta(src_id, src_kind, provider) {
+            cfg.hexpool.enabled
+                && !cfg.hexpool.pool_url.trim().is_empty()
+                && !cfg.hexpool.node_token.trim().is_empty()
+        } else {
+            true
+        }
+    };
+
     let mut cand_by_fp: HashMap<String, CandidateInput> = HashMap::new();
     for c in candidates {
-        if !c.fingerprint.trim().is_empty() {
+        if !c.fingerprint.trim().is_empty()
+            && cand_allowed(&c.source_instance_id, &c.source_kind, &c.provider)
+        {
             cand_by_fp
                 .entry(c.fingerprint.trim().to_owned())
                 .or_insert_with(|| c.clone());
@@ -9101,7 +9386,9 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
             .await
     {
         for row in rows {
-            if !row.fingerprint.trim().is_empty() {
+            if !row.fingerprint.trim().is_empty()
+                && cand_allowed(&row.source_instance_id, &row.source_kind, &row.provider)
+            {
                 cand_by_fp
                     .entry(row.fingerprint.trim().to_owned())
                     .or_insert_with(|| CandidateInput::from(&row));
@@ -9128,7 +9415,12 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
     for plan in plans {
         let mut plan_cands: Vec<CandidateInput> = Vec::new();
         if !plan.candidates.is_empty() {
-            plan_cands.extend(plan.candidates.iter().cloned());
+            plan_cands.extend(
+                plan.candidates
+                    .iter()
+                    .filter(|c| cand_allowed(&c.source_instance_id, &c.source_kind, &c.provider))
+                    .cloned(),
+            );
         } else {
             let mut fps: Vec<&str> = plan
                 .candidate_fingerprints
@@ -9637,20 +9929,15 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
             .await
             .unwrap_or_default();
         for row in stored_rows {
-            let is_hp = row.source_instance_id.eq_ignore_ascii_case("hexpool")
-                || row.source_kind.eq_ignore_ascii_case("hexpool_rapid");
-            if is_hp {
-                if !allow_hexpool {
-                    continue;
-                }
-            } else if !bound_ids.is_empty()
-                && !source_allowed_by_bound(
-                    &row.source_instance_id,
-                    &row.source_kind,
-                    &name_by_id,
-                    &bound_ids,
-                )
-            {
+            if !candidate_allowed_for_subscription(
+                &cfg,
+                &sub,
+                &name_by_id,
+                &bound_ids,
+                &row.source_instance_id,
+                &row.source_kind,
+                &row.provider,
+            ) {
                 continue;
             }
             if seen_fps.insert(row.fingerprint.clone()) {
@@ -9680,29 +9967,33 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         }
 
         // D3-P2-1: Scan & dispatch variety/multi-part follow-up plans (`Part1/2/3/上/中/下`)
-        // using both newly persisted candidates and stored DB candidates.
+        // using both newly persisted candidates and stored DB candidates, strictly filtered by
+        // `sub.source_ids_json` and `cfg.hexpool` enablement.
         if has_part_followup
             && let Ok(plans) = watcher
                 .scan_part_followup_for_subscription(sub.id, &[], &part_opts, now)
                 .await
-            && !plans.is_empty()
         {
-            debug!(
-                subscription_id = sub.id,
-                part_plans = plans.len(),
-                "subscription sweep dispatching multi-part follow-up candidates"
-            );
-            let pf_delivered = dispatch_part_followup_plans_for_subscription(
-                state,
-                sub.id,
-                &media,
-                &plans,
-                &candidates,
-                &pref,
-                now,
-            )
-            .await;
-            total_delivered += pf_delivered;
+            let plans =
+                filter_part_followup_plans_for_subscription(&cfg, &sub, &name_by_id, plans);
+            if !plans.is_empty() {
+                debug!(
+                    subscription_id = sub.id,
+                    part_plans = plans.len(),
+                    "subscription sweep dispatching multi-part follow-up candidates"
+                );
+                let pf_delivered = dispatch_part_followup_plans_for_subscription(
+                    state,
+                    sub.id,
+                    &media,
+                    &plans,
+                    &candidates,
+                    &pref,
+                    now,
+                )
+                .await;
+                total_delivered += pf_delivered;
+            }
         }
 
         // Advance search_attempts & next_search_at backoff for remaining pending wanted units
@@ -10165,10 +10456,12 @@ pub(crate) async fn run_post_delivery_cycle(state: &AppState) {
 }
 
 async fn run_pinned_share_watch_sweep(state: &AppState) {
-    let sub_cfg = state.config.read().subscription.clone();
+    let cfg = state.config_snapshot();
+    let sub_cfg = cfg.subscription.clone();
     if !sub_cfg.enabled || !sub_cfg.effective_scheduler_enabled() {
         return;
     }
+    let (_, name_by_id) = plugin_instance_name_map(&cfg);
     let watcher = PinnedShareWatcher::new(state.store.clone());
     let fetcher = ServerShareListFetcher {
         state: state.clone(),
@@ -10204,16 +10497,20 @@ async fn run_pinned_share_watch_sweep(state: &AppState) {
                     && let Ok(Some(sub)) = state.store.get_subscription(rep.subscription_id).await
                     && let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await
                 {
-                    let _ = dispatch_part_followup_plans_for_subscription(
-                        state,
-                        rep.subscription_id,
-                        &media,
-                        &plans,
-                        &[],
-                        &QualityPreference::default(),
-                        now,
-                    )
-                    .await;
+                    let plans =
+                        filter_part_followup_plans_for_subscription(&cfg, &sub, &name_by_id, plans);
+                    if !plans.is_empty() {
+                        let _ = dispatch_part_followup_plans_for_subscription(
+                            state,
+                            rep.subscription_id,
+                            &media,
+                            &plans,
+                            &[],
+                            &QualityPreference::default(),
+                            now,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -10899,18 +11196,21 @@ async fn match_and_dispatch_feed_items_to_subscriptions(
         if let Ok(plans) = watcher
             .scan_part_followup_for_subscription(sub.id, &[], &part_opts, now_pf)
             .await
-            && !plans.is_empty()
         {
-            total_dispatched += dispatch_part_followup_plans_for_subscription(
-                state,
-                sub.id,
-                &media,
-                &plans,
-                &matched,
-                &pref,
-                now_pf,
-            )
-            .await;
+            let plans =
+                filter_part_followup_plans_for_subscription(cfg, &sub, &name_by_id, plans);
+            if !plans.is_empty() {
+                total_dispatched += dispatch_part_followup_plans_for_subscription(
+                    state,
+                    sub.id,
+                    &media,
+                    &plans,
+                    &matched,
+                    &pref,
+                    now_pf,
+                )
+                .await;
+            }
         }
     }
     (matched_subs, total_dispatched)
@@ -11666,7 +11966,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
             continue;
         }
         if is_emby_delete_source(&row.source)
-            && !row.remote_file_id.trim().is_empty()
+            && (!row.remote_file_id.trim().is_empty() || !row.remote_path.trim().is_empty())
             && !cfg.emby.delete_remote_115_enabled
         {
             skipped_by_switch += 1;
@@ -11720,10 +12020,14 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
     }
 
     // Group eligible rows into local-only vs cloud batches per driver.
+    // D1-P1-1: Only treat a row as `local_only` when BOTH `remote_file_id` and `remote_path` are
+    // empty; rows carrying a non-empty `remote_path` with an empty `remote_file_id` MUST resolve
+    // their real `file_id` via the storage driver before deleting remotely (or fail safely without
+    // deleting `.strm` / marking `"purged"`).
     let mut grouped: BTreeMap<String, Vec<PendingDeletionRow>> = BTreeMap::new();
     let mut local_only: Vec<PendingDeletionRow> = Vec::new();
     for item in eligible {
-        if item.remote_file_id.trim().is_empty() {
+        if item.remote_file_id.trim().is_empty() && item.remote_path.trim().is_empty() {
             local_only.push(item);
         } else {
             grouped
@@ -11775,7 +12079,49 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
         };
 
         let mut aborted_driver = false;
-        for chunk in rows.chunks(PURGE_BATCH_CHUNK) {
+        let mut resolved_rows: Vec<PendingDeletionRow> = Vec::with_capacity(rows.len());
+        for mut item in rows {
+            if !item.remote_file_id.trim().is_empty() {
+                resolved_rows.push(item);
+                continue;
+            }
+            if aborted_driver {
+                let _ = state
+                    .store
+                    .update_pending_deletion_status(
+                        item.id,
+                        "failed",
+                        "aborted after upstream auth/rate-limit error",
+                    )
+                    .await;
+                continue;
+            }
+            match resolve_remote_file_by_path(driver.as_ref(), &item.remote_path).await {
+                Ok(vfs_file) => {
+                    item.remote_file_id = vfs_file.id.trim().to_owned();
+                    resolved_rows.push(item);
+                }
+                Err(e) => {
+                    if e.is_rate_limited_or_risk() || e.is_auth() {
+                        aborted_driver = true;
+                    }
+                    let msg = e.to_string();
+                    warn!(
+                        pending_deletion_id = item.id,
+                        driver = %driver_name,
+                        remote_path = %item.remote_path,
+                        error = %msg,
+                        "delayed purge failed to resolve remote_file_id by remote_path; preserving .strm and marking failed"
+                    );
+                    let _ = state
+                        .store
+                        .update_pending_deletion_status(item.id, "failed", &msg)
+                        .await;
+                }
+            }
+        }
+
+        for chunk in resolved_rows.chunks(PURGE_BATCH_CHUNK) {
             if aborted_driver {
                 for item in chunk {
                     let _ = state
@@ -12220,6 +12566,39 @@ async fn run_emby_and_maintenance_loop(
     state.services.monitor.set_running(false);
 }
 
+/// D5-P1-1: Recover stale `pending` points redeem orders (warn-only, never interrupts loop).
+pub(crate) async fn run_stale_pending_redeem_recovery_once(state: &AppState) -> usize {
+    match state
+        .services
+        .economy
+        .recover_stale_pending_redeem_orders(
+            None,
+            hexgate_services::economy::DEFAULT_STALE_PENDING_REDEEM_SECS,
+        )
+        .await
+    {
+        Ok(recovered) => {
+            if recovered > 0 {
+                warn!(
+                    recovered,
+                    "recovered stale pending points redeem orders"
+                );
+                state.emit_system_log(
+                    "warn",
+                    "economy",
+                    format!("积分兑换遗留订单兜底恢复：已处理 {recovered} 笔超时 pending 订单"),
+                    Some(json!({ "recovered": recovered })),
+                );
+            }
+            recovered
+        }
+        Err(e) => {
+            warn!(error = %e, "recover_stale_pending_redeem_orders pass failed");
+            0
+        }
+    }
+}
+
 async fn run_economy_and_payment_loop(
     state: AppState,
     mut cancel_rx: watch::Receiver<bool>,
@@ -12236,6 +12615,9 @@ async fn run_economy_and_payment_loop(
         pr_for_drop.set_running(false);
     });
 
+    // D5-P1-1: Immediate startup recovery pass for stale `pending` points redeem orders.
+    run_stale_pending_redeem_recovery_once(&state).await;
+
     let mut last_grace = Instant::now();
     let mut last_reconcile = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -12250,6 +12632,10 @@ async fn run_economy_and_payment_loop(
                 break;
             }
             _ = tick.tick() => {
+                // 0. D5-P1-1: Periodic fallback recovery for stale `pending` redeem orders even
+                //    when GraceWorker is disabled or its hourly cadence has not elapsed yet.
+                run_stale_pending_redeem_recovery_once(&state).await;
+
                 // 1. Hourly Economy GraceWorker pass (deductions, 25d warning, 30d disablement, temp perk revoke)
                 if last_grace.elapsed() >= Duration::from_secs(3600) {
                     last_grace = Instant::now();
@@ -19330,5 +19716,815 @@ mod tests {
 
         let _ = cancel_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
+    }
+
+    #[tokio::test]
+    async fn wave21_b4_delayed_pending_deletions_empty_id_with_remote_path_switch_lookup_and_fail_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let strm_dir = dir.path().join("strm");
+        tokio::fs::create_dir_all(&strm_dir).await.unwrap();
+
+        let strm_exists = strm_dir.join("Exists.strm");
+        let strm_missing = strm_dir.join("Missing.strm");
+        let strm_nodrv = strm_dir.join("NoDriver.strm");
+        let strm_local = strm_dir.join("LocalOnly.strm");
+        for p in [&strm_exists, &strm_missing, &strm_nodrv, &strm_local] {
+            tokio::fs::write(p, "http://127.0.0.1/play").await.unwrap();
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.delayed_delete_enabled = true;
+            cfg.emby.delete_remote_115_enabled = false;
+            cfg.emby.auto_delete_batch_limit_files = 50;
+            cfg.emby.auto_delete_batch_limit_gb = 100;
+        }
+
+        let mock_driver = Arc::new(
+            InMemoryCloudDriver::new(vec![VfsFile {
+                id: "fid_resolved_exists".into(),
+                parent_id: "d_movies".into(),
+                name: "Exists.mkv".into(),
+                path: "/Movies/Exists.mkv".into(),
+                size: 2048,
+                pick_code: "pc_exists".into(),
+                ..Default::default()
+            }])
+            .with_dir("/Movies", "d_movies"),
+        );
+        state.drivers.register("115", mock_driver.clone());
+
+        let past = (Utc::now() - ChronoDuration::hours(2)).to_rfc3339();
+        let id_emby = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby_delete".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/Exists.mkv".into(),
+                local_path: strm_exists.to_string_lossy().into_owned(),
+                size_bytes: 2048,
+                reason: "emby deleted item without cached fid".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let id_missing = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "filemanager".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/Missing.mkv".into(),
+                local_path: strm_missing.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "missing on remote".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let id_nodrv = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "filemanager".into(),
+                driver_name: "ghost-drive".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/NoDriver.mkv".into(),
+                local_path: strm_nodrv.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "driver offline".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let id_local = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "filemanager".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: strm_local.to_string_lossy().into_owned(),
+                size_bytes: 0,
+                reason: "pure local cleanup".into(),
+                status: "pending".into(),
+                purge_after: past,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // Phase 1: `delete_remote_115_enabled = false` must protect `id_emby` even though its
+        // `remote_file_id` is empty (because `remote_path` is non-empty); `id_missing` and
+        // `id_nodrv` must fail safely preserving `.strm`; only `id_local` is purged as local_only.
+        let purged_1 = run_delayed_pending_deletions_once(&state).await.unwrap();
+        assert_eq!(purged_1, 1);
+        assert!(mock_driver.deleted_ids.lock().unwrap().is_empty());
+
+        let row_emby_1 = state.store.get_pending_deletion(id_emby).await.unwrap().unwrap();
+        assert_eq!(row_emby_1.status, "pending");
+        assert!(strm_exists.exists(), "emby row protected by switch must keep .strm");
+
+        let row_missing_1 = state.store.get_pending_deletion(id_missing).await.unwrap().unwrap();
+        assert_eq!(row_missing_1.status, "failed");
+        assert!(!row_missing_1.error_message.is_empty());
+        assert!(strm_missing.exists(), "unresolved remote_path must preserve .strm");
+
+        let row_nodrv_1 = state.store.get_pending_deletion(id_nodrv).await.unwrap().unwrap();
+        assert_eq!(row_nodrv_1.status, "failed");
+        assert!(strm_nodrv.exists(), "unavailable driver must preserve .strm");
+
+        let row_local_1 = state.store.get_pending_deletion(id_local).await.unwrap().unwrap();
+        assert_eq!(row_local_1.status, "purged");
+        assert!(!strm_local.exists(), "true local_only row must remove local .strm");
+
+        // Phase 2: Enabling `delete_remote_115_enabled` resolves `id_emby`'s real `file_id` via
+        // `get_dir_by_path` + `search_file_in_dir`, deletes it remotely, removes `.strm`, and marks purged.
+        state.config.write().emby.delete_remote_115_enabled = true;
+        let purged_2 = run_delayed_pending_deletions_once(&state).await.unwrap();
+        assert_eq!(purged_2, 1);
+        assert_eq!(
+            *mock_driver.deleted_ids.lock().unwrap(),
+            vec!["fid_resolved_exists".to_owned()]
+        );
+        let row_emby_2 = state.store.get_pending_deletion(id_emby).await.unwrap().unwrap();
+        assert_eq!(row_emby_2.status, "purged");
+        assert!(!strm_exists.exists(), "purged remote row must clean local .strm");
+    }
+
+    #[tokio::test]
+    async fn wave21_b4_enqueue_wash_deletion_driver_fallback_and_same_physical_file_guard() {
+        struct AliasAwareWashDriver {
+            entries: Vec<VfsFile>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for AliasAwareWashDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                if norm == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "d_movies".into(),
+                        name: "Movies".into(),
+                        path: norm,
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(format!("dir not found: {norm}")))
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(self
+                    .entries
+                    .iter()
+                    .filter(|e| e.parent_id == dir_id)
+                    .cloned()
+                    .collect())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.entries.clone())
+            }
+            async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> Result<DownloadInfo> {
+                Err(HexError::Unsupported("not needed".into()))
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> Result<String> {
+                Err(HexError::Unsupported("not needed".into()))
+            }
+            async fn move_files(&self, _dst_dir_id: &str, _file_ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _renames: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &Path,
+                _remote_dir_id: &str,
+                _remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                Err(HexError::Unsupported("not needed".into()))
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_changes(&self, _since_ts: usize, _limit: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let drv = Arc::new(AliasAwareWashDriver {
+            entries: vec![
+                VfsFile {
+                    id: "fid_old_drv".into(),
+                    parent_id: "d_movies".into(),
+                    name: "Old1080p.mkv".into(),
+                    path: "/Movies/Old1080p.mkv".into(),
+                    size: 4096,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "fid_new_drv".into(),
+                    parent_id: "d_movies".into(),
+                    name: "New2160p.mkv".into(),
+                    path: "/Movies/New2160p.mkv".into(),
+                    size: 8192,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "fid_same_phys".into(),
+                    parent_id: "d_movies".into(),
+                    name: "AliasOld.mkv".into(),
+                    path: "/Movies/AliasOld.mkv".into(),
+                    size: 5555,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "fid_same_phys".into(),
+                    parent_id: "d_movies".into(),
+                    name: "AliasNew.mkv".into(),
+                    path: "/Movies/AliasNew.mkv".into(),
+                    size: 5555,
+                    ..Default::default()
+                },
+            ],
+        });
+        state.drivers.register("115", drv);
+
+        let wash = ServerWashCleanupBackend {
+            state: state.clone(),
+        };
+
+        // 1. Cache miss + empty old_remote_file_id -> resolves file_id & size_bytes via driver!
+        let del_id = wash
+            .enqueue_wash_deletion(&WashDeletionRequest {
+                storage_id: "115".into(),
+                old_remote_path: "/Movies/Old1080p.mkv".into(),
+                old_remote_file_id: String::new(),
+                new_remote_path: "/Movies/New2160p.mkv".into(),
+                reason: "wash upgrade".into(),
+            })
+            .await
+            .unwrap();
+        let row = state.store.get_pending_deletion(del_id).await.unwrap().unwrap();
+        assert_eq!(row.remote_file_id, "fid_old_drv");
+        assert_eq!(row.size_bytes, 4096);
+
+        // 2. Cache miss + unresolved path -> returns Err and writes NO pending deletion row.
+        let err_missing = wash
+            .enqueue_wash_deletion(&WashDeletionRequest {
+                storage_id: "115".into(),
+                old_remote_path: "/Movies/Ghost.mkv".into(),
+                old_remote_file_id: String::new(),
+                new_remote_path: "/Movies/New2160p.mkv".into(),
+                reason: "ghost file".into(),
+            })
+            .await
+            .expect_err("unresolved old_remote_path must fail instead of enqueueing empty file_id");
+        assert!(err_missing.to_string().contains("定位待回收旧云端文件"));
+
+        // 3. Same physical cloud object (`old_file_id == new_file_id`) -> protected, returns Err!
+        let err_same = wash
+            .enqueue_wash_deletion(&WashDeletionRequest {
+                storage_id: "115".into(),
+                old_remote_path: "/Movies/AliasOld.mkv".into(),
+                old_remote_file_id: String::new(),
+                new_remote_path: "/Movies/AliasNew.mkv".into(),
+                reason: "same object alias".into(),
+            })
+            .await
+            .expect_err("same physical file_id must be rejected to protect sole copy");
+        assert!(err_same.to_string().contains("同一物理对象"));
+
+        let (total_rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pending_deletions")
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            total_rows, 1,
+            "only the valid resolved distinct wash row may be enqueued"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave21_b4_part_followup_filters_hexpool_when_disabled_and_enforces_source_whitelist() {
+        struct RecordingShareDriver {
+            inner: InMemoryCloudDriver,
+            received_shares: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for RecordingShareDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                self.inner.account_name()
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, ua).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn receive_share(
+                &self,
+                share_code: &str,
+                _receive_code: &str,
+                target_dir_id: &str,
+            ) -> Result<()> {
+                self.received_shares
+                    .lock()
+                    .unwrap()
+                    .push(share_code.to_owned());
+                let mut files = self.inner.files.lock().unwrap();
+                files.insert(
+                    format!("f_share_{share_code}"),
+                    VfsFile {
+                        id: format!("f_share_{share_code}"),
+                        parent_id: target_dir_id.to_owned(),
+                        name: "Variety.Guard.2025.S01E03.Part2.1080p.mkv".into(),
+                        is_dir: false,
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(since_ts, limit).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.subscription.default_save_dir = "/Inbox".into();
+            cfg.hexpool.enabled = false;
+        }
+        let drv = Arc::new(RecordingShareDriver {
+            inner: InMemoryCloudDriver::new(vec![]).with_dir("/Inbox", "d_inbox"),
+            received_shares: Mutex::new(Vec::new()),
+        });
+        state.drivers.register("115", drv.clone());
+
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let media = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 240333,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: "Variety Guard".into(),
+            original_title: "Variety Guard".into(),
+            year: 2025,
+            status: "Returning Series".into(),
+            release_date: "2025-01-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        let media_id = state.store.upsert_media_item(&media).await.unwrap();
+        let sub_id = state
+            .store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "auto".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[]".into(),
+                upgrade_enabled: false,
+                source_ids_json: r#"["dian115-main"]"#.into(),
+                downloader_id: String::new(),
+                last_activity_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 3,
+                in_scope: true,
+                air_date: "2025-01-15".into(),
+                status: "fulfilled".into(),
+                search_attempts: 1,
+                current_file_path: "/TV/Variety Guard/S01E03.Part1.mkv".into(),
+                current_storage_id: "115".into(),
+                active_info_hash: String::new(),
+                emby_synced: true,
+                grabbed_at: Some(now_iso.clone()),
+                fulfilled_at: Some(now_iso.clone()),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        let wid = state.store.list_wanted_items(sub_id).await.unwrap()[0].id;
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                fulfilled_parts: vec![1],
+                part_window_until: Some(now + ChronoDuration::days(3)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let cand_hexpool = CandidateInput {
+            fingerprint: "fp-b4-hexpool".into(),
+            source_instance_id: "legacy-feed".into(),
+            source_kind: "cloud_share".into(),
+            provider: "hexpool".into(),
+            title: "Variety.Guard.2025.S01E03.Part2.2160p.mkv".into(),
+            tmdb_id: 240333,
+            download_url: "https://115cdn.com/s/sw_hexpool_blocked?password=abcd".into(),
+            receive_code: "abcd".into(),
+            size_bytes: 4_000_000_000,
+            ..Default::default()
+        };
+        let cand_hexpool_rapid = CandidateInput {
+            fingerprint: "fp-b4-hexpool-rapid".into(),
+            source_instance_id: "hexpool".into(),
+            source_kind: "hexpool_rapid".into(),
+            provider: "hexpool_rapid".into(),
+            title: "Variety.Guard.2025.S01E03.Part2.2160p.mkv".into(),
+            tmdb_id: 240333,
+            download_url: "https://115cdn.com/s/sw_hprapid_blocked?password=abcd".into(),
+            receive_code: "abcd".into(),
+            size_bytes: 4_000_000_000,
+            ..Default::default()
+        };
+        let cand_unbound = CandidateInput {
+            fingerprint: "fp-b4-unbound".into(),
+            source_instance_id: "tg-unbound".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            title: "Variety.Guard.2025.S01E03.Part2.2160p.mkv".into(),
+            tmdb_id: 240333,
+            download_url: "https://115cdn.com/s/sw_unbound_blocked?password=abcd".into(),
+            receive_code: "abcd".into(),
+            size_bytes: 3_000_000_000,
+            ..Default::default()
+        };
+        let cand_bound = CandidateInput {
+            fingerprint: "fp-b4-bound".into(),
+            source_instance_id: "dian115-main".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            title: "Variety.Guard.2025.S01E03.Part2.1080p.mkv".into(),
+            tmdb_id: 240333,
+            download_url: "https://115cdn.com/s/sw_bound_allowed?password=abcd".into(),
+            receive_code: "abcd".into(),
+            size_bytes: 2_000_000_000,
+            ..Default::default()
+        };
+
+        // 1. HexPool-only plan with `cfg.hexpool.enabled = false` must be completely dropped!
+        let hexpool_only_plan = PartFollowupPlan {
+            wanted_id: wid,
+            season_number: 1,
+            episode_number: 3,
+            missing_part_num: 2,
+            fulfilled_parts: vec![1],
+            candidate_fingerprint: cand_hexpool.fingerprint.clone(),
+            candidate_title: cand_hexpool.title.clone(),
+            candidate_fingerprints: vec![
+                cand_hexpool.fingerprint.clone(),
+                cand_hexpool_rapid.fingerprint.clone(),
+            ],
+            candidates: vec![cand_hexpool.clone(), cand_hexpool_rapid.clone()],
+        };
+        let cfg_snap = state.config_snapshot();
+        let (_, name_by_id) = plugin_instance_name_map(&cfg_snap);
+        let sub_row = state.store.get_subscription(sub_id).await.unwrap().unwrap();
+        let filtered_hp = filter_part_followup_plans_for_subscription(
+            &cfg_snap,
+            &sub_row,
+            &name_by_id,
+            vec![hexpool_only_plan.clone()],
+        );
+        assert!(
+            filtered_hp.is_empty(),
+            "disabled hexpool must strip hexpool/hexpool_rapid part-followup plans"
+        );
+        let dispatched_hp = dispatch_part_followup_plans_for_subscription(
+            &state,
+            sub_id,
+            &media,
+            &[hexpool_only_plan],
+            &[],
+            &QualityPreference::default(),
+            now,
+        )
+        .await;
+        assert_eq!(dispatched_hp, 0);
+        assert!(drv.received_shares.lock().unwrap().is_empty());
+
+        // 2. Mixed plan (hexpool + unbound tg + bound dian115-main): ONLY bound source dispatches!
+        let mixed_plan = PartFollowupPlan {
+            wanted_id: wid,
+            season_number: 1,
+            episode_number: 3,
+            missing_part_num: 2,
+            fulfilled_parts: vec![1],
+            candidate_fingerprint: cand_hexpool.fingerprint.clone(),
+            candidate_title: cand_hexpool.title.clone(),
+            candidate_fingerprints: vec![
+                cand_hexpool.fingerprint.clone(),
+                cand_unbound.fingerprint.clone(),
+                cand_bound.fingerprint.clone(),
+            ],
+            candidates: vec![cand_hexpool, cand_unbound, cand_bound],
+        };
+        let dispatched_mixed = dispatch_part_followup_plans_for_subscription(
+            &state,
+            sub_id,
+            &media,
+            &[mixed_plan],
+            &[],
+            &QualityPreference::default(),
+            now,
+        )
+        .await;
+        assert_eq!(dispatched_mixed, 1);
+        assert_eq!(
+            *drv.received_shares.lock().unwrap(),
+            vec!["sw_bound_allowed".to_owned()],
+            "part follow-up dispatch must strictly filter out disabled HexPool and unbound sources"
+        );
+    }
+
+    #[test]
+    fn wave21_b4_collect_same_uid_115_aliases_aggregates_multi_terminal_names_and_logical_refs() {
+        let mut cfg = HexgateConfig::default();
+        cfg.cookies.main_cookies = vec![
+            hexgate_core::CookieAccount {
+                name: "主账号 115 Web".into(),
+                enabled: true,
+                cookie: "UID=12345_A1_1700000001; CID=aaa; SEID=bbb".into(),
+                ..Default::default()
+            },
+            hexgate_core::CookieAccount {
+                name: "主账号 115 App".into(),
+                enabled: true,
+                cookie: "UID=12345_R1_1700000002; CID=ccc; SEID=ddd".into(),
+                ..Default::default()
+            },
+            hexgate_core::CookieAccount {
+                name: "家庭主盘 (PC)".into(),
+                enabled: true,
+                cookie: "UID=12345_P1_1700000003; CID=eee; SEID=fff".into(),
+                ..Default::default()
+            },
+            hexgate_core::CookieAccount {
+                name: "禁用终端 115 iOS".into(),
+                enabled: false,
+                cookie: "UID=12345_I1_1700000004; CID=ggg; SEID=hhh".into(),
+                ..Default::default()
+            },
+            hexgate_core::CookieAccount {
+                name: "空Cookie终端".into(),
+                enabled: true,
+                cookie: "   ".into(),
+                ..Default::default()
+            },
+            hexgate_core::CookieAccount {
+                name: "副账号 115 Web".into(),
+                enabled: true,
+                cookie: "UID=99999_A1_1700000005; CID=xxx; SEID=yyy".into(),
+                ..Default::default()
+            },
+        ];
+
+        let aliases = collect_same_uid_115_aliases(&cfg, "uid:12345");
+        assert_eq!(
+            aliases,
+            vec![
+                "主账号 115 Web".to_owned(),
+                "主账号".to_owned(),
+                "主账号 115 App".to_owned(),
+                "家庭主盘 (PC)".to_owned(),
+                "家庭主盘".to_owned(),
+            ],
+            "must collect all enabled same-UID terminal slot names + deduplicated logical names"
+        );
+        assert!(collect_same_uid_115_aliases(&cfg, "").is_empty());
+        assert_eq!(
+            collect_same_uid_115_aliases(&cfg, "uid:99999"),
+            vec!["副账号 115 Web".to_owned(), "副账号".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave21_b4_economy_loop_recovers_stale_pending_redeem_orders_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let eco = &state.services.economy;
+        eco.save_economy_settings(&hexgate_services::EconomySettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        eco.save_shop_item(&hexgate_services::PointsShopItemRow {
+            id: "shop_b4_pending".into(),
+            name: "7天续费".into(),
+            description: String::new(),
+            item_type: "renew_days".into(),
+            cost_granules: 120,
+            duration_days: 7,
+            ip_delta: 0,
+            group_id: String::new(),
+            valid_days: 0,
+            stock: 10,
+            sold: 3,
+            per_user_limit: 5,
+            badge: String::new(),
+            features_json: "[]".into(),
+            enabled: true,
+            sort_order: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .unwrap();
+        eco.ensure_user_account("u-b4-stale", "stale_user")
+            .await
+            .unwrap();
+        eco.ensure_user_account("u-b4-fresh", "fresh_user")
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let stale_ts = (now
+            - ChronoDuration::seconds(
+                hexgate_services::economy::DEFAULT_STALE_PENDING_REDEEM_SECS + 120,
+            ))
+        .to_rfc3339();
+        let fresh_ts = (now - ChronoDuration::seconds(30)).to_rfc3339();
+
+        for (oid, uid, uname, ts) in [
+            ("rdm_b4_stale", "u-b4-stale", "stale_user", &stale_ts),
+            ("rdm_b4_fresh", "u-b4-fresh", "fresh_user", &fresh_ts),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO points_redeem_orders
+                   (id, emby_user_id, emby_user_name, item_id, item_name, item_type, cost_granules,
+                    status, result_summary, result_json, expires_at, revert_payload_json, created_at, updated_at)
+                   VALUES (?, ?, ?, 'shop_b4_pending', '7天续费', 'renew_days', 120, 'pending', '', '{}', NULL, '', ?, ?)"#,
+            )
+            .bind(oid)
+            .bind(uid)
+            .bind(uname)
+            .bind(ts)
+            .bind(ts)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(run_economy_and_payment_loop(state.clone(), cancel_rx));
+
+        let mut recovered_stale = false;
+        for _ in 0..40 {
+            let (st,): (String,) =
+                sqlx::query_as("SELECT status FROM points_redeem_orders WHERE id = 'rdm_b4_stale'")
+                    .fetch_one(state.store.pool())
+                    .await
+                    .unwrap();
+            if st == "failed" {
+                recovered_stale = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            recovered_stale,
+            "run_economy_and_payment_loop must recover stale pending redeem orders on startup even when grace_enabled=false"
+        );
+        assert_eq!(eco.get_user_balance("u-b4-stale").await.unwrap(), 120);
+        let (sold_after,): (i64,) =
+            sqlx::query_as("SELECT sold FROM points_shop_items WHERE id = 'shop_b4_pending'")
+                .fetch_one(state.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(sold_after, 2);
+
+        let (st_fresh,): (String,) =
+            sqlx::query_as("SELECT status FROM points_redeem_orders WHERE id = 'rdm_b4_fresh'")
+                .fetch_one(state.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            st_fresh, "pending",
+            "fresh pending order within timeout must remain pending"
+        );
+
+        let _ = cancel_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("economy loop must exit cleanly on cancel");
     }
 }

@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{watch, Notify};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::auth::{EmbyTokenCacheEntry, PublicRateLimiter};
@@ -1266,6 +1266,17 @@ impl PostUploadHook for ServerPostUploadHook {
         Self: 'async_trait,
     {
         Box::pin(async move {
+            // Wave 21 D2-P1-1: Defense-in-depth guard — ephemeral/ad-hoc uploads are never bound
+            // to `cfg.upload.tasks[task_index]` and must skip post-upload hooks entirely.
+            if event.ephemeral {
+                debug!(
+                    task = %event.task_name,
+                    task_index = event.task_index,
+                    "post-upload hook skipped for ephemeral upload run"
+                );
+                return;
+            }
+
             let mut cloud_paths: Vec<String> = event
                 .uploaded_files
                 .iter()
@@ -1280,6 +1291,19 @@ impl PostUploadHook for ServerPostUploadHook {
 
             // 1. Optional post-upload organizer linkage (when configured via upload task extra fields)
             if let Some(upload_task) = cfg.upload.tasks.get(event.task_index) {
+                let cfg_task_name = upload_task.name.trim();
+                let event_task_name = event.task_name.trim();
+                let task_name_mismatch = !cfg_task_name.is_empty()
+                    && !event_task_name.is_empty()
+                    && cfg_task_name != event_task_name;
+                if task_name_mismatch {
+                    warn!(
+                        task_index = event.task_index,
+                        config_task_name = %cfg_task_name,
+                        event_task_name = %event_task_name,
+                        "post-upload organizer trigger skipped: upload task index/name mismatch"
+                    );
+                } else {
                 let auto_org = upload_task
                     .extra
                     .get("auto_organize")
@@ -1375,6 +1399,7 @@ impl PostUploadHook for ServerPostUploadHook {
                             }
                         }
                     }
+                }
                 }
             }
 
@@ -1872,24 +1897,167 @@ fn yaml_extra_list_delimited(inst: &PluginInstanceConfig, key: &str) -> Vec<Stri
     out
 }
 
-fn build_remote_plugin_instance_json(
+fn is_direct_proxy_override(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "direct" | "none" | "off"
+    )
+}
+
+fn is_known_source_plugin_type(plugin_id: &str) -> bool {
+    matches!(
+        plugin_id.trim().to_ascii_lowercase().as_str(),
+        "tg" | "pansou" | "anime" | "pt" | "torznab" | "dian115" | "rss" | "mikan" | "nyaa"
+            | "dmhy"
+    )
+}
+
+fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 & 0xff0f) == 0xff02
+                || (seg0 & 0xff0f) == 0xff01
+        }
+    }
+}
+
+/// Mirror Go `isPrivateOrLocalBaseURL`: returns `true` for localhost, `.local`/`.lan`/`.internal`
+/// hostnames, and loopback/private/link-local/unspecified IP literals so global `system.proxy` is
+/// never injected for LAN/local plugin targets.
+pub(crate) fn is_private_or_local_base_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(s) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || host == "host.docker.internal"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return is_private_or_local_ip(ip);
+    }
+    false
+}
+
+fn json_map_trimmed_str(map: &serde_json::Map<String, Value>, key: &str) -> String {
+    match map.get(key) {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn is_source_plugin_for_proxy_inheritance(
+    inst: &PluginInstanceConfig,
+    plugin_id: &str,
+    plugin_category_hint: Option<&str>,
+) -> bool {
+    if inst.normalized_category() == "source" {
+        return true;
+    }
+    if let Some(cat) = plugin_category_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return cat.eq_ignore_ascii_case("source");
+    }
+    is_known_source_plugin_type(plugin_id)
+}
+
+fn resolve_instance_target_base_url(
+    inst: &PluginInstanceConfig,
+    extra_map: &serde_json::Map<String, Value>,
+) -> String {
+    if !inst.base_url.trim().is_empty() {
+        return inst.base_url.trim().to_owned();
+    }
+    for key in ["base_url", "url", "api_url", "endpoint"] {
+        let val = json_map_trimmed_str(extra_map, key);
+        if !val.is_empty() {
+            return val;
+        }
+    }
+    String::new()
+}
+
+/// Unified external UDS plugin instance RPC config builder (aligned with Go
+/// `internal/server/plugin_api.go::toPluginRPCConfigWithSystem`):
+/// - Treats blank/whitespace `extra["proxy_url"]` / `extra["proxy"]` as unconfigured.
+/// - Only inherits `global_proxy` for `source` plugins when no explicit proxy is set and the
+///   target `base_url` (from `inst.base_url` or `extra["base_url"]`/`extra["url"]`/etc.) is NOT
+///   loopback/LAN/private.
+/// - Marks `extra["_proxy_source"]` as `"direct"` / `"instance"` / `"system"` aligned with Go.
+pub(crate) fn build_remote_plugin_instance_json(
     inst: &PluginInstanceConfig,
     id: &str,
     plugin_id: &str,
-    effective_proxy: &str,
+    global_proxy: &str,
+    plugin_category_hint: Option<&str>,
 ) -> Value {
     let mut extra_map = match serde_json::to_value(&inst.extra) {
         Ok(Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     };
-    if !effective_proxy.trim().is_empty()
-        && !extra_map.contains_key("proxy_url")
-        && !extra_map.contains_key("proxy")
-    {
-        extra_map.insert(
-            "proxy_url".to_owned(),
-            Value::String(effective_proxy.trim().to_owned()),
-        );
+    if is_source_plugin_for_proxy_inheritance(inst, plugin_id, plugin_category_hint) {
+        let raw_proxy = {
+            let p1 = json_map_trimmed_str(&extra_map, "proxy_url");
+            if !p1.is_empty() {
+                p1
+            } else {
+                json_map_trimmed_str(&extra_map, "proxy")
+            }
+        };
+        if is_direct_proxy_override(&raw_proxy) {
+            extra_map.insert("_proxy_source".to_owned(), Value::String("direct".to_owned()));
+        } else if !raw_proxy.is_empty() {
+            extra_map.insert(
+                "_proxy_source".to_owned(),
+                Value::String("instance".to_owned()),
+            );
+        } else {
+            let sp = global_proxy.trim();
+            let target_base_url = resolve_instance_target_base_url(inst, &extra_map);
+            if !sp.is_empty() && !is_private_or_local_base_url(&target_base_url) {
+                extra_map.insert("proxy_url".to_owned(), Value::String(sp.to_owned()));
+                extra_map.insert("_proxy_source".to_owned(), Value::String("system".to_owned()));
+            }
+        }
     }
     json!({
         "id": id,
@@ -2873,28 +3041,26 @@ impl AppState {
         Ok(src)
     }
 
-    /// Build the remote UDS plugin instance configuration JSON payload with effective proxy
-    /// resolution (`extra.proxy_url` > `extra.proxy` > `cfg.system.proxy`).
+    /// Build the remote UDS plugin instance configuration JSON payload with Go-aligned
+    /// `system.proxy` inheritance and private/local `base_url` exclusion.
     pub(crate) fn build_remote_plugin_instance_config_json(
         &self,
         inst: &PluginInstanceConfig,
         effective_id: &str,
         plugin_id: &str,
     ) -> Value {
-        let effective_proxy = {
-            let p = yaml_extra_str(inst, "proxy_url");
-            if !p.is_empty() {
-                p
-            } else {
-                let p2 = yaml_extra_str(inst, "proxy");
-                if !p2.is_empty() {
-                    p2
-                } else {
-                    self.config.read().system.proxy.trim().to_owned()
-                }
-            }
-        };
-        build_remote_plugin_instance_json(inst, effective_id, plugin_id, &effective_proxy)
+        let global_proxy = self.config.read().system.proxy.clone();
+        let category_hint = self
+            .plugin_host
+            .get_running_plugin(plugin_id)
+            .map(|s| s.category);
+        build_remote_plugin_instance_json(
+            inst,
+            effective_id,
+            plugin_id,
+            &global_proxy,
+            category_hint.as_deref(),
+        )
     }
 
     /// Low-level helper to fetch or build a long-lived `Dian115Source` keyed by `(instance_id, fingerprint)`.
@@ -4436,7 +4602,13 @@ impl AppState {
 
         // 0. External UDS plugin override/extension support (takes precedence over built-ins)
         if let Some(ext) = self.plugin_host.get_running_plugin(&kind) {
-            let cfg_json = build_remote_plugin_instance_json(inst, id, &kind, &effective_proxy);
+            let cfg_json = build_remote_plugin_instance_json(
+                inst,
+                id,
+                &kind,
+                global_proxy.unwrap_or(""),
+                Some(ext.category.as_str()),
+            );
             let host_policy = Some(Arc::new(self.services.filemanager.host_policies().clone()));
             match ext.category.as_str() {
                 "storage" => {
@@ -7647,5 +7819,404 @@ mod tests {
         assert_eq!(info2.location, "中国 · 广东 · 深圳");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave21_b2_d2_p1_1_post_upload_hook_skips_ephemeral_and_task_name_mismatch() {
+        use std::sync::atomic::AtomicUsize;
+
+        use hexgate_core::{
+            BehaviorEvent, DownloadInfo, OrganizerTaskConfig, SpaceInfo, StrmTaskConfig,
+            UploadTaskConfig, VfsFile,
+        };
+        use hexgate_upload::UploadJobResult;
+
+        struct CountingLocalDriver {
+            inner: LocalFsDriver,
+            get_dir_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageDriver for CountingLocalDriver {
+            fn kind(&self) -> VfsKind {
+                self.inner.kind()
+            }
+            fn account_name(&self) -> &str {
+                self.inner.account_name()
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.get_dir_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(
+                &self,
+                pick_code: &str,
+                user_agent: &str,
+            ) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, user_agent).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn list_changes(
+                &self,
+                offset: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(offset, limit).await
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let media_root = dir.path().join("media");
+        let inbox_dir = media_root.join("Inbox");
+        let strm_dir = dir.path().join("strm_out");
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        std::fs::create_dir_all(&strm_dir).unwrap();
+        // Create a non-video stub so organizer completes locally with zero network calls
+        // after invoking `driver.get_dir_by_path`, plus an `.mkv` to test STRM skipping.
+        std::fs::write(inbox_dir.join("note.txt"), b"stub").unwrap();
+        std::fs::write(inbox_dir.join("Movie.2024.mkv"), b"fake-mkv").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let get_dir_calls = Arc::new(AtomicUsize::new(0));
+        state.drivers.register(
+            "local_hook",
+            Arc::new(CountingLocalDriver {
+                inner: LocalFsDriver::new("local_hook", &media_root),
+                get_dir_calls: get_dir_calls.clone(),
+            }),
+        );
+
+        {
+            let mut cfg = state.config.write();
+            let mut extra = BTreeMap::new();
+            extra.insert("auto_organize".into(), serde_yaml_ng::Value::Bool(true));
+            extra.insert(
+                "organizer_task_index".into(),
+                serde_yaml_ng::Value::Number(0.into()),
+            );
+            cfg.upload.tasks = vec![UploadTaskConfig {
+                name: "TaskA".into(),
+                local_dir: inbox_dir.to_string_lossy().into_owned(),
+                remote_dir: "/Inbox".into(),
+                account_name: "local_hook".into(),
+                enabled: true,
+                extra,
+                ..Default::default()
+            }];
+            cfg.organizer.tasks = vec![OrganizerTaskConfig {
+                name: "Org0".into(),
+                enabled: true,
+                source_path: "/Inbox".into(),
+                movie_dest_path: "/Library/Movies".into(),
+                tv_dest_path: "/Library/TV".into(),
+                driver_name: "local_hook".into(),
+                ..Default::default()
+            }];
+            cfg.strm.tasks = vec![StrmTaskConfig {
+                name: "Strm0".into(),
+                enabled: true,
+                storage_type: "local".into(),
+                storage_name: "local_hook".into(),
+                path: "/Inbox".into(),
+                output_dir: strm_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            }];
+        }
+
+        let hook = ServerPostUploadHook {
+            config: state.config.clone(),
+            store: state.store.clone(),
+            logs: state.logs.clone(),
+            events: state.events.clone(),
+            pool115: state.pool115.clone(),
+            drivers: state.drivers.clone(),
+            strm: state.strm.clone(),
+            notifier: state.notifier.clone(),
+            tmdb_client: state.tmdb_client.clone(),
+            douban_client: state.douban_client.clone(),
+        };
+
+        let uploaded_txt = vec![UploadJobResult {
+            local_path: inbox_dir.join("note.txt").to_string_lossy().into_owned(),
+            remote_path: "/Inbox/note.txt".into(),
+            file_size: 4,
+            rapid: false,
+            skipped_existing: false,
+            deleted_local: false,
+            sha1: String::new(),
+            ed2k: String::new(),
+        }];
+        let uploaded_mkv = vec![UploadJobResult {
+            local_path: inbox_dir.join("Movie.2024.mkv").to_string_lossy().into_owned(),
+            remote_path: "/Inbox/Movie.2024.mkv".into(),
+            file_size: 8,
+            rapid: false,
+            skipped_existing: false,
+            deleted_local: false,
+            sha1: String::new(),
+            ed2k: String::new(),
+        }];
+
+        // 1. ephemeral = true -> early return: neither organizer nor STRM should touch driver/fs
+        hook.on_upload_completed(PostUploadEvent {
+            task_index: 0,
+            task_name: "TaskA".into(),
+            driver_name: "local_hook".into(),
+            remote_dir: "/Inbox".into(),
+            uploaded_files: uploaded_mkv.clone(),
+            generate_strm: true,
+            strm_task_index: 0,
+            ephemeral: true,
+        })
+        .await;
+        assert_eq!(
+            get_dir_calls.load(Ordering::SeqCst),
+            0,
+            "ephemeral upload must skip post-upload organizer and STRM hooks"
+        );
+        assert!(
+            !strm_dir.join("Inbox").join("Movie.2024.strm").exists()
+                && !strm_dir.join("Movie.2024.strm").exists(),
+            "ephemeral upload must not generate STRM files"
+        );
+
+        // 2. ephemeral = false, task_name mismatch ("OtherTask" != "TaskA") -> skip organizer
+        hook.on_upload_completed(PostUploadEvent {
+            task_index: 0,
+            task_name: "OtherTask".into(),
+            driver_name: "local_hook".into(),
+            remote_dir: "/Inbox".into(),
+            uploaded_files: uploaded_txt.clone(),
+            generate_strm: false,
+            strm_task_index: -1,
+            ephemeral: false,
+        })
+        .await;
+        assert_eq!(
+            get_dir_calls.load(Ordering::SeqCst),
+            0,
+            "mismatched task_name at task_index must skip post-upload organizer trigger"
+        );
+
+        // 3. Control baseline: ephemeral = false and matching task_name ("TaskA") -> triggers organizer
+        hook.on_upload_completed(PostUploadEvent {
+            task_index: 0,
+            task_name: "  TaskA  ".into(),
+            driver_name: "local_hook".into(),
+            remote_dir: "/Inbox".into(),
+            uploaded_files: uploaded_txt,
+            generate_strm: false,
+            strm_task_index: -1,
+            ephemeral: false,
+        })
+        .await;
+        assert!(
+            get_dir_calls.load(Ordering::SeqCst) >= 1,
+            "matching non-ephemeral task should invoke post-upload organizer (get_dir_by_path)"
+        );
+    }
+
+    #[test]
+    fn wave21_b2_d4_p2_1_remote_plugin_instance_proxy_inheritance_and_private_url_exclusion() {
+        let sys_proxy = "http://127.0.0.1:7890";
+
+        // 1. Source plugin with empty-string `proxy_url: ""` inherits system.proxy & sets _proxy_source=system
+        let mut extra_blank = BTreeMap::new();
+        extra_blank.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
+        let inst_blank = PluginInstanceConfig {
+            id: "pt-1".into(),
+            name: "PT One".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://pt.example.com".into(),
+            extra: extra_blank,
+            ..Default::default()
+        };
+        let cfg_blank =
+            build_remote_plugin_instance_json(&inst_blank, "pt-1", "pt", sys_proxy, Some("source"));
+        assert_eq!(cfg_blank["extra"]["proxy_url"], sys_proxy);
+        assert_eq!(cfg_blank["extra"]["_proxy_source"], "system");
+
+        // 2. Source plugin with whitespace `proxy_url` and private/local base_url (both inst.base_url and extra.base_url/url)
+        //    must NOT inherit system.proxy
+        let private_urls = [
+            "http://localhost:8080",
+            "http://sub.localhost/api",
+            "http://127.0.0.1:9000",
+            "http://[::1]:8080/api",
+            "http://10.0.0.5:8080",
+            "http://172.16.0.2:8080",
+            "http://172.31.255.1:8080",
+            "http://192.168.1.20:8080",
+            "http://169.254.10.20:8080",
+            "http://nas.local:8080",
+            "http://service.lan:8080",
+            "http://host.docker.internal:8080",
+        ];
+        for raw_url in private_urls {
+            assert!(
+                is_private_or_local_base_url(raw_url),
+                "expected private/local detection for {raw_url}"
+            );
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "proxy_url".into(),
+                serde_yaml_ng::Value::String("   ".into()),
+            );
+            let inst_priv = PluginInstanceConfig {
+                id: "src-priv".into(),
+                plugin_type: "pansou".into(),
+                category: "source".into(),
+                base_url: raw_url.into(),
+                extra,
+                ..Default::default()
+            };
+            let out = build_remote_plugin_instance_json(
+                &inst_priv,
+                "src-priv",
+                "pansou",
+                sys_proxy,
+                Some("source"),
+            );
+            assert_eq!(
+                out["extra"]["proxy_url"], "   ",
+                "private base_url {raw_url} must not receive system.proxy"
+            );
+            assert!(
+                out["extra"].get("_proxy_source").is_none(),
+                "private base_url {raw_url} must not set _proxy_source"
+            );
+        }
+
+        // Also check private target stored inside extra["base_url"] or extra["url"] when inst.base_url is empty
+        for extra_key in ["base_url", "url"] {
+            let mut extra = BTreeMap::new();
+            extra.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
+            extra.insert(
+                extra_key.into(),
+                serde_yaml_ng::Value::String("http://192.168.1.88:9117".into()),
+            );
+            let inst_extra_priv = PluginInstanceConfig {
+                id: "src-extra-priv".into(),
+                plugin_type: "custom_src".into(),
+                base_url: String::new(),
+                extra,
+                ..Default::default()
+            };
+            let out = build_remote_plugin_instance_json(
+                &inst_extra_priv,
+                "src-extra-priv",
+                "custom_src",
+                sys_proxy,
+                Some("source"),
+            );
+            assert_eq!(out["extra"]["proxy_url"], "");
+            assert!(out["extra"].get("_proxy_source").is_none());
+        }
+
+        // 3. Explicit instance proxy_url sets `_proxy_source = "instance"`
+        let mut extra_inst = BTreeMap::new();
+        extra_inst.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://10.0.0.2:8888".into()),
+        );
+        let inst_explicit = PluginInstanceConfig {
+            id: "pt-explicit".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://pt.example.com".into(),
+            extra: extra_inst,
+            ..Default::default()
+        };
+        let out_explicit = build_remote_plugin_instance_json(
+            &inst_explicit,
+            "pt-explicit",
+            "pt",
+            sys_proxy,
+            Some("source"),
+        );
+        assert_eq!(out_explicit["extra"]["proxy_url"], "http://10.0.0.2:8888");
+        assert_eq!(out_explicit["extra"]["_proxy_source"], "instance");
+
+        // 4. Direct proxy override (`direct`/`none`/`off`) sets `_proxy_source = "direct"`
+        for override_val in ["direct", "none", "OFF"] {
+            let mut extra_dir = BTreeMap::new();
+            extra_dir.insert(
+                "proxy_url".into(),
+                serde_yaml_ng::Value::String(override_val.into()),
+            );
+            let inst_dir = PluginInstanceConfig {
+                id: "pt-dir".into(),
+                plugin_type: "pt".into(),
+                base_url: "https://pt.example.com".into(),
+                extra: extra_dir,
+                ..Default::default()
+            };
+            let out_dir = build_remote_plugin_instance_json(
+                &inst_dir,
+                "pt-dir",
+                "pt",
+                sys_proxy,
+                Some("source"),
+            );
+            assert_eq!(out_dir["extra"]["proxy_url"], override_val);
+            assert_eq!(out_dir["extra"]["_proxy_source"], "direct");
+        }
+
+        // 5. Non-source plugin (storage) does NOT inherit system.proxy
+        let inst_storage = PluginInstanceConfig {
+            id: "dav-1".into(),
+            plugin_type: "webdav".into(),
+            category: "storage".into(),
+            base_url: "https://dav.example.com".into(),
+            ..Default::default()
+        };
+        let out_storage = build_remote_plugin_instance_json(
+            &inst_storage,
+            "dav-1",
+            "webdav",
+            sys_proxy,
+            Some("storage"),
+        );
+        assert!(out_storage["extra"].get("proxy_url").is_none());
+        assert!(out_storage["extra"].get("_proxy_source").is_none());
     }
 }

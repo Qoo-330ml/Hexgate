@@ -1736,6 +1736,23 @@ impl PostDeliveryOrchestrator {
             })
             .await?;
 
+        // Bind any active `download_episode_claims` rows (whether created by `try_claim_episode`
+        // or `acquire_episode_claims_batch`) to `attempt_id` immediately so failure/reselect/wash
+        // release paths (`release_episode_claims_by_attempt`) can accurately delete them.
+        let claim_task_id = if !tracking_hash.is_empty() {
+            tracking_hash.as_str()
+        } else {
+            input.candidate_fingerprint.trim()
+        };
+        self.bind_existing_episode_claims_to_attempt(
+            sub.id,
+            &media,
+            &matched_units,
+            attempt_id,
+            claim_task_id,
+        )
+        .await?;
+
         let mut pipeline_job_id: Option<i64> = None;
         let mut attempt_status = "active".to_owned();
         if is_instant_cloud && input.create_pipeline_job_for_cloud {
@@ -3310,10 +3327,7 @@ impl PostDeliveryOrchestrator {
                     w.fulfilled_at = Some(now_str.clone());
                     self.store.upsert_wanted_item(&w).await?;
                     save_wanted_selection_state(&self.store, w.id, next_sel.as_ref()).await?;
-                    let _ = self
-                        .store
-                        .release_episode_claims_by_wanted_ids(&[w.id])
-                        .await?;
+                    let _ = self.release_unit_episode_claims(&w).await?;
                     report.fulfilled += 1;
                     touched_subs.insert(w.subscription_id);
 
@@ -3402,6 +3416,7 @@ impl PostDeliveryOrchestrator {
                 ..Default::default()
             };
             save_wanted_selection_state(&self.store, w.id, Some(&restored)).await?;
+            let _ = self.release_unit_episode_claims(w).await?;
             report.wash_reverted += 1;
             let _ = self
                 .store
@@ -3423,6 +3438,7 @@ impl PostDeliveryOrchestrator {
             w.status = "fulfilled".into();
             self.store.upsert_wanted_item(w).await?;
             save_wanted_selection_state(&self.store, w.id, restored.as_ref()).await?;
+            let _ = self.release_unit_episode_claims(w).await?;
             report.normal_reverted += 1;
             let _ = self
                 .store
@@ -3441,10 +3457,7 @@ impl PostDeliveryOrchestrator {
         w.current_file_path.clear();
         self.store.upsert_wanted_item(w).await?;
         save_wanted_selection_state(&self.store, w.id, None).await?;
-        let _ = self
-            .store
-            .release_episode_claims_by_wanted_ids(&[w.id])
-            .await?;
+        let _ = self.release_unit_episode_claims(w).await?;
         report.normal_reverted += 1;
         Ok(())
     }
@@ -3599,6 +3612,98 @@ impl PostDeliveryOrchestrator {
     // -------------------------------------------------------------------------
     // Shared Internal Helpers
     // -------------------------------------------------------------------------
+
+    async fn bind_existing_episode_claims_to_attempt(
+        &self,
+        subscription_id: i64,
+        media: &MediaItemRow,
+        matched_units: &[SubscriptionWantedItemRow],
+        attempt_id: i64,
+        task_id: &str,
+    ) -> Result<u64> {
+        if attempt_id <= 0 || matched_units.is_empty() {
+            return Ok(0);
+        }
+        let active_claims = self
+            .store
+            .list_active_episode_claims(Some(subscription_id), 500)
+            .await?;
+        if active_claims.is_empty() {
+            return Ok(0);
+        }
+
+        let is_movie = media.kind.eq_ignore_ascii_case("movie");
+        let movie_tmdb_scope = format!("tmdb:{}", media.tmdb_id);
+        let movie_sub_scope = format!("sub:{subscription_id}");
+        let mut claim_ids = Vec::new();
+
+        for u in matched_units {
+            let tmdb_scope = format!("tmdb:{}:s{}", media.tmdb_id, u.season_number);
+            let sub_scope = format!("sub:{subscription_id}:s{}", u.season_number);
+            let media_scope = format!("media:{}:s{}", media.id, u.season_number);
+            let season_suffix = format!(":s{}", u.season_number);
+            let is_movie_unit = is_movie && u.season_number == 0 && u.episode_number == 0;
+
+            for c in &active_claims {
+                if c.episode != u.episode_number {
+                    continue;
+                }
+                let scope_matches = c.scope_key == tmdb_scope
+                    || c.scope_key == sub_scope
+                    || c.scope_key == media_scope
+                    || c.scope_key.ends_with(&season_suffix)
+                    || (is_movie_unit
+                        && (c.scope_key == movie_tmdb_scope
+                            || c.scope_key == movie_sub_scope
+                            || c.scope_key.ends_with(":movie")));
+                if scope_matches {
+                    claim_ids.push(c.id);
+                }
+            }
+        }
+
+        claim_ids.sort_unstable();
+        claim_ids.dedup();
+        if claim_ids.is_empty() {
+            return Ok(0);
+        }
+        self.store
+            .bind_episode_claims_attempt(&claim_ids, attempt_id, task_id)
+            .await
+    }
+
+    async fn release_unit_episode_claims(&self, w: &SubscriptionWantedItemRow) -> Result<u64> {
+        let mut released = self
+            .store
+            .release_episode_claims_by_wanted_ids(&[w.id])
+            .await?;
+        let active = self
+            .store
+            .list_active_episode_claims(Some(w.subscription_id), 500)
+            .await?;
+        let season_suffix = format!(":s{}", w.season_number);
+        let is_movie_unit = w.kind.eq_ignore_ascii_case("movie")
+            && w.season_number == 0
+            && w.episode_number == 0;
+        let sub_scope = format!("sub:{}", w.subscription_id);
+        for c in active {
+            if c.episode != w.episode_number {
+                continue;
+            }
+            let scope_matches = c.scope_key.ends_with(&season_suffix)
+                || (is_movie_unit
+                    && (c.scope_key == sub_scope
+                        || c.scope_key.ends_with(":movie")
+                        || c.scope_key.starts_with("tmdb:")));
+            if scope_matches {
+                self.store
+                    .release_episode_claim(&c.scope_key, c.episode)
+                    .await?;
+                released += 1;
+            }
+        }
+        Ok(released)
+    }
 
     async fn load_wanted_by_ids(&self, ids: &[i64]) -> Result<Vec<SubscriptionWantedItemRow>> {
         let mut out = Vec::with_capacity(ids.len());
@@ -6308,5 +6413,230 @@ mod tests {
                 "expected CloudShare route for locked external_id={ext_id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn record_delivery_dispatch_binds_episode_claims_for_try_claim_and_batch_release() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+        let expires_at = (now + ChronoDuration::hours(24)).to_rfc3339();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "Severance".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[2]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        for ep in 1..=4 {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "tv".into(),
+                    season_number: 2,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: "2025-01-17".into(),
+                    status: "wanted".into(),
+                    search_attempts: 0,
+                    current_file_path: String::new(),
+                    current_storage_id: String::new(),
+                    active_info_hash: String::new(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let wid = |ep: i64| wanted.iter().find(|w| w.episode_number == ep).unwrap().id;
+
+        // 1. Ep1 claimed via `try_claim_episode` (`tmdb:<id>:s2`, wanted_item_id = NULL, attempt_id = NULL)
+        assert!(
+            store
+                .try_claim_episode(
+                    "tmdb:95396:s2",
+                    1,
+                    sub_id,
+                    "fp-e1-initial",
+                    "pt",
+                    "subscription_engine",
+                    Some(&expires_at),
+                )
+                .await
+                .unwrap()
+        );
+
+        // 2. Ep2 & Ep3 claimed via `acquire_episode_claims_batch` (`sub:<id>:s2`, attempt_id = None)
+        let (batch_acquired, conflicts) = store
+            .acquire_episode_claims_batch(
+                &[
+                    DownloadEpisodeClaimInput {
+                        scope_key: format!("sub:{sub_id}:s2"),
+                        episode: 2,
+                        subscription_id: sub_id,
+                        wanted_item_id: Some(wid(2)),
+                        attempt_id: None,
+                        task_id: String::new(),
+                        source_type: "pt_upload".into(),
+                        owner: "batch-test".into(),
+                        expires_at: Some(expires_at.clone()),
+                    },
+                    DownloadEpisodeClaimInput {
+                        scope_key: format!("sub:{sub_id}:s2"),
+                        episode: 3,
+                        subscription_id: sub_id,
+                        wanted_item_id: Some(wid(3)),
+                        attempt_id: None,
+                        task_id: String::new(),
+                        source_type: "pt_upload".into(),
+                        owner: "batch-test".into(),
+                        expires_at: Some(expires_at.clone()),
+                    },
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_acquired.len(), 2);
+        assert!(conflicts.is_empty());
+
+        // 3. Unrelated Ep4 claim must NOT be touched when Ep1 or Ep2/Ep3 attempts are released
+        assert!(
+            store
+                .try_claim_episode(
+                    "tmdb:95396:s2",
+                    4,
+                    sub_id,
+                    "fp-e4-other",
+                    "cloud_offline",
+                    "subscription_engine",
+                    Some(&expires_at),
+                )
+                .await
+                .unwrap()
+        );
+
+        // Dispatch Ep1 via `units` -> binds `try_claim_episode` row to `att1`
+        let r1 = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    units: vec![(2, 1)],
+                    delivery_channel: "115_offline".into(),
+                    candidate_fingerprint: "fp-e1-initial".into(),
+                    offline_task_id: "off-hash-e1".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+        // Dispatch Ep2+Ep3 via `wanted_ids` -> binds batch claim rows to `att2`
+        let r2 = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    wanted_ids: vec![wid(2), wid(3)],
+                    delivery_channel: "downloader:qb-1".into(),
+                    candidate_fingerprint: "fp-pack-e2e3".into(),
+                    download_hash: "aabbccddeeff00112233445566778899aabbccdd".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+        // Releasing att1 must delete Ep1's `try_claim_episode` claim (rows_affected == 1)
+        let rel1 = store
+            .release_episode_claims_by_attempt(r1.attempt_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            rel1, 1,
+            "release_episode_claims_by_attempt must delete try_claim_episode row bound by record_delivery_dispatch"
+        );
+        let remaining_after_1 = store
+            .list_active_episode_claims(Some(sub_id), 20)
+            .await
+            .unwrap();
+        assert_eq!(remaining_after_1.len(), 3);
+        assert!(remaining_after_1.iter().all(|c| c.episode != 1));
+
+        // Releasing att2 must delete both Ep2 & Ep3 batch claims (rows_affected == 2), leaving only Ep4
+        let rel2 = store
+            .release_episode_claims_by_attempt(r2.attempt_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            rel2, 2,
+            "release_episode_claims_by_attempt must delete batch claim rows bound by record_delivery_dispatch"
+        );
+        let remaining_after_2 = store
+            .list_active_episode_claims(Some(sub_id), 20)
+            .await
+            .unwrap();
+        assert_eq!(remaining_after_2.len(), 1);
+        assert_eq!(remaining_after_2[0].episode, 4);
+
+        // Re-claiming Ep1 after failure release must now succeed immediately (no stale lock!)
+        assert!(
+            store
+                .try_claim_episode(
+                    "tmdb:95396:s2",
+                    1,
+                    sub_id,
+                    "fp-e1-retry",
+                    "pt",
+                    "subscription_engine",
+                    Some(&expires_at),
+                )
+                .await
+                .unwrap()
+        );
     }
 }

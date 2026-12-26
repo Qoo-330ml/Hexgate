@@ -1052,26 +1052,32 @@ pub async fn verify_emby_token_for_upstream(
                             {
                                 let verified = id.to_owned();
                                 let write_now = Instant::now();
-                                state.emby_token_cache.insert(
+                                insert_emby_token_cache_with_limits(
+                                    &state.emby_token_cache,
                                     cache_key,
                                     EmbyTokenCacheEntry {
                                         valid: true,
                                         user_id: verified.clone(),
                                         expires_at: write_now + EMBY_TOKEN_VALID_CACHE_TTL,
                                     },
+                                    write_now,
+                                    MAX_EMBY_TOKEN_CACHE_ENTRIES,
                                 );
                                 return Some(verified);
                             }
                         }
                         Ok(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
                             let write_now = Instant::now();
-                            state.emby_token_cache.insert(
+                            insert_emby_token_cache_with_limits(
+                                &state.emby_token_cache,
                                 cache_key,
                                 EmbyTokenCacheEntry {
                                     valid: false,
                                     user_id: String::new(),
                                     expires_at: write_now + EMBY_TOKEN_INVALID_CACHE_TTL,
                                 },
+                                write_now,
+                                MAX_EMBY_TOKEN_CACHE_ENTRIES,
                             );
                             return None;
                         }
@@ -1104,25 +1110,62 @@ pub async fn verify_emby_token_for_upstream(
     .await;
 
     if cacheable {
-        if state.emby_token_cache.len() >= MAX_EMBY_TOKEN_CACHE_ENTRIES {
-            state.emby_token_cache.retain(|_, v| now < v.expires_at);
-        }
+        let write_now = Instant::now();
         let ttl = if valid {
             EMBY_TOKEN_VALID_CACHE_TTL
         } else {
             EMBY_TOKEN_INVALID_CACHE_TTL
         };
-        state.emby_token_cache.insert(
+        insert_emby_token_cache_with_limits(
+            &state.emby_token_cache,
             cache_key,
             EmbyTokenCacheEntry {
                 valid,
                 user_id: resolved_uid.clone(),
-                expires_at: now + ttl,
+                expires_at: write_now + ttl,
             },
+            write_now,
+            MAX_EMBY_TOKEN_CACHE_ENTRIES,
         );
     }
 
     valid.then_some(resolved_uid)
+}
+
+/// Insert into `emby_token_cache` with TTL pruning and a hard capacity cap (D6-P2-1):
+/// 1. First prune expired entries (`now < v.expires_at`).
+/// 2. If still at/above `max_entries`, evict the earliest-expiring entries (ascending `expires_at`)
+///    until length is strictly below `max_entries` before inserting the new entry.
+fn insert_emby_token_cache_with_limits(
+    cache: &dashmap::DashMap<String, EmbyTokenCacheEntry>,
+    key: String,
+    entry: EmbyTokenCacheEntry,
+    now: Instant,
+    max_entries: usize,
+) {
+    if cache.len() >= max_entries {
+        cache.retain(|_, v| now < v.expires_at);
+    }
+    if max_entries > 0 {
+        let target_len = if cache.contains_key(&key) {
+            max_entries
+        } else {
+            max_entries.saturating_sub(1)
+        };
+        if cache.len() > target_len {
+            let mut entries: Vec<(String, Instant)> = cache
+                .iter()
+                .filter(|e| e.key() != &key)
+                .map(|e| (e.key().clone(), e.value().expires_at))
+                .collect();
+            entries.sort_by_key(|(_, expires_at)| *expires_at);
+            let to_evict = cache.len().saturating_sub(target_len);
+            for (old_key, _) in entries.into_iter().take(to_evict) {
+                cache.remove(&old_key);
+            }
+        }
+    }
+    cache.insert(key, entry);
 }
 
 /// Send an Emby/Jellyfin GET request to `/emby{suffix}`, automatically falling back to
@@ -2803,5 +2846,154 @@ mod tests {
         let final_entry = state.emby_token_cache.get(&cache_key).unwrap();
         assert!(final_entry.valid);
         assert_eq!(final_entry.user_id, "u-concurrent");
+    }
+
+    #[tokio::test]
+    async fn wave21_emby_token_cache_enforces_hard_cap_evicting_earliest_unexpired() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use hexgate_db::Database;
+        use tokio::net::TcpListener;
+
+        // 1. Unit check on `insert_emby_token_cache_with_limits` with all-unexpired entries.
+        let cache: dashmap::DashMap<String, EmbyTokenCacheEntry> = dashmap::DashMap::new();
+        let now = Instant::now();
+        for (k, secs) in [
+            ("k-30s", 30u64),
+            ("k-10s", 10u64),
+            ("k-40s", 40u64),
+            ("k-20s", 20u64),
+        ] {
+            insert_emby_token_cache_with_limits(
+                &cache,
+                k.into(),
+                EmbyTokenCacheEntry {
+                    valid: true,
+                    user_id: k.into(),
+                    expires_at: now + Duration::from_secs(secs),
+                },
+                now,
+                4,
+            );
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Inserting a 5th unexpired key must evict the earliest-expiring entry (`k-10s`).
+        insert_emby_token_cache_with_limits(
+            &cache,
+            "k-new".into(),
+            EmbyTokenCacheEntry {
+                valid: false,
+                user_id: String::new(),
+                expires_at: now + Duration::from_secs(15),
+            },
+            now,
+            4,
+        );
+        assert_eq!(cache.len(), 4);
+        assert!(
+            !cache.contains_key("k-10s"),
+            "earliest-expiring unexpired entry must be evicted at hard cap"
+        );
+        assert!(cache.contains_key("k-new"));
+        assert!(cache.contains_key("k-20s"));
+        assert!(cache.contains_key("k-30s"));
+        assert!(cache.contains_key("k-40s"));
+
+        // Updating an existing key at capacity must NOT evict unrelated entries.
+        insert_emby_token_cache_with_limits(
+            &cache,
+            "k-20s".into(),
+            EmbyTokenCacheEntry {
+                valid: true,
+                user_id: "u-updated".into(),
+                expires_at: now + Duration::from_secs(50),
+            },
+            now,
+            4,
+        );
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains_key("k-new"));
+        assert!(cache.contains_key("k-30s"));
+        assert!(cache.contains_key("k-40s"));
+
+        // Burst of 64 distinct unexpired invalid tokens must never exceed cap.
+        for i in 0..64u64 {
+            insert_emby_token_cache_with_limits(
+                &cache,
+                format!("burst-{i}"),
+                EmbyTokenCacheEntry {
+                    valid: false,
+                    user_id: String::new(),
+                    expires_at: now + Duration::from_secs(15 + i),
+                },
+                now,
+                4,
+            );
+            assert!(
+                cache.len() <= 4,
+                "cache length {} exceeded hard cap 4 during burst",
+                cache.len()
+            );
+        }
+
+        // 2. End-to-end check via `verify_emby_token_for_upstream` at `MAX_EMBY_TOKEN_CACHE_ENTRIES`.
+        let mock_emby = Router::new().route(
+            "/emby/Users/{uid}",
+            get(|| async { (StatusCode::OK, Json(json!({ "Id": "u-cap-test" }))) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        let base_now = Instant::now();
+        state.emby_token_cache.insert(
+            "earliest-sentinel".into(),
+            EmbyTokenCacheEntry {
+                valid: false,
+                user_id: String::new(),
+                expires_at: base_now + Duration::from_secs(5),
+            },
+        );
+        for i in 1..MAX_EMBY_TOKEN_CACHE_ENTRIES {
+            state.emby_token_cache.insert(
+                format!("fill-{i}"),
+                EmbyTokenCacheEntry {
+                    valid: true,
+                    user_id: format!("u-{i}"),
+                    expires_at: base_now + Duration::from_secs(60 + i as u64),
+                },
+            );
+        }
+        assert_eq!(state.emby_token_cache.len(), MAX_EMBY_TOKEN_CACHE_ENTRIES);
+
+        let uid = verify_emby_token_for_upstream(
+            &state,
+            &base,
+            "",
+            "brand-new-token",
+            Some("u-cap-test"),
+            None,
+        )
+        .await;
+        assert_eq!(uid.as_deref(), Some("u-cap-test"));
+        assert_eq!(
+            state.emby_token_cache.len(),
+            MAX_EMBY_TOKEN_CACHE_ENTRIES,
+            "emby_token_cache must stay strictly bounded at MAX_EMBY_TOKEN_CACHE_ENTRIES"
+        );
+        assert!(
+            !state.emby_token_cache.contains_key("earliest-sentinel"),
+            "earliest-expiring entry must have been evicted to make room for new token"
+        );
     }
 }

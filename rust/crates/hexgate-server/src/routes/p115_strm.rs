@@ -4900,7 +4900,8 @@ fn spawn_strm_hexpool_ingest_if_enabled(state: &AppState, reports: &[StrmRunRepo
 }
 
 async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncTarget> {
-    let cookies_cfg = state.config.read().cookies.clone();
+    let cfg_snapshot = state.config.read().clone();
+    let cookies_cfg = &cfg_snapshot.cookies;
     let high_water = state
         .store
         .get_binding_generation_high_water()
@@ -4944,9 +4945,11 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
                 .ok()
                 .filter(|&g| g > 0)
                 .unwrap_or(high_water);
+            let aliases = crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
             targets.push(AccountSyncTarget {
                 account_key,
                 account_name,
+                aliases,
                 driver: driver as Arc<dyn StorageDriver>,
                 binding_generation: bg_gen,
                 is_default: targets.is_empty(),
@@ -4969,9 +4972,11 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
                 .ok()
                 .filter(|&g| g > 0)
                 .unwrap_or(high_water);
+            let aliases = crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
             targets.push(AccountSyncTarget {
                 account_key,
                 account_name,
+                aliases,
                 driver: primary as Arc<dyn StorageDriver>,
                 binding_generation: bg_gen,
                 is_default: true,
@@ -4986,6 +4991,7 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
             targets.push(AccountSyncTarget {
                 account_key,
                 account_name,
+                aliases: Vec::new(),
                 driver: drv,
                 binding_generation: high_water,
                 is_default: true,
@@ -5176,6 +5182,7 @@ async fn life_events_reset(
 
     if !target_task.is_empty() {
         let suffix_lower = format!("::{}", target_task.to_ascii_lowercase());
+        let mut matched_any = false;
         for row in &baselines_before {
             let key_lower = row.task_key.to_ascii_lowercase();
             let matches_task = row.task_key.eq_ignore_ascii_case(target_task)
@@ -5189,8 +5196,25 @@ async fn life_events_reset(
                 || row.account_key.eq_ignore_ascii_case(target_key)
                 || key_lower.starts_with(&format!("{}::", target_key.to_ascii_lowercase()));
             if matches_task && matches_acct {
+                matched_any = true;
                 let _ = state.store.delete_strm_baseline(&row.task_key).await;
+                let scoped_dedup_key = hexgate_strm::incremental::scoped_task_life_event_key(
+                    &row.account_key,
+                    &row.task_key,
+                );
+                let _ = state
+                    .store
+                    .clear_life_event_processed_for_key(&scoped_dedup_key)
+                    .await;
             }
+        }
+        if !matched_any && !target_key.is_empty() {
+            let scoped_dedup_key =
+                hexgate_strm::incremental::scoped_task_life_event_key(target_key, target_task);
+            let _ = state
+                .store
+                .clear_life_event_processed_for_key(&scoped_dedup_key)
+                .await;
         }
     } else if !target_key.is_empty() {
         if let Err(e) = state.store.reset_life_event_state(target_key).await {
@@ -5202,6 +5226,14 @@ async fn life_events_reset(
                 || row.task_key.to_ascii_lowercase().starts_with(&prefix)
             {
                 let _ = state.store.delete_strm_baseline(&row.task_key).await;
+                let scoped_dedup_key = hexgate_strm::incremental::scoped_task_life_event_key(
+                    &row.account_key,
+                    &row.task_key,
+                );
+                let _ = state
+                    .store
+                    .clear_life_event_processed_for_key(&scoped_dedup_key)
+                    .await;
             }
         }
     } else {
@@ -5221,6 +5253,14 @@ async fn life_events_reset(
         let _ = state.store.reset_life_event_state("primary").await;
         for row in &baselines_before {
             let _ = state.store.delete_strm_baseline(&row.task_key).await;
+            let scoped_dedup_key = hexgate_strm::incremental::scoped_task_life_event_key(
+                &row.account_key,
+                &row.task_key,
+            );
+            let _ = state
+                .store
+                .clear_life_event_processed_for_key(&scoped_dedup_key)
+                .await;
         }
     }
 
@@ -7507,5 +7547,102 @@ mod tests {
         for k in keys {
             remove_qr_session(&sessions, &k);
         }
+    }
+
+    #[tokio::test]
+    async fn wave21_b3_d2_p2_1_life_events_reset_single_task_clears_scoped_dedup_key() {
+        let (_dir, state, app, tok) = setup().await;
+        let acct = "uid:778899";
+        let key_a = scoped_baseline_task_key_for_task(acct, "TaskA", "/Movies", "/out/a");
+        let key_b = scoped_baseline_task_key_for_task(acct, "TaskB", "/TV", "/out/b");
+
+        for (task_key, root_path, out_dir) in [
+            (&key_a, "/Movies", "/out/a"),
+            (&key_b, "/TV", "/out/b"),
+        ] {
+            state
+                .store
+                .save_strm_baseline(&StrmIncrementalBaselineRow {
+                    task_key: task_key.clone(),
+                    account_key: acct.into(),
+                    root_path: root_path.into(),
+                    output_dir: out_dir.into(),
+                    binding_generation: 1,
+                    cursor: "100".into(),
+                    root_cid: "0".into(),
+                    last_full_sync_at: Utc::now().to_rfc3339(),
+                    snapshot_gzip: Some(Vec::new()),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let scoped_a = hexgate_strm::incremental::scoped_task_life_event_key(acct, &key_a);
+        let scoped_b = hexgate_strm::incremental::scoped_task_life_event_key(acct, &key_b);
+        state
+            .store
+            .mark_life_event_processed(acct, "ev-acct", "add", "f0", "root.mkv")
+            .await
+            .unwrap();
+        state
+            .store
+            .mark_life_event_processed(&scoped_a, "ev-a-1", "add", "f1", "a.mkv")
+            .await
+            .unwrap();
+        state
+            .store
+            .mark_life_event_processed(&scoped_b, "ev-b-1", "add", "f2", "b.mkv")
+            .await
+            .unwrap();
+
+        let count_for = |key: String| {
+            let pool = state.store.pool().clone();
+            async move {
+                let (cnt,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key = ?",
+                )
+                .bind(&key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                cnt
+            }
+        };
+
+        assert_eq!(count_for(acct.to_owned()).await, 1);
+        assert_eq!(count_for(scoped_a.clone()).await, 1);
+        assert_eq!(count_for(scoped_b.clone()).await, 1);
+
+        // 1. Reset single task by `task_name` ("TaskA") -> clears baseline + scoped dedup key for TaskA only
+        let (st1, raw1) = call_api_raw(
+            &app,
+            "POST",
+            "/api/strm/life-events/reset",
+            Some(&tok),
+            Some(json!({ "account_key": acct, "task_name": "TaskA" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "raw1={raw1}");
+        let j1: Value = serde_json::from_str(&raw1).unwrap();
+        assert_eq!(j1["baselines_cleared"], 1);
+        assert_eq!(count_for(scoped_a.clone()).await, 0, "TaskA scoped dedup key must be cleared");
+        assert_eq!(count_for(scoped_b.clone()).await, 1, "TaskB scoped dedup key must stay intact");
+        assert_eq!(count_for(acct.to_owned()).await, 1, "Account-level dedup key must stay intact");
+
+        // 2. Reset single task by exact `task_key` (`key_b`) -> clears baseline + scoped dedup key for TaskB
+        let (st2, raw2) = call_api_raw(
+            &app,
+            "POST",
+            "/api/strm/life-events/reset",
+            Some(&tok),
+            Some(json!({ "account_key": acct, "task_key": key_b })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "raw2={raw2}");
+        let j2: Value = serde_json::from_str(&raw2).unwrap();
+        assert_eq!(j2["baselines_cleared"], 1);
+        assert_eq!(count_for(scoped_b.clone()).await, 0, "TaskB scoped dedup key must be cleared");
+        assert_eq!(count_for(acct.to_owned()).await, 1, "Account-level dedup key must still stay intact");
     }
 }

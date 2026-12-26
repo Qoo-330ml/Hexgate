@@ -242,21 +242,67 @@ impl AdditionalEmbyListenerManager {
     }
 
     pub async fn shutdown_all(&self) {
+        self.shutdown_all_with_timeout(MANAGEMENT_SHUTDOWN_DRAIN_TIMEOUT)
+            .await;
+    }
+
+    /// Concurrently drain all active additional Emby listeners within a single shared
+    /// `drain_timeout` budget, explicitly aborting any listeners that remain hung past the
+    /// deadline so graceful shutdown never scales as `N * 5s` (D6-P1-1).
+    pub async fn shutdown_all_with_timeout(&self, drain_timeout: Duration) {
         let drained: Vec<(u16, RunningAdditionalListener)> = {
             let mut active = self.active.lock().await;
             active.drain().collect()
         };
+        if drained.is_empty() {
+            return;
+        }
         for (_, running) in &drained {
             running.slot.write().active = false;
             let _ = running.shutdown_tx.send(true);
         }
-        for (_, running) in drained {
-            let mut task = running.task;
-            if tokio::time::timeout(Duration::from_secs(5), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
+
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        let mut tasks: Vec<(u16, String, Option<JoinHandle<()>>)> = drained
+            .into_iter()
+            .map(|(port, running)| (port, running.server_id, Some(running.task)))
+            .collect();
+
+        // All listener tasks are already spawned on Tokio, so awaiting them under a single
+        // shared deadline drains every port concurrently.
+        let drain_res = tokio::time::timeout_at(deadline, async {
+            for (_, _, task_opt) in &mut tasks {
+                if let Some(task) = task_opt.as_mut() {
+                    let _ = task.await;
+                    *task_opt = None;
+                }
+            }
+        })
+        .await;
+
+        if drain_res.is_err() {
+            let mut aborted: Vec<JoinHandle<()>> = Vec::new();
+            for (port, server_id, task_opt) in tasks {
+                if let Some(task) = task_opt
+                    && !task.is_finished()
+                {
+                    warn!(
+                        port,
+                        server_id = %server_id,
+                        timeout_secs = drain_timeout.as_secs_f64(),
+                        "additional Emby listener did not drain within timeout; aborting task"
+                    );
+                    task.abort();
+                    aborted.push(task);
+                }
+            }
+            if !aborted.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    for task in aborted {
+                        let _ = task.await;
+                    }
+                })
+                .await;
             }
         }
     }
@@ -385,6 +431,7 @@ const MANAGEMENT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// at most `drain_timeout` for in-flight HTTP connections to drain. If long-lived streaming
 /// connections remain open past `drain_timeout`, aborts the management listener task and logs a
 /// warning so downstream cleanup proceeds without hanging indefinitely.
+#[cfg(test)]
 async fn serve_management_with_drain_timeout<F>(
     listener: TcpListener,
     app: Router,
@@ -534,25 +581,35 @@ where
     let mut bound_ports = HashSet::new();
     bound_ports.insert(actual_mgmt_addr.port());
 
-    let mut aux_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mgmt_shutdown_rx = state.shutdown_rx();
+    let mut mgmt_task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            management_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown_watch(mgmt_shutdown_rx))
+        .await
+    });
 
     // Primary playback & Emby reverse-proxy listener (strict P0-03 isolation)
-    if let Some(pb_addr) = playback_addr {
+    let mut playback_task: Option<JoinHandle<()>> = if let Some(pb_addr) = playback_addr {
         let playback_listener = TcpListener::bind(&pb_addr).await?;
         let actual_pb = playback_listener.local_addr()?;
         bound_ports.insert(actual_pb.port());
         info!(playback_addr = %actual_pb, "hexgate-rs isolated 302 playback + Emby proxy listener started");
         let playback_app = build_playback_router(state.clone());
         let shutdown_rx = state.shutdown_rx();
-        aux_tasks.push(tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let _ = axum::serve(
                 playback_listener,
                 playback_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
             .await;
-        }));
-    }
+        }))
+    } else {
+        None
+    };
 
     // Additional Emby server listeners (`emby.additional_servers`, P1-02 dynamic hot-reload manager)
     let additional_manager =
@@ -567,7 +624,7 @@ where
     ));
     let manager_bg = additional_manager.clone();
     let mut manager_shutdown_rx = state.shutdown_rx();
-    aux_tasks.push(tokio::spawn(async move {
+    let mut reload_task = tokio::spawn(async move {
         loop {
             if *manager_shutdown_rx.borrow() {
                 break;
@@ -579,7 +636,7 @@ where
                     }
                 }
                 changed = reload_rx.changed() => {
-                    if changed.is_err() {
+                    if changed.is_err() || *manager_shutdown_rx.borrow() {
                         break;
                     }
                     let latest = reload_rx.borrow_and_update().clone();
@@ -587,36 +644,98 @@ where
                 }
             }
         }
-        manager_bg.shutdown_all().await;
-    }));
+    });
 
-    // Serve management port with bounded drain timeout (D6-P1-2: matches Go 5s `srv.Shutdown`
-    // so long-lived `/d/*` streaming proxy connections cannot block cleanup indefinitely).
-    let serve_result = serve_management_with_drain_timeout(
-        listener,
-        management_app,
-        state.shutdown_tx.clone(),
-        shutdown_fut,
-        mgmt_drain_timeout,
-    )
-    .await;
-
-    // Ensure shutdown broadcast is sent even if `serve` exited early
-    let _ = state.shutdown_tx.send(true);
-    state.services.playbackstate.cancel_all_detail_preheats();
-    if tokio::time::timeout(Duration::from_secs(10), scheduler_handle.shutdown())
-        .await
-        .is_err()
-    {
-        warn!("background scheduler did not converge within 10s during graceful shutdown");
+    // Wait for either the shutdown trigger or an unexpected management listener exit.
+    let mut shutdown_fut = Box::pin(shutdown_fut);
+    let mut early_mgmt_result: Option<Result<()>> = None;
+    tokio::select! {
+        res = &mut mgmt_task => {
+            early_mgmt_result = Some(match res {
+                Ok(serve_res) => serve_res.map_err(Into::into),
+                Err(join_err) if !join_err.is_cancelled() => {
+                    warn!(error = %join_err, "management HTTP server task terminated unexpectedly");
+                    Ok(())
+                }
+                Err(_) => Ok(()),
+            });
+        }
+        () = &mut shutdown_fut => {}
     }
 
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        for task in aux_tasks {
-            let _ = task.await;
+    // D6-P1-1: Broadcast shutdown immediately and drain `:2084`, `:2083`, additional Emby
+    // listeners, and the background scheduler concurrently within a SINGLE shared budget so
+    // `shutdown_runtime_plugins()` -> `logs.flush()` -> `db.pool().close()` always complete
+    // well inside Docker's 10s SIGKILL grace window.
+    let _ = state.shutdown_tx.send(true);
+    state.services.playbackstate.cancel_all_detail_preheats();
+    let deadline = tokio::time::Instant::now() + mgmt_drain_timeout;
+
+    let mgmt_drain = async {
+        if let Some(res) = early_mgmt_result {
+            return res;
         }
-    })
-    .await;
+        match tokio::time::timeout_at(deadline, &mut mgmt_task).await {
+            Ok(Ok(serve_res)) => serve_res.map_err(Into::into),
+            Ok(Err(join_err)) if !join_err.is_cancelled() => {
+                warn!(error = %join_err, "management HTTP server task panicked during graceful shutdown");
+                Ok(())
+            }
+            Ok(Err(_)) => Ok(()),
+            Err(_) => {
+                warn!(
+                    timeout_secs = mgmt_drain_timeout.as_secs_f64(),
+                    "management HTTP server did not drain active connections within timeout; aborting listener task to proceed with cleanup"
+                );
+                mgmt_task.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(200), &mut mgmt_task).await;
+                Ok(())
+            }
+        }
+    };
+
+    let playback_drain = async {
+        if let Some(mut pb_task) = playback_task.take()
+            && tokio::time::timeout_at(deadline, &mut pb_task)
+                .await
+                .is_err()
+        {
+            warn!(
+                timeout_secs = mgmt_drain_timeout.as_secs_f64(),
+                "playback HTTP server did not drain active connections within timeout; aborting listener task to proceed with cleanup"
+            );
+            pb_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), &mut pb_task).await;
+        }
+    };
+
+    let additional_drain = async {
+        if tokio::time::timeout_at(deadline, &mut reload_task)
+            .await
+            .is_err()
+            && !reload_task.is_finished()
+        {
+            reload_task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(100), &mut reload_task).await;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        additional_manager.shutdown_all_with_timeout(remaining).await;
+    };
+
+    let scheduler_drain = async {
+        if !scheduler_handle
+            .shutdown_with_timeout(mgmt_drain_timeout)
+            .await
+        {
+            warn!(
+                timeout_secs = mgmt_drain_timeout.as_secs_f64(),
+                "background scheduler did not converge within drain timeout during graceful shutdown"
+            );
+        }
+    };
+
+    let (serve_result, (), (), ()) =
+        tokio::join!(mgmt_drain, playback_drain, additional_drain, scheduler_drain);
 
     state.shutdown_runtime_plugins().await;
 
@@ -3940,5 +4059,212 @@ mod tests {
             "post-drain cleanup must close the SQLite pool"
         );
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn wave21_additional_emby_listener_shutdown_all_uses_single_concurrent_budget() {
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let entered_count = Arc::new(AtomicUsize::new(0));
+        let all_entered = Arc::new(Notify::new());
+        let c_up = entered_count.clone();
+        let n_up = all_entered.clone();
+        let upstream = Router::new().route(
+            "/emby/Videos/hang/stream",
+            get(move || {
+                let c = c_up.clone();
+                let n = n_up.clone();
+                async move {
+                    if c.fetch_add(1, Ordering::SeqCst) + 1 >= 3 {
+                        n.notify_waiters();
+                    }
+                    std::future::pending::<()>().await;
+                    StatusCode::OK
+                }
+            }),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream).await;
+        });
+
+        let mut ports = Vec::new();
+        for _ in 0..3 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ports.push(l.local_addr().unwrap().port());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let servers: Vec<EmbyAdditionalServerConfig> = ports
+            .iter()
+            .enumerate()
+            .map(|(idx, &port)| EmbyAdditionalServerConfig {
+                name: format!("extra-{idx}"),
+                enabled: true,
+                url: format!("http://{up_addr}"),
+                api_key: format!("k-{idx}"),
+                port,
+                ..Default::default()
+            })
+            .collect();
+        state.config.write().emby.additional_servers = servers.clone();
+
+        let mgr = AdditionalEmbyListenerManager::new(state.clone(), HashSet::new(), "127.0.0.1");
+        mgr.reconcile(&servers).await;
+        assert_eq!(mgr.active_ports().await.len(), 3);
+
+        // Open one hanging stream on each of the 3 additional ports simultaneously.
+        let mut client_tasks = Vec::new();
+        for &port in &ports {
+            client_tasks.push(tokio::spawn(async move {
+                let http = reqwest::Client::builder().no_proxy().build().unwrap();
+                let _ = http
+                    .get(format!("http://127.0.0.1:{port}/emby/Videos/hang/stream"))
+                    .send()
+                    .await;
+            }));
+        }
+
+        if entered_count.load(Ordering::SeqCst) < 3 {
+            tokio::time::timeout(Duration::from_secs(3), all_entered.notified())
+                .await
+                .expect("all 3 hanging requests should reach upstream");
+        }
+
+        let t0 = std::time::Instant::now();
+        mgr.shutdown_all_with_timeout(Duration::from_millis(200))
+            .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(550),
+            "3 hung additional listeners must share ONE 200ms concurrent drain budget instead of 3x sequential, took {elapsed:?}"
+        );
+        assert!(mgr.active_ports().await.is_empty());
+
+        for t in client_tasks {
+            t.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn wave21_concurrent_shutdown_aborts_hung_playback_stream_and_completes_cleanup() {
+        use axum::routing::get;
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::{oneshot, Notify};
+
+        let pb_entered = Arc::new(Notify::new());
+        let pb_entered_srv = pb_entered.clone();
+        let upstream = Router::new().route(
+            "/emby/Videos/live-stream/stream",
+            get(move || {
+                let n = pb_entered_srv.clone();
+                async move {
+                    n.notify_one();
+                    std::future::pending::<()>().await;
+                    StatusCode::OK
+                }
+            }),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let mgmt_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let playback_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        {
+            let mut cfg = state.config.write();
+            cfg.server.listen_addr = format!("127.0.0.1:{mgmt_port}");
+            cfg.server.playback_listen_addr = format!("127.0.0.1:{playback_port}");
+            cfg.emby.url = format!("http://{up_addr}");
+            cfg.emby.api_key = "test-key".into();
+        }
+
+        let (trigger_tx, trigger_rx) = oneshot::channel::<()>();
+        let st_run = state.clone();
+        let run_task = tokio::spawn(run_server_with_shutdown_timeout(
+            st_run,
+            async move {
+                let _ = trigger_rx.await;
+            },
+            Duration::from_millis(250),
+        ));
+
+        // Wait until both `:2084` management and `:2083` playback ports are listening
+        let mut mgmt_conn = None;
+        for _ in 0..40 {
+            if let Ok(s) = tokio::net::TcpStream::connect(("127.0.0.1", mgmt_port)).await {
+                mgmt_conn = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut mgmt_stream = mgmt_conn.expect("management port should accept connections");
+        mgmt_stream
+            .write_all(
+                b"POST /api/public/my/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"username\":\"neo\"",
+            )
+            .await
+            .unwrap();
+        mgmt_stream.flush().await.unwrap();
+
+        // Hold an active streaming connection open on the `:2083` playback port as well.
+        let pb_client = tokio::spawn(async move {
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let _ = http
+                .get(format!(
+                    "http://127.0.0.1:{playback_port}/emby/Videos/live-stream/stream"
+                ))
+                .send()
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), pb_entered.notified())
+            .await
+            .expect("playback streaming request must reach upstream");
+
+        let t0 = std::time::Instant::now();
+        let _ = trigger_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(4), run_task)
+            .await
+            .expect("concurrent shutdown must abort hung :2084 and :2083 within single drain budget")
+            .unwrap();
+        assert!(res.is_ok(), "graceful shutdown should complete cleanly: {res:?}");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(1800),
+            "concurrent shutdown across :2084 + :2083 + scheduler took too long: {elapsed:?}"
+        );
+        assert!(
+            *state.shutdown_rx().borrow(),
+            "shutdown watch must be broadcast immediately"
+        );
+        assert!(
+            state.db.pool().is_closed(),
+            "post-drain cleanup must close the SQLite pool even after aborting hung :2083 stream"
+        );
+
+        pb_client.abort();
+        drop(mgmt_stream);
     }
 }

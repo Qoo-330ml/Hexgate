@@ -3342,6 +3342,19 @@ impl Dian115Source {
                         self.daily_point_budget
                     )));
                 }
+                if self.accounts.len() <= 1
+                    && self.min_points_reserve > 0
+                    && let Some(pts) = self
+                        .accounts
+                        .first()
+                        .and_then(|a| a.client.last_known_points())
+                    && pts - cost < self.min_points_reserve
+                {
+                    return Err(HexError::RiskBlocked(format!(
+                        "颠影当前剩余约 {pts} 积分，解锁将低于保底保留积分 {}",
+                        self.min_points_reserve
+                    )));
+                }
             } else if known.is_none() && !self.auto_unlock_paid {
                 return Err(HexError::RiskBlocked(
                     "颠影自动积分解锁已关闭且未知该资源积分消耗".into(),
@@ -3431,10 +3444,10 @@ impl Dian115Source {
 
     /// Lazily unlock/resolve a Dian115 resource identifier or URL (accepts `dian115:<share_id>:<resource_id>`,
     /// share URL `/s/<share_id>`, resource URL `/r/<encoded_key>` or `/resource/<id>`, bare numeric ID,
-    /// or an already-direct 115/magnet/ed2k link) using this source's configured `auto_unlock_paid` policy.
+    /// or an already-direct 115/magnet/ed2k link) in automatic mode (`allow_paid_unlock = false`),
+    /// enforcing `self.auto_unlock_paid` and all 5 automatic unlock guardrails inside `unlock_share_with_pool`.
     pub async fn unlock_resource(&self, resource_id_or_url: &str) -> Result<SourcePayload> {
-        self.resolve_share_link(resource_id_or_url, self.auto_unlock_paid)
-            .await
+        self.resolve_share_link(resource_id_or_url, false).await
     }
 
     /// Lazily resolve/unlock a Dian115 share or resource reference into a playable/transferable
@@ -3550,8 +3563,25 @@ impl Dian115Source {
         resource_id: i64,
         allow_paid_unlock: bool,
     ) -> Result<SourcePayload> {
+        self.unlock_share_payload_with_kind(share_id, resource_id, allow_paid_unlock, false)
+            .await
+    }
+
+    async fn unlock_share_payload_with_kind(
+        &self,
+        share_id: i64,
+        resource_id: i64,
+        allow_paid_unlock: bool,
+        is_big_package: bool,
+    ) -> Result<SourcePayload> {
         let (res, _, _) = self
-            .unlock_share_with_pool(share_id, resource_id, allow_paid_unlock, false, None)
+            .unlock_share_with_pool(
+                share_id,
+                resource_id,
+                allow_paid_unlock,
+                is_big_package,
+                None,
+            )
             .await?;
         let is_magnet = res.url.to_ascii_lowercase().starts_with("magnet:?");
         Ok(SourcePayload {
@@ -3593,16 +3623,20 @@ impl Dian115Source {
             return Err(HexError::InvalidInput("缺少颠影资源标识".into()));
         };
         let rid = detail.resource.id;
-        self.remember_shares(&detail.shares, rid, false);
+        let is_bp = detail.resource.kind.eq_ignore_ascii_case("big_package");
+        self.remember_shares(&detail.shares, rid, is_bp);
 
-        // Pick best share: already-unlocked (or direct URL) first, then free/lowest cost.
+        // Pick best active share: already-cached/unlocked (or direct URL) first, then free/lowest cost.
         let mut candidates: Vec<&PortalShare> = detail
             .shares
             .iter()
             .filter(|s| {
+                if s.id <= 0 || is_inactive_share_status(&s.status) {
+                    return false;
+                }
                 let is_offline = s.share_kind.eq_ignore_ascii_case("offline")
                     || !s.offline_type.trim().is_empty();
-                s.id > 0 && (self.include_offline || !is_offline)
+                self.include_offline || !is_offline
             })
             .collect();
         if candidates.is_empty() {
@@ -3611,35 +3645,32 @@ impl Dian115Source {
             )));
         }
         candidates.sort_by_key(|s| {
+            let inline_raw = first_non_empty(&[&s.url_115, &s.url]);
+            let (inline_url, _) =
+                normalize_unlocked_link(&inline_raw, &s.share_code, &s.receive_code);
             let direct_or_unlocked = s.is_unlocked
-                || !s.url_115.trim().is_empty()
-                || !s.url.trim().is_empty();
+                || self.store.get_unlocked(s.id).is_some()
+                || !inline_url.is_empty();
             (!direct_or_unlocked, s.unlock_cost.max(0), s.id)
         });
         let chosen = candidates[0];
-        let direct_url = if !chosen.url_115.trim().is_empty() {
-            chosen.url_115.trim()
-        } else {
-            chosen.url.trim()
-        };
-        let receive_code = if !chosen.receive_code.trim().is_empty() {
-            chosen.receive_code.clone()
-        } else {
-            chosen.share_code.clone()
-        };
+        let chosen_is_bp = is_bp || chosen.source.eq_ignore_ascii_case("big_package");
+        let inline_raw = first_non_empty(&[&chosen.url_115, &chosen.url]);
+        let (direct_url, receive_code) =
+            normalize_unlocked_link(&inline_raw, &chosen.share_code, &chosen.receive_code);
         if !direct_url.is_empty() {
             let is_magnet = direct_url.to_ascii_lowercase().starts_with("magnet:?");
             return Ok(SourcePayload {
                 kind: if is_magnet { "magnet" } else { "link" }.into(),
                 magnet: if is_magnet {
-                    direct_url.to_owned()
+                    direct_url.clone()
                 } else {
                     String::new()
                 },
-                url: direct_url.to_owned(),
+                url: direct_url.clone(),
                 receive_code,
                 info_hash: if is_magnet {
-                    extract_magnet_info_hash(direct_url).unwrap_or_default()
+                    extract_magnet_info_hash(&direct_url).unwrap_or_default()
                 } else {
                     String::new()
                 },
@@ -3648,7 +3679,7 @@ impl Dian115Source {
                 ..Default::default()
             });
         }
-        self.unlock_share_payload(chosen.id, rid, allow_paid_unlock)
+        self.unlock_share_payload_with_kind(chosen.id, rid, allow_paid_unlock, chosen_is_bp)
             .await
     }
 
@@ -7311,6 +7342,394 @@ extra:
         assert_eq!(policy_calls.load(Ordering::SeqCst), policy_before_unlock + 1);
         assert_eq!(unlock_calls.load(Ordering::SeqCst), 2);
         assert_eq!(solve_calls.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unlock_resource_enforces_all_five_guardrails_when_auto_unlock_paid_is_true() {
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-guardrail-5".into(),
+            token: "tok-guard".into(),
+            auto_unlock_paid: true,
+            max_unlock_cost_per_item: 20,
+            daily_point_budget: 50,
+            min_points_reserve: 100,
+            daily_unlock_reserve: 3,
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        src.remember_shares(
+            &[
+                PortalShare {
+                    id: 9001,
+                    resource_id: 91,
+                    status: "active".into(),
+                    share_kind: "115".into(),
+                    unlock_cost: 5,
+                    is_unlocked: false,
+                    source: "big_package".into(),
+                    ..Default::default()
+                },
+                PortalShare {
+                    id: 9002,
+                    resource_id: 92,
+                    status: "active".into(),
+                    share_kind: "115".into(),
+                    unlock_cost: 25, // exceeds max_unlock_cost_per_item (20)
+                    is_unlocked: false,
+                    ..Default::default()
+                },
+                PortalShare {
+                    id: 9003,
+                    resource_id: 93,
+                    status: "active".into(),
+                    share_kind: "115".into(),
+                    unlock_cost: 15, // within per-item, used for daily_point_budget / min_points_reserve / daily_unlock_reserve
+                    is_unlocked: false,
+                    ..Default::default()
+                },
+            ],
+            0,
+            false,
+        );
+
+        // 1. Big package guardrail MUST block even with auto_unlock_paid=true
+        let err_bp = src.unlock_resource("dian115:9001:91").await.unwrap_err();
+        assert!(
+            matches!(err_bp, HexError::RiskBlocked(ref m) if m.contains("大包")),
+            "expected big_package RiskBlocked, got {err_bp:?}"
+        );
+
+        // 2. max_unlock_cost_per_item guardrail MUST block
+        let err_max = src.unlock_resource("dian115:9002:92").await.unwrap_err();
+        assert!(
+            matches!(err_max, HexError::RiskBlocked(ref m) if m.contains("单次上限")),
+            "expected max_unlock_cost_per_item RiskBlocked, got {err_max:?}"
+        );
+
+        // 3. daily_point_budget guardrail MUST block (already spent 40 + cost 15 > 50)
+        src.store.save_unlocked(UnlockedShareRecord {
+            share_id: 8999,
+            resource_id: 89,
+            account: "acc1".into(),
+            cost_points: 40,
+            already_unlocked: false,
+            unlocked_at: Utc::now().timestamp(),
+            url: "https://115cdn.com/s/swspent".into(),
+            ..Default::default()
+        });
+        let err_budget = src.unlock_resource("dian115:9003:93").await.unwrap_err();
+        assert!(
+            matches!(err_budget, HexError::RiskBlocked(ref m) if m.contains("每日预算")),
+            "expected daily_point_budget RiskBlocked, got {err_budget:?}"
+        );
+
+        // 4. min_points_reserve guardrail MUST block (points 110 - cost 15 = 95 < reserve 100)
+        let src_res = Dian115Source::from_config(Dian115Config {
+            id: "dian-guardrail-reserve".into(),
+            token: "tok-guard".into(),
+            auto_unlock_paid: true,
+            max_unlock_cost_per_item: 20,
+            daily_point_budget: 100,
+            min_points_reserve: 100,
+            daily_unlock_reserve: 3,
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        src_res.remember_shares(
+            &[PortalShare {
+                id: 9004,
+                resource_id: 94,
+                status: "active".into(),
+                share_kind: "115".into(),
+                unlock_cost: 15,
+                is_unlocked: false,
+                ..Default::default()
+            }],
+            94,
+            false,
+        );
+        src_res.accounts[0].client.set_last_known_points(110);
+        let err_pts = src_res.unlock_resource("dian115:9004:94").await.unwrap_err();
+        assert!(
+            matches!(err_pts, HexError::RiskBlocked(ref m) if m.contains("保底保留")),
+            "expected min_points_reserve RiskBlocked, got {err_pts:?}"
+        );
+
+        // 5. daily_unlock_reserve guardrail MUST block (remaining 3 <= reserve 3)
+        src_res.accounts[0].client.set_last_known_points(500);
+        {
+            let mut es = src_res.accounts[0].client.entitlements.lock().unwrap();
+            es.cached = Some(PortalEntitlements {
+                benefits: PortalEntitlementsQuota {
+                    unlock_daily: 10,
+                    big_package_daily: 2,
+                    ..Default::default()
+                },
+                usage: PortalEntitlementsUsage {
+                    date: shanghai_date_key(),
+                    unlocks: 7,
+                    big_package_unlocks: 0,
+                    ..Default::default()
+                },
+                remaining: PortalEntitlementsQuota {
+                    unlock_daily: 3,
+                    big_package_daily: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            es.cached_at = Some(Instant::now());
+        }
+        let err_daily_res = src_res.unlock_resource("dian115:9004:94").await.unwrap_err();
+        assert!(
+            matches!(err_daily_res, HexError::RiskBlocked(ref m) if m.contains("每日预留保护")),
+            "expected daily_unlock_reserve RiskBlocked, got {err_daily_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_resource_detail_propagates_big_package_filters_inactive_and_normalizes_inline_link()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&data[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end
+                            && data.len() >= hend + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&data).to_string();
+                    let full_path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = full_path.split('?').next().unwrap_or("/");
+                    let key_bp = resource_by_id_key(601);
+                    let key_inactive_and_inline = resource_by_id_key(602);
+                    let key_all_inactive = resource_by_id_key(603);
+
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge"
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "code": "ok", "proof": "pf-bp", "ttl": 300 }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "server_time_ms": Utc::now().timestamp_millis(),
+                                "ttl": 300
+                            })
+                            .to_string(),
+                            "Set-Cookie: __Host-portal_browser=br-bp; Path=/; HttpOnly\r\n",
+                        )
+                    } else if path == "/api/portal/auth/policy" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "turnstile_enabled": false, "turnstile_site_key": "" })
+                                .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/me/entitlements" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "entitlements": {
+                                    "benefits": { "unlock_daily": 20, "big_package_daily": 5 },
+                                    "usage": { "date": shanghai_date_key(), "unlocks": 0, "big_package_unlocks": 0 },
+                                    "remaining": { "unlock_daily": 20, "big_package_daily": 5 }
+                                }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail" && full_path.contains(&key_bp) {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "resource": { "id": 601, "kind": "big_package", "media_type": "tv", "title": "BigPack Show" },
+                                "shares": [{
+                                    "id": 6011,
+                                    "resource_id": 601,
+                                    "status": "active",
+                                    "share_kind": "115",
+                                    "unlock_cost": 10,
+                                    "is_unlocked": false
+                                }]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail"
+                        && full_path.contains(&key_inactive_and_inline)
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "resource": { "id": 602, "kind": "normal", "media_type": "tv", "title": "Active Inline Show" },
+                                "shares": [
+                                    {
+                                        "id": 6020,
+                                        "resource_id": 602,
+                                        "status": "expired",
+                                        "share_kind": "115",
+                                        "unlock_cost": 0,
+                                        "is_unlocked": true,
+                                        "url_115": "https://115cdn.com/s/swexpired"
+                                    },
+                                    {
+                                        "id": 6021,
+                                        "resource_id": 602,
+                                        "status": "active",
+                                        "share_kind": "115",
+                                        "unlock_cost": 0,
+                                        "is_unlocked": true,
+                                        "url_115": "https://115cdn.com/s/swgood602?password=ab12",
+                                        "share_code": "swgood602",
+                                        "receive_code": ""
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail"
+                        && full_path.contains(&key_all_inactive)
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "resource": { "id": 603, "kind": "normal", "media_type": "tv", "title": "Dead Show" },
+                                "shares": [
+                                    { "id": 6031, "resource_id": 603, "status": "deleted", "share_kind": "115" },
+                                    { "id": 6032, "resource_id": 603, "status": "banned", "share_kind": "115" }
+                                ]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/unlock" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "payload": {
+                                    "url_115": "https://115cdn.com/s/swbpmanual?password=bp99",
+                                    "receive_code": "bp99"
+                                },
+                                "unlock": { "cost_points": 10, "already": false }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 404 Not Found",
+                            json!({ "code": "not_found" }).to_string(),
+                            "",
+                        )
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-detail-bp".into(),
+            base_url: format!("http://{addr}"),
+            token: "tok-bp".into(),
+            auto_unlock_paid: true,
+            max_unlock_cost_per_item: 50,
+            daily_point_budget: 200,
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. big_package resource MUST be blocked in auto `unlock_resource` even when auto_unlock_paid=true
+        let err_bp = src.unlock_resource("resource:601").await.unwrap_err();
+        assert!(
+            matches!(err_bp, HexError::RiskBlocked(ref m) if m.contains("大包")),
+            "auto unlock_resource must block big_package resource detail, got {err_bp:?}"
+        );
+        // And `remember_shares` must have recorded `is_big_package = true`
+        assert!(
+            src.known_shares
+                .lock()
+                .unwrap()
+                .get(&6011)
+                .is_some_and(|m| m.is_big_package),
+            "remember_shares must mark share 6011 as is_big_package=true"
+        );
+        // Manual `resolve_share_link(..., true)` MUST still succeed!
+        let manual_bp = src.resolve_share_link("resource:601", true).await.unwrap();
+        assert_eq!(manual_bp.url, "https://115cdn.com/s/swbpmanual?password=bp99");
+        assert_eq!(manual_bp.receive_code, "bp99");
+
+        // 2. Inactive share (`expired`) is skipped; active inline share is normalized (extracts `ab12`, NOT `share_code` `swgood602`)
+        let inline_ok = src.unlock_resource("resource:602").await.unwrap();
+        assert_eq!(inline_ok.url, "https://115cdn.com/s/swgood602?password=ab12");
+        assert_eq!(inline_ok.receive_code, "ab12");
+        assert!(inline_ok.already_unlocked);
+
+        // 3. All-inactive shares return NotFound
+        let err_dead = src.unlock_resource("resource:603").await.unwrap_err();
+        assert!(
+            matches!(err_dead, HexError::NotFound(_)),
+            "expected NotFound when all shares are inactive, got {err_dead:?}"
+        );
 
         srv.abort();
     }

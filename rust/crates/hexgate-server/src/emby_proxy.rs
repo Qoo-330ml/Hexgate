@@ -64,6 +64,7 @@ const MAX_INTERCEPT_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROGRESS_BODY_BYTES: usize = 1 << 20;
 const MAX_ASYNC_PROGRESS_WORKERS: usize = 64;
 const SOURCE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_SOURCE_CACHE_ENTRIES: usize = 4096;
 const ITEM_USER_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 const ITEM_USER_CACHE_PRUNE_THRESHOLD: usize = 4096;
 const MAX_ITEM_USER_CACHE_ENTRIES: usize = 8192;
@@ -435,6 +436,82 @@ fn match_media_segments(path: &str) -> Option<String> {
     None
 }
 
+fn is_reserved_emby_item_subroute(seg: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "latest",
+        "resume",
+        "counts",
+        "filters",
+        "filters2",
+        "prefixes",
+        "root",
+        "suggestions",
+        "intros",
+        "specialfeatures",
+        "similar",
+        "thememedia",
+        "themesongs",
+        "themevideos",
+        "remoteimages",
+        "ancestors",
+        "instantmix",
+        "playbackinfo",
+        "download",
+        "stream",
+        "subtitles",
+        "images",
+        "externalidinfos",
+        "criticreviews",
+        "localtrailers",
+        "refresh",
+        "delete",
+        "metadataeditor",
+        "remotesearch",
+        "additionalparts",
+    ];
+    RESERVED.iter().any(|r| seg.eq_ignore_ascii_case(r))
+}
+
+fn is_valid_emby_item_id(id: &str) -> bool {
+    if id.is_empty() || is_reserved_emby_item_subroute(id) {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    // 1. Pure ASCII digits (Emby default numeric item ID, e.g. "12345")
+    if bytes.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    // 2. 32-char ASCII hex (Jellyfin GUID without hyphens)
+    if bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        return true;
+    }
+    // 3. 36-char UUID (8-4-4-4-12 hex + hyphens)
+    if bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    // 4. Hyphen/underscore-delimited composite IDs (e.g. "mediasource_123", "jf-item-1"),
+    //    which never collide with Emby/Jellyfin PascalCase collection/action subroutes.
+    if (bytes.contains(&b'-') || bytes.contains(&b'_'))
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return true;
+    }
+    false
+}
+
 fn match_item_detail(path: &str) -> Option<(String, Option<String>)> {
     let segs: Vec<&str> = strip_emby_prefix(path)
         .trim_end_matches('/')
@@ -443,14 +520,17 @@ fn match_item_detail(path: &str) -> Option<(String, Option<String>)> {
     // /Users/{uid}/Items/{id}
     if segs.len() == 4
         && segs[0].eq_ignore_ascii_case("users")
+        && !segs[1].is_empty()
         && segs[2].eq_ignore_ascii_case("items")
-        && !segs[3].is_empty()
-        && !segs[3].eq_ignore_ascii_case("resume")
+        && is_valid_emby_item_id(segs[3])
     {
         return Some((segs[3].to_owned(), Some(segs[1].to_owned())));
     }
     // /Items/{id}
-    if segs.len() == 2 && segs[0].eq_ignore_ascii_case("items") && !segs[1].is_empty() {
+    if segs.len() == 2
+        && segs[0].eq_ignore_ascii_case("items")
+        && is_valid_emby_item_id(segs[1])
+    {
         return Some((segs[1].to_owned(), None));
     }
     None
@@ -1121,6 +1201,74 @@ fn cache_emby_item_user_with_limits(
     cache.insert(key, (user_id, now + ttl));
 }
 
+fn insert_emby_source_cache_entry_with_limits(
+    cache: &DashMap<String, (String, Instant)>,
+    key: String,
+    value: String,
+    now: Instant,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    if cache.len() >= max_entries {
+        cache.retain(|_, (_, exp)| now < *exp);
+    }
+    if max_entries > 0 {
+        let target_len = if cache.contains_key(&key) {
+            max_entries
+        } else {
+            max_entries.saturating_sub(1)
+        };
+        if cache.len() > target_len {
+            let mut entries: Vec<(String, Instant)> = cache
+                .iter()
+                .filter(|e| e.key() != &key)
+                .map(|e| (e.key().clone(), e.value().1))
+                .collect();
+            entries.sort_by_key(|(_, expires_at)| *expires_at);
+            let to_evict = cache.len().saturating_sub(target_len);
+            for (old_key, _) in entries.into_iter().take(to_evict) {
+                cache.remove(&old_key);
+            }
+        }
+    }
+    cache.insert(key, (value, now + ttl));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cache_emby_source_memory_opts_with_limits(
+    cache: &DashMap<String, (String, Instant)>,
+    upstream_base_url: &str,
+    item_id: &str,
+    ms_id: Option<&str>,
+    src: &ParsedCloudSource,
+    also_cache_bare_item: bool,
+    now: Instant,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    let encoded = src.to_cache_string();
+    if let Some(ms) = ms_id.map(str::trim).filter(|s| !s.is_empty()) {
+        insert_emby_source_cache_entry_with_limits(
+            cache,
+            scoped_emby_ms_key(upstream_base_url, item_id, ms),
+            encoded.clone(),
+            now,
+            ttl,
+            max_entries,
+        );
+    }
+    if also_cache_bare_item {
+        insert_emby_source_cache_entry_with_limits(
+            cache,
+            scoped_emby_item_key(upstream_base_url, item_id),
+            encoded,
+            now,
+            ttl,
+            max_entries,
+        );
+    }
+}
+
 fn cache_emby_source_memory_opts(
     state: &AppState,
     upstream_base_url: &str,
@@ -1129,22 +1277,17 @@ fn cache_emby_source_memory_opts(
     src: &ParsedCloudSource,
     also_cache_bare_item: bool,
 ) {
-    let now = Instant::now();
-    if state.emby_source_cache.len() >= 4096 {
-        state.emby_source_cache.retain(|_, (_, exp)| now < *exp);
-    }
-    let val = (src.to_cache_string(), now + SOURCE_CACHE_TTL);
-    if let Some(ms) = ms_id.map(str::trim).filter(|s| !s.is_empty()) {
-        state.emby_source_cache.insert(
-            scoped_emby_ms_key(upstream_base_url, item_id, ms),
-            val.clone(),
-        );
-    }
-    if also_cache_bare_item {
-        state
-            .emby_source_cache
-            .insert(scoped_emby_item_key(upstream_base_url, item_id), val);
-    }
+    cache_emby_source_memory_opts_with_limits(
+        &state.emby_source_cache,
+        upstream_base_url,
+        item_id,
+        ms_id,
+        src,
+        also_cache_bare_item,
+        Instant::now(),
+        SOURCE_CACHE_TTL,
+        MAX_SOURCE_CACHE_ENTRIES,
+    );
 }
 
 /// Cache resolved `item_id -> cloud_source` in memory AND asynchronously persist to SQLite
@@ -2980,20 +3123,28 @@ async fn apply_cached_series_provider_ids(
 /// P1-05: On cold cache miss, wait synchronously up to `budget` (default 2.5s, matching Go
 /// `inlineSegmentFetchBudget`) for IntroDB/TheIntroDB lookup and persist immediately so the
 /// first request gets skip markers. On timeout or transient failure, enqueue async backfill.
-async fn fetch_segments_sync_for_cold_cache_with_budget(
+async fn fetch_segments_sync_for_cold_cache_with_budget_and_recheck(
     state: &AppState,
     upstream: &UpstreamTarget,
     meta: &SegmentItemMeta,
     reason: &'static str,
     priority: i64,
     budget: Duration,
+    recheck_done: bool,
 ) -> bool {
     if !meta.can_fetch_external() || meta.item_id.trim().is_empty() {
         return false;
     }
     let seg_cfg = state.services.segments.config();
     if !seg_cfg.enabled || (!seg_cfg.introdb_enabled && !seg_cfg.is_todb_enabled()) {
-        enqueue_segment_backfill_nonblocking(state, upstream, meta.clone(), reason, priority);
+        enqueue_segment_backfill_nonblocking_with_recheck(
+            state,
+            upstream,
+            meta.clone(),
+            reason,
+            priority,
+            recheck_done,
+        );
         return false;
     }
 
@@ -3046,10 +3197,32 @@ async fn fetch_segments_sync_for_cold_cache_with_budget(
         Ok(((true, _), _)) => true,
         Ok(((false, true), _)) => false,
         Ok(((false, false), _)) | Err(_) => {
-            enqueue_segment_backfill_nonblocking(state, upstream, meta.clone(), reason, priority);
+            enqueue_segment_backfill_nonblocking_with_recheck(
+                state,
+                upstream,
+                meta.clone(),
+                reason,
+                priority,
+                recheck_done,
+            );
             false
         }
     }
+}
+
+#[cfg(test)]
+async fn fetch_segments_sync_for_cold_cache_with_budget(
+    state: &AppState,
+    upstream: &UpstreamTarget,
+    meta: &SegmentItemMeta,
+    reason: &'static str,
+    priority: i64,
+    budget: Duration,
+) -> bool {
+    fetch_segments_sync_for_cold_cache_with_budget_and_recheck(
+        state, upstream, meta, reason, priority, budget, false,
+    )
+    .await
 }
 
 async fn fetch_segments_sync_for_cold_cache(
@@ -3058,14 +3231,16 @@ async fn fetch_segments_sync_for_cold_cache(
     meta: &SegmentItemMeta,
     reason: &'static str,
     priority: i64,
+    recheck_done: bool,
 ) -> bool {
-    fetch_segments_sync_for_cold_cache_with_budget(
+    fetch_segments_sync_for_cold_cache_with_budget_and_recheck(
         state,
         upstream,
         meta,
         reason,
         priority,
         INLINE_SEGMENT_FETCH_BUDGET,
+        recheck_done,
     )
     .await
 }
@@ -3195,12 +3370,26 @@ fn can_enqueue_segment_backfill(meta: &SegmentItemMeta) -> bool {
         && meta.episode_number > 0
 }
 
+#[cfg(test)]
 fn enqueue_segment_backfill_nonblocking(
+    state: &AppState,
+    upstream: &UpstreamTarget,
+    meta: SegmentItemMeta,
+    reason: &'static str,
+    priority: i64,
+) {
+    enqueue_segment_backfill_nonblocking_with_recheck(
+        state, upstream, meta, reason, priority, false,
+    );
+}
+
+fn enqueue_segment_backfill_nonblocking_with_recheck(
     state: &AppState,
     upstream: &UpstreamTarget,
     mut meta: SegmentItemMeta,
     reason: &'static str,
     priority: i64,
+    recheck_done: bool,
 ) {
     if !can_enqueue_segment_backfill(&meta) {
         return;
@@ -3265,6 +3454,20 @@ fn enqueue_segment_backfill_nonblocking(
         if let Err(e) = worker.enqueue(&meta, reason, priority, false).await {
             debug!(item_id = %meta.item_id, error = %e, "enqueue segment backfill failed");
         }
+        if recheck_done {
+            let prio = priority.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            if let Err(e) = state_bg
+                .store
+                .enqueue_segment_backfill_recheck_done(&meta.item_id, prio)
+                .await
+            {
+                debug!(
+                    item_id = %meta.item_id,
+                    error = %e,
+                    "enqueue segment backfill recheck_done failed"
+                );
+            }
+        }
     });
 }
 
@@ -3291,12 +3494,22 @@ fn spawn_segment_backfill_check(
             if needs {
                 if reason == "playback" && meta.can_fetch_external() {
                     let _ = fetch_segments_sync_for_cold_cache(
-                        &state, &upstream, &meta, reason, priority,
+                        &state,
+                        &upstream,
+                        &meta,
+                        reason,
+                        priority,
+                        resolved.has_expired_missing,
                     )
                     .await;
                 } else {
-                    enqueue_segment_backfill_nonblocking(
-                        &state, &upstream, meta, reason, priority,
+                    enqueue_segment_backfill_nonblocking_with_recheck(
+                        &state,
+                        &upstream,
+                        meta,
+                        reason,
+                        priority,
+                        resolved.has_expired_missing,
                     );
                 }
             }
@@ -3362,7 +3575,15 @@ async fn handle_media_segments_intercept(
     {
         Ok((mut payload, mut resolved)) => {
             if resolved.needs_backfill {
-                if fetch_segments_sync_for_cold_cache(state, upstream, &meta, "playback", 100).await
+                if fetch_segments_sync_for_cold_cache(
+                    state,
+                    upstream,
+                    &meta,
+                    "playback",
+                    100,
+                    resolved.has_expired_missing,
+                )
+                .await
                     && let Ok((fresh_payload, fresh_resolved)) = state
                         .services
                         .segments
@@ -3376,7 +3597,14 @@ async fn handle_media_segments_intercept(
                 && !meta.can_fetch_external()
                 && resolved.segments.is_empty()
             {
-                enqueue_segment_backfill_nonblocking(state, upstream, meta, "playback", 100);
+                enqueue_segment_backfill_nonblocking_with_recheck(
+                    state,
+                    upstream,
+                    meta,
+                    "playback",
+                    100,
+                    resolved.has_expired_missing,
+                );
             }
             let mut resp = Json(payload).into_response();
             if let Ok(tag) = HeaderValue::from_str(&resolved.source_tag) {
@@ -3450,6 +3678,9 @@ async fn handle_item_chapters_intercept(
 
     let mut injected = false;
     if let Some(item_id) = single_item_id {
+        if !doc.is_object() {
+            return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        }
         let mut meta = SegmentItemMeta {
             item_id: item_id.to_owned(),
             ..Default::default()
@@ -3475,8 +3706,15 @@ async fn handle_item_chapters_intercept(
             && let Ok(mut resolved) = state.services.segments.resolve_for_item(&meta, &[]).await
         {
             if resolved.needs_backfill {
-                if fetch_segments_sync_for_cold_cache(state, upstream, &meta, "detail_view", 80)
-                    .await
+                if fetch_segments_sync_for_cold_cache(
+                    state,
+                    upstream,
+                    &meta,
+                    "detail_view",
+                    80,
+                    resolved.has_expired_missing,
+                )
+                .await
                     && let Ok(fresh) = state.services.segments.resolve_for_item(&meta, &[]).await
                 {
                     resolved = fresh;
@@ -3485,7 +3723,14 @@ async fn handle_item_chapters_intercept(
                 && !meta.can_fetch_external()
                 && resolved.segments.is_empty()
             {
-                enqueue_segment_backfill_nonblocking(state, upstream, meta, "detail_view", 80);
+                enqueue_segment_backfill_nonblocking_with_recheck(
+                    state,
+                    upstream,
+                    meta,
+                    "detail_view",
+                    80,
+                    resolved.has_expired_missing,
+                );
             }
             if inject_emby_chapters(&mut doc, &resolved.segments) {
                 injected = true;
@@ -3532,13 +3777,20 @@ async fn handle_item_chapters_intercept(
             if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
                 let has_batch_row = batch_segments.contains_key(&meta.item_id);
                 let needs_backfill = resolved.needs_backfill
-                    || (!has_batch_row
+                    || ((!has_batch_row || resolved.has_expired_missing)
                         && resolved.segments.is_empty()
                         && can_enqueue_segment_backfill(&meta)
                         && !meta.can_fetch_external());
                 if needs_backfill && list_backfills_enqueued < MAX_LIST_BACKFILLS_PER_REQ {
                     list_backfills_enqueued += 1;
-                    enqueue_segment_backfill_nonblocking(state, upstream, meta, "episode_list", 40);
+                    enqueue_segment_backfill_nonblocking_with_recheck(
+                        state,
+                        upstream,
+                        meta,
+                        "episode_list",
+                        40,
+                        resolved.has_expired_missing,
+                    );
                 }
                 if inject_emby_chapters(item, &resolved.segments) {
                     injected = true;
@@ -7057,5 +7309,417 @@ mod tests {
         assert!(cache.contains_key("fresh-new"));
         assert!(cache.contains_key("fresh-4"));
         assert!(cache.contains_key("fresh-5"));
+    }
+
+    #[tokio::test]
+    async fn wave21_b1_d1_p1_2_expired_missing_rechecks_done_backfill_queue() {
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/Users/u1/Items/ep-exp-done",
+                get(|| async {
+                    Json(json!({
+                        "Id": "ep-exp-done",
+                        "Type": "Episode",
+                        "Name": "Expired Missing Ep",
+                        "SeriesId": "ser-exp-1",
+                        "SeriesName": "ExpiredShow",
+                        "ParentIndexNumber": 1,
+                        "IndexNumber": 1,
+                        "ProviderIds": { "Imdb": "tt1234567" },
+                        "Chapters": []
+                    }))
+                }),
+            )
+            .route(
+                "/emby/Shows/ser-exp-1/Episodes",
+                get(|| async {
+                    Json(json!({
+                        "Items": [
+                            {
+                                "Id": "ep-exp-list",
+                                "Type": "Episode",
+                                "Name": "Expired List Ep",
+                                "SeriesId": "ser-exp-1",
+                                "SeriesName": "ExpiredShow",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 2,
+                                "ProviderIds": { "Imdb": "tt1234567" }
+                            },
+                            {
+                                "Id": "ep-exp-proc",
+                                "Type": "Episode",
+                                "Name": "Expired Processing Ep",
+                                "SeriesId": "ser-exp-1",
+                                "SeriesName": "ExpiredShow",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 3,
+                                "ProviderIds": { "Imdb": "tt1234567" }
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/emby/Items",
+                get(|| async { Json(json!({ "Items": [] })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k-exp".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.merge_chapters = true;
+            // Disable external providers so sync fetch falls back directly to backfill enqueue
+            cfg.emby.media_segments.introdb_enabled = false;
+            cfg.emby.media_segments.todb_enabled = false;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let expired_ts = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        let now_ts = chrono::Utc::now().to_rfc3339();
+
+        for (item_id, ep_num, queue_status) in [
+            ("ep-exp-done", 1_i64, "done"),
+            ("ep-exp-list", 2_i64, "done"),
+            ("ep-exp-proc", 3_i64, "processing"),
+        ] {
+            state
+                .store
+                .replace_item_media_segments(
+                    item_id,
+                    &[MediaSegmentRow {
+                        id: 0,
+                        item_id: item_id.into(),
+                        segment_type: "Intro".into(),
+                        series_id: "ser-exp-1".into(),
+                        series_key: "imdb:tt1234567".into(),
+                        series_name: "ExpiredShow".into(),
+                        episode_name: item_id.into(),
+                        imdb_id: "tt1234567".into(),
+                        tmdb_id: 0,
+                        season_number: 1,
+                        episode_number: ep_num,
+                        start_ms: 0,
+                        end_ms: 0,
+                        source: "introdb".into(),
+                        confidence: 0.0,
+                        status: "missing".into(),
+                        anomaly_reason: String::new(),
+                        checked_at: expired_ts.clone(),
+                        created_at: expired_ts.clone(),
+                        updated_at: expired_ts.clone(),
+                    }],
+                )
+                .await
+                .unwrap();
+
+            state
+                .store
+                .enqueue_segment_backfill(
+                    &hexgate_db::SegmentBackfillQueueRow {
+                        item_id: item_id.into(),
+                        series_id: "ser-exp-1".into(),
+                        series_key: "imdb:tt1234567".into(),
+                        series_name: "ExpiredShow".into(),
+                        episode_name: item_id.into(),
+                        imdb_id: "tt1234567".into(),
+                        tmdb_id: 0,
+                        season_number: 1,
+                        episode_number: ep_num,
+                        reason: "initial".into(),
+                        priority: 10,
+                        status: queue_status.into(),
+                        attempts: 1,
+                        next_retry_at: now_ts.clone(),
+                        last_error: String::new(),
+                        created_at: now_ts.clone(),
+                        updated_at: now_ts.clone(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+
+        // 1. Single-item detail route with expired missing resets 'done' -> 'pending'
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Users/u1/Items/ep-exp-done")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // 2. Episode list route resets 'done' -> 'pending' for ep-exp-list, preserves 'processing' for ep-exp-proc
+        let r2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Shows/ser-exp-1/Episodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        let mut rows_ok = false;
+        for _ in 0..40 {
+            let rows = state.store.list_segment_backfill_queue(20).await.unwrap();
+            let done_row = rows.iter().find(|r| r.item_id == "ep-exp-done");
+            let list_row = rows.iter().find(|r| r.item_id == "ep-exp-list");
+            let proc_row = rows.iter().find(|r| r.item_id == "ep-exp-proc");
+            if done_row.is_some_and(|r| r.status == "pending" && r.reason == "expired_missing_recheck")
+                && list_row.is_some_and(|r| r.status == "pending" && r.reason == "expired_missing_recheck")
+                && proc_row.is_some_and(|r| r.status == "processing")
+            {
+                rows_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            rows_ok,
+            "expired missing items must reset 'done' -> 'pending' via enqueue_segment_backfill_recheck_done without overwriting 'processing'"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave21_b1_d1_p2_1_match_item_detail_rejects_collection_subroutes_and_non_object_json() {
+        // 1. Collection / action subroutes must NEVER match item detail
+        for rejected in [
+            "/emby/Users/u1/Items/Latest",
+            "/Users/u1/Items/latest",
+            "/emby/Users/u1/Items/Resume",
+            "/emby/Items/Counts",
+            "/Items/counts",
+            "/emby/Items/Filters",
+            "/emby/Items/Filters2",
+            "/emby/Items/Prefixes",
+            "/emby/Users/u1/Items/Root",
+            "/emby/Users/u1/Items/Suggestions",
+            "/emby/Items/SpecialFeatures",
+            "/emby/Items/ThemeMedia",
+            "/emby/Items/PlaybackInfo",
+            "/emby/Items/UnknownCollection",
+            "/emby/Items/Future2",
+        ] {
+            assert_eq!(
+                match_item_detail(rejected),
+                None,
+                "collection/action route must NOT match item detail: {rejected}"
+            );
+        }
+
+        // 2. Valid Emby/Jellyfin item IDs must match
+        assert_eq!(
+            match_item_detail("/emby/Items/12345"),
+            Some(("12345".into(), None))
+        );
+        assert_eq!(
+            match_item_detail("/Users/u1/Items/987654"),
+            Some(("987654".into(), Some("u1".into())))
+        );
+        assert_eq!(
+            match_item_detail("/emby/Users/u1/Items/a1b2c3d4e5f60718293a4b5c6d7e8f90"),
+            Some(("a1b2c3d4e5f60718293a4b5c6d7e8f90".into(), Some("u1".into())))
+        );
+        assert_eq!(
+            match_item_detail("/emby/Items/550e8400-e29b-41d4-a716-446655440000"),
+            Some(("550e8400-e29b-41d4-a716-446655440000".into(), None))
+        );
+        assert_eq!(
+            match_item_detail("/Users/u1/Items/jf-item-1"),
+            Some(("jf-item-1".into(), Some("u1".into())))
+        );
+        assert_eq!(
+            match_item_detail("/emby/Users/u1/Items/ep-fast-detail"),
+            Some(("ep-fast-detail".into(), Some("u1".into())))
+        );
+
+        // 3. Non-object JSON defense in `handle_item_chapters_intercept` + passthrough on `/Items/Latest`
+        let meta_hits = Arc::new(AtomicUsize::new(0));
+        let meta_hits_cl = meta_hits.clone();
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/Users/u1/Items/Latest",
+                get(|| async { Json(json!([{ "Id": "101", "Name": "LatestOne" }])) }),
+            )
+            .route(
+                "/emby/Users/u1/Items/12345",
+                get(|| async { Json(json!([{ "Id": "12345", "Name": "UnexpectedArray" }])) }),
+            )
+            .route(
+                "/emby/Items",
+                get(move || {
+                    let hits = meta_hits_cl.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "Items": [] }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k-p2".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.merge_chapters = true;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+
+        // `/Items/Latest` passes through transparently (not matched as item detail)
+        let r_latest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Users/u1/Items/Latest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_latest.status(), StatusCode::OK);
+        let latest_bytes = axum::body::to_bytes(r_latest.into_body(), 65536)
+            .await
+            .unwrap();
+        let latest_json: Value = serde_json::from_slice(&latest_bytes).unwrap();
+        assert!(latest_json.is_array());
+
+        // Direct single-item intercept receiving a non-object JSON array early-returns with 0 metadata lookups
+        let r_arr = app
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Users/u1/Items/12345")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_arr.status(), StatusCode::OK);
+        assert!(r_arr.headers().get("x-hexgate-chapters-injected").is_none());
+        let arr_bytes = axum::body::to_bytes(r_arr.into_body(), 65536).await.unwrap();
+        let arr_json: Value = serde_json::from_slice(&arr_bytes).unwrap();
+        assert_eq!(arr_json, json!([{ "Id": "12345", "Name": "UnexpectedArray" }]));
+        assert_eq!(
+            meta_hits.load(Ordering::SeqCst),
+            0,
+            "non-object JSON response must early-return without triggering metadata lookups"
+        );
+    }
+
+    #[test]
+    fn wave21_b1_d6_p2_1_source_cache_prunes_expired_and_enforces_hard_cap() {
+        let cache: DashMap<String, (String, Instant)> = DashMap::new();
+        let base = "http://emby.local:8096";
+        let now = Instant::now();
+        let src = ParsedCloudSource::from_cache_string("pc:115:pc_test").unwrap();
+
+        // 1. Seed 2 expired + 2 unexpired entries (total 4 == max_entries 4)
+        cache.insert(
+            scoped_emby_item_key(base, "exp-1"),
+            ("pc:115:e1".into(), now - Duration::from_secs(5)),
+        );
+        cache.insert(
+            scoped_emby_item_key(base, "exp-2"),
+            ("pc:115:e2".into(), now - Duration::from_secs(1)),
+        );
+        cache.insert(
+            scoped_emby_item_key(base, "live-earliest"),
+            ("pc:115:l1".into(), now + Duration::from_secs(30)),
+        );
+        cache.insert(
+            scoped_emby_item_key(base, "live-mid"),
+            ("pc:115:l2".into(), now + Duration::from_secs(60)),
+        );
+
+        // Inserting at cap=4 prunes expired first and retains both unexpired entries
+        cache_emby_source_memory_opts_with_limits(
+            &cache,
+            base,
+            "live-3",
+            None,
+            &src,
+            true,
+            now,
+            Duration::from_secs(120),
+            4,
+        );
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains_key(&scoped_emby_item_key(base, "exp-1")));
+        assert!(!cache.contains_key(&scoped_emby_item_key(base, "exp-2")));
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-earliest")));
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-mid")));
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-3")));
+
+        // 2. Burst of unexpired dual-key inserts (ms_id + bare item) must NEVER exceed max_entries=4
+        //    and must evict the earliest expires_at entries first
+        cache_emby_source_memory_opts_with_limits(
+            &cache,
+            base,
+            "live-4",
+            Some("ms-4"),
+            &src,
+            true,
+            now,
+            Duration::from_secs(300),
+            4,
+        );
+        assert_eq!(cache.len(), 4);
+        assert!(
+            !cache.contains_key(&scoped_emby_item_key(base, "live-earliest")),
+            "earliest expires_at entry must be evicted when unexpired burst exceeds hard cap"
+        );
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-mid")));
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-3")));
+        assert!(cache.contains_key(&scoped_emby_ms_key(base, "live-4", "ms-4")));
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-4")));
+
+        // 3. Updating an existing key at full capacity must not evict any other entry
+        cache_emby_source_memory_opts_with_limits(
+            &cache,
+            base,
+            "live-3",
+            None,
+            &src,
+            true,
+            now,
+            Duration::from_secs(500),
+            4,
+        );
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-mid")));
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-3")));
+        assert!(cache.contains_key(&scoped_emby_ms_key(base, "live-4", "ms-4")));
+        assert!(cache.contains_key(&scoped_emby_item_key(base, "live-4")));
     }
 }
