@@ -282,6 +282,23 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Fully reset incremental life-event cursor AND processed event dedupe log for an account.
+    pub async fn reset_life_event_state(&self, account_key: &str) -> Result<()> {
+        let mut tx = self.begin_immediate().await?;
+        sqlx::query("DELETE FROM strm_life_event_state WHERE account_key = ?")
+            .bind(account_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query("DELETE FROM strm_life_event_processed WHERE account_key = ?")
+            .bind(account_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn upsert_life_event_state(
         &self,
         account_key: &str,
@@ -352,6 +369,30 @@ impl Store {
         .await
         .map_err(db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// Roll back processed event markers when an incremental sync run fails before advancing cursor.
+    pub async fn unmark_life_events_processed(
+        &self,
+        account_key: &str,
+        event_ids: &[String],
+    ) -> Result<()> {
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_immediate().await?;
+        for ev_id in event_ids {
+            sqlx::query(
+                "DELETE FROM strm_life_event_processed WHERE account_key = ? AND event_id = ?",
+            )
+            .bind(account_key)
+            .bind(ev_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn save_strm_baseline(&self, row: &StrmIncrementalBaselineRow) -> Result<()> {

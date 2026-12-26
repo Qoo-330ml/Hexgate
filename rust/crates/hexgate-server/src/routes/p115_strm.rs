@@ -26,6 +26,7 @@ pub fn routes() -> Router<AppState> {
             "/d/{storage}/{*path}",
             get(redirect302::redirect_by_storage_path),
         )
+        .route("/strm/api/302", get(redirect302::redirect_legacy_strm_302))
         .route(
             "/api/v1/resolve",
             get(redirect302::resolve_json_get).post(redirect302::resolve_json_post),
@@ -208,8 +209,8 @@ async fn p115_signin(_auth: AdminAuth, State(state): State<AppState>) -> Respons
         Ok(d) => d,
         Err(e) => return api_err(StatusCode::NOT_FOUND, e.to_string()),
     };
-    match driver.client().get_user().await {
-        Ok(info) => Json(json!({ "signed_in": true, "user": info })).into_response(),
+    match driver.client().points_sign_in().await {
+        Ok(result) => Json(json!({ "signed_in": true, "result": result })).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -500,7 +501,8 @@ async fn run_strm_task_inner(State(state): State<AppState>, index: usize) -> Res
                 let _ = state.notifier.notify_lux(&lux_cfg, None).await;
             }
             if !emby_cfg.url.is_empty() && !emby_cfg.api_key.is_empty() {
-                let _ = state.notifier.notify_emby(&emby_cfg).await;
+                let paths = vec![task.output_dir.clone()];
+                let _ = state.notifier.notify_emby_paths(&emby_cfg, &paths).await;
             }
             Json(report).into_response()
         }
@@ -548,11 +550,7 @@ async fn life_events_status(_auth: AdminAuth, State(state): State<AppState>) -> 
 }
 
 async fn life_events_reset(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    match state
-        .store
-        .upsert_life_event_state("primary", 1, "0", 0, "")
-        .await
-    {
+    match state.store.reset_life_event_state("primary").await {
         Ok(()) => Json(json!({ "reset": true })).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

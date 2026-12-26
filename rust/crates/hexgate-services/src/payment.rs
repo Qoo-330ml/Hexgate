@@ -59,7 +59,7 @@ pub struct PaymentOrderRow {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateOrderRequest {
     pub product_id: String,
     #[serde(default)]
@@ -585,20 +585,40 @@ impl PaymentService {
 
     /// Idempotently mark an order paid (returns `true` if transitioned from unpaid -> paid).
     pub async fn mark_order_paid(&self, order_id: &str, provider_order_id: &str) -> Result<bool> {
+        self.mark_order_paid_checked(order_id, provider_order_id, None)
+            .await
+    }
+
+    /// Idempotently mark an order paid while validating that `paid_cents` (when supplied by
+    /// the gateway callback) covers the authoritative `amount_cents` on the order.
+    pub async fn mark_order_paid_checked(
+        &self,
+        order_id: &str,
+        provider_order_id: &str,
+        paid_cents: Option<i64>,
+    ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.store.begin_immediate().await?;
 
-        let meta: Option<(String, i64)> = sqlx::query_as(
-            "SELECT product_id, stock_reserved FROM payment_orders WHERE order_id = ? AND pay_status = 'unpaid'",
+        let meta: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT product_id, stock_reserved, amount_cents FROM payment_orders WHERE order_id = ? AND pay_status = 'unpaid'",
         )
         .bind(order_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let Some((product_id, stock_reserved)) = meta else {
+        let Some((product_id, stock_reserved, expected_cents)) = meta else {
             return Ok(false);
         };
+
+        if let Some(actual_cents) = paid_cents
+            && actual_cents < expected_cents
+        {
+            return Err(HexError::InvalidInput(format!(
+                "underpayment rejected for order {order_id}: paid {actual_cents} cents < expected {expected_cents} cents"
+            )));
+        }
 
         let res = sqlx::query(
             r#"UPDATE payment_orders
@@ -917,6 +937,29 @@ impl PaymentService {
         Ok(true)
     }
 
+    /// Close all unpaid orders whose `expires_at` timestamp is due, releasing reserved stock and
+    /// refunding held points atomically via `close_order`.
+    pub async fn expire_unpaid_orders(&self, limit: i64) -> Result<usize> {
+        let now = Utc::now();
+        let candidates: Vec<(String, String)> = sqlx::query_as(
+            "SELECT order_id, expires_at FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at != '' ORDER BY created_at ASC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let mut expired = 0usize;
+        for (order_id, expires_at) in candidates {
+            if hexgate_db::is_timestamp_due(&expires_at, now)
+                && self.close_order(&order_id).await.unwrap_or(false)
+            {
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+
     pub async fn refund_order(
         &self,
         order_id: &str,
@@ -1038,6 +1081,50 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Parse a decimal yuan amount string (e.g. `"15.00"`, `"0.01"`, `"15"`) into exact integer cents.
+pub fn parse_yuan_to_cents(raw: &str) -> Result<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return Err(HexError::InvalidInput(format!("invalid payment amount: {raw}")));
+    }
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let mut parts = s.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_str = parts.next();
+    if parts.next().is_some()
+        || whole_str.is_empty()
+        || !whole_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(HexError::InvalidInput(format!("invalid payment amount: {raw}")));
+    }
+    let whole: i64 = whole_str
+        .parse()
+        .map_err(|_| HexError::InvalidInput(format!("payment amount overflow: {raw}")))?;
+    let frac_cents: i64 = match frac_str {
+        None | Some("") => 0,
+        Some(f) if f.chars().all(|c| c.is_ascii_digit()) => {
+            if f.len() == 1 {
+                f.parse::<i64>().unwrap_or(0) * 10
+            } else if f.len() == 2 {
+                f.parse::<i64>().unwrap_or(0)
+            } else if f[2..].chars().all(|c| c == '0') {
+                f[..2].parse::<i64>().unwrap_or(0)
+            } else {
+                return Err(HexError::InvalidInput(format!(
+                    "payment amount has sub-cent precision: {raw}"
+                )));
+            }
+        }
+        Some(_) => {
+            return Err(HexError::InvalidInput(format!("invalid payment amount: {raw}")));
+        }
+    };
+    whole
+        .checked_mul(100)
+        .and_then(|v| v.checked_add(frac_cents))
+        .ok_or_else(|| HexError::InvalidInput(format!("payment amount overflow: {raw}")))
 }
 
 /// Standard EPay MD5 signature: sorted non-empty `k=v` pairs joined by `&` + `secret`.

@@ -4,6 +4,7 @@
 //! - Due pending-deletion recycle bin purge
 //! - Stale playback session GC
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,15 +19,24 @@ use crate::state::AppState;
 
 /// Trigger best-effort Lux / Emby library notifications whenever STRM files were written or pruned.
 pub(crate) async fn notify_media_servers_if_changed(state: &AppState, reports: &[StrmRunReport]) {
-    let changed = reports
+    let changed_tasks: BTreeSet<&str> = reports
         .iter()
-        .any(|r| r.strm_written > 0 || r.orphans_deleted > 0);
-    if !changed {
+        .filter(|r| r.strm_written > 0 || r.orphans_deleted > 0)
+        .map(|r| r.task_name.as_str())
+        .collect();
+    if changed_tasks.is_empty() {
         return;
     }
-    let (lux_cfg, emby_cfg) = {
+    let (lux_cfg, emby_cfg, changed_dirs) = {
         let cfg = state.config.read();
-        (cfg.lux.clone(), cfg.emby.clone())
+        let dirs: Vec<String> = cfg
+            .strm
+            .tasks
+            .iter()
+            .filter(|t| changed_tasks.contains(t.name.as_str()) && !t.output_dir.trim().is_empty())
+            .map(|t| t.output_dir.clone())
+            .collect();
+        (cfg.lux.clone(), cfg.emby.clone(), dirs)
     };
     if lux_cfg.enabled
         && let Err(e) = state.notifier.notify_lux(&lux_cfg, None).await
@@ -35,7 +45,7 @@ pub(crate) async fn notify_media_servers_if_changed(state: &AppState, reports: &
     }
     if !emby_cfg.url.is_empty()
         && !emby_cfg.api_key.is_empty()
-        && let Err(e) = state.notifier.notify_emby(&emby_cfg).await
+        && let Err(e) = state.notifier.notify_emby_paths(&emby_cfg, &changed_dirs).await
     {
         warn!(error = %e, "failed to notify Emby after incremental STRM sync");
     }
@@ -66,23 +76,36 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await else {
             continue;
         };
-        let first_season = gaps
-            .first()
-            .and_then(|g| (g.season_number > 0).then_some(g.season_number as i32));
-        let query = SearchQuery {
-            keyword: media.title.clone(),
-            tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
-            imdb_id: (!media.imdb_id.trim().is_empty()).then_some(media.imdb_id.clone()),
-            media_type: media.kind.clone(),
-            season: first_season,
-            episode: None,
+        // Collect all distinct seasons that have gaps so an incomplete S01 never starves S02+.
+        let distinct_seasons: Vec<Option<i32>> = {
+            let seasons: BTreeSet<i32> = gaps
+                .iter()
+                .filter_map(|g| (g.season_number > 0).then_some(g.season_number as i32))
+                .collect();
+            if seasons.is_empty() {
+                vec![None]
+            } else {
+                seasons.into_iter().map(Some).collect()
+            }
         };
 
         let mut candidates = Vec::new();
-        for src in &sources {
-            match src.search(&query).await {
-                Ok(mut found) => candidates.append(&mut found),
-                Err(e) => warn!(source = src.id(), error = %e, "subscription source search failed"),
+        for season in distinct_seasons {
+            let query = SearchQuery {
+                keyword: media.title.clone(),
+                tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+                imdb_id: (!media.imdb_id.trim().is_empty()).then_some(media.imdb_id.clone()),
+                media_type: media.kind.clone(),
+                season,
+                episode: None,
+            };
+            for src in &sources {
+                match src.search(&query).await {
+                    Ok(mut found) => candidates.append(&mut found),
+                    Err(e) => {
+                        warn!(source = src.id(), ?season, error = %e, "subscription source search failed");
+                    }
+                }
             }
         }
         if candidates.is_empty() {
@@ -125,6 +148,16 @@ pub fn spawn_background_scheduler(state: AppState) -> JoinHandle<()> {
                     let evicted = state.services.monitor.gc_stale_sessions();
                     if evicted > 0 {
                         debug!(evicted, "gc evicted stale playback sessions");
+                    }
+                    if let Ok(expired_orders) = state.services.payment.expire_unpaid_orders(100).await
+                        && expired_orders > 0
+                    {
+                        debug!(expired_orders, "expired unpaid payment orders and released holds");
+                    }
+                    if let Ok(refunded_coupons) = state.services.economy.refund_expired_coupons(100).await
+                        && refunded_coupons > 0
+                    {
+                        debug!(refunded_coupons, "refunded expired user red packets");
                     }
                     let (sub_enabled, interval_mins) = {
                         let cfg = state.config.read();

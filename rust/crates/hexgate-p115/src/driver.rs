@@ -518,10 +518,10 @@ impl StorageDriver for Driver115 {
             )?;
             let count = page.len();
             all.extend(page);
-            offset += count.max(MAX_DIR_PAGE_LIMIT);
             if count == 0 || all.len() >= total {
                 break;
             }
+            offset += count;
         }
         Ok(all)
     }
@@ -537,7 +537,30 @@ impl StorageDriver for Driver115 {
     ) -> Result<Vec<VfsFile>> {
         let norm_root = normalize_cloud_path(root_path);
         let folders = if dir_id == "0" {
-            Vec::new()
+            // Root directory ("0") has no single pick_code for downfolders; enumerate top-level
+            // subdirectories and stitch their downfolders trees so nested paths are never lost.
+            let top_entries = self.list_dir("0").await?;
+            let mut combined = Vec::new();
+            for entry in top_entries.into_iter().filter(|e| e.is_dir) {
+                combined.push(DownFolderItem {
+                    fid: entry.id.clone(),
+                    pid: "0".to_owned(),
+                    name: entry.name.clone(),
+                });
+                let sub_pc = if !entry.pick_code.is_empty() {
+                    entry.pick_code
+                } else {
+                    self.resolve_dir_pickcode(&entry.id).await?
+                };
+                if !sub_pc.is_empty() {
+                    self.pace_and_charge(RequestPriority::Background, false).await?;
+                    let sub_folders = self.handle_upstream_error(
+                        self.client.download_dir_folders(&sub_pc).await,
+                    )?;
+                    combined.extend(sub_folders);
+                }
+            }
+            combined
         } else {
             // Never silently degrade to empty folder map on error: missing subfolders would
             // flatten all child paths to root and trigger catastrophic STRM orphan deletion.

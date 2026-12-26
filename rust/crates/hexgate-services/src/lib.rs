@@ -32,9 +32,9 @@ pub use mediasegments::{
 };
 pub use notification::{NotificationChannel, NotificationMessage, NotificationService};
 pub use payment::{
-    sign_epay_params, sign_xorpay_callback, verify_epay_signature, verify_xorpay_signature,
-    CreateOrderRequest, DiscountPreview, OrderSummary, PaymentOrderRow, PaymentProductRow,
-    PaymentService, PaymentStats,
+    parse_yuan_to_cents, sign_epay_params, sign_xorpay_callback, verify_epay_signature,
+    verify_xorpay_signature, CreateOrderRequest, DiscountPreview, OrderSummary, PaymentOrderRow,
+    PaymentProductRow, PaymentService, PaymentStats,
 };
 
 #[derive(Clone)]
@@ -383,5 +383,140 @@ mod tests {
         assert!(svc.should_suppress("k1", 60));
         assert!(iplocation::is_private_or_loopback("192.168.1.10"));
         assert!(!iplocation::is_private_or_loopback("8.8.8.8"));
+
+        assert_eq!(parse_yuan_to_cents("15.00").unwrap(), 1500);
+        assert_eq!(parse_yuan_to_cents("0.1").unwrap(), 10);
+        assert_eq!(parse_yuan_to_cents("42").unwrap(), 4200);
+        assert!(parse_yuan_to_cents("-1.00").is_err());
+        assert!(parse_yuan_to_cents("1.005").is_err());
+    }
+
+    #[tokio::test]
+    async fn wave3_payment_underpayment_expiry_and_random_redpacket_refund() {
+        let db = Database::open_in_memory().await.unwrap();
+        let econ = EconomyService::new(db.store());
+        let pay = PaymentService::new(db.store());
+
+        econ.ensure_user_account("u-alice", "Alice").await.unwrap();
+        econ.admin_airdrop(&["u-alice".into()], 500, "seed", "admin")
+            .await
+            .unwrap();
+        for u in ["u-c1", "u-c2", "u-c3", "u-c4"] {
+            econ.ensure_user_account(u, u).await.unwrap();
+        }
+
+        // 1. Random lucky red packet conserves exact total across all 4 claims
+        let rp = econ
+            .create_coupon_with_options(
+                "LUCKY4",
+                "Lucky",
+                "user",
+                "u-alice",
+                25,
+                4,
+                "random",
+                Some(24),
+                "test lucky",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rp.split_mode, "random");
+        assert_eq!(rp.total_granules, 100);
+        let mut sum = 0i64;
+        for u in ["u-c1", "u-c2", "u-c3", "u-c4"] {
+            let res = econ.claim_coupon(u, "LUCKY4").await.unwrap();
+            assert!(res.reward_granules >= 1);
+            sum += res.reward_granules;
+        }
+        assert_eq!(sum, 100);
+
+        // 2. Expired user red packet refunds remaining granules back to creator
+        let exp_rp = econ
+            .create_coupon_with_options(
+                "EXPRP1",
+                "Expired",
+                "user",
+                "u-alice",
+                50,
+                2,
+                "fixed",
+                Some(1),
+                "",
+            )
+            .await
+            .unwrap();
+        let bal_before_refund = econ.ensure_user_account("u-alice", "Alice").await.unwrap().granules;
+        assert_eq!(bal_before_refund, 300); // 500 - 100 - 100
+        sqlx::query("UPDATE points_coupons SET expires_at = '2020-01-01T00:00:00Z' WHERE id = ?")
+            .bind(&exp_rp.id)
+            .execute(db.store().pool())
+            .await
+            .unwrap();
+        assert!(econ.claim_coupon("u-c1", "EXPRP1").await.is_err());
+        let refunded = econ.refund_expired_coupons(50).await.unwrap();
+        assert_eq!(refunded, 1);
+        let bal_after_refund = econ.ensure_user_account("u-alice", "Alice").await.unwrap().granules;
+        assert_eq!(bal_after_refund, 400);
+
+        // 3. Payment underpayment rejection + unpaid order expiry releasing stock & held points
+        pay.save_product(&PaymentProductRow {
+            id: "prod_limited".into(),
+            name: "Limited".into(),
+            description: String::new(),
+            product_type: "renew".into(),
+            price_cents: 1000,
+            currency: "CNY".into(),
+            duration_days: 30,
+            group_id: String::new(),
+            library_scope: "all".into(),
+            badge: String::new(),
+            features_json: "[]".into(),
+            enabled: true,
+            sort_order: 0,
+            stock: 5,
+            reserved: 0,
+            sold: 0,
+            per_user_limit: 0,
+        })
+        .await
+        .unwrap();
+
+        let order = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_limited".into(),
+                emby_user_id: "u-alice".into(),
+                emby_user_name: "Alice".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                points_used: 200, // 200 cents discount -> payable 800 cents
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(order.payable_cents, 800);
+        // Underpayment must be rejected
+        assert!(
+            pay.mark_order_paid_checked(&order.order_id, "trd-low", Some(799))
+                .await
+                .is_err()
+        );
+        // Expire the unpaid order -> closes order, releases reserved stock and refunds 200 held points
+        sqlx::query("UPDATE payment_orders SET expires_at = '2020-01-01T00:00:00Z' WHERE order_id = ?")
+            .bind(&order.order_id)
+            .execute(db.store().pool())
+            .await
+            .unwrap();
+        let expired = pay.expire_unpaid_orders(50).await.unwrap();
+        assert_eq!(expired, 1);
+        let closed = pay.get_order(&order.order_id).await.unwrap().unwrap();
+        assert_eq!(closed.pay_status, "closed");
+        let bal_restored = econ.ensure_user_account("u-alice", "Alice").await.unwrap().granules;
+        assert_eq!(bal_restored, 400);
+        let (reserved_now,): (i64,) =
+            sqlx::query_as("SELECT reserved FROM payment_products WHERE id = 'prod_limited'")
+                .fetch_one(db.store().pool())
+                .await
+                .unwrap();
+        assert_eq!(reserved_now, 0);
     }
 }

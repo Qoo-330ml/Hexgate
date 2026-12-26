@@ -221,6 +221,35 @@ impl CoPlayManager {
         }
     }
 
+    /// Count currently active (non-expired) CoPlay sessions for a given cloud path / key.
+    pub fn active_sessions(&self, path: &str) -> usize {
+        let now = Instant::now();
+        let norm = clean_115_path(path);
+        let guard = self.sessions.lock();
+        guard
+            .values()
+            .filter(|e| e.path() == norm && e.expires_at() > now)
+            .count()
+    }
+
+    /// Fast lock-free-friendly lookup for an already-ready session for `(entry_name, path, client_ip)`
+    /// so subsequent Range bursts reuse the assigned pick_code without hitting 115 `/category/get`.
+    pub fn lookup_ready_session(
+        &self,
+        entry_name: &str,
+        path: &str,
+        client_ip: &str,
+    ) -> Option<CoPlaySession> {
+        let now = Instant::now();
+        let norm = clean_115_path(path);
+        let key = format!("{entry_name}|{norm}|{client_ip}");
+        let guard = self.sessions.lock();
+        match guard.get(&key) {
+            Some(SessionEntry::Ready(s)) if s.expires_at > now => Some(s.clone()),
+            _ => None,
+        }
+    }
+
     pub fn stats(&self) -> CoPlayStats {
         CoPlayStats {
             active_sessions: self.sessions.lock().len(),

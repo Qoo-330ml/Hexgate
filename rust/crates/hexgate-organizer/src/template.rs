@@ -38,6 +38,7 @@ pub fn render_target_path(
         .unwrap_or_default();
     let season = parsed.season.unwrap_or(1);
     let episode = parsed.episode.unwrap_or(1);
+    let episode_end = parsed.episode_end.filter(|&end| end > episode);
 
     let effective_template = if template.trim().is_empty() {
         if parsed.season.is_some()
@@ -52,14 +53,28 @@ pub fn render_target_path(
         template
     };
 
+    let has_explicit_end = effective_template.contains("{episode_end");
+    let episode_pad_str = match (episode_end, has_explicit_end) {
+        (Some(end), false) => format!("{episode:02}-E{end:02}"),
+        _ => format!("{episode:02}"),
+    };
+    let episode_raw_str = match (episode_end, has_explicit_end) {
+        (Some(end), false) => format!("{episode}-E{end}"),
+        _ => episode.to_string(),
+    };
+    let episode_end_pad = episode_end.map(|e| format!("{e:02}")).unwrap_or_default();
+    let episode_end_raw = episode_end.map(|e| e.to_string()).unwrap_or_default();
+
     let rendered = effective_template
         .replace("{title}", &sanitize_segment(title))
         .replace("{original_title}", &sanitize_segment(orig_title))
         .replace("{year}", &year)
         .replace("{season:02}", &format!("{season:02}"))
         .replace("{season}", &season.to_string())
-        .replace("{episode:02}", &format!("{episode:02}"))
-        .replace("{episode}", &episode.to_string())
+        .replace("{episode_end:02}", &episode_end_pad)
+        .replace("{episode_end}", &episode_end_raw)
+        .replace("{episode:02}", &episode_pad_str)
+        .replace("{episode}", &episode_raw_str)
         .replace("{quality}", &parsed.resolution)
         .replace("{source}", &parsed.source)
         .replace("{codec}", &parsed.video_codec)
@@ -96,6 +111,18 @@ mod tests {
         assert_eq!(
             path,
             "/Media/TV/人生切割术 (2022)/Season 02/人生切割术 S02E05.mkv"
+        );
+
+        let multi = parse_media_filename("Severance.S02E05-E06.1080p.mkv");
+        let multi_path = render_target_path(
+            "/Media/TV",
+            "{title} ({year})/Season {season:02}/{title} S{season:02}E{episode:02}{ext}",
+            &multi,
+            Some(&tm),
+        );
+        assert_eq!(
+            multi_path,
+            "/Media/TV/人生切割术 (2022)/Season 02/人生切割术 S02E05-E06.mkv"
         );
     }
 }

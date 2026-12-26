@@ -19,10 +19,13 @@ pub struct IncrementalReport {
 
 /// Returns `true` if a 115 `/behavior/detail` `event_type` represents a file/directory mutation
 /// that can affect STRM generation (upload, copy, move, share receive, mkdir, rename, extract,
-/// offline download completion, delete). Non-mutation events (e.g. playback, browse, star) are
-/// ignored so they do not trigger redundant full STRM rescans.
+/// offline download completion, delete). Includes 23 (copy) and 24 (rename). Non-mutation events
+/// (e.g. playback, browse, star) are ignored so they do not trigger redundant full STRM rescans.
 pub fn is_strm_relevant_event_type(event_type: i32) -> bool {
-    matches!(event_type, 1 | 2 | 5 | 6 | 7 | 14 | 17 | 18 | 19 | 20 | 22)
+    matches!(
+        event_type,
+        1 | 2 | 5 | 6 | 7 | 14 | 17 | 18 | 19 | 20 | 22 | 23 | 24
+    )
 }
 
 /// 115 `/behavior/detail` incremental syncer: polls 1 API call per cycle, deduplicates by event_id
@@ -83,14 +86,43 @@ impl IncrementalSyncer {
         let mut relevant_new_count = 0_usize;
         let mut ignored_count = 0_usize;
 
+        let mut pending_relevant_events = Vec::new();
         for ev in &events {
             if ev.update_time > newest_ts {
                 newest_ts = ev.update_time;
             }
-            if has_prev_cursor && ev.update_time <= prev_cursor_ts {
+            // Use strict `<` (not `<=`) so multiple events occurring within the same second are
+            // never skipped; exact per-event deduplication is enforced by `mark_life_event_processed`.
+            if has_prev_cursor && ev.update_time < prev_cursor_ts {
                 continue;
             }
-            let ev_id = ev.id.to_string();
+            let ev_id = if ev.id > 0 {
+                ev.id.to_string()
+            } else {
+                format!("{}:{}:{}", ev.update_time, ev.event_type, ev.file_id)
+            };
+            if is_strm_relevant_event_type(ev.event_type) {
+                pending_relevant_events.push((ev_id, ev));
+            } else {
+                let is_new = self
+                    .store
+                    .mark_life_event_processed(
+                        account_key,
+                        &ev_id,
+                        &ev.event_type.to_string(),
+                        &ev.file_id,
+                        &ev.file_name,
+                    )
+                    .await?;
+                if is_new {
+                    ignored_count += 1;
+                }
+            }
+        }
+
+        // Check which relevant events have not been processed yet (without committing cursor before STRM succeeds).
+        let mut unprocessed_relevant = Vec::new();
+        for (ev_id, ev) in pending_relevant_events {
             let is_new = self
                 .store
                 .mark_life_event_processed(
@@ -102,11 +134,8 @@ impl IncrementalSyncer {
                 )
                 .await?;
             if is_new {
-                if is_strm_relevant_event_type(ev.event_type) {
-                    relevant_new_count += 1;
-                } else {
-                    ignored_count += 1;
-                }
+                relevant_new_count += 1;
+                unprocessed_relevant.push((ev_id, ev));
             }
         }
 
@@ -118,6 +147,55 @@ impl IncrementalSyncer {
 
         report.new_events = relevant_new_count;
         report.ignored_events = ignored_count;
+
+        if relevant_new_count == 0 && has_prev_cursor {
+            self.store
+                .upsert_life_event_state(
+                    account_key,
+                    binding_generation,
+                    &newest_cursor,
+                    0,
+                    "",
+                )
+                .await?;
+            return Ok(report);
+        }
+
+        // First boot (empty cursor) or relevant file mutations detected -> run enabled STRM tasks
+        // BEFORE advancing cursor so transient task failures retry on the next tick without losing events.
+        report.triggered_full_fallback = !has_prev_cursor;
+        for task in tasks.iter().filter(|t| t.enabled) {
+            match self
+                .generator
+                .run_task(driver.clone(), global_cfg, task, binding_generation)
+                .await
+            {
+                Ok(r) => report.strm_reports.push(r),
+                Err(e) => {
+                    // Roll back processed markers for relevant events in this cycle so they are retried.
+                    let rollback_ids: Vec<String> = unprocessed_relevant
+                        .iter()
+                        .map(|(ev_id, _)| ev_id.clone())
+                        .collect();
+                    let _ = self
+                        .store
+                        .unmark_life_events_processed(account_key, &rollback_ids)
+                        .await;
+                    let _ = self
+                        .store
+                        .upsert_life_event_state(
+                            account_key,
+                            binding_generation,
+                            &prev_cursor_raw,
+                            0,
+                            &e.to_string(),
+                        )
+                        .await;
+                    return Err(e);
+                }
+            }
+        }
+
         self.store
             .upsert_life_event_state(
                 account_key,
@@ -127,20 +205,6 @@ impl IncrementalSyncer {
                 "",
             )
             .await?;
-
-        if relevant_new_count == 0 && has_prev_cursor {
-            return Ok(report);
-        }
-
-        // First boot (empty cursor) or relevant file mutations detected -> run enabled STRM tasks
-        report.triggered_full_fallback = !has_prev_cursor;
-        for task in tasks.iter().filter(|t| t.enabled) {
-            let r = self
-                .generator
-                .run_task(driver.clone(), global_cfg, task, binding_generation)
-                .await?;
-            report.strm_reports.push(r);
-        }
 
         info!(
             account = account_key,

@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use hexgate_core::{
     normalize_cloud_path, EventBus, HexError, OrganizerConfig, Result, StorageDriver, VfsFile,
+    VfsKind,
 };
 use hexgate_db::{DownloadEpisodePlanRow, MediaPipelineJobRow, OrganizerRecordRow, Store};
 use serde::{Deserialize, Serialize};
@@ -84,17 +85,25 @@ impl OrganizerEngine {
                 MediaKind::Unknown => "movie",
             };
 
-            // 1. Check human correction memory before querying TMDB
+            // 1. Check human correction memory before querying TMDB (exact year first, then year=0 fallback)
             let mut tmdb_match = None;
-            if let Ok(Some(corr)) = self
+            let title_lc = parsed.title.to_ascii_lowercase();
+            let parsed_year = parsed.year.unwrap_or(0) as i64;
+            let corr_hit = match self
                 .store
-                .find_organizer_correction(
-                    &parsed.title.to_ascii_lowercase(),
-                    parsed.year.unwrap_or(0) as i64,
-                    media_type,
-                )
+                .find_organizer_correction(&title_lc, parsed_year, media_type)
                 .await
             {
+                Ok(Some(c)) => Some(c),
+                _ if parsed_year != 0 => self
+                    .store
+                    .find_organizer_correction(&title_lc, 0, media_type)
+                    .await
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            if let Some(corr) = corr_hit {
                 tmdb_match = Some(TmdbMatch {
                     tmdb_id: corr.corrected_tmdb_id,
                     title: corr.corrected_title,
@@ -166,13 +175,25 @@ impl OrganizerEngine {
             return Ok(report);
         }
 
-        // Batch execute: group moves by target_dir and collect all renames into a single batch_rename call!
+        // Execute safely:
+        // 1. Detect duplicate target paths inside the batch so we never overwrite another item.
+        // 2. Rename BEFORE moving to avoid target-directory filename collisions.
+        // 3. For path-keyed drivers (Local/WebDAV), update the file ID after rename so the
+        //    subsequent move references the renamed path instead of failing with NotFound.
+        let path_keyed_driver = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
         let mut dir_cache: HashMap<String, String> = HashMap::new();
-        let mut moves_by_dir: HashMap<String, Vec<String>> = HashMap::new();
-        let mut renames: HashMap<String, String> = HashMap::new();
         let mut failed_reasons: HashMap<String, String> = HashMap::new();
+        let mut claimed_targets: HashSet<String> = HashSet::new();
+        let mut prepared: Vec<(&OrganizePlanItem, String)> = Vec::new();
 
         for item in &report.items {
+            let norm_target = normalize_cloud_path(&item.target_path);
+            if !claimed_targets.insert(norm_target.clone()) {
+                let msg = format!("target collision skipped: {norm_target}");
+                report.errors.push(msg.clone());
+                failed_reasons.insert(item.file.id.clone(), msg);
+                continue;
+            }
             let dst_dir_id = match ensure_cloud_dir(&driver, &mut dir_cache, &item.target_dir).await
             {
                 Ok(id) => id,
@@ -183,32 +204,76 @@ impl OrganizerEngine {
                     continue;
                 }
             };
-            moves_by_dir
-                .entry(dst_dir_id)
-                .or_default()
-                .push(item.file.id.clone());
-            if item.file.name != item.target_name {
-                renames.insert(item.file.id.clone(), item.target_name.clone());
-            }
+            prepared.push((item, dst_dir_id));
         }
 
-        for (dst_id, file_ids) in &moves_by_dir {
-            if let Err(e) = driver.move_files(dst_id, file_ids).await {
-                let msg = format!("move to {dst_id}: {e}");
-                report.errors.push(msg.clone());
-                for fid in file_ids {
-                    failed_reasons.insert(fid.clone(), msg.clone());
-                    renames.remove(fid);
+        if path_keyed_driver {
+            for (item, dst_dir_id) in prepared {
+                let mut current_id = item.file.id.clone();
+                if item.file.name != item.target_name {
+                    let mut single = HashMap::new();
+                    single.insert(current_id.clone(), item.target_name.clone());
+                    if let Err(e) = driver.batch_rename(&single).await {
+                        let msg = format!("rename {}: {e}", item.file.name);
+                        report.errors.push(msg.clone());
+                        failed_reasons.insert(item.file.id.clone(), msg);
+                        continue;
+                    }
+                    let parent = Path::new(&current_id)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into());
+                    current_id = normalize_cloud_path(&format!("{parent}/{}", item.target_name));
+                }
+                let src_parent = Path::new(&current_id)
+                    .parent()
+                    .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+                    .unwrap_or_else(|| "/".into());
+                if src_parent != normalize_cloud_path(&dst_dir_id)
+                    && let Err(e) = driver.move_files(&dst_dir_id, &[current_id]).await
+                {
+                    let msg = format!("move to {dst_dir_id}: {e}");
+                    report.errors.push(msg.clone());
+                    failed_reasons.insert(item.file.id.clone(), msg);
                 }
             }
-        }
-        if !renames.is_empty()
-            && let Err(e) = driver.batch_rename(&renames).await
-        {
-            let msg = format!("batch_rename: {e}");
-            report.errors.push(msg.clone());
-            for fid in renames.keys() {
-                failed_reasons.entry(fid.clone()).or_insert_with(|| msg.clone());
+        } else {
+            let mut renames: HashMap<String, String> = HashMap::new();
+            let mut moves_by_dir: HashMap<String, Vec<String>> = HashMap::new();
+            for (item, dst_dir_id) in prepared {
+                if item.file.name != item.target_name {
+                    renames.insert(item.file.id.clone(), item.target_name.clone());
+                }
+                moves_by_dir
+                    .entry(dst_dir_id)
+                    .or_default()
+                    .push(item.file.id.clone());
+            }
+            if !renames.is_empty()
+                && let Err(e) = driver.batch_rename(&renames).await
+            {
+                let msg = format!("batch_rename: {e}");
+                report.errors.push(msg.clone());
+                for fid in renames.keys() {
+                    failed_reasons.insert(fid.clone(), msg.clone());
+                }
+            }
+            for (dst_id, file_ids) in &moves_by_dir {
+                let pending_ids: Vec<String> = file_ids
+                    .iter()
+                    .filter(|fid| !failed_reasons.contains_key(*fid))
+                    .cloned()
+                    .collect();
+                if pending_ids.is_empty() {
+                    continue;
+                }
+                if let Err(e) = driver.move_files(dst_id, &pending_ids).await {
+                    let msg = format!("move to {dst_id}: {e}");
+                    report.errors.push(msg.clone());
+                    for fid in pending_ids {
+                        failed_reasons.insert(fid, msg.clone());
+                    }
+                }
             }
         }
 
@@ -464,16 +529,23 @@ impl OrganizerEngine {
             .unwrap_or_else(|| rec.target_name.clone());
 
         if !rec.remote_file_id.is_empty() {
+            let path_keyed = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
             let mut dir_cache = HashMap::new();
             let dst_dir_id = ensure_cloud_dir(&driver, &mut dir_cache, &new_dir).await?;
-            driver
-                .move_files(&dst_dir_id, std::slice::from_ref(&rec.remote_file_id))
-                .await?;
+            let mut file_id = rec.remote_file_id.clone();
             if new_name != rec.target_name {
                 let mut rename_map = HashMap::new();
-                rename_map.insert(rec.remote_file_id.clone(), new_name.clone());
+                rename_map.insert(file_id.clone(), new_name.clone());
                 driver.batch_rename(&rename_map).await?;
+                if path_keyed {
+                    let parent = Path::new(&file_id)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into());
+                    file_id = normalize_cloud_path(&format!("{parent}/{new_name}"));
+                }
             }
+            driver.move_files(&dst_dir_id, &[file_id]).await?;
         }
 
         self.store
@@ -527,19 +599,23 @@ async fn ensure_cloud_dir(
     cache: &mut HashMap<String, String>,
     remote_path: &str,
 ) -> Result<String> {
+    let root_id = match driver.kind() {
+        VfsKind::Local | VfsKind::WebDav => "/",
+        _ => "0",
+    };
     let norm = normalize_cloud_path(remote_path);
     if let Some(id) = cache.get(&norm) {
         return Ok(id.clone());
     }
     if norm == "/" {
-        cache.insert("/".into(), "0".into());
-        return Ok("0".into());
+        cache.insert("/".into(), root_id.into());
+        return Ok(root_id.into());
     }
     if let Ok(d) = driver.get_dir_by_path(&norm).await {
         cache.insert(norm, d.id.clone());
         return Ok(d.id);
     }
-    let mut cur = "0".to_owned();
+    let mut cur = root_id.to_owned();
     let mut built = String::new();
     for seg in norm.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
         built.push('/');
@@ -847,8 +923,8 @@ mod tests {
         assert_eq!(report.failed, 1);
         assert!(report.errors.iter().any(|e| e.contains("move denied by 115")));
         assert!(
-            driver.renames.lock().unwrap().is_empty(),
-            "failed move must skip batch_rename for that file"
+            driver.renames.lock().unwrap().contains_key("fid-fail-1"),
+            "rename runs before move so target-dir filename collisions are avoided"
         );
 
         let records = db.store().list_organizer_records(10).await.unwrap();
@@ -856,5 +932,143 @@ mod tests {
         assert_eq!(records[0].status, "failed");
         assert!(records[0].message.contains("move denied by 115"));
         assert_eq!(records[0].current_path, "/Inbox/Inception.2010.2160p.WEB-DL.mkv");
+    }
+
+    #[tokio::test]
+    async fn organize_directory_path_keyed_driver_renames_updates_id_and_moves_cleanly() {
+        struct PathKeyedMockDriver {
+            files: Mutex<HashSet<String>>,
+            dirs: Mutex<HashSet<String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for PathKeyedMockDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::Local
+            }
+            fn account_name(&self) -> &str {
+                "local-mock"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                if norm == "/" || self.dirs.lock().unwrap().contains(&norm) {
+                    Ok(VfsFile {
+                        id: norm.clone(),
+                        name: Path::new(&norm)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "/".into()),
+                        path: norm,
+                        is_dir: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Err(HexError::NotFound(norm))
+                }
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|p| VfsFile {
+                        id: p.clone(),
+                        name: Path::new(p)
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                        path: p.clone(),
+                        size: 1024,
+                        ..Default::default()
+                    })
+                    .collect())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                let p = normalize_cloud_path(&format!("{parent_id}/{name}"));
+                self.dirs.lock().unwrap().insert(p.clone());
+                Ok(p)
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                let mut set = self.files.lock().unwrap();
+                for (old_id, new_name) in renames {
+                    if !set.remove(old_id) {
+                        return Err(HexError::NotFound(old_id.clone()));
+                    }
+                    let parent = Path::new(old_id)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into());
+                    set.insert(normalize_cloud_path(&format!("{parent}/{new_name}")));
+                }
+                Ok(())
+            }
+            async fn move_files(&self, dst_dir_id: &str, ids: &[String]) -> Result<()> {
+                let mut set = self.files.lock().unwrap();
+                for id in ids {
+                    if !set.remove(id) {
+                        return Err(HexError::NotFound(id.clone()));
+                    }
+                    let fname = Path::new(id)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    set.insert(normalize_cloud_path(&format!("{dst_dir_id}/{fname}")));
+                }
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        );
+        let driver = Arc::new(PathKeyedMockDriver {
+            files: Mutex::new(HashSet::from([
+                "/Inbox/Inception.2010.2160p.mkv".to_owned(),
+            ])),
+            dirs: Mutex::new(HashSet::from(["/Inbox".to_owned()])),
+        });
+
+        let report = engine
+            .organize_directory(driver.clone(), "local-test", "/Inbox", false)
+            .await
+            .unwrap();
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.failed, 0);
+        assert!(
+            driver
+                .files
+                .lock()
+                .unwrap()
+                .contains("/Media/Movies/Inception (2010)/Inception (2010).mkv")
+        );
     }
 }

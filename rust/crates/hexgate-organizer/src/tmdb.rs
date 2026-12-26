@@ -23,24 +23,41 @@ pub struct TmdbEpisodeInfo {
     pub air_date: String,
 }
 
+const TMDB_ENDPOINTS: &[&str] = &[
+    "https://api.themoviedb.org/3",
+    "https://api.tmdb.org/3",
+];
+const MAX_TMDB_CACHE_ENTRIES: usize = 2048;
+
 pub struct TmdbClient {
     api_key: String,
     language: String,
-    base_url: String,
+    base_urls: Vec<String>,
     http: reqwest::Client,
     cache: RwLock<HashMap<String, Option<TmdbMatch>>>,
 }
 
 impl TmdbClient {
     pub fn new(api_key: impl Into<String>, language: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
+        Self::with_proxy(api_key, language, None)
+    }
+
+    pub fn with_proxy(
+        api_key: impl Into<String>,
+        language: impl Into<String>,
+        proxy_url: Option<&str>,
+    ) -> Self {
+        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
+        if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(p) = reqwest::Proxy::all(proxy)
+        {
+            builder = builder.proxy(p);
+        }
+        let http = builder.build().unwrap_or_default();
         Self {
             api_key: api_key.into(),
             language: language.into(),
-            base_url: "https://api.themoviedb.org/3".to_owned(),
+            base_urls: TMDB_ENDPOINTS.iter().map(|s| (*s).to_owned()).collect(),
             http,
             cache: RwLock::new(HashMap::new()),
         }
@@ -48,6 +65,35 @@ impl TmdbClient {
 
     pub fn is_configured(&self) -> bool {
         !self.api_key.trim().is_empty()
+    }
+
+    async fn get_json_with_failover(&self, path_and_query: &str) -> Result<serde_json::Value> {
+        let mut last_err = None;
+        for base in &self.base_urls {
+            let url = format!("{base}{path_and_query}");
+            match self.http.get(&url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_server_error() {
+                        last_err = Some(HexError::upstream(format!(
+                            "tmdb {base} returned {status}"
+                        )));
+                        continue;
+                    }
+                    let resp = resp
+                        .error_for_status()
+                        .map_err(|e| HexError::upstream(e.to_string()))?;
+                    return resp
+                        .json()
+                        .await
+                        .map_err(|e| HexError::Parse(e.to_string()));
+                }
+                Err(e) => {
+                    last_err = Some(HexError::Network(e.to_string()));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| HexError::Network("all TMDB endpoints failed".into())))
     }
 
     pub async fn search(
@@ -70,9 +116,8 @@ impl TmdbClient {
         } else {
             "search/movie"
         };
-        let mut url = format!(
-            "{}/{endpoint}?api_key={}&language={}&query={}",
-            self.base_url,
+        let mut path_and_query = format!(
+            "/{endpoint}?api_key={}&language={}&query={}",
             urlencoding::encode(self.api_key.trim()),
             urlencoding::encode(&self.language),
             urlencoding::encode(query.trim())
@@ -83,20 +128,10 @@ impl TmdbClient {
             } else {
                 "year"
             };
-            url.push_str(&format!("&{param}={y}"));
+            path_and_query.push_str(&format!("&{param}={y}"));
         }
 
-        let val: serde_json::Value = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
+        let val = self.get_json_with_failover(&path_and_query).await?;
 
         let first = val
             .get("results")
@@ -141,6 +176,9 @@ impl TmdbClient {
             });
 
         if let Ok(mut guard) = self.cache.write() {
+            if guard.len() >= MAX_TMDB_CACHE_ENTRIES {
+                guard.clear();
+            }
             guard.insert(cache_key, first.clone());
         }
         Ok(first)
@@ -154,23 +192,12 @@ impl TmdbClient {
         if !self.is_configured() || tmdb_id <= 0 {
             return Ok(vec![]);
         }
-        let url = format!(
-            "{}/tv/{tmdb_id}/season/{season_number}?api_key={}&language={}",
-            self.base_url,
+        let path_and_query = format!(
+            "/tv/{tmdb_id}/season/{season_number}?api_key={}&language={}",
             urlencoding::encode(self.api_key.trim()),
             urlencoding::encode(&self.language),
         );
-        let val: serde_json::Value = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
+        let val = self.get_json_with_failover(&path_and_query).await?;
 
         let mut out = Vec::new();
         if let Some(arr) = val.get("episodes").and_then(|v| v.as_array()) {

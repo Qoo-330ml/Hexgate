@@ -44,14 +44,42 @@ impl MediaServerNotifier {
     }
 
     pub async fn notify_emby(&self, cfg: &EmbyConfig) -> Result<()> {
+        self.notify_emby_paths(cfg, &[]).await
+    }
+
+    /// Prefer targeted Emby incremental path updates (`POST /emby/Library/Media/Updated`)
+    /// when changed paths are provided; falls back to full library refresh otherwise.
+    pub async fn notify_emby_paths(&self, cfg: &EmbyConfig, paths: &[String]) -> Result<()> {
         if cfg.url.trim().is_empty() || cfg.api_key.trim().is_empty() {
             return Ok(());
         }
-        let url = format!(
-            "{}/emby/Library/Refresh?api_key={}",
-            cfg.url.trim_end_matches('/'),
-            urlencoding::encode(cfg.api_key.trim())
-        );
+        let base = cfg.url.trim_end_matches('/');
+        let key = urlencoding::encode(cfg.api_key.trim());
+
+        if !paths.is_empty() {
+            let updates: Vec<serde_json::Value> = paths
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| serde_json::json!({ "Path": p, "UpdateType": "Modified" }))
+                .collect();
+            if !updates.is_empty() {
+                let url = format!("{base}/emby/Library/Media/Updated?api_key={key}");
+                let resp = self
+                    .http
+                    .post(&url)
+                    .json(&serde_json::json!({ "Updates": updates }))
+                    .send()
+                    .await;
+                if let Ok(r) = resp
+                    && r.status().is_success()
+                {
+                    info!(count = updates.len(), "triggered Emby incremental path refresh");
+                    return Ok(());
+                }
+            }
+        }
+
+        let url = format!("{base}/emby/Library/Refresh?api_key={key}");
         let resp = self
             .http
             .post(&url)

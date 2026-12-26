@@ -1246,4 +1246,141 @@ mod tests {
         assert_eq!(wanted.len(), 2);
         assert!(wanted.iter().all(|w| w.status == "grabbed"));
     }
+
+    #[tokio::test]
+    async fn epay_form_and_query_callback_validates_status_and_amount_and_legacy_302_route_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.config.write().system.payment_secret = "epay-sec".into();
+        state.services.payment.seed_default_products().await.unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-pay-form", "FormUser")
+            .await
+            .unwrap();
+        let order = state
+            .services
+            .payment
+            .create_order(&hexgate_services::CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-pay-form".into(),
+                emby_user_name: "FormUser".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+
+        // 1. Form-urlencoded underpayment (money=1.00 < 15.00) must return 400
+        let mut low_params = std::collections::BTreeMap::new();
+        low_params.insert("out_trade_no".into(), order.order_id.clone());
+        low_params.insert("trade_no".into(), "trd-low".into());
+        low_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        low_params.insert("money".into(), "1.00".into());
+        let low_sign = hexgate_services::sign_epay_params(&low_params, "epay-sec");
+        let low_body = format!(
+            "out_trade_no={}&trade_no=trd-low&trade_status=TRADE_SUCCESS&money=1.00&sign={low_sign}",
+            order.order_id
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/public/pay/notify/epay")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(low_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Non-TRADE_SUCCESS query callback is ignored without marking order paid
+        let mut pend_params = std::collections::BTreeMap::new();
+        pend_params.insert("out_trade_no".into(), order.order_id.clone());
+        pend_params.insert("trade_no".into(), "trd-pend".into());
+        pend_params.insert("trade_status".into(), "WAIT_BUYER_PAY".into());
+        pend_params.insert("money".into(), "15.00".into());
+        let pend_sign = hexgate_services::sign_epay_params(&pend_params, "epay-sec");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/public/pay/notify/epay?out_trade_no={}&trade_no=trd-pend&trade_status=WAIT_BUYER_PAY&money=15.00&sign={pend_sign}",
+                        order.order_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state
+                .services
+                .payment
+                .get_order(&order.order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pay_status,
+            "unpaid"
+        );
+
+        // 3. Valid GET query callback with TRADE_SUCCESS + money=15.00 returns plain "success" and grants
+        let mut ok_params = std::collections::BTreeMap::new();
+        ok_params.insert("out_trade_no".into(), order.order_id.clone());
+        ok_params.insert("trade_no".into(), "trd-ok-1".into());
+        ok_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        ok_params.insert("money".into(), "15.00".into());
+        let ok_sign = hexgate_services::sign_epay_params(&ok_params, "epay-sec");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/public/pay/notify/epay?out_trade_no={}&trade_no=trd-ok-1&trade_status=TRADE_SUCCESS&money=15.00&sign={ok_sign}",
+                        order.order_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(raw_body.as_ref(), b"success");
+        let paid = state
+            .services
+            .payment
+            .get_order(&order.order_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paid.pay_status, "paid");
+        assert_eq!(paid.grant_status, "done");
+
+        // 4. Legacy /strm/api/302 route is mounted (missing params -> 400, not 404)
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/strm/api/302")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
 }

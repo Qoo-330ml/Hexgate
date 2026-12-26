@@ -3,14 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use hexgate_services::{
-    verify_epay_signature, verify_xorpay_signature, CreateOrderRequest, PaymentProductRow,
-    PointsShopItemRow,
+    parse_yuan_to_cents, verify_epay_signature, verify_xorpay_signature, CreateOrderRequest,
+    PaymentProductRow, PointsShopItemRow,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,8 +32,14 @@ pub fn routes() -> Router<AppState> {
             "/api/public/pay/orders/{order_id}/refresh",
             post(public_get_order),
         )
-        .route("/api/public/pay/notify/{provider}", post(public_pay_notify))
-        .route("/api/public/pay/callback/xorpay", post(public_xorpay_callback))
+        .route(
+            "/api/public/pay/notify/{provider}",
+            get(public_pay_notify).post(public_pay_notify),
+        )
+        .route(
+            "/api/public/pay/callback/xorpay",
+            get(public_xorpay_callback).post(public_xorpay_callback),
+        )
         // User Portal (/api/my/*)
         .route("/api/my/me", get(my_me))
         .route("/api/my/checkin", post(my_checkin))
@@ -483,6 +490,10 @@ struct CreateCouponReq {
     per_claim_granules: i64,
     max_claims: i64,
     #[serde(default)]
+    split_mode: String,
+    #[serde(default)]
+    expires_in_hours: Option<i64>,
+    #[serde(default)]
     note: String,
 }
 
@@ -494,13 +505,15 @@ async fn my_create_coupon(
     match state
         .services
         .economy
-        .create_coupon(
+        .create_coupon_with_options(
             &req.code,
             &req.title,
             "user",
             &claims.sub,
             req.per_claim_granules,
             req.max_claims,
+            &req.split_mode,
+            req.expires_in_hours,
             &req.note,
         )
         .await
@@ -609,13 +622,15 @@ async fn admin_create_redpacket(
     match state
         .services
         .economy
-        .create_coupon(
+        .create_coupon_with_options(
             &req.code,
             &req.title,
             "admin",
             &claims.sub,
             req.per_claim_granules,
             req.max_claims,
+            &req.split_mode,
+            req.expires_in_hours,
             &req.note,
         )
         .await
@@ -708,21 +723,21 @@ async fn public_pay_products(State(state): State<AppState>) -> Response {
 struct PreviewDiscountReq {
     product_id: String,
     points_to_use: i64,
-    #[serde(default = "default_rate")]
-    points_per_yuan: i64,
-}
-fn default_rate() -> i64 {
-    100
+    #[serde(default)]
+    #[allow(dead_code)]
+    points_per_yuan: Option<i64>,
 }
 
 async fn public_preview_discount(
     State(state): State<AppState>,
     Json(req): Json<PreviewDiscountReq>,
 ) -> Response {
+    // Always use authoritative server exchange rate (DB setting or default 100); never trust
+    // client-supplied points_per_yuan.
     match state
         .services
         .payment
-        .preview_discount(&req.product_id, req.points_to_use, req.points_per_yuan)
+        .preview_discount(&req.product_id, req.points_to_use, 100)
         .await
     {
         Ok(prev) => Json(prev).into_response(),
@@ -803,10 +818,72 @@ async fn public_get_order(
     }
 }
 
+fn parse_urlencoded_into(raw: &str, out: &mut BTreeMap<String, String>) {
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = urlencoding::decode(&k.replace('+', " "))
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| k.to_owned());
+        let val = urlencoding::decode(&v.replace('+', " "))
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| v.to_owned());
+        if !key.is_empty() {
+            out.insert(key, val);
+        }
+    }
+}
+
+/// Extract payment callback parameters from query string, form-urlencoded body, or JSON body.
+/// Returns `(params, is_json_request)`.
+fn extract_callback_params(
+    headers: &HeaderMap,
+    raw_query: Option<&str>,
+    body: &[u8],
+) -> (BTreeMap<String, String>, bool) {
+    let mut params = BTreeMap::new();
+    if let Some(q) = raw_query {
+        parse_urlencoded_into(q, &mut params);
+    }
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let trimmed = std::str::from_utf8(body).unwrap_or("").trim();
+    let looks_json = content_type.contains("application/json") || trimmed.starts_with('{');
+    if !trimmed.is_empty() {
+        if looks_json {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                for (k, v) in map {
+                    let s = match v {
+                        Value::String(s) => s,
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    params.insert(k, s);
+                }
+            }
+        } else {
+            parse_urlencoded_into(trimmed, &mut params);
+        }
+    }
+    (params, looks_json)
+}
+
 async fn public_pay_notify(
     State(state): State<AppState>,
     Path(_provider): Path<String>,
-    Json(params): Json<BTreeMap<String, String>>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    body: Bytes,
 ) -> Response {
     let secret = state
         .config
@@ -820,19 +897,38 @@ async fn public_pay_notify(
             "payment webhook secret is not configured",
         );
     }
+    let (params, is_json) = extract_callback_params(&headers, raw_query.as_deref(), &body);
     let sign = params.get("sign").cloned().unwrap_or_default();
     if sign.trim().is_empty() || !verify_epay_signature(&params, &secret, &sign) {
         return api_err(StatusCode::UNAUTHORIZED, "invalid payment signature");
+    }
+    if let Some(status) = params.get("trade_status").map(|s| s.trim())
+        && !status.is_empty()
+        && status != "TRADE_SUCCESS"
+    {
+        return if is_json {
+            Json(json!({ "ok": true, "transitioned": false, "granted": false, "ignored_status": status }))
+                .into_response()
+        } else {
+            (StatusCode::OK, "success").into_response()
+        };
     }
     let order_no = params.get("out_trade_no").cloned().unwrap_or_default();
     let trade_no = params.get("trade_no").cloned().unwrap_or_default();
     if order_no.trim().is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "out_trade_no is required");
     }
+    let paid_cents = match params.get("money").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(raw_money) => match parse_yuan_to_cents(raw_money) {
+            Ok(cents) => Some(cents),
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
     match state
         .services
         .payment
-        .mark_order_paid(&order_no, &trade_no)
+        .mark_order_paid_checked(&order_no, &trade_no, paid_cents)
         .await
     {
         Ok(updated) => {
@@ -846,24 +942,23 @@ async fn public_pay_notify(
             } else {
                 false
             };
-            Json(json!({ "ok": true, "transitioned": updated, "granted": granted })).into_response()
+            if is_json {
+                Json(json!({ "ok": true, "transitioned": updated, "granted": granted }))
+                    .into_response()
+            } else {
+                (StatusCode::OK, "success").into_response()
+            }
         }
+        Err(hexgate_core::HexError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
-#[derive(Deserialize)]
-struct XorPayCallbackReq {
-    aoid: String,
-    order_id: String,
-    pay_price: String,
-    pay_time: String,
-    sign: String,
-}
-
 async fn public_xorpay_callback(
     State(state): State<AppState>,
-    Json(req): Json<XorPayCallbackReq>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+    body: Bytes,
 ) -> Response {
     let secret = state
         .config
@@ -877,22 +972,29 @@ async fn public_xorpay_callback(
             "payment webhook secret is not configured",
         );
     }
-    if req.sign.trim().is_empty()
-        || !verify_xorpay_signature(
-            &req.aoid,
-            &req.order_id,
-            &req.pay_price,
-            &req.pay_time,
-            &secret,
-            &req.sign,
-        )
+    let (params, is_json) = extract_callback_params(&headers, raw_query.as_deref(), &body);
+    let aoid = params.get("aoid").cloned().unwrap_or_default();
+    let order_id = params.get("order_id").cloned().unwrap_or_default();
+    let pay_price = params.get("pay_price").cloned().unwrap_or_default();
+    let pay_time = params.get("pay_time").cloned().unwrap_or_default();
+    let sign = params.get("sign").cloned().unwrap_or_default();
+
+    if sign.trim().is_empty()
+        || !verify_xorpay_signature(&aoid, &order_id, &pay_price, &pay_time, &secret, &sign)
     {
         return api_err(StatusCode::UNAUTHORIZED, "invalid xorpay signature");
     }
+    if order_id.trim().is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "order_id is required");
+    }
+    let paid_cents = match parse_yuan_to_cents(&pay_price) {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
     match state
         .services
         .payment
-        .mark_order_paid(&req.order_id, &req.aoid)
+        .mark_order_paid_checked(&order_id, &aoid, Some(paid_cents))
         .await
     {
         Ok(updated) => {
@@ -900,14 +1002,20 @@ async fn public_xorpay_callback(
                 state
                     .services
                     .payment
-                    .grant_order(&req.order_id)
+                    .grant_order(&order_id)
                     .await
                     .unwrap_or(false)
             } else {
                 false
             };
-            Json(json!({ "ok": true, "transitioned": updated, "granted": granted })).into_response()
+            if is_json {
+                Json(json!({ "ok": true, "transitioned": updated, "granted": granted }))
+                    .into_response()
+            } else {
+                (StatusCode::OK, "success").into_response()
+            }
         }
+        Err(hexgate_core::HexError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

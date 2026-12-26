@@ -621,6 +621,17 @@ impl Pan115Client {
         Self::check_http_and_json_status(status, &json)?;
 
         let total = json_i64(&json, &["count"]).unwrap_or(0).max(0) as usize;
+        // 115 silently falls back to root ("0") when the requested cid has been deleted or is invalid.
+        // Reject such mismatches so callers never treat root directory entries as the requested subfolder.
+        if cid != "0"
+            && let Some(returned_cid) = json_str(&json, &["cid"])
+            && !returned_cid.is_empty()
+            && returned_cid != cid
+        {
+            return Err(HexError::NotFound(format!(
+                "115 directory {cid} not found (upstream fell back to cid={returned_cid})"
+            )));
+        }
         let items = json
             .get("data")
             .and_then(Value::as_array)
@@ -1192,6 +1203,7 @@ impl Pan115Client {
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
         let status = resp.status().as_u16();
+        let response_cookie = extract_set_cookie_header(resp.headers());
         let json: Value = resp
             .json()
             .await
@@ -1225,6 +1237,9 @@ impl Pan115Client {
             let file_name = json_str(&info, &["file_name"]).unwrap_or_default();
             let mut out_headers = HashMap::new();
             out_headers.insert("User-Agent".to_owned(), ua.to_owned());
+            if let Some(ref c) = response_cookie {
+                out_headers.insert("Cookie".to_owned(), c.clone());
+            }
             return Ok(DownloadInfo {
                 url,
                 file_name,
@@ -1265,6 +1280,7 @@ impl Pan115Client {
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
         let status = resp.status().as_u16();
+        let response_cookie = extract_set_cookie_header(resp.headers());
         let json: Value = resp
             .json()
             .await
@@ -1288,6 +1304,9 @@ impl Pan115Client {
         let file_name = json_str(&info, &["file_name", "fn"]).unwrap_or_default();
         let mut out_headers = HashMap::new();
         out_headers.insert("User-Agent".to_owned(), ua.to_owned());
+        if let Some(c) = response_cookie {
+            out_headers.insert("Cookie".to_owned(), c);
+        }
         Ok(DownloadInfo {
             url,
             file_name,
@@ -1295,6 +1314,26 @@ impl Pan115Client {
             pick_code: pick_code.to_owned(),
             headers: out_headers,
         })
+    }
+
+    /// Perform real 115 daily points check-in (`POST proapi.115.com/android/2.0/user/points_sign`).
+    pub async fn points_sign_in(&self) -> Result<Value> {
+        let headers = self.auth_headers(Some(UA_115_DISK))?;
+        let resp = self
+            .http
+            .post(API_POINTS_SIGN_IN)
+            .headers(headers)
+            .form(&[("token", "sign_in")])
+            .send()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Serialization(e.to_string()))?;
+        Self::check_http_and_json_status(status, &json)?;
+        Ok(json)
     }
 
     // ---- Upload (Rapid SHA-1 + Range Challenge + Aliyun OSS PutObject / Multipart) ----
@@ -1740,6 +1779,23 @@ impl Pan115Client {
             remote_dir_id: dir_id.to_owned(),
             pick_code: None,
         })
+    }
+}
+
+fn extract_set_cookie_header(headers: &HeaderMap) -> Option<String> {
+    let mut parts = Vec::new();
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(raw) = val.to_str()
+            && let Some(kv) = raw.split(';').next().map(str::trim)
+            && !kv.is_empty()
+        {
+            parts.push(kv.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
     }
 }
 

@@ -801,6 +801,33 @@ impl EconomyService {
         max_claims: i64,
         note: &str,
     ) -> Result<PointsCouponRow> {
+        self.create_coupon_with_options(
+            code,
+            title,
+            creator_type,
+            creator_user_id,
+            per_claim_granules,
+            max_claims,
+            "fixed",
+            None,
+            note,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_coupon_with_options(
+        &self,
+        code: &str,
+        title: &str,
+        creator_type: &str,
+        creator_user_id: &str,
+        per_claim_granules: i64,
+        max_claims: i64,
+        split_mode: &str,
+        expires_in_hours: Option<i64>,
+        note: &str,
+    ) -> Result<PointsCouponRow> {
         if per_claim_granules <= 0 || max_claims <= 0 {
             return Err(HexError::InvalidInput(
                 "per_claim_granules and max_claims must be positive".into(),
@@ -811,12 +838,26 @@ impl EconomyService {
                 "max_claims cannot exceed 1000".into(),
             ));
         }
+        let split_mode_norm = match split_mode.trim().to_ascii_lowercase().as_str() {
+            "" | "fixed" => "fixed",
+            "random" | "lucky" => "random",
+            other => {
+                return Err(HexError::InvalidInput(format!(
+                    "unsupported red-packet split_mode: {other}"
+                )));
+            }
+        };
         let total = per_claim_granules
             .checked_mul(max_claims)
             .ok_or_else(|| HexError::InvalidInput("red-packet total overflows i64".into()))?;
         if total > 10_000_000 {
             return Err(HexError::InvalidInput(
                 "red-packet total exceeds maximum allowed granules".into(),
+            ));
+        }
+        if split_mode_norm == "random" && total < max_claims {
+            return Err(HexError::InvalidInput(
+                "random red-packet total must be at least max_claims".into(),
             ));
         }
         let code = if code.trim().is_empty() {
@@ -826,7 +867,11 @@ impl EconomyService {
         };
 
         let id = format!("cpn_{}", &Uuid::now_v7().simple().to_string()[..12]);
-        let now = Utc::now().to_rfc3339();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let expires_at: Option<String> = expires_in_hours
+            .filter(|&h| h > 0)
+            .map(|h| (now_dt + ChronoDuration::hours(h.min(24 * 365))).to_rfc3339());
 
         // Atomic single transaction: debit creator + insert coupon so duplicate codes never burn points.
         let mut tx = self.store.begin_immediate().await?;
@@ -881,8 +926,8 @@ impl EconomyService {
             r#"INSERT INTO points_coupons
                (id, code, title, creator_type, creator_emby_user_id, creator_name, split_mode,
                 total_granules, remaining_granules, per_claim_granules, max_claims, claimed_count,
-                enabled, note, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'fixed', ?, ?, ?, ?, 0, 1, ?, ?, ?)"#,
+                expires_at, enabled, note, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?)"#,
         )
         .bind(&id)
         .bind(&code)
@@ -890,10 +935,12 @@ impl EconomyService {
         .bind(creator_type)
         .bind(creator_user_id)
         .bind(creator_user_id)
+        .bind(split_mode_norm)
         .bind(total)
         .bind(total)
         .bind(per_claim_granules)
         .bind(max_claims)
+        .bind(&expires_at)
         .bind(note)
         .bind(&now)
         .bind(&now)
@@ -946,6 +993,92 @@ impl EconomyService {
         Ok(())
     }
 
+    /// Atomically refund remaining granules of expired user-created red packets back to their creators.
+    pub async fn refund_expired_coupons(&self, limit: i64) -> Result<usize> {
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        type Candidate = (String, String, String, i64, String);
+        let candidates: Vec<Candidate> = sqlx::query_as(
+            r#"SELECT id, code, creator_emby_user_id, remaining_granules, expires_at
+               FROM points_coupons
+               WHERE creator_type = 'user'
+                 AND remaining_granules > 0
+                 AND expires_at IS NOT NULL
+                 AND expires_at != ''
+               ORDER BY created_at ASC
+               LIMIT ?"#,
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let mut refunded = 0usize;
+        for (coupon_id, code, creator_id, remaining, expires_at) in candidates {
+            if !hexgate_db::is_timestamp_due(&expires_at, now) || creator_id.trim().is_empty() {
+                continue;
+            }
+            let mut tx = self.store.begin_immediate().await?;
+            let cas = sqlx::query(
+                "UPDATE points_coupons SET remaining_granules = 0, enabled = 0, updated_at = ? WHERE id = ? AND remaining_granules = ?",
+            )
+            .bind(&now_iso)
+            .bind(&coupon_id)
+            .bind(remaining)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if cas.rows_affected() == 0 {
+                continue;
+            }
+
+            sqlx::query(
+                "UPDATE emby_user_accounts SET granules = granules + ?, updated_at = ? WHERE emby_user_id = ?",
+            )
+            .bind(remaining)
+            .bind(&now_iso)
+            .bind(&creator_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+            let bal: i64 = sqlx::query_scalar(
+                "SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(&creator_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+            .unwrap_or(remaining);
+
+            let tx_id = format!("tx_{}", Uuid::now_v7().simple());
+            sqlx::query(
+                r#"INSERT INTO wallet_transactions
+                   (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
+                    related_type, related_id, idempotency_key, note, operator, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'redpacket_refund', 'points_coupon', ?, ?, ?, 'system', ?)"#,
+            )
+            .bind(&tx_id)
+            .bind(&creator_id)
+            .bind(&creator_id)
+            .bind(remaining)
+            .bind(bal)
+            .bind(&coupon_id)
+            .bind(format!("rp-refund:{coupon_id}"))
+            .bind(format!("红包 {code} 过期退回余额"))
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+            tx.commit()
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+            refunded += 1;
+        }
+        Ok(refunded)
+    }
+
     /// Atomically claim a red-packet coupon inside a single SQLite transaction:
     /// - Enforces enabled state, `expires_at`, per-user uniqueness, and atomic conditional
     ///   `claimed_count < max_claims AND remaining_granules >= reward` guard.
@@ -955,16 +1088,16 @@ impl EconomyService {
         let now_iso = now.to_rfc3339();
         let mut tx = self.store.begin_immediate().await?;
 
-        type CouponClaimRow = (String, i64, i64, i64, i64, Option<String>, bool);
+        type CouponClaimRow = (String, String, i64, i64, i64, i64, Option<String>, bool);
         let row: Option<CouponClaimRow> = sqlx::query_as(
-            "SELECT id, per_claim_granules, remaining_granules, max_claims, claimed_count, expires_at, enabled FROM points_coupons WHERE code = ?",
+            "SELECT id, split_mode, per_claim_granules, remaining_granules, max_claims, claimed_count, expires_at, enabled FROM points_coupons WHERE code = ?",
         )
         .bind(code)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let (coupon_id, per_claim, remaining, max_claims, claimed_count, expires_at, enabled) =
+        let (coupon_id, split_mode, per_claim, remaining, max_claims, claimed_count, expires_at, enabled) =
             row.ok_or_else(|| HexError::NotFound(format!("coupon not found: {code}")))?;
 
         if let Some(exp) = expires_at.as_deref().filter(|s| !s.trim().is_empty())
@@ -973,8 +1106,32 @@ impl EconomyService {
             return Err(HexError::InvalidInput("coupon has expired".into()));
         }
 
-        let reward = per_claim.min(remaining);
-        if !enabled || reward <= 0 || (max_claims > 0 && claimed_count >= max_claims) {
+        if !enabled || remaining <= 0 || (max_claims > 0 && claimed_count >= max_claims) {
+            return Err(HexError::InvalidInput("coupon exhausted or disabled".into()));
+        }
+
+        let reward = if split_mode.eq_ignore_ascii_case("random") && max_claims > 0 {
+            let left = (max_claims - claimed_count).max(1);
+            if left == 1 {
+                remaining
+            } else {
+                // Double-average lucky split: guarantees every remaining claimer gets >= 1.
+                let reserve_for_rest = left - 1;
+                let distributable = (remaining - reserve_for_rest).max(1);
+                let upper = ((distributable.saturating_mul(2)) / left)
+                    .clamp(1, distributable);
+                let entropy = u64::from_le_bytes(
+                    Uuid::now_v7().as_bytes()[8..16]
+                        .try_into()
+                        .unwrap_or([0u8; 8]),
+                );
+                let span = upper as u64;
+                ((entropy % span) as i64) + 1
+            }
+        } else {
+            per_claim.min(remaining)
+        };
+        if reward <= 0 {
             return Err(HexError::InvalidInput("coupon exhausted or disabled".into()));
         }
 

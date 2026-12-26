@@ -36,7 +36,8 @@ pub struct ParsedMedia {
 fn re_sxe() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)\bS(\d{1,2})[.\s_-]*E(\d{1,4})(?:\s*[-~E]\s*(\d{1,4}))?\b").unwrap()
+        Regex::new(r"(?i)\bS(\d{1,2})[.\s_-]*E(\d{1,4})(?:\s*(?:[-~]\s*E?|E)\s*(\d{1,4}))?\b")
+            .unwrap()
     })
 }
 
@@ -108,7 +109,7 @@ fn re_audio() -> &'static Regex {
 fn re_cn_sub() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)(简繁|繁简|双语|雙語|中字|简中|繁中|国语|國語|CHS|CHT|SC|TC|BIG5|GB)")
+        Regex::new(r"(?i)(?:简繁|繁简|双语|雙語|中字|简中|繁中|国语|國語|(?:^|[\s.\[\(_\-])(?:CHS|CHT|SC|TC|BIG5|GB)(?:$|[\s.\]\)\-_]))")
             .unwrap()
     })
 }
@@ -232,16 +233,26 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
         }
     }
 
-    // 6. Year extraction (avoid colliding with 1080/2160)
-    if out.year.is_none()
-        && let Some(caps) = re_year().captures(stem)
-            && let Ok(y) = caps[1].parse::<i32>()
-                && (1920..=2035).contains(&y) {
-                    out.year = Some(y);
-                    if let Some(m) = caps.get(0) {
-                        title_cut = title_cut.min(m.start());
-                    }
+    // 6. Year extraction (avoid colliding with 1080/2160 and leading numeric titles like `2001 A Space Odyssey`)
+    if out.year.is_none() {
+        let mut chosen: Option<(i32, usize)> = None;
+        for caps in re_year().captures_iter(stem) {
+            if let Ok(y) = caps[1].parse::<i32>()
+                && (1920..=2035).contains(&y)
+                && let Some(m) = caps.get(0)
+            {
+                let prefix = &stem[..m.start().min(title_cut)];
+                let cleaned_prefix = clean_title(&re_brackets().replace_all(prefix, " "));
+                if !cleaned_prefix.is_empty() {
+                    chosen = Some((y, m.start()));
                 }
+            }
+        }
+        if let Some((y, cut_pos)) = chosen {
+            out.year = Some(y);
+            title_cut = title_cut.min(cut_pos);
+        }
+    }
 
     // 7. Fallback anime bracket episode `[03]` / `EP03` when no movie year found
     if out.episode.is_none() && out.year.is_none()
@@ -335,5 +346,35 @@ mod tests {
         assert_eq!(cn.title, "庆余年");
         assert_eq!(cn.season, Some(2));
         assert_eq!(cn.episode, Some(8));
+    }
+
+    #[test]
+    fn parses_multi_episode_numeric_titles_and_avoids_cn_sub_false_positives() {
+        let multi1 = parse_media_filename("Friends.S01E01-E02.1080p.mkv");
+        assert_eq!(multi1.season, Some(1));
+        assert_eq!(multi1.episode, Some(1));
+        assert_eq!(multi1.episode_end, Some(2));
+
+        let multi2 = parse_media_filename("Friends.S01E03-04.1080p.mkv");
+        assert_eq!(multi2.episode, Some(3));
+        assert_eq!(multi2.episode_end, Some(4));
+
+        let multi3 = parse_media_filename("Friends.S01E05E06.1080p.mkv");
+        assert_eq!(multi3.episode, Some(5));
+        assert_eq!(multi3.episode_end, Some(6));
+
+        let odyssey = parse_media_filename("2001.A.Space.Odyssey.1968.2160p.BluRay.mkv");
+        assert_eq!(odyssey.title, "2001 A Space Odyssey");
+        assert_eq!(odyssey.year, Some(1968));
+
+        let odyssey_no_year = parse_media_filename("2001.A.Space.Odyssey.2160p.mkv");
+        assert_eq!(odyssey_no_year.title, "2001 A Space Odyssey");
+        assert_eq!(odyssey_no_year.year, None);
+
+        let escape = parse_media_filename("Escape.Plan.2013.4GB.1080p.mkv");
+        assert!(!escape.has_chinese_sub);
+
+        let real_chs = parse_media_filename("Escape.Plan.2013.1080p.CHS.mkv");
+        assert!(real_chs.has_chinese_sub);
     }
 }

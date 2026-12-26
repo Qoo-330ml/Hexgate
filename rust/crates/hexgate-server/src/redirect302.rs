@@ -377,9 +377,9 @@ pub async fn redirect_by_storage_path(
     headers: HeaderMap,
 ) -> Response {
     let start = Instant::now();
-    let decoded = urlencoding::decode(&raw_path)
-        .map(|c| c.into_owned())
-        .unwrap_or(raw_path);
+    // Axum's `Path` extractor already percent-decodes once; do NOT decode a second time or
+    // filenames containing literal `%` sequences (e.g. `100%25.mkv` -> `100%.mkv`) break.
+    let decoded = raw_path;
     let trusted = state.config.read().system.trusted_proxies.clone();
     let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
     let result = resolve_internal(&state, &storage, &decoded, None, peer_ip, &headers, false).await;
@@ -387,6 +387,56 @@ pub async fn redirect_by_storage_path(
         &state,
         method.as_str(),
         &format!("/d/{storage}/{decoded}"),
+        &client_ip,
+        start,
+        &result,
+    );
+    match result {
+        Ok(res) => build_302_response(&res),
+        Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// Legacy Go-compatible `GET/HEAD /strm/api/302?path=...&pick_code=...&storage=...` redirector.
+pub async fn redirect_legacy_strm_302(
+    State(state): State<AppState>,
+    Query(q): Query<ResolveQuery>,
+    method: Method,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
+    headers: HeaderMap,
+) -> Response {
+    let path = q.path.as_deref().unwrap_or("").trim();
+    let pick_code = q
+        .pick_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if path.is_empty() && pick_code.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing path or pick_code query parameter" })),
+        )
+            .into_response();
+    }
+    let start = Instant::now();
+    let storage = q.storage.as_deref().unwrap_or("115");
+    let trusted = state.config.read().system.trusted_proxies.clone();
+    let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
+    let result = resolve_internal(
+        &state,
+        storage,
+        path,
+        pick_code,
+        peer_ip,
+        &headers,
+        q.force_refresh,
+    )
+    .await;
+    log_redirect(
+        &state,
+        method.as_str(),
+        &format!("/strm/api/302?path={path}"),
         &client_ip,
         start,
         &result,
@@ -445,14 +495,17 @@ pub async fn resolve_cloud_hls(
     State(state): State<AppState>,
     Path(pick_code): Path<String>,
 ) -> Response {
-    let cfg = state.config.read().clone();
-    let account = cfg
-        .open_platform
-        .accounts
-        .iter()
-        .find(|a| a.enabled && !a.access_token.trim().is_empty());
+    let account_with_idx = {
+        let cfg = state.config.read();
+        cfg.open_platform
+            .accounts
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.enabled && !a.access_token.trim().is_empty())
+            .map(|(idx, a)| (idx, a.clone()))
+    };
 
-    let Some(acc) = account else {
+    let Some((acc_idx, acc)) = account_with_idx else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "no enabled 115 open platform account with access_token configured" })),
@@ -461,10 +514,30 @@ pub async fn resolve_cloud_hls(
     };
 
     match Open115Client::new(&acc.access_token, &acc.refresh_token) {
-        Ok(client) => match client.video_play(&pick_code).await {
-            Ok(variants) => Json(json!({ "pick_code": pick_code, "variants": variants })).into_response(),
-            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response(),
-        },
+        Ok(client) => {
+            let result = client.video_play(&pick_code).await;
+            // Persist rotated OAuth2 access_token/refresh_token immediately so single-use refresh
+            // tokens are never lost on restart or next request.
+            let updated = client.current_tokens();
+            if (!updated.access_token.is_empty() && updated.access_token != acc.access_token)
+                || (!updated.refresh_token.is_empty() && updated.refresh_token != acc.refresh_token)
+            {
+                let mut next_cfg = state.config.read().clone();
+                if let Some(slot) = next_cfg.open_platform.accounts.get_mut(acc_idx) {
+                    if !updated.access_token.is_empty() {
+                        slot.access_token = updated.access_token;
+                    }
+                    if !updated.refresh_token.is_empty() {
+                        slot.refresh_token = updated.refresh_token;
+                    }
+                    let _ = state.save_config(next_cfg);
+                }
+            }
+            match result {
+                Ok(variants) => Json(json!({ "pick_code": pick_code, "variants": variants })).into_response(),
+                Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))).into_response(),
+            }
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     }
 }

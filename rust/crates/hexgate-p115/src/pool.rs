@@ -368,23 +368,52 @@ impl Pool115 {
             }
         }
 
-        // 2. CoPlay concurrent-IP slot cloning when enabled and client_ip + cloud path are present.
+        // 2. CoPlay concurrent-IP slot cloning when enabled and client_ip is present.
+        //    Check existing url_cache / coplay session FIRST to avoid hitting upstream /category/get
+        //    on every Range burst! Also fall back to `pickcode:<pc>` key so `/d/pickcode/*` works.
         let mut effective_pick_code = pick_code.to_owned();
         let mut coplay_trace: Option<String> = None;
-        if self.coplay_enabled.load(Ordering::Relaxed)
-            && !req.client_ip.is_empty()
-            && !req.path.is_empty()
-            && let Ok(source_file) = entry.driver.get_file_info_by_pick_code(pick_code).await
-            && !source_file.id.is_empty()
-            && let Ok(session) = self
+        let coplay_enabled = self.coplay_enabled.load(Ordering::Relaxed) && !req.client_ip.is_empty();
+        if coplay_enabled {
+            let coplay_key = if !req.path.trim().is_empty() {
+                req.path.clone()
+            } else {
+                format!("pickcode:{pick_code}")
+            };
+            // Fast path: reuse existing ready CoPlay session directly without hitting /category/get,
+            // or reuse base cached URL when no CoPlay session exists for this key yet.
+            let base_cache_key = format!("{}|{}|{}", entry.name, pick_code, norm_ua);
+            if let Some(existing) = self
                 .coplay
-                .assign_session(entry.driver.as_ref(), &req.path, &req.client_ip, &source_file)
-                .await
-            && !session.pick_code.is_empty()
-        {
-            effective_pick_code = session.pick_code;
-            if session.slot > 0 {
-                coplay_trace = Some(format!("pool:{}:coplay-slot{}", entry.name, session.slot));
+                .lookup_ready_session(&entry.name, &coplay_key, &req.client_ip)
+            {
+                if !existing.pick_code.is_empty() {
+                    effective_pick_code = existing.pick_code;
+                    if existing.slot > 0 {
+                        coplay_trace = Some(format!("pool:{}:coplay-slot{}", entry.name, existing.slot));
+                    }
+                }
+            } else {
+                let can_fast_hit = !req.force_refresh
+                    && self.coplay.active_sessions(&coplay_key) == 0
+                    && self
+                        .url_cache
+                        .get(&base_cache_key)
+                        .is_some_and(|c| Instant::now() < c.expires_at);
+                if !can_fast_hit
+                    && let Ok(source_file) = entry.driver.get_file_info_by_pick_code(pick_code).await
+                    && !source_file.id.is_empty()
+                    && let Ok(session) = self
+                        .coplay
+                        .assign_session(entry.driver.as_ref(), &coplay_key, &req.client_ip, &source_file)
+                        .await
+                    && !session.pick_code.is_empty()
+                {
+                    effective_pick_code = session.pick_code;
+                    if session.slot > 0 {
+                        coplay_trace = Some(format!("pool:{}:coplay-slot{}", entry.name, session.slot));
+                    }
+                }
             }
         }
 

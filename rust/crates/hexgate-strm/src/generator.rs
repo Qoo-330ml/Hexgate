@@ -95,8 +95,15 @@ impl StrmGenerator {
             }
         };
 
-        // Optimization: when metadata download is disabled, ask 115 server to filter video-only (type=4)
-        let file_type = if task.download_metadata { None } else { Some(4) };
+        let strm_exts = build_ext_set(&global_cfg.strm_exts);
+        let meta_exts = build_ext_set(&global_cfg.metadata_exts);
+        // Only push server-side `type=4` (video-only) when metadata download is disabled AND
+        // every configured STRM extension is a standard video format (never drop audio/ISO libraries!).
+        let file_type = if !task.download_metadata && is_video_only_ext_set(&strm_exts) {
+            Some(4)
+        } else {
+            None
+        };
         let files = match driver.list_flat_tree(&root_dir.id, &root_path, file_type).await {
             Ok(f) => f,
             Err(e) => {
@@ -110,8 +117,6 @@ impl StrmGenerator {
         };
 
         report.total_remote_files = files.len();
-        let strm_exts = build_ext_set(&global_cfg.strm_exts);
-        let meta_exts = build_ext_set(&global_cfg.metadata_exts);
         let output_root = PathBuf::from(&task.output_dir);
         fs::create_dir_all(&output_root).await?;
 
@@ -182,14 +187,22 @@ impl StrmGenerator {
             }
         }
 
-        // 4. Optional metadata downloads (low concurrency to respect 115 download QPS)
+        // 4. Optional metadata downloads (paced at <= 1 QPS to avoid starving 302 playback)
         if task.download_metadata && !meta_jobs.is_empty() {
+            let mut last_dl_at: Option<tokio::time::Instant> = None;
             for (file, out_path) in meta_jobs {
                 if let Ok(meta) = fs::metadata(&out_path).await
                     && meta.len() as i64 == file.size && file.size > 0 {
                         report.metadata_skipped += 1;
                         continue;
                     }
+                if let Some(prev) = last_dl_at {
+                    let elapsed = prev.elapsed();
+                    if elapsed < std::time::Duration::from_secs(1) {
+                        tokio::time::sleep(std::time::Duration::from_secs(1) - elapsed).await;
+                    }
+                }
+                last_dl_at = Some(tokio::time::Instant::now());
                 match self.download_sidecar(&driver, &file, &out_path).await {
                     Ok(()) => report.metadata_downloaded += 1,
                     Err(e) => report.errors.push(format!("sidecar {}: {e}", file.path)),
@@ -347,6 +360,14 @@ impl StrmGenerator {
         fs::write(out_path, &bytes).await?;
         Ok(())
     }
+}
+
+fn is_video_only_ext_set(exts: &HashSet<String>) -> bool {
+    const VIDEO_EXTS: &[&str] = &[
+        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m2ts", ".ts", ".rmvb",
+        ".rm", ".m4v", ".mpg", ".mpeg", ".vob", ".3gp", ".asf", ".ogm", ".divx",
+    ];
+    !exts.is_empty() && exts.iter().all(|e| VIDEO_EXTS.contains(&e.as_str()))
 }
 
 pub fn render_strm_content(
