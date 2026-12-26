@@ -120,9 +120,10 @@ async fn playback_healthz(State(state): State<AppState>) -> Response {
 }
 
 /// Middleware that enforces Go-compatible `Cache-Control` headers for SPA static assets:
-/// - `/assets/*` -> `public, max-age=31536000, immutable`
-/// - HTML / `index.html` SPA fallback -> `no-cache`
-/// - Other static assets -> `public, max-age=86400`
+/// - HTML / `index.html` SPA fallback -> always `no-cache` (never long-cached)
+/// - Non-2xx responses (e.g. `404` missing `/assets/*` chunk) -> never long-cached (`no-store` for 4xx/5xx)
+/// - `2xx` non-HTML `/assets/*` -> `public, max-age=31536000, immutable`
+/// - Other `2xx` static assets -> `public, max-age=86400`
 async fn spa_cache_control_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let mut resp = next.run(req).await;
@@ -143,16 +144,24 @@ async fn spa_cache_control_middleware(req: Request, next: Next) -> Response {
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
 
-    let cc = if path.starts_with("/assets/") {
-        HeaderValue::from_static("public, max-age=31536000, immutable")
-    } else if is_html || path == "/" || path.ends_with("/index.html") {
-        HeaderValue::from_static("no-cache")
+    let cc = if is_html || path == "/" || path.ends_with("/index.html") {
+        Some(HeaderValue::from_static("no-cache"))
+    } else if !resp.status().is_success() {
+        if resp.status().is_client_error() || resp.status().is_server_error() {
+            Some(HeaderValue::from_static("no-store"))
+        } else {
+            None
+        }
+    } else if path.starts_with("/assets/") {
+        Some(HeaderValue::from_static("public, max-age=31536000, immutable"))
     } else {
-        HeaderValue::from_static("public, max-age=86400")
+        Some(HeaderValue::from_static("public, max-age=86400"))
     };
-    resp.headers_mut().insert(CACHE_CONTROL, cc);
+    if let Some(cc) = cc {
+        resp.headers_mut().insert(CACHE_CONTROL, cc);
+    }
     resp
 }
 
@@ -541,9 +550,11 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
     if let Some(dir) = spa_dir {
         let index_html = dir.join("index.html");
         if index_html.is_file() {
-            // Never let unmatched /api/* endpoints silently fall back to SPA 200 index.html
+            // Never let unmatched /api/* endpoints or missing /assets/* chunks silently fall back
+            // to SPA 200 index.html (which would poison browser caches with immutable HTML).
             router = router
                 .route("/api/{*rest}", any(api_not_found))
+                .nest_service("/assets", ServeDir::new(dir.join("assets")))
                 .fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index_html)));
         }
     }
@@ -878,5 +889,99 @@ mod tests {
         );
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave24_b1_assets_missing_chunk_404_no_immutable_and_spa_no_cache() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let spa_dir = dir.path().join("spa");
+        let assets_dir = spa_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(
+            spa_dir.join("index.html"),
+            "<!doctype html><html><body>SPA</body></html>",
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("app.js"), "console.log('ok');").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = build_router_with_spa_dir(state, Some(spa_dir));
+
+        // 1. Missing /assets/missing.js MUST return 404 (never SPA 200 index.html) and MUST NOT carry immutable cache header
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/missing.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        let missing_cc = missing_resp
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            !missing_cc.contains("immutable") && !missing_cc.contains("31536000"),
+            "404 /assets/* response must never receive immutable long cache header, got: {missing_cc:?}"
+        );
+
+        // 2. Existing /assets/app.js returns 200 with immutable 1-year Cache-Control
+        let asset_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 3. SPA client-side route falls back to index.html (200) with Cache-Control: no-cache
+        let spa_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/settings/plugins")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+        assert_eq!(
+            spa_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let spa_ct = spa_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            spa_ct.to_ascii_lowercase().contains("text/html"),
+            "SPA fallback should serve text/html, got: {spa_ct:?}"
+        );
     }
 }

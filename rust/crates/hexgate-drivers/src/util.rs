@@ -123,7 +123,7 @@ pub(crate) fn resolve_driver_state_paths(
 /// Apply an optional HTTP/SOCKS proxy URL to a `reqwest::ClientBuilder`,
 /// recognizing `"direct"`/`"none"`/`"off"` as explicit no-proxy overrides,
 /// ignoring empty strings, and warning on invalid URLs.
-pub(crate) fn apply_optional_proxy(
+pub fn apply_optional_proxy(
     mut builder: reqwest::ClientBuilder,
     proxy_url: Option<&str>,
 ) -> reqwest::ClientBuilder {

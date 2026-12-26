@@ -923,17 +923,10 @@ pub struct Pool115 {
     hook_target: Arc<PoolHookTarget>,
     budgets: AccountBudgetRegistry,
     pacers: SharedPacerRegistry,
-    range_http: reqwest::Client,
 }
 
 impl Pool115 {
     pub fn new(budgets: AccountBudgetRegistry) -> Self {
-        let range_http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(8)
-            .build()
-            .unwrap_or_default();
         let entries = Arc::new(RwLock::new(Vec::new()));
         let sticky_map = Arc::new(DashMap::new());
         let url_cache = Arc::new(DashMap::new());
@@ -987,7 +980,6 @@ impl Pool115 {
             hook_target,
             budgets,
             pacers: SharedPacerRegistry::new(),
-            range_http,
         }
     }
 
@@ -3300,8 +3292,13 @@ impl InstantTransferAdapter for PoolTransferAdapter<'_> {
                 .put_cached_source_download(dl_cache_key, fresh.clone(), ttl);
             fresh
         };
-        sha1_range_from_download_url(&self.pool.range_http, &info.url, &info.headers, range_spec)
-            .await
+        sha1_range_from_download_url(
+            driver.client().http_client(),
+            &info.url,
+            &info.headers,
+            range_spec,
+        )
+        .await
     }
 
     async fn get_download_info(
@@ -4603,5 +4600,122 @@ mod tests {
         assert!(!pool.is_known_account_ref("MyWebDAV"));
         assert!(!pool.is_known_account_ref("cookie:uid:99999"));
         assert!(!pool.is_known_account_ref(""));
+    }
+
+    #[tokio::test]
+    async fn wave24_a1_source_range_sha1_uses_driver_proxy_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Mock HTTP proxy that serves an unresolvable host (`example.invalid`) so the test
+        //    can only succeed if `source_range_sha1` routes through the driver's proxied HTTP client.
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let seen_range = Arc::new(Mutex::new(String::new()));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits_srv = proxy_hits.clone();
+        let seen_range_srv = seen_range.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let hits = proxy_hits_srv.clone();
+                let rng = seen_range_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    for line in req.lines() {
+                        if let Some(val) = line
+                            .strip_prefix("range:")
+                            .or_else(|| line.strip_prefix("Range:"))
+                        {
+                            *rng.lock() = val.trim().to_owned();
+                        }
+                    }
+                    let resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        pool.sync_config(&PoolConfig {
+            proxy: Some(format!("http://{proxy_addr}")),
+            entries: vec![PoolEntryConfig {
+                name: "acct-proxy".into(),
+                cookie: "UID=12345_A1_1; CID=cid1; SEID=seid1".into(),
+                enabled: true,
+                is_guest: false,
+                daily_budget: 100,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        pool.instant_transfer().put_cached_source_download(
+            "acct-proxy|pc_proxy".into(),
+            DownloadInfo {
+                url: "http://example.invalid/media/range-test.bin".into(),
+                headers: HashMap::new(),
+                ..Default::default()
+            },
+            Duration::from_secs(300),
+        );
+
+        let adapter = PoolTransferAdapter { pool: &pool };
+        let sha1 = adapter
+            .source_range_sha1("acct-proxy", "/media/range-test.bin", "pc_proxy", "0-4")
+            .await
+            .expect("source_range_sha1 must succeed via driver's proxy client");
+        assert_eq!(sha1, "AAF4C61DDCC5E8A2DABEDE0F3B482CD9AEA9434D");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*seen_range.lock(), "bytes=0-4");
+
+        // 2. Direct (`"direct"` -> `.no_proxy()`) driver reaches a local server directly.
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = direct_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let direct_pool = Pool115::new(AccountBudgetRegistry::new());
+        direct_pool
+            .sync_config(&PoolConfig {
+                proxy: Some("direct".into()),
+                entries: vec![PoolEntryConfig {
+                    name: "acct-direct".into(),
+                    cookie: "UID=67890_A1_1; CID=cid2; SEID=seid2".into(),
+                    enabled: true,
+                    is_guest: false,
+                    daily_budget: 100,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        direct_pool.instant_transfer().put_cached_source_download(
+            "acct-direct|pc_direct".into(),
+            DownloadInfo {
+                url: format!("http://{direct_addr}/direct.bin"),
+                headers: HashMap::new(),
+                ..Default::default()
+            },
+            Duration::from_secs(300),
+        );
+
+        let direct_adapter = PoolTransferAdapter { pool: &direct_pool };
+        let direct_sha1 = direct_adapter
+            .source_range_sha1("acct-direct", "/direct.bin", "pc_direct", "0-4")
+            .await
+            .expect("source_range_sha1 must succeed with direct/no_proxy driver");
+        assert_eq!(direct_sha1, "7C211433F02071597741E6FF5A8EA34789ABBF43");
+
+        proxy_srv.abort();
+        direct_srv.abort();
     }
 }

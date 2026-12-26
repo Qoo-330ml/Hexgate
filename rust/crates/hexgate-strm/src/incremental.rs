@@ -164,7 +164,7 @@ pub fn scoped_baseline_task_key_for_task(
     format!("{acct}::{name}::{norm_root}::{norm_out}")
 }
 
-pub(crate) fn baseline_matches_task_paths(
+pub fn baseline_matches_task_paths(
     loaded: &LoadedBaseline,
     expected_root_path: &str,
     expected_output_dir: &str,
@@ -181,6 +181,167 @@ pub(crate) fn baseline_matches_task_paths(
     let loaded_out = normalize_baseline_output_dir(&loaded.output_dir);
     let expected_out = normalize_baseline_output_dir(expected_output_dir);
     loaded_out == expected_out
+}
+
+/// Check whether a persisted baseline's `account_key` is compatible with the caller's
+/// `account_key` or `driver_account_name` (empty stored account key is legacy-compatible).
+pub fn baseline_account_compatible(
+    loaded: &LoadedBaseline,
+    account_key: &str,
+    driver_account_name: &str,
+) -> bool {
+    let stored_acct = loaded.account_key.trim();
+    if stored_acct.is_empty() {
+        return true;
+    }
+    let acct = account_key.trim();
+    let drv = driver_account_name.trim();
+    if acct.is_empty() && drv.is_empty() {
+        return true;
+    }
+    (!acct.is_empty() && stored_acct.eq_ignore_ascii_case(acct))
+        || (!drv.is_empty() && stored_acct.eq_ignore_ascii_case(drv))
+}
+
+/// Determine the appropriate [`BaselineKeyScope`] for a task given all configured tasks,
+/// enforcing path-isolated keys whenever `task_name` is empty or duplicated (case-insensitive).
+pub fn resolve_baseline_key_scope(
+    task_name: &str,
+    all_tasks: &[StrmTaskConfig],
+    use_scoped: bool,
+) -> BaselineKeyScope {
+    let trimmed = task_name.trim();
+    if trimmed.is_empty() {
+        return BaselineKeyScope::PathIsolated;
+    }
+    let dup = all_tasks
+        .iter()
+        .filter(|other| other.name.trim().eq_ignore_ascii_case(trimmed))
+        .count()
+        > 1;
+    if dup {
+        BaselineKeyScope::PathIsolated
+    } else if use_scoped {
+        BaselineKeyScope::Scoped
+    } else {
+        BaselineKeyScope::Legacy
+    }
+}
+
+/// Unified 3-level STRM baseline loader:
+/// 1. 4-segment `path_key` (`scoped_baseline_task_key_for_task`)
+/// 2. 2-segment `scoped_key` (`scoped_baseline_task_key`, skipped when `PathIsolated` or empty name/account)
+/// 3. 1-segment `task_name` (skipped when `PathIsolated` or empty name)
+///
+/// Every level validates [`baseline_account_compatible`] and [`baseline_matches_task_paths`].
+/// When `invalidate_stale` is `true`, a mismatched baseline found on a checked key is deleted.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_task_baseline_with_fallback(
+    store: &Store,
+    account_key: &str,
+    driver_account_name: &str,
+    task_name: &str,
+    root_path: &str,
+    output_dir: &str,
+    key_scope: BaselineKeyScope,
+    invalidate_stale: bool,
+) -> Result<(String, Option<LoadedBaseline>)> {
+    let trimmed_name = task_name.trim();
+    let path_key =
+        scoped_baseline_task_key_for_task(account_key, trimmed_name, root_path, output_dir);
+    let force_path_key =
+        key_scope == BaselineKeyScope::PathIsolated || trimmed_name.is_empty();
+
+    // 1. Always check the 4-segment path-isolated key first.
+    if let Some(loaded) = load_baseline_snapshot_with_meta(store, &path_key).await?
+        && baseline_account_compatible(&loaded, account_key, driver_account_name)
+    {
+        if baseline_matches_task_paths(&loaded, root_path, output_dir) {
+            return Ok((path_key, Some(loaded)));
+        }
+        if invalidate_stale {
+            warn!(
+                task = trimmed_name,
+                account = account_key,
+                stored_root = %loaded.snapshot.root_path,
+                current_root = %normalize_cloud_path(root_path),
+                stored_output_dir = %loaded.output_dir,
+                current_output_dir = %normalize_baseline_output_dir(output_dir),
+                "STRM task root_path/output_dir changed; invalidating stale baseline"
+            );
+            let _ = store.delete_strm_baseline(&path_key).await;
+            return Ok((path_key, None));
+        }
+    }
+
+    // When task name is empty or duplicated across tasks with different paths,
+    // NEVER fall back to shared name-only keys to avoid cross-task baseline collision.
+    if force_path_key {
+        return Ok((path_key, None));
+    }
+
+    let use_scoped_key = key_scope == BaselineKeyScope::Scoped;
+
+    // 2. Check the 2-segment account-scoped key when `account_key` is non-empty.
+    if !account_key.trim().is_empty() {
+        let scoped_key = scoped_baseline_task_key(account_key, trimmed_name);
+        if scoped_key != path_key
+            && let Some(loaded) = load_baseline_snapshot_with_meta(store, &scoped_key).await?
+            && baseline_account_compatible(&loaded, account_key, driver_account_name)
+        {
+            if baseline_matches_task_paths(&loaded, root_path, output_dir) {
+                return Ok((scoped_key, Some(loaded)));
+            }
+            if invalidate_stale {
+                warn!(
+                    task = trimmed_name,
+                    account = account_key,
+                    stored_root = %loaded.snapshot.root_path,
+                    current_root = %normalize_cloud_path(root_path),
+                    stored_output_dir = %loaded.output_dir,
+                    current_output_dir = %normalize_baseline_output_dir(output_dir),
+                    "STRM task root_path/output_dir changed; invalidating stale scoped baseline"
+                );
+                let _ = store.delete_strm_baseline(&scoped_key).await;
+                let next_key = if use_scoped_key { path_key } else { scoped_key };
+                return Ok((next_key, None));
+            }
+        }
+    }
+
+    // 3. Check the 1-segment legacy task_name key with strict account_key + path validation.
+    if let Some(loaded) = load_baseline_snapshot_with_meta(store, trimmed_name).await?
+        && baseline_account_compatible(&loaded, account_key, driver_account_name)
+    {
+        let save_key = if use_scoped_key {
+            path_key.clone()
+        } else {
+            trimmed_name.to_owned()
+        };
+        if baseline_matches_task_paths(&loaded, root_path, output_dir) {
+            return Ok((save_key, Some(loaded)));
+        }
+        if invalidate_stale {
+            warn!(
+                task = trimmed_name,
+                account = account_key,
+                stored_root = %loaded.snapshot.root_path,
+                current_root = %normalize_cloud_path(root_path),
+                stored_output_dir = %loaded.output_dir,
+                current_output_dir = %normalize_baseline_output_dir(output_dir),
+                "STRM task root_path/output_dir changed; invalidating stale legacy baseline"
+            );
+            let _ = store.delete_strm_baseline(trimmed_name).await;
+            return Ok((save_key, None));
+        }
+    }
+
+    let target_key = if use_scoped_key {
+        path_key
+    } else {
+        trimmed_name.to_owned()
+    };
+    Ok((target_key, None))
 }
 
 /// Resolve the effective account key from caller input and driver identity (never falls back to
@@ -641,7 +802,7 @@ fn task_identity_tuple(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BaselineKeyScope {
+pub enum BaselineKeyScope {
     Legacy,
     Scoped,
     PathIsolated,
@@ -759,19 +920,7 @@ impl IncrementalSyncer {
         let task = &effective_task;
         let eff_output_dir = effective_output_dir(task, global_cfg);
 
-        let trimmed_name = task.name.trim();
-        let name_dup_in_cfg = !trimmed_name.is_empty()
-            && global_cfg
-                .tasks
-                .iter()
-                .filter(|other| other.name.trim() == trimmed_name)
-                .count()
-                > 1;
-        let key_scope = if trimmed_name.is_empty() || name_dup_in_cfg {
-            BaselineKeyScope::PathIsolated
-        } else {
-            BaselineKeyScope::Scoped
-        };
+        let key_scope = resolve_baseline_key_scope(&task.name, &global_cfg.tasks, true);
 
         let (baseline_key, loaded_meta) = self
             .load_task_baseline(
@@ -1203,91 +1352,17 @@ impl IncrementalSyncer {
         output_dir: &str,
         key_scope: BaselineKeyScope,
     ) -> Result<(String, Option<LoadedBaseline>)> {
-        let trimmed_name = task.name.trim();
-        let root_path = task.path.as_str();
-        let path_key =
-            scoped_baseline_task_key_for_task(account_key, trimmed_name, root_path, output_dir);
-        let force_path_key =
-            key_scope == BaselineKeyScope::PathIsolated || trimmed_name.is_empty();
-
-        // 1. Always check the path-isolated key first.
-        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, &path_key).await? {
-            if baseline_matches_task_paths(&loaded, root_path, output_dir) {
-                return Ok((path_key, Some(loaded)));
-            }
-            warn!(
-                task = trimmed_name,
-                account = account_key,
-                stored_root = %loaded.snapshot.root_path,
-                current_root = %normalize_cloud_path(root_path),
-                stored_output_dir = %loaded.output_dir,
-                current_output_dir = %normalize_baseline_output_dir(output_dir),
-                "STRM task root_path/output_dir changed; invalidating stale baseline"
-            );
-            let _ = self.store.delete_strm_baseline(&path_key).await;
-            return Ok((path_key, None));
-        }
-
-        // When task name is empty or duplicated across tasks with different paths,
-        // NEVER fall back to shared name-only keys to avoid cross-task baseline collision.
-        if force_path_key {
-            return Ok((path_key, None));
-        }
-
-        let use_scoped_key = key_scope == BaselineKeyScope::Scoped;
-        let scoped_key = scoped_baseline_task_key(account_key, trimmed_name);
-        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, &scoped_key).await? {
-            if baseline_matches_task_paths(&loaded, root_path, output_dir) {
-                return Ok((scoped_key, Some(loaded)));
-            }
-            warn!(
-                task = trimmed_name,
-                account = account_key,
-                stored_root = %loaded.snapshot.root_path,
-                current_root = %normalize_cloud_path(root_path),
-                stored_output_dir = %loaded.output_dir,
-                current_output_dir = %normalize_baseline_output_dir(output_dir),
-                "STRM task root_path/output_dir changed; invalidating stale scoped baseline"
-            );
-            let _ = self.store.delete_strm_baseline(&scoped_key).await;
-            let next_key = if use_scoped_key { path_key } else { scoped_key };
-            return Ok((next_key, None));
-        }
-
-        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, trimmed_name).await? {
-            let stored_acct = loaded.account_key.trim();
-            let compatible = stored_acct.is_empty()
-                || stored_acct.eq_ignore_ascii_case(account_key)
-                || stored_acct.eq_ignore_ascii_case(driver_account_name);
-            if compatible {
-                let save_key = if use_scoped_key {
-                    path_key
-                } else {
-                    trimmed_name.to_owned()
-                };
-                if baseline_matches_task_paths(&loaded, root_path, output_dir) {
-                    return Ok((save_key, Some(loaded)));
-                }
-                warn!(
-                    task = trimmed_name,
-                    account = account_key,
-                    stored_root = %loaded.snapshot.root_path,
-                    current_root = %normalize_cloud_path(root_path),
-                    stored_output_dir = %loaded.output_dir,
-                    current_output_dir = %normalize_baseline_output_dir(output_dir),
-                    "STRM task root_path/output_dir changed; invalidating stale legacy baseline"
-                );
-                let _ = self.store.delete_strm_baseline(trimmed_name).await;
-                return Ok((save_key, None));
-            }
-        }
-
-        let target_key = if use_scoped_key {
-            path_key
-        } else {
-            trimmed_name.to_owned()
-        };
-        Ok((target_key, None))
+        load_task_baseline_with_fallback(
+            &self.store,
+            account_key,
+            driver_account_name,
+            &task.name,
+            task.path.as_str(),
+            output_dir,
+            key_scope,
+            true,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2215,20 +2290,20 @@ impl IncrementalSyncer {
 
         let mut task_name_counts: HashMap<String, usize> = HashMap::new();
         for t in &enabled_tasks {
-            let n = t.name.trim();
+            let n = t.name.trim().to_ascii_lowercase();
             if !n.is_empty() {
-                *task_name_counts.entry(n.to_owned()).or_insert(0) += 1;
+                *task_name_counts.entry(n).or_insert(0) += 1;
             }
         }
         for t in &global_cfg.tasks {
-            let n = t.name.trim();
+            let n = t.name.trim().to_ascii_lowercase();
             if !n.is_empty() {
                 let global_count = global_cfg
                     .tasks
                     .iter()
-                    .filter(|other| other.name.trim() == n)
+                    .filter(|other| other.name.trim().eq_ignore_ascii_case(&n))
                     .count();
-                let entry = task_name_counts.entry(n.to_owned()).or_insert(0);
+                let entry = task_name_counts.entry(n).or_insert(0);
                 if global_count > *entry {
                     *entry = global_count;
                 }
@@ -2243,7 +2318,7 @@ impl IncrementalSyncer {
             let eff_output_dir = effective_output_dir(task, global_cfg);
             let isolate_by_paths = task.name.trim().is_empty()
                 || task_name_counts
-                    .get(task.name.trim())
+                    .get(&task.name.trim().to_ascii_lowercase())
                     .copied()
                     .unwrap_or(0)
                     > 1;
@@ -4166,5 +4241,161 @@ mod tests {
             .unwrap();
         assert_eq!(key, expected_path_key);
         assert!(loaded.is_some());
+    }
+
+    #[tokio::test]
+    async fn wave24_a1_load_task_baseline_with_fallback_three_levels_and_guards() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let mk_snap = |task_key: &str, root: &str, cursor: &str| {
+            let mut snap = crate::baseline::BaselineSnapshot {
+                task_key: task_key.into(),
+                root_path: root.into(),
+                root_dir_id: "cid-1".into(),
+                cursor: cursor.into(),
+                captured_at: chrono::Utc::now().timestamp(),
+                ..Default::default()
+            };
+            snap.dir_map.insert("cid-1".into(), root.into());
+            snap
+        };
+
+        let path_key =
+            scoped_baseline_task_key_for_task("uid:100", "movies", "/Movies", "/strm/movies");
+        let scoped_key = scoped_baseline_task_key("uid:100", "movies");
+
+        // 1. Seed only 1-segment baseline for another account -> rejected by account_key guard
+        let foreign_snap = mk_snap("movies", "/Movies", "id:1");
+        save_baseline_snapshot(&store, "uid:999", "/strm/movies", 1, "cid-1", &foreign_snap)
+            .await
+            .unwrap();
+        let (_, miss_foreign) = load_task_baseline_with_fallback(
+            &store,
+            "uid:100",
+            "主账号",
+            "movies",
+            "/Movies",
+            "/strm/movies",
+            BaselineKeyScope::Legacy,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(miss_foreign.is_none());
+
+        // 2. Replace 1-segment baseline with compatible driver_account_name -> Level 3 hits
+        let legacy_snap = mk_snap("movies", "/Movies", "id:10");
+        save_baseline_snapshot(&store, "主账号", "/strm/movies", 1, "cid-1", &legacy_snap)
+            .await
+            .unwrap();
+        let (k3, hit3) = load_task_baseline_with_fallback(
+            &store,
+            "uid:100",
+            "主账号",
+            "movies",
+            "/Movies",
+            "/strm/movies",
+            BaselineKeyScope::Legacy,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(k3, "movies");
+        assert_eq!(hit3.unwrap().snapshot.cursor, "id:10");
+
+        // 3. Duplicate-name protection (`PathIsolated`) MUST NOT fall back to 2-seg or 1-seg
+        let two_seg_snap = mk_snap(&scoped_key, "/Movies", "id:20");
+        save_baseline_snapshot(&store, "uid:100", "/strm/movies", 1, "cid-1", &two_seg_snap)
+            .await
+            .unwrap();
+        let tasks_dup = vec![
+            StrmTaskConfig {
+                name: "Movies".into(),
+                path: "/Movies".into(),
+                output_dir: "/strm/movies".into(),
+                ..Default::default()
+            },
+            StrmTaskConfig {
+                name: "movies".into(),
+                path: "/Movies2".into(),
+                output_dir: "/strm/movies2".into(),
+                ..Default::default()
+            },
+        ];
+        let dup_scope = resolve_baseline_key_scope("movies", &tasks_dup, true);
+        assert_eq!(dup_scope, BaselineKeyScope::PathIsolated);
+        let (k_iso, miss_iso) = load_task_baseline_with_fallback(
+            &store,
+            "uid:100",
+            "主账号",
+            "movies",
+            "/Movies",
+            "/strm/movies",
+            dup_scope,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(k_iso, path_key);
+        assert!(miss_iso.is_none());
+
+        // 4. Non-duplicate lookup prefers Level 2 (2-seg) over Level 3 (1-seg)
+        let (k2, hit2) = load_task_baseline_with_fallback(
+            &store,
+            "uid:100",
+            "主账号",
+            "movies",
+            "/Movies",
+            "/strm/movies",
+            BaselineKeyScope::Scoped,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(k2, scoped_key);
+        assert_eq!(hit2.unwrap().snapshot.cursor, "id:20");
+
+        // 5. Non-destructive lookup (`invalidate_stale = false`) on path mismatch does NOT delete 2-seg row
+        let (_, miss_path) = load_task_baseline_with_fallback(
+            &store,
+            "uid:100",
+            "主账号",
+            "movies",
+            "/OtherMovies",
+            "/strm/movies",
+            BaselineKeyScope::Scoped,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(miss_path.is_none());
+        assert!(
+            load_baseline_snapshot_with_meta(&store, &scoped_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "non-destructive lookup must preserve unrelated 2-segment row"
+        );
+
+        // 6. Once 4-segment baseline exists, Level 1 wins over 2-seg and 1-seg
+        let four_seg_snap = mk_snap(&path_key, "/Movies", "id:30");
+        save_baseline_snapshot(&store, "uid:100", "/strm/movies", 1, "cid-1", &four_seg_snap)
+            .await
+            .unwrap();
+        let (k1, hit1) = load_task_baseline_with_fallback(
+            &store,
+            "uid:100",
+            "主账号",
+            "movies",
+            "/Movies",
+            "/strm/movies",
+            BaselineKeyScope::Scoped,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(k1, path_key);
+        assert_eq!(hit1.unwrap().snapshot.cursor, "id:30");
     }
 }

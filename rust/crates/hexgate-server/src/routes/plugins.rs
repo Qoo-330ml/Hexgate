@@ -490,7 +490,7 @@ fn wrap_external_plugin_descriptor(
 
 fn merged_plugin_catalog(state: &AppState) -> Vec<Value> {
     let mut catalog = builtin_plugin_catalog();
-    for ext in state.plugin_host.list_running_plugins() {
+    for ext in state.plugin_host.list_known_external_plugins() {
         if let Some(slot) = catalog
             .iter_mut()
             .find(|item| item.get("id").and_then(Value::as_str) == Some(ext.id.as_str()))
@@ -2372,12 +2372,6 @@ fn build_dian115_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Dian115Co
 
 fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let token = if !inst.token.trim().is_empty() {
-        inst.token.clone()
-    } else {
-        let c = extra_str(inst, "cookie");
-        if !c.is_empty() { c } else { extra_str(inst, "api_key") }
-    };
     let raw_kind = inst.plugin_type.trim().to_ascii_lowercase();
     PtSourceConfig {
         id: if inst.id.is_empty() { "pt".into() } else { inst.id.clone() },
@@ -2397,7 +2391,9 @@ fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig
         },
         base_url: inst.base_url.clone(),
         api_url: extra_str(inst, "api_url"),
-        token,
+        token: inst.token.trim().to_owned(),
+        cookie: extra_str(inst, "cookie"),
+        api_key: extra_str(inst, "api_key"),
         passkey: extra_str(inst, "passkey"),
         rss_url: extra_str(inst, "rss_url"),
         feed_mode: extra_str(inst, "feed_mode"),
@@ -4482,6 +4478,58 @@ struct ExchangedOAuthTokens {
     persist_extra: Option<Value>,
 }
 
+fn resolve_oauth_token_exchange_proxy(
+    token_url: &str,
+    inst: Option<&PluginInstanceConfig>,
+    global_proxy: &str,
+) -> Option<String> {
+    if crate::state::is_private_or_local_base_url(token_url) {
+        return Some("direct".to_owned());
+    }
+    if let Some(inst) = inst {
+        let inst_proxy = extra_str(inst, "proxy_url");
+        if !inst_proxy.is_empty() {
+            return Some(inst_proxy);
+        }
+        let inst_proxy_alt = extra_str(inst, "proxy");
+        if !inst_proxy_alt.is_empty() {
+            return Some(inst_proxy_alt);
+        }
+    }
+    let gp = global_proxy.trim();
+    if !gp.is_empty() {
+        Some(gp.to_owned())
+    } else {
+        None
+    }
+}
+
+fn build_oauth_token_exchange_client(
+    token_url: &str,
+    inst: Option<&PluginInstanceConfig>,
+    global_proxy: &str,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(5));
+
+    if inst.is_some_and(|i| i.insecure_tls) {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    if crate::state::is_private_or_local_base_url(token_url) {
+        builder = builder.no_proxy();
+    } else {
+        let effective = resolve_oauth_token_exchange_proxy(token_url, inst, global_proxy);
+        builder = hexgate_drivers::apply_optional_proxy(builder, effective.as_deref());
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("构造 OAuth 令牌请求客户端失败: {e}"))
+}
+
 async fn exchange_oauth_authorization_code(
     state: &AppState,
     pending: &PluginOAuthPendingState,
@@ -4549,8 +4597,10 @@ async fn exchange_oauth_authorization_code(
         }
     };
 
+    let oauth_http =
+        build_oauth_token_exchange_client(&token_url, inst, &cfg.system.proxy)?;
     let use_json_body = matches!(pending.plugin_id.as_str(), "alipan" | "guangyapan");
-    let req_builder = state.proxy_http.post(&token_url);
+    let req_builder = oauth_http.post(&token_url);
     let resp = if use_json_body {
         let mut payload = json!({
             "grant_type": "authorization_code",
@@ -5246,21 +5296,19 @@ async fn handle_oauth_callback(
             } else {
                 let uds_oauth_plugins: Vec<String> = state
                     .plugin_host
-                    .list_running_plugins()
+                    .list_known_external_plugins()
                     .into_iter()
                     .filter(|ext| {
-                        ext.running
-                            && ext
-                                .manifest
-                                .get("auth_flows")
-                                .and_then(Value::as_array)
-                                .is_some_and(|flows| {
-                                    flows.iter().any(|f| {
-                                        f.get("kind")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|k| k.trim().eq_ignore_ascii_case("oauth"))
-                                    })
+                        ext.manifest
+                            .get("auth_flows")
+                            .and_then(Value::as_array)
+                            .is_some_and(|flows| {
+                                flows.iter().any(|f| {
+                                    f.get("kind")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|k| k.trim().eq_ignore_ascii_case("oauth"))
                                 })
+                            })
                     })
                     .map(|ext| ext.id)
                     .collect();
@@ -7905,7 +7953,29 @@ async fn dispatch_instance_action(
             };
             match act.as_str() {
                 "keepalive" => {
-                    let res = state.pt_keepalive.run_keepalive(&src).await;
+                    let res = if let Some((site_id, site_name, inactivity_days, checkin_supported)) =
+                        crate::routes::hexpool_pt_mcp::pt_instance_is_web_visit_without_cookie(
+                            &inst,
+                        )
+                    {
+                        hexgate_sources::PtKeepaliveResult {
+                            ok: false,
+                            status: "no_cookie".into(),
+                            mode: ptcatalog::KEEPALIVE_MODE_WEB_VISIT.into(),
+                            site_id,
+                            skipped: false,
+                            inactivity_days,
+                            checkin_supported,
+                            http_status: 0,
+                            announcement_confirmed: false,
+                            checked_at: Utc::now().to_rfc3339(),
+                            message: format!(
+                                "站点 {site_name} 未配置 Cookie，无法执行网页保活"
+                            ),
+                        }
+                    } else {
+                        state.pt_keepalive.run_keepalive(&src).await
+                    };
                     crate::routes::hexpool_pt_mcp::record_pt_keepalive_direct_result(
                         &state, &inst, &res,
                     )
@@ -7913,7 +7983,27 @@ async fn dispatch_instance_action(
                     api_ok(json!({ "ok": res.ok, "message": res.message, "data": res }))
                 }
                 "checkin" | "signin" => {
-                    let res = state.pt_keepalive.run_checkin(&src).await;
+                    let res = if let Some((site_id, site_name, _, _)) =
+                        crate::routes::hexpool_pt_mcp::pt_instance_is_web_visit_without_cookie(
+                            &inst,
+                        )
+                    {
+                        hexgate_sources::PtCheckinResult {
+                            ok: false,
+                            status: "no_cookie".into(),
+                            site_id,
+                            already_signed: false,
+                            points_delta: 0,
+                            consecutive_signin: 0,
+                            http_status: 0,
+                            checked_at: Utc::now().to_rfc3339(),
+                            message: format!(
+                                "站点 {site_name} 未配置 Cookie，无法执行签到"
+                            ),
+                        }
+                    } else {
+                        state.pt_keepalive.run_checkin(&src).await
+                    };
                     crate::routes::hexpool_pt_mcp::record_pt_checkin_direct_result(
                         &state, &inst, &res,
                     )
@@ -9808,7 +9898,7 @@ fn is_ui_config_secret_key(state: &AppState, key: &str, plugin_id: &str) -> bool
         return true;
     }
     let norm = normalize_plugin_type(plugin_id);
-    if let Some(ext) = state.plugin_host.get_running_plugin(&norm)
+    if let Some(ext) = state.plugin_host.get_known_external_plugin(&norm)
         && manifest_declares_secret_key(&ext.manifest, &clean)
     {
         return true;
@@ -15099,5 +15189,480 @@ mod tests {
             actual_lan_ol.is_empty() || actual_lan_ol.eq_ignore_ascii_case("direct"),
             "loopback OpenList must not inherit system.proxy, got {actual_lan_ol:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn wave24_b5_oauth_token_exchange_client_uses_proxy_and_lan_direct() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, state, _app, _tok) = test_app_and_token().await;
+
+        // 1. Unit-check proxy resolution precedence & LAN direct bypass.
+        let mk_inst = |proxy_key: Option<(&str, &str)>| {
+            let mut extra = BTreeMap::new();
+            if let Some((k, v)) = proxy_key {
+                extra.insert(k.into(), serde_yaml_ng::Value::String(v.into()));
+            }
+            PluginInstanceConfig {
+                id: "oauth-inst".into(),
+                name: "OAuth Inst".into(),
+                plugin_type: "115".into(),
+                category: "storage".into(),
+                enabled: true,
+                extra,
+                ..Default::default()
+            }
+        };
+        let pub_url = "http://oauth.example.test/oauth/token";
+        let lan_url = "http://192.168.1.50:8080/oauth/token";
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(pub_url, None, "http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(
+                pub_url,
+                Some(&mk_inst(Some(("proxy_url", "http://10.0.0.2:8080")))),
+                "http://127.0.0.1:7890",
+            )
+            .as_deref(),
+            Some("http://10.0.0.2:8080")
+        );
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(
+                pub_url,
+                Some(&mk_inst(Some(("proxy", "direct")))),
+                "http://127.0.0.1:7890",
+            )
+            .as_deref(),
+            Some("direct")
+        );
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(
+                pub_url,
+                Some(&mk_inst(Some(("proxy_url", "none")))),
+                "http://127.0.0.1:7890",
+            )
+            .as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(
+                pub_url,
+                Some(&mk_inst(Some(("proxy_url", "off")))),
+                "http://127.0.0.1:7890",
+            )
+            .as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(
+                lan_url,
+                Some(&mk_inst(Some(("proxy_url", "http://10.0.0.2:8080")))),
+                "http://127.0.0.1:7890",
+            )
+            .as_deref(),
+            Some("direct")
+        );
+        for direct_override in ["direct", "none", "off"] {
+            assert!(
+                build_oauth_token_exchange_client(
+                    pub_url,
+                    Some(&mk_inst(Some(("proxy_url", direct_override)))),
+                    "http://127.0.0.1:1",
+                )
+                .is_ok()
+            );
+        }
+
+        // 2. Local LAN OAuth server with a 307 redirect proves both LAN `.no_proxy()` bypass
+        //    (despite unreachable global system.proxy) and `Policy::limited(5)` redirect following.
+        let lan_hits = Arc::new(AtomicUsize::new(0));
+        let lan_hits_srv = lan_hits.clone();
+        let lan_router = Router::new()
+            .route(
+                "/redirect-token",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/real-token")],
+                    )
+                }),
+            )
+            .route(
+                "/real-token",
+                post(move || {
+                    let hits = lan_hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({
+                            "access_token": "lan-redirect-tok",
+                            "refresh_token": "lan-redirect-ref",
+                            "expires_in": 3600
+                        }))
+                    }
+                }),
+            );
+        let lan_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_addr = lan_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(lan_listener, lan_router).await;
+        });
+
+        // 3. Mock HTTP forward proxy for public URL testing.
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = proxy_hits.clone();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                let hits = proxy_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "access_token": "proxied-oauth-tok",
+                        "refresh_token": "proxied-oauth-ref",
+                        "expires_in": 7200
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pending = PluginOAuthPendingState {
+            plugin_id: "115".into(),
+            instance_id: "oauth-inst".into(),
+            redirect_uri: "http://127.0.0.1/cb".into(),
+            code_verifier: "verifier-123".into(),
+            created_at: Instant::now(),
+        };
+
+        // 3a. Set unreachable global system.proxy; LAN token_url must bypass proxy & follow 307 redirect.
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "http://127.0.0.1:1".into();
+        }
+        let lan_meta = OAuthStartMeta {
+            client_id: "cid".into(),
+            client_secret: String::new(),
+            token_url: format!("http://{lan_addr}/redirect-token"),
+            base_url: String::new(),
+            created_at: Instant::now(),
+        };
+        let lan_exchanged =
+            exchange_oauth_authorization_code(&state, &pending, Some(&lan_meta), None, "code-lan")
+                .await
+                .expect("LAN OAuth exchange must bypass unreachable global proxy and follow 307");
+        assert_eq!(lan_exchanged.access_token, "lan-redirect-tok");
+        assert_eq!(lan_hits.load(Ordering::SeqCst), 1);
+
+        // 3b. Public token_url with instance-level `extra.proxy_url` overrides unreachable global proxy.
+        let pub_meta = OAuthStartMeta {
+            client_id: "cid".into(),
+            client_secret: String::new(),
+            token_url: pub_url.into(),
+            base_url: String::new(),
+            created_at: Instant::now(),
+        };
+        let proxy_url_str = format!("http://{proxy_addr}");
+        let inst_with_proxy = mk_inst(Some(("proxy_url", &proxy_url_str)));
+        let inst_exchanged = exchange_oauth_authorization_code(
+            &state,
+            &pending,
+            Some(&pub_meta),
+            Some(&inst_with_proxy),
+            "code-inst-proxy",
+        )
+        .await
+        .expect("public OAuth exchange must route through instance proxy");
+        assert_eq!(inst_exchanged.access_token, "proxied-oauth-tok");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 3c. Public token_url without instance proxy falls back to global `system.proxy`.
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = proxy_url_str;
+        }
+        let global_exchanged = exchange_oauth_authorization_code(
+            &state,
+            &pending,
+            Some(&pub_meta),
+            None,
+            "code-global-proxy",
+        )
+        .await
+        .expect("public OAuth exchange must fall back to global system.proxy");
+        assert_eq!(global_exchanged.access_token, "proxied-oauth-tok");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn wave24_b5_crashed_external_plugin_retains_secret_masking_and_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, state, _app, _tok) = test_app_and_token().await;
+        let drivers_dir = state.plugin_host.install_root().join("drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let write_mock_script = |plugin_id: &str| {
+            let bin_path = drivers_dir.join(format!("hexgate-driver-{plugin_id}"));
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, signal, socketserver, sys, threading
+
+sock = None
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "-socket":
+        sock = args[i + 1]; i += 2
+    elif args[i] == "-state-dir":
+        i += 2
+    else:
+        i += 1
+if os.path.exists(sock):
+    os.unlink(sock)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        if self.path == "/v1/health":
+            body = json.dumps({{
+                "status": "ok",
+                "plugin_id": "{plugin_id}",
+                "api_version": "vfs.v1",
+                "boot_id": "boot-{plugin_id}-1",
+                "instances": 0
+            }}).encode()
+        elif self.path == "/v1/manifest":
+            body = json.dumps({{
+                "id": "{plugin_id}",
+                "category": "storage",
+                "display_name": "Vault {plugin_id}",
+                "version": "1.2.3",
+                "api_version": "vfs.v1",
+                "capabilities": ["vfs_read"],
+                "auth_flows": [{{"id": "oauth_login", "title": "OAuth", "kind": "oauth"}}],
+                "config_schema": {{
+                    "fields": [
+                        {{"key": "custom_vault_pin", "label": "Vault PIN", "type": "password", "secret": True}},
+                        {{"key": "endpoint_note", "label": "Note", "type": "text"}}
+                    ]
+                }}
+            }}).encode()
+        else:
+            body = b'{{}}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+srv = UnixServer(sock, Handler)
+signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+srv.serve_forever()
+"#
+            );
+            std::fs::write(&bin_path, script).unwrap();
+            let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, perms).unwrap();
+        };
+
+        write_mock_script("vaultext");
+        write_mock_script("webdav");
+
+        state.plugin_host.start_plugin("vaultext").await.unwrap();
+        state.plugin_host.start_plugin("webdav").await.unwrap();
+
+        assert!(state.plugin_host.get_running_plugin("vaultext").is_some());
+        assert!(is_ui_config_secret_key(&state, "custom_vault_pin", "vaultext"));
+        assert!(!is_ui_config_secret_key(&state, "endpoint_note", "vaultext"));
+
+        // Kill both external plugin children to simulate transient process crashes.
+        assert!(state.plugin_host.kill_child_for_test("vaultext"));
+        assert!(state.plugin_host.kill_child_for_test("webdav"));
+        assert!(state.plugin_host.get_running_plugin("vaultext").is_none());
+        assert!(state.plugin_host.list_running_plugins().is_empty());
+
+        // 1. Secret masking must still recognize manifest-declared secret keys via known_snapshots.
+        assert!(is_ui_config_secret_key(&state, "custom_vault_pin", "vaultext"));
+        assert!(!is_ui_config_secret_key(&state, "endpoint_note", "vaultext"));
+
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "custom_vault_pin".into(),
+            serde_yaml_ng::Value::String("super-pin-999".into()),
+        );
+        extra.insert(
+            "endpoint_note".into(),
+            serde_yaml_ng::Value::String("visible-note".into()),
+        );
+        let raw_inst = PluginInstanceConfig {
+            id: "vault-1".into(),
+            name: "Vault 1".into(),
+            plugin_type: "vaultext".into(),
+            category: "storage".into(),
+            enabled: true,
+            extra,
+            ..Default::default()
+        };
+        let masked = mask_plugin_instance_with_bullets(&state, &raw_inst, raw_inst.clone());
+        assert_eq!(
+            masked.extra.get("custom_vault_pin").and_then(|v| v.as_str()),
+            Some(BULLET_SECRET_SENTINEL),
+            "crashed external plugin must still mask manifest-declared secret keys"
+        );
+        assert_eq!(
+            masked.extra.get("endpoint_note").and_then(|v| v.as_str()),
+            Some("visible-note")
+        );
+
+        // 2. Catalog must keep crashed external plugin and preserve override source without flickering.
+        let catalog = merged_plugin_catalog(&state);
+        let ext_entry = catalog
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some("vaultext"))
+            .expect("crashed external plugin must stay in merged_plugin_catalog");
+        assert_eq!(ext_entry["source"], "external");
+        assert_eq!(ext_entry["running"], false);
+        assert_eq!(ext_entry["status"], "stopped");
+
+        let override_entry = catalog
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some("webdav"))
+            .expect("overridden builtin plugin must stay in merged_plugin_catalog");
+        assert_eq!(override_entry["source"], "override");
+        assert_eq!(override_entry["running"], false);
+
+        state.plugin_host.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn wave24_b5_pt_direct_action_web_visit_apikey_only_returns_no_cookie() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_ka = http_hits.clone();
+        let http_hits_ck = http_hits.clone();
+        let mock_pt = Router::new()
+            .route(
+                "/index.php",
+                get(move || {
+                    let hits = http_hits_ka.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>should not be called</body></html>"
+                    }
+                }),
+            )
+            .route(
+                "/attendance.php",
+                get(move || {
+                    let hits = http_hits_ck.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>should not be called</body></html>"
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_pt).await;
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+        extra.insert(
+            "driver".into(),
+            serde_yaml_ng::Value::String("nexusphp".into()),
+        );
+        extra.insert(
+            "api_key".into(),
+            serde_yaml_ng::Value::String("secret-api-key-never-cookie".into()),
+        );
+        extra.insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+        let inst = PluginInstanceConfig {
+            id: "pt-apikey-only".into(),
+            name: "ApiKeyOnlyPT".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            token: String::new(),
+            extra,
+            ..Default::default()
+        };
+
+        // 1. `build_pt_cfg` must strictly separate `api_key` from `token` and `cookie`.
+        let pt_cfg = build_pt_cfg(&state, &inst);
+        assert!(pt_cfg.token.is_empty());
+        assert!(pt_cfg.cookie.is_empty());
+        assert_eq!(pt_cfg.api_key, "secret-api-key-never-cookie");
+
+        {
+            let mut next = state.config.read().clone();
+            next.plugins.instances.push(inst);
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 2. Direct `keepalive` action must return and persist `no_cookie` with zero HTTP traffic.
+        let (st_ka, _, raw_ka) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances/pt-apikey-only/actions/keepalive",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_ka, StatusCode::OK, "raw_ka={raw_ka}");
+        let body_ka: Value = serde_json::from_str(&raw_ka).unwrap();
+        assert_eq!(body_ka["ok"], false, "body_ka={body_ka}");
+        assert_eq!(body_ka["data"]["status"], "no_cookie", "body_ka={body_ka}");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+
+        let persisted_ka = crate::scheduler::load_pt_keepalive_persisted_state(&state).await;
+        let rec_ka = persisted_ka
+            .sites
+            .get("pt-apikey-only")
+            .expect("pt-apikey-only persisted after keepalive");
+        assert_eq!(rec_ka.last_keepalive_status, "no_cookie");
+        assert_eq!(rec_ka.status, "no_cookie");
+
+        // 3. Direct `checkin` action must also return and persist `no_cookie` with zero HTTP traffic.
+        let (st_ck, _, raw_ck) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances/pt-apikey-only/actions/checkin",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_ck, StatusCode::OK, "raw_ck={raw_ck}");
+        let body_ck: Value = serde_json::from_str(&raw_ck).unwrap();
+        assert_eq!(body_ck["ok"], false, "body_ck={body_ck}");
+        assert_eq!(body_ck["data"]["status"], "no_cookie", "body_ck={body_ck}");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+
+        let persisted_ck = crate::scheduler::load_pt_keepalive_persisted_state(&state).await;
+        let rec_ck = persisted_ck
+            .sites
+            .get("pt-apikey-only")
+            .expect("pt-apikey-only persisted after checkin");
+        assert_eq!(rec_ck.last_checkin_status, "no_cookie");
     }
 }

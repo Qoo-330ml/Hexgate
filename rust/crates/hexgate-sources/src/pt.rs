@@ -2963,9 +2963,18 @@ pub struct PtSourceConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_url: String,
-    /// Cookie for NexusPHP, or `x-api-key` for M-Team API, or API key for Torznab.
+    /// Legacy credential fallback: Cookie for NexusPHP/web_visit, or API key for M-Team/Torznab.
+    /// Prefer setting explicit [`Self::cookie`] and [`Self::api_key`] so API keys are never
+    /// injected into HTTP `Cookie` headers on web-based drivers.
     #[serde(default)]
     pub token: String,
+    /// Explicit HTTP Cookie header for NexusPHP / `web_visit` / `custom_script` / Torznab.
+    #[serde(default)]
+    pub cookie: String,
+    /// Explicit API key (`x-api-key` for M-Team API, `apikey` for Torznab, or `custom_script`).
+    /// Never injected into HTTP `Cookie` headers on `nexusphp` / `web_visit` drivers.
+    #[serde(default)]
+    pub api_key: String,
     #[serde(default)]
     pub passkey: String,
     #[serde(default)]
@@ -3212,13 +3221,44 @@ impl PtSource {
             .map_err(|e| HexError::Network(e.to_string()))?;
 
         let token = cfg.token.trim().to_owned();
+        let explicit_cookie = cfg.cookie.trim().to_owned();
+        let explicit_api_key = cfg.api_key.trim().to_owned();
         let (cookie, api_key) =
-            if preset.driver == DRIVER_MTEAM_API || preset.driver == DRIVER_TORZNAB {
-                (String::new(), token)
+            if preset.driver.eq_ignore_ascii_case(DRIVER_MTEAM_API) {
+                let resolved_api_key = if !explicit_api_key.is_empty() {
+                    explicit_api_key
+                } else {
+                    token
+                };
+                (String::new(), resolved_api_key)
+            } else if preset.driver.eq_ignore_ascii_case(DRIVER_TORZNAB) {
+                let resolved_api_key = if !explicit_api_key.is_empty() {
+                    explicit_api_key
+                } else {
+                    token
+                };
+                (explicit_cookie, resolved_api_key)
             } else if is_custom_script {
-                (token.clone(), token)
+                let resolved_cookie = if !explicit_cookie.is_empty() {
+                    explicit_cookie
+                } else {
+                    token.clone()
+                };
+                let resolved_api_key = if !explicit_api_key.is_empty() {
+                    explicit_api_key
+                } else {
+                    token
+                };
+                (resolved_cookie, resolved_api_key)
             } else {
-                (token, String::new())
+                // nexusphp / web_visit / cookie-based web drivers:
+                // only read browser Cookie from `cookie` or fallback `token`, NEVER `api_key`.
+                let resolved_cookie = if !explicit_cookie.is_empty() {
+                    explicit_cookie
+                } else {
+                    token
+                };
+                (resolved_cookie, String::new())
             };
 
         let feed_mode = match cfg.feed_mode.trim().to_ascii_lowercase().as_str() {
@@ -6602,6 +6642,147 @@ function download(ctx) {
             "abcdef0123456789abcdef0123456789abcdef01"
         );
         assert!(payload.magnet.to_ascii_lowercase().starts_with("magnet:?"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave24_a1_pt_source_never_injects_api_key_into_web_cookie() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let captured_headers = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap_srv = captured_headers.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap = cap_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    cap.lock().unwrap().push(req);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. nexusphp with only `api_key` set -> cookie MUST remain empty, never inject api_key as Cookie
+        let nexus_only_key = PtSource::from_config(PtSourceConfig {
+            id: "pt-nexus-key".into(),
+            driver: DRIVER_NEXUSPHP.into(),
+            base_url: format!("http://{addr}"),
+            api_key: "secret-api-key-123".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(nexus_only_key.cookie.is_empty());
+        assert!(nexus_only_key.api_key.is_empty());
+        let ka = nexus_only_key.keepalive().await;
+        assert!(!ka.ok, "keepalive without cookie must fail instead of sending api_key");
+        let _ = nexus_only_key
+            .safe_get(&format!("http://{addr}/index.php"), true, &[])
+            .await
+            .unwrap();
+        let reqs = captured_headers.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            !reqs[0].to_ascii_lowercase().contains("cookie:")
+                && !reqs[0].contains("secret-api-key-123"),
+            "nexusphp must never inject api_key into Cookie header: {}",
+            reqs[0]
+        );
+
+        // 2. web_visit with only `api_key` set -> cookie MUST remain empty
+        let web_visit_only_key = PtSource::from_config(PtSourceConfig {
+            id: "pt-webvisit-key".into(),
+            driver: "web_visit".into(),
+            base_url: format!("http://{addr}"),
+            api_key: "secret-api-key-456".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(web_visit_only_key.cookie.is_empty());
+        assert!(web_visit_only_key.api_key.is_empty());
+
+        // 3. nexusphp/web_visit read explicit `cookie` (preferred over `token`), and fallback to `token`, never `api_key`
+        let nexus_explicit_cookie = PtSource::from_config(PtSourceConfig {
+            id: "pt-nexus-cookie".into(),
+            driver: DRIVER_NEXUSPHP.into(),
+            base_url: format!("http://{addr}"),
+            cookie: "c_secure_uid=777".into(),
+            token: "legacy-token".into(),
+            api_key: "secret-api-key-789".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(nexus_explicit_cookie.cookie, "c_secure_uid=777");
+        assert!(nexus_explicit_cookie.api_key.is_empty());
+
+        let web_visit_token_fallback = PtSource::from_config(PtSourceConfig {
+            id: "pt-webvisit-token".into(),
+            driver: "web_visit".into(),
+            base_url: format!("http://{addr}"),
+            token: "c_secure_uid=888".into(),
+            api_key: "secret-api-key-000".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(web_visit_token_fallback.cookie, "c_secure_uid=888");
+        assert!(web_visit_token_fallback.api_key.is_empty());
+
+        // 4. mteam_api & torznab prefer `api_key` over `token`, fallback to `token`
+        let mt_explicit = PtSource::from_config(PtSourceConfig {
+            id: "mteam-explicit".into(),
+            site_id: "mteam".into(),
+            driver: DRIVER_MTEAM_API.into(),
+            base_url: format!("http://{addr}"),
+            api_key: "mt-api-key".into(),
+            token: "mt-legacy-token".into(),
+            cookie: "should-not-attach".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(mt_explicit.api_key, "mt-api-key");
+        assert!(mt_explicit.cookie.is_empty());
+
+        let mt_fallback = PtSource::from_config(PtSourceConfig {
+            id: "mteam-fallback".into(),
+            site_id: "mteam".into(),
+            driver: DRIVER_MTEAM_API.into(),
+            base_url: format!("http://{addr}"),
+            token: "mt-legacy-token".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(mt_fallback.api_key, "mt-legacy-token");
+        assert!(mt_fallback.cookie.is_empty());
+
+        let tz_explicit = PtSource::from_config(PtSourceConfig {
+            id: "tz-explicit".into(),
+            driver: DRIVER_TORZNAB.into(),
+            base_url: format!("http://{addr}/api"),
+            api_key: "tz-api-key".into(),
+            token: "tz-legacy-token".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(tz_explicit.api_key, "tz-api-key");
+        assert!(tz_explicit.cookie.is_empty());
+
+        // 5. custom_script keeps explicit cookie/api_key separated while remaining backward-compatible with token
+        let cs_separated = PtSource::from_config(PtSourceConfig {
+            id: "cs-sep".into(),
+            driver: DRIVER_CUSTOM_SCRIPT.into(),
+            base_url: format!("http://{addr}"),
+            api_key: "cs-key".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cs_separated.cookie.is_empty());
+        assert_eq!(cs_separated.api_key, "cs-key");
 
         srv.abort();
     }

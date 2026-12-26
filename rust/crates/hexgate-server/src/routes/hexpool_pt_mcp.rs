@@ -3451,16 +3451,6 @@ fn build_pt_source_from_instance(
             })
             .unwrap_or(default)
     };
-    let token = if !inst.token.trim().is_empty() {
-        inst.token.clone()
-    } else {
-        let c = extra_str("cookie");
-        if !c.is_empty() {
-            c
-        } else {
-            extra_str("api_key")
-        }
-    };
     let global_proxy = state.config.read().system.proxy.clone();
     let proxy = {
         let p = extra_str("proxy_url");
@@ -3510,7 +3500,9 @@ fn build_pt_source_from_instance(
         driver,
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
-        token,
+        token: inst.token.trim().to_owned(),
+        cookie: extra_str("cookie"),
+        api_key: extra_str("api_key"),
         passkey: extra_str("passkey"),
         rss_url: extra_str("rss_url"),
         feed_mode: extra_str("feed_mode"),
@@ -3698,6 +3690,26 @@ fn resolve_pt_keepalive_policy(
         inactivity_days,
         manual_login_remind_days,
     }
+}
+
+pub(crate) fn pt_instance_is_web_visit_without_cookie(
+    inst: &PluginInstanceConfig,
+) -> Option<(String, String, i32, bool)> {
+    let builtin_presets = ptcatalog::builtin_presets();
+    let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
+    if policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_WEB_VISIT {
+        return None;
+    }
+    let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(inst, "cookie").is_empty();
+    if has_cookie {
+        return None;
+    }
+    Some((
+        policy.site_id,
+        policy.site_name,
+        i32::try_from(policy.inactivity_days).unwrap_or(60),
+        policy.checkin_supported,
+    ))
 }
 
 fn days_since_iso(now: chrono::DateTime<Utc>, iso: &str) -> Option<i64> {
@@ -4296,13 +4308,38 @@ async fn build_pt_keepalive_status_payload_with_state(
     (summary, items, dirty)
 }
 
+async fn merge_and_save_pt_keepalive_missing_sites_locked(
+    state: &AppState,
+    candidate_sites: &BTreeMap<String, PtKeepaliveSitePersisted>,
+) -> (PtKeepalivePersistedState, Value, Vec<Value>) {
+    let _run_guard = state.pt_keepalive_lock.lock().await;
+    let mut latest = load_pt_keepalive_persisted_state(state).await;
+    let mut merged_any = false;
+    for (inst_id, entry) in candidate_sites {
+        if !latest.sites.contains_key(inst_id) {
+            latest.sites.insert(inst_id.clone(), entry.clone());
+            merged_any = true;
+        }
+    }
+    let (summary, items, still_dirty) =
+        build_pt_keepalive_status_payload_with_state(state, &mut latest).await;
+    if merged_any || still_dirty {
+        latest.last_summary = Some(summary.clone());
+        save_pt_keepalive_persisted_state(state, &mut latest).await;
+    }
+    (latest, summary, items)
+}
+
 async fn pt_keepalive_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let mut persisted = load_pt_keepalive_persisted_state(&state).await;
-    let (summary, items, dirty) =
+    let (mut summary, mut items, dirty) =
         build_pt_keepalive_status_payload_with_state(&state, &mut persisted).await;
     if dirty {
-        persisted.last_summary = Some(summary.clone());
-        save_pt_keepalive_persisted_state(&state, &mut persisted).await;
+        let (latest, rebuilt_summary, rebuilt_items) =
+            merge_and_save_pt_keepalive_missing_sites_locked(&state, &persisted.sites).await;
+        persisted = latest;
+        summary = rebuilt_summary;
+        items = rebuilt_items;
     }
     api_ok(json!({
         "summary": summary,
@@ -4582,6 +4619,10 @@ async fn pt_keepalive_run_single(
         }));
     }
 
+    let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(&inst, "cookie").is_empty();
+    let web_visit_no_cookie =
+        policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT && !has_cookie;
+
     let do_keepalive = eff_mode == "keepalive"
         || (eff_mode == "auto"
             && policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT
@@ -4601,7 +4642,26 @@ async fn pt_keepalive_run_single(
     let mut overall_ok = true;
 
     let ka = if do_keepalive {
-        let res = state.pt_keepalive.run_keepalive(&src).await;
+        let res = if web_visit_no_cookie {
+            hexgate_sources::PtKeepaliveResult {
+                ok: false,
+                status: "no_cookie".into(),
+                mode: policy.keepalive_mode.clone(),
+                site_id: policy.site_id.clone(),
+                skipped: false,
+                inactivity_days: i32::try_from(policy.inactivity_days).unwrap_or(60),
+                checkin_supported: policy.checkin_supported,
+                http_status: 0,
+                announcement_confirmed: false,
+                checked_at: Utc::now().to_rfc3339(),
+                message: format!(
+                    "站点 {} 未配置 Cookie，无法执行网页保活",
+                    policy.site_name
+                ),
+            }
+        } else {
+            state.pt_keepalive.run_keepalive(&src).await
+        };
         let run_now = Utc::now();
         if let Some(rec) = persisted.sites.get_mut(&inst.id) {
             apply_keepalive_result_to_persisted(rec, &policy, &res, run_now);
@@ -4626,7 +4686,21 @@ async fn pt_keepalive_run_single(
     };
 
     let ck = if do_checkin {
-        let res = state.pt_keepalive.run_checkin(&src).await;
+        let res = if web_visit_no_cookie {
+            hexgate_sources::PtCheckinResult {
+                ok: false,
+                status: "no_cookie".into(),
+                site_id: policy.site_id.clone(),
+                already_signed: false,
+                points_delta: 0,
+                consecutive_signin: 0,
+                http_status: 0,
+                checked_at: Utc::now().to_rfc3339(),
+                message: format!("站点 {} 未配置 Cookie，无法执行签到", policy.site_name),
+            }
+        } else {
+            state.pt_keepalive.run_checkin(&src).await
+        };
         let ck_now = Utc::now();
         if let Some(rec) = persisted.sites.get_mut(&inst.id) {
             apply_checkin_result_to_persisted(rec, &res, ck_now);
@@ -7535,12 +7609,12 @@ fn instance_first_extra_str(inst: &PluginInstanceConfig, keys: &[&str]) -> Strin
 
 async fn list_downloaders(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let instances = state.config.read().plugins.instances.clone();
-    let running_ext_plugins = state.plugin_host.list_running_plugins();
-    let ext_manifests_by_id: HashMap<String, Value> = running_ext_plugins
+    let known_ext_plugins = state.plugin_host.list_known_external_plugins();
+    let ext_manifests_by_id: HashMap<String, Value> = known_ext_plugins
         .iter()
         .map(|snap| (normalize_plugin_id(&snap.id), snap.manifest.clone()))
         .collect();
-    let ext_downloader_types: HashSet<String> = running_ext_plugins
+    let ext_downloader_types: HashSet<String> = known_ext_plugins
         .iter()
         .filter(|snap| snap.category.trim().eq_ignore_ascii_case("downloader"))
         .map(|snap| normalize_plugin_id(&snap.id))
@@ -9057,16 +9131,6 @@ fn build_pt_source_for_downloader_submit(
             .and_then(|v| v.as_bool())
             .unwrap_or(def)
     };
-    let token = if !inst.token.trim().is_empty() {
-        inst.token.clone()
-    } else {
-        let cookie = plugin_extra_str(inst, "cookie");
-        if !cookie.is_empty() {
-            cookie
-        } else {
-            plugin_extra_str(inst, "api_key")
-        }
-    };
     let proxy_url = {
         let p = plugin_extra_str(inst, "proxy_url");
         if !p.is_empty() {
@@ -9094,7 +9158,9 @@ fn build_pt_source_for_downloader_submit(
         driver: plugin_extra_str(inst, "driver"),
         base_url: inst.base_url.clone(),
         api_url: plugin_extra_str(inst, "api_url"),
-        token,
+        token: inst.token.trim().to_owned(),
+        cookie: plugin_extra_str(inst, "cookie"),
+        api_key: plugin_extra_str(inst, "api_key"),
         passkey: plugin_extra_str(inst, "passkey"),
         rss_url: plugin_extra_str(inst, "rss_url"),
         feed_mode: plugin_extra_str(inst, "feed_mode"),
@@ -9184,8 +9250,11 @@ pub(crate) fn resolve_external_uds_source_for_payload(
     {
         let src = src_entry.value().clone();
         let plugin_id = normalize_plugin_id(src.kind());
-        if let Some(ext) = state.plugin_host.get_running_plugin(&plugin_id)
-            && ext.category == "source"
+        if state
+            .plugin_host
+            .resolve_external_category(&plugin_id)
+            .as_deref()
+            == Some("source")
         {
             let inst_id = if src.id().trim().is_empty() {
                 sid.to_owned()
@@ -9209,11 +9278,15 @@ pub(crate) fn resolve_external_uds_source_for_payload(
         }
     }
 
-    // 2. Fallback to matched enabled plugin instance backed by a running external UDS source plugin.
+    // 2. Fallback to matched enabled plugin instance backed by a known external UDS source plugin
+    //    (self-healed via RemoteSourceClient -> ensure_client on crash or lazy start).
     if let Some(inst) = find_plugin_instance_for_downloader_submit(cfg, sid, download_url) {
         let plugin_id = normalize_plugin_id(&inst.plugin_type);
-        if let Some(ext) = state.plugin_host.get_running_plugin(&plugin_id)
-            && ext.category == "source"
+        if state
+            .plugin_host
+            .resolve_external_category(&plugin_id)
+            .as_deref()
+            == Some("source")
         {
             let inst_id = if inst.id.trim().is_empty() {
                 inst.name.trim().to_owned()
@@ -19825,5 +19898,259 @@ function download(ctx) {
         assert_eq!(cfg_corrupt.poll_interval_minutes, 15);
         assert_eq!(cfg_corrupt.max_items_per_site, 50);
         assert_eq!(cfg_corrupt.max_cached_items, 300);
+    }
+
+    #[tokio::test]
+    async fn wave24_b5_pt_keepalive_run_single_apikey_only_returns_no_cookie_without_http() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let hits_ka = http_hits.clone();
+        let hits_ck = http_hits.clone();
+        let mock_pt = Router::new()
+            .route(
+                "/index.php",
+                get(move || {
+                    let hits = hits_ka.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>must never be hit</body></html>"
+                    }
+                }),
+            )
+            .route(
+                "/attendance.php",
+                get(move || {
+                    let hits = hits_ck.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>must never be hit</body></html>"
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_pt).await;
+        });
+
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            extra.insert(
+                "api_key".into(),
+                serde_yaml_ng::Value::String("api-key-only-secret".into()),
+            );
+            extra.insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+            extra.insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(true));
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-single-apikey-only".into(),
+                name: "SingleApiKeyOnlyPT".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: format!("http://{addr}"),
+                token: String::new(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 1. Single-site keepalive (`mode: "auto"`) must return & persist `no_cookie` with zero HTTP hits.
+        let (st_ka, resp_ka) = call_json(
+            &app,
+            "POST",
+            "/api/pt/keepalive/pt-single-apikey-only/run",
+            Some(&tok),
+            Some(json!({ "mode": "auto" })),
+        )
+        .await;
+        assert_eq!(st_ka, StatusCode::OK, "resp_ka={resp_ka}");
+        assert_eq!(resp_ka["ok"], false, "resp_ka={resp_ka}");
+        assert_eq!(resp_ka["data"]["keepalive_status"], "no_cookie");
+        assert_eq!(resp_ka["data"]["checkin_ran"], false);
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+
+        let persisted_ka = load_pt_keepalive_persisted_state(&state).await;
+        let rec_ka = persisted_ka
+            .sites
+            .get("pt-single-apikey-only")
+            .expect("persisted record after keepalive");
+        assert_eq!(rec_ka.last_keepalive_status, "no_cookie");
+        assert_eq!(rec_ka.status, "no_cookie");
+
+        // 2. Single-site explicit checkin (`mode: "checkin"`) must also return & persist `no_cookie` with zero HTTP hits.
+        let (st_ck, resp_ck) = call_json(
+            &app,
+            "POST",
+            "/api/pt/keepalive/pt-single-apikey-only/run",
+            Some(&tok),
+            Some(json!({ "mode": "checkin" })),
+        )
+        .await;
+        assert_eq!(st_ck, StatusCode::OK, "resp_ck={resp_ck}");
+        assert_eq!(resp_ck["ok"], false, "resp_ck={resp_ck}");
+        assert_eq!(resp_ck["data"]["checkin_status"], "no_cookie");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+
+        let persisted_ck = load_pt_keepalive_persisted_state(&state).await;
+        let rec_ck = persisted_ck
+            .sites
+            .get("pt-single-apikey-only")
+            .expect("persisted record after checkin");
+        assert_eq!(rec_ck.last_checkin_status, "no_cookie");
+    }
+
+    #[tokio::test]
+    async fn wave24_b5_pt_keepalive_status_dirty_merge_preserves_concurrent_updates() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let mk_pt_inst = |id: &str| {
+            let mut extra = BTreeMap::new();
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            PluginInstanceConfig {
+                id: id.into(),
+                name: format!("Site {id}"),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: "https://pt.example.invalid".into(),
+                token: "c_secure_uid=1; c_secure_pass=abc".into(),
+                extra,
+                ..Default::default()
+            }
+        };
+
+        // Configure two PT instances, but persist only `pt-site-a` initially so `pt-site-b` triggers `dirty == true`.
+        {
+            let mut next = state.config.read().clone();
+            next.plugins.instances.push(mk_pt_inst("pt-site-a"));
+            next.plugins.instances.push(mk_pt_inst("pt-site-b"));
+            state.persist_config(None, next).unwrap();
+        }
+        {
+            let mut initial = load_pt_keepalive_persisted_state(&state).await;
+            let rec = ensure_persisted_site_entry(
+                &mut initial,
+                "pt-site-a",
+                "ourbits",
+                "2026-12-25T10:00:00Z",
+            );
+            rec.last_keepalive_status = "ok".into();
+            rec.status = "ok".into();
+            rec.total_keepalives = 1;
+            initial.last_run_at = "2026-12-25T10:00:00Z".into();
+            save_pt_keepalive_persisted_state(&state, &mut initial).await;
+        }
+
+        // 1. Hold `pt_keepalive_lock` while issuing `GET /api/pt/keepalive/status` so the handler
+        //    reads the stale snapshot (`total_keepalives == 1`, missing `pt-site-b`) unlocked and
+        //    blocks on the lock before merging.
+        let lock_guard = state.pt_keepalive_lock.lock().await;
+        let app_clone = app.clone();
+        let tok_clone = tok.clone();
+        let status_task = tokio::spawn(async move {
+            call_json(
+                &app_clone,
+                "GET",
+                "/api/pt/keepalive/status",
+                Some(&tok_clone),
+                None,
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Simulate a concurrent keepalive + checkin write completing while holding the lock.
+        {
+            let mut concurrent = load_pt_keepalive_persisted_state(&state).await;
+            let rec = ensure_persisted_site_entry(
+                &mut concurrent,
+                "pt-site-a",
+                "ourbits",
+                "2026-12-26T22:00:00Z",
+            );
+            rec.last_keepalive_status = "ok".into();
+            rec.last_keepalive_at = "2026-12-26T22:00:00Z".into();
+            rec.total_keepalives = 2;
+            rec.last_checkin_status = "ok".into();
+            rec.last_checkin_date = "2026-12-26".into();
+            rec.total_checkins = 1;
+            concurrent.keepalive_runs = 5;
+            concurrent.last_run_at = "2026-12-26T22:00:00Z".into();
+            save_pt_keepalive_persisted_state(&state, &mut concurrent).await;
+        }
+        drop(lock_guard);
+
+        let (st, status_resp) = status_task.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "status_resp={status_resp}");
+
+        let persisted_after = load_pt_keepalive_persisted_state(&state).await;
+        assert_eq!(persisted_after.keepalive_runs, 5);
+        assert_eq!(persisted_after.last_run_at, "2026-12-26T22:00:00Z");
+
+        let rec_a = persisted_after
+            .sites
+            .get("pt-site-a")
+            .expect("pt-site-a must remain persisted");
+        assert_eq!(
+            rec_a.total_keepalives, 2,
+            "concurrent keepalive result must not be clobbered by stale dirty status merge"
+        );
+        assert_eq!(rec_a.total_checkins, 1);
+        assert_eq!(rec_a.last_checkin_status, "ok");
+        assert!(
+            persisted_after.sites.contains_key("pt-site-b"),
+            "missing site pt-site-b must be merged and persisted"
+        );
+
+        let item_a = status_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["instance_id"] == "pt-site-a")
+            .expect("pt-site-a in response");
+        assert_eq!(item_a["total_keepalives"], 2);
+        assert_eq!(item_a["total_checkins"], 1);
+
+        // 2. Deterministic direct check: merging a stale candidate map with an old `pt-site-a`
+        //    and a brand-new `pt-site-c` must preserve `pt-site-a` and only add `pt-site-c`.
+        let mut stale_candidates = BTreeMap::new();
+        stale_candidates.insert(
+            "pt-site-a".to_owned(),
+            PtKeepaliveSitePersisted {
+                instance_id: "pt-site-a".into(),
+                site_id: "ourbits".into(),
+                total_keepalives: 0,
+                total_checkins: 0,
+                last_keepalive_status: "stale".into(),
+                ..Default::default()
+            },
+        );
+        stale_candidates.insert(
+            "pt-site-c".to_owned(),
+            PtKeepaliveSitePersisted {
+                instance_id: "pt-site-c".into(),
+                site_id: "ourbits".into(),
+                status: "new".into(),
+                ..Default::default()
+            },
+        );
+        let (merged_state, _, _) =
+            merge_and_save_pt_keepalive_missing_sites_locked(&state, &stale_candidates).await;
+        assert_eq!(merged_state.sites["pt-site-a"].total_keepalives, 2);
+        assert_eq!(merged_state.sites["pt-site-a"].last_keepalive_status, "ok");
+        assert!(merged_state.sites.contains_key("pt-site-c"));
     }
 }

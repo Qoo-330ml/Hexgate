@@ -26,6 +26,7 @@ use hexgate_organizer::episode_plan::{
     build_download_episode_plan, EpisodePlanBuildInput, EpisodePlanFileInput,
 };
 use hexgate_organizer::media_context::{LockedMediaContext, MediaOrigin};
+use hexgate_organizer::parser::is_video_file;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::MediaIdentityMeta;
@@ -1216,6 +1217,14 @@ pub struct PtStageUploadOutcome {
     pub used_hardlink: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialTorrentSubmitResult {
+    #[serde(default)]
+    pub info_hash: String,
+    #[serde(default)]
+    pub already_exists: bool,
+}
+
 #[async_trait]
 pub trait PtDeliveryBackend: Send + Sync {
     async fn get_torrent(
@@ -1230,7 +1239,8 @@ pub trait PtDeliveryBackend: Send + Sync {
         downloader_id: &str,
         candidate: &ResourceCandidateRow,
         selected_files: &[i64],
-    ) -> Result<String>;
+        total_files: usize,
+    ) -> Result<TrialTorrentSubmitResult>;
 
     /// Optional pre-submission torrent file inspection so parallel trial replacement can compute
     /// selective file indices before calling `add_trial_torrent`.
@@ -1292,6 +1302,19 @@ fn default_true_bool() -> bool {
     true
 }
 
+/// Per-unit upgrade/wash metadata for season packs and mixed missing+upgrade batches.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnitUpgradeMeta {
+    #[serde(default)]
+    pub is_upgrade: bool,
+    #[serde(default)]
+    pub upgrade_from_storage_id: String,
+    #[serde(default)]
+    pub upgrade_from_file_path: String,
+    #[serde(default)]
+    pub upgrade_from_quality: Option<QualitySnapshot>,
+}
+
 /// Unified dispatch recording payload for [`PostDeliveryOrchestrator::record_delivery_dispatch`].
 ///
 /// Atomically creates the [`SubscriptionAttemptRow`], updates matched [`SubscriptionWantedItemRow`]s
@@ -1347,6 +1370,16 @@ pub struct DeliveryDispatchRecordInput {
     pub upgrade_from_file_path: String,
     #[serde(default)]
     pub upgrade_from_quality: Option<QualitySnapshot>,
+    /// Per-wanted-unit upgrade metadata keyed by `wanted.id`. When non-empty, only units present
+    /// with `is_upgrade == true` receive wash/upgrade metadata so missing units in mixed batches
+    /// are never polluted and multi-episode upgrades preserve their own old file paths/qualities.
+    #[serde(default)]
+    pub per_unit_upgrade: HashMap<i64, UnitUpgradeMeta>,
+    /// Whether this delivery task was created by Hexgate (`None` defaults to `true`).
+    /// Set to `Some(false)` when the torrent already existed in the downloader to avoid deleting
+    /// pre-existing user seeds.
+    #[serde(default)]
+    pub owned_by_hexgate: Option<bool>,
     #[serde(default)]
     pub active_part_nums: Vec<i32>,
     #[serde(default)]
@@ -1720,7 +1753,7 @@ impl PostDeliveryOrchestrator {
                 candidate_fingerprint: input.candidate_fingerprint.trim().to_owned(),
                 units_json,
                 delivery_method: delivery_method.clone(),
-                owned_by_hexgate: true,
+                owned_by_hexgate: input.owned_by_hexgate.unwrap_or(true),
                 target_storage_id: target_storage.clone(),
                 downloader_id: downloader_id.clone(),
                 info_hash: info_hash.clone(),
@@ -1753,11 +1786,63 @@ impl PostDeliveryOrchestrator {
         )
         .await?;
 
+        let resolve_unit_upgrade =
+            |wanted_id: i64| -> (bool, &str, &str, Option<&QualitySnapshot>) {
+                if !input.per_unit_upgrade.is_empty() {
+                    match input.per_unit_upgrade.get(&wanted_id) {
+                        Some(meta) if meta.is_upgrade => (
+                            true,
+                            meta.upgrade_from_storage_id.as_str(),
+                            meta.upgrade_from_file_path.as_str(),
+                            meta.upgrade_from_quality.as_ref(),
+                        ),
+                        _ => (false, "", "", None),
+                    }
+                } else if input.is_upgrade {
+                    (
+                        true,
+                        input.upgrade_from_storage_id.as_str(),
+                        input.upgrade_from_file_path.as_str(),
+                        input.upgrade_from_quality.as_ref(),
+                    )
+                } else {
+                    (false, "", "", None)
+                }
+            };
+
+        let mut prev_sels: Vec<WantedSelectionState> = Vec::with_capacity(matched_units.len());
+        for u in &matched_units {
+            let prev_sel = load_wanted_selection_state(&self.store, u.id)
+                .await?
+                .unwrap_or_default();
+            prev_sels.push(prev_sel);
+        }
+
+        let batch_has_non_followup_upgrade =
+            if matched_units.is_empty() && input.per_unit_upgrade.is_empty() {
+                input.is_upgrade && !input.part_followup_pending
+            } else {
+                matched_units
+                    .iter()
+                    .zip(prev_sels.iter())
+                    .any(|(u, prev_sel)| {
+                        let (unit_is_upgrade, _, _, _) = resolve_unit_upgrade(u.id);
+                        let unit_followup = if input.part_followup_pending
+                            || !input.active_part_nums.is_empty()
+                        {
+                            input.part_followup_pending
+                        } else {
+                            prev_sel.part_followup_pending
+                        };
+                        unit_is_upgrade && !unit_followup
+                    })
+            };
+
         let mut pipeline_job_id: Option<i64> = None;
         let mut attempt_status = "active".to_owned();
         if is_instant_cloud && input.create_pipeline_job_for_cloud {
             let locked_ctx = self.build_locked_media_context(&sub, &media, &matched_units);
-            let overwrite = input.is_upgrade && !input.part_followup_pending;
+            let overwrite = batch_has_non_followup_upgrade;
             let job_id = self
                 .create_locked_pipeline_job(&sub, attempt_id, &locked_ctx, input.snapshot_id, overwrite)
                 .await?;
@@ -1782,17 +1867,16 @@ impl PostDeliveryOrchestrator {
             input.candidate_fingerprint.trim().to_owned()
         };
 
-        for mut u in matched_units {
-            let prev_sel = load_wanted_selection_state(&self.store, u.id)
-                .await?
-                .unwrap_or_default();
+        for (mut u, prev_sel) in matched_units.into_iter().zip(prev_sels) {
+            let (unit_is_upgrade, unit_from_storage, unit_from_path, unit_from_quality) =
+                resolve_unit_upgrade(u.id);
             let prev_path = u.current_file_path.clone();
             let prev_storage = u.current_storage_id.clone();
 
             u.status = wanted_status.clone();
             u.active_info_hash = active_marker.clone();
             u.current_storage_id = target_storage.clone();
-            if !input.remote_path.trim().is_empty() && !input.is_upgrade {
+            if !input.remote_path.trim().is_empty() && !unit_is_upgrade {
                 u.current_file_path = input.remote_path.trim().to_owned();
             }
             u.search_attempts += 1;
@@ -1823,22 +1907,22 @@ impl PostDeliveryOrchestrator {
             if !input.locked_series_key.trim().is_empty() {
                 next_sel.locked_series_key = input.locked_series_key.trim().to_owned();
             }
-            if input.is_upgrade {
+            if unit_is_upgrade {
                 next_sel.upgrade_pending = true;
-                next_sel.upgrade_from_storage_id = if !input.upgrade_from_storage_id.trim().is_empty() {
-                    input.upgrade_from_storage_id.trim().to_owned()
+                next_sel.upgrade_from_storage_id = if !unit_from_storage.trim().is_empty() {
+                    unit_from_storage.trim().to_owned()
                 } else if !prev_storage.trim().is_empty() {
                     prev_storage
                 } else {
                     target_storage.clone()
                 };
-                next_sel.upgrade_from_file_path = if !input.upgrade_from_file_path.trim().is_empty() {
-                    input.upgrade_from_file_path.trim().to_owned()
+                next_sel.upgrade_from_file_path = if !unit_from_path.trim().is_empty() {
+                    unit_from_path.trim().to_owned()
                 } else {
                     prev_path
                 };
-                if input.upgrade_from_quality.is_some() {
-                    next_sel.upgrade_from_quality = input.upgrade_from_quality.clone();
+                if let Some(q) = unit_from_quality {
+                    next_sel.upgrade_from_quality = Some(q.clone());
                 } else if next_sel.upgrade_from_quality.is_none() {
                     next_sel.upgrade_from_quality = next_sel.current_quality.clone();
                 }
@@ -2412,14 +2496,34 @@ impl PostDeliveryOrchestrator {
                         continue;
                     }
                     att = latest;
+                    let orig_att = match att.replaced_attempt_id {
+                        Some(old_id) => self.store.get_subscription_attempt(old_id).await?,
+                        None => None,
+                    };
                     self.fail_trial_and_restore_original(
                         &mut att,
                         &format!("试用源 {stalled_mins} 分钟无有效下载增长"),
                     )
                     .await?;
-                    if att.owned_by_hexgate {
+                    let same_as_orig = orig_att.as_ref().is_some_and(|orig| {
+                        !orig.info_hash.is_empty()
+                            && !att.info_hash.is_empty()
+                            && att.info_hash.eq_ignore_ascii_case(&orig.info_hash)
+                    });
+                    let (can_del, _retain_reason) = self
+                        .can_safely_delete_torrent(&att, orig_att.as_ref())
+                        .await?;
+                    if !same_as_orig
+                        && can_del
+                        && !att.info_hash.is_empty()
+                        && !att.downloader_id.is_empty()
+                    {
                         let _ = backend
-                            .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+                            .delete_tasks(
+                                &att.downloader_id,
+                                std::slice::from_ref(&att.info_hash),
+                                true,
+                            )
                             .await;
                     }
                     report.trial_failed += 1;
@@ -2651,7 +2755,7 @@ impl PostDeliveryOrchestrator {
             pol
         };
 
-        let mut best_cand: Option<(f64, ResourceCandidateRow)> = None;
+        let mut ranked_cands: Vec<(f64, ResourceCandidateRow)> = Vec::new();
 
         for cand in candidates {
             let link_kind = classify_resource_link(&cand.download_url, &cand.source_kind);
@@ -2707,95 +2811,126 @@ impl PostDeliveryOrchestrator {
                 f64::from(res_rank * 100 + src_rank * 10)
             };
 
-            if best_cand
-                .as_ref()
-                .is_none_or(|(best_score, _)| score > *best_score)
-            {
-                best_cand = Some((score, cand));
-            }
+            ranked_cands.push((score, cand));
         }
 
-        let Some((_, alt)) = best_cand else {
+        if ranked_cands.is_empty() {
             return Ok(false);
-        };
-
-        let mut candidate_files = backend
-            .inspect_trial_torrent_files(&old_att.downloader_id, &alt)
-            .await
-            .unwrap_or_default();
-        if candidate_files.is_empty() {
-            candidate_files = extract_torrent_files_from_parsed_json(&alt.parsed_json);
         }
-        let mut selected_files: Vec<i64> = if !candidate_files.is_empty() {
-            select_pt_torrent_files_for_wanted(&media, &seasons, &units, &candidate_files)
-                .ok()
-                .map(|plan| plan.selected_file_indexes)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        ranked_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let new_hash = match backend
-            .add_trial_torrent(&old_att.downloader_id, &alt, &selected_files)
-            .await
-        {
-            Ok(h) if !h.trim().is_empty() => h.trim().to_ascii_lowercase(),
-            _ => return Ok(false),
-        };
-
-        if selected_files.is_empty()
-            && let Ok(Some(task)) = backend
-                .get_torrent(&old_att.downloader_id, &new_hash, true)
+        for (_, alt) in ranked_cands {
+            let mut candidate_files = backend
+                .inspect_trial_torrent_files(&old_att.downloader_id, &alt)
                 .await
-            && !task.files.is_empty()
-            && let Ok(plan) =
-                select_pt_torrent_files_for_wanted(&media, &seasons, &units, &task.files)
-            && !plan.selected_file_indexes.is_empty()
-        {
-            let _ = backend
-                .apply_trial_file_selection(
+                .unwrap_or_default();
+            if candidate_files.is_empty() {
+                candidate_files = extract_torrent_files_from_parsed_json(&alt.parsed_json);
+            }
+            let has_video_files = candidate_files.iter().any(|f| is_video_file(&f.name));
+            let mut selected_files: Vec<i64> = if !candidate_files.is_empty() {
+                select_pt_torrent_files_for_wanted(&media, &seasons, &units, &candidate_files)
+                    .ok()
+                    .map(|plan| plan.selected_file_indexes)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            // D3-P2-1: Intercept `.torrent` containing video files when selective episode matching
+            // yields an empty selection instead of falling back to a full-pack download.
+            if !candidate_files.is_empty() && has_video_files && selected_files.is_empty() {
+                let _ = self
+                    .store
+                    .record_subscription_activity(&SubscriptionActivityRow {
+                        subscription_id: sub.id,
+                        event_type: "pt_file_mismatch".into(),
+                        summary: format!(
+                            "并行试用候选含视频文件（共 {} 个文件）但挑集结果为空，已拦截跳过：{}",
+                            candidate_files.len(),
+                            alt.title
+                        ),
+                        ..Default::default()
+                    })
+                    .await;
+                continue;
+            }
+
+            let submit_res = match backend
+                .add_trial_torrent(
                     &old_att.downloader_id,
-                    &new_hash,
-                    &plan.selected_file_indexes,
+                    &alt,
+                    &selected_files,
+                    candidate_files.len(),
                 )
+                .await
+            {
+                Ok(res) if !res.info_hash.trim().is_empty() => res,
+                _ => return Ok(false),
+            };
+            let new_hash = submit_res.info_hash.trim().to_ascii_lowercase();
+            // D3-P2-2: Guard against submitting a trial whose resolved info_hash matches the
+            // stalled original torrent (avoid creating a duplicate trial row or deleting orig).
+            if !new_hash.is_empty() && new_hash.eq_ignore_ascii_case(&old_att.info_hash) {
+                return Ok(false);
+            }
+
+            if selected_files.is_empty()
+                && let Ok(Some(task)) = backend
+                    .get_torrent(&old_att.downloader_id, &new_hash, true)
+                    .await
+                && !task.files.is_empty()
+                && let Ok(plan) =
+                    select_pt_torrent_files_for_wanted(&media, &seasons, &units, &task.files)
+                && !plan.selected_file_indexes.is_empty()
+            {
+                let _ = backend
+                    .apply_trial_file_selection(
+                        &old_att.downloader_id,
+                        &new_hash,
+                        &plan.selected_file_indexes,
+                    )
+                    .await;
+                selected_files = plan.selected_file_indexes;
+            }
+            let selected_files_json =
+                serde_json::to_string(&selected_files).unwrap_or_else(|_| "[]".into());
+
+            old_att.status = "replacement_pending".into();
+            self.store.save_subscription_attempt(old_att).await?;
+
+            let _trial_id = self
+                .store
+                .create_subscription_attempt(&SubscriptionAttemptRow {
+                    subscription_id: sub.id,
+                    candidate_id: (alt.id > 0).then_some(alt.id),
+                    candidate_fingerprint: alt.fingerprint.clone(),
+                    units_json: old_att.units_json.clone(),
+                    delivery_method: "pt_upload".into(),
+                    owned_by_hexgate: !submit_res.already_exists,
+                    target_storage_id: old_att.target_storage_id.clone(),
+                    downloader_id: old_att.downloader_id.clone(),
+                    info_hash: new_hash,
+                    selected_files_json,
+                    status: "trial".into(),
+                    replaced_attempt_id: Some(old_att.id),
+                    ..Default::default()
+                })
+                .await?;
+
+            let _ = self
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: sub.id,
+                    event_type: "pt_trial_started".into(),
+                    summary: format!("PT 任务停滞，已并行启动试用换源：{}", alt.title),
+                    ..Default::default()
+                })
                 .await;
-            selected_files = plan.selected_file_indexes;
+            return Ok(true);
         }
-        let selected_files_json =
-            serde_json::to_string(&selected_files).unwrap_or_else(|_| "[]".into());
 
-        old_att.status = "replacement_pending".into();
-        self.store.save_subscription_attempt(old_att).await?;
-
-        let _trial_id = self
-            .store
-            .create_subscription_attempt(&SubscriptionAttemptRow {
-                subscription_id: sub.id,
-                candidate_id: (alt.id > 0).then_some(alt.id),
-                candidate_fingerprint: alt.fingerprint.clone(),
-                units_json: old_att.units_json.clone(),
-                delivery_method: "pt_upload".into(),
-                owned_by_hexgate: true,
-                target_storage_id: old_att.target_storage_id.clone(),
-                downloader_id: old_att.downloader_id.clone(),
-                info_hash: new_hash,
-                selected_files_json,
-                status: "trial".into(),
-                replaced_attempt_id: Some(old_att.id),
-                ..Default::default()
-            })
-            .await?;
-
-        let _ = self
-            .store
-            .record_subscription_activity(&SubscriptionActivityRow {
-                subscription_id: sub.id,
-                event_type: "pt_trial_started".into(),
-                summary: format!("PT 任务停滞，已并行启动试用换源：{}", alt.title),
-                ..Default::default()
-            })
-            .await;
-        Ok(true)
+        Ok(false)
     }
 
     async fn cancel_trial_without_blacklist(
@@ -2808,8 +2943,9 @@ impl PostDeliveryOrchestrator {
         let same_as_old = old_info_hash.is_some_and(|h| {
             !h.is_empty() && !trial_att.info_hash.is_empty() && h.eq_ignore_ascii_case(&trial_att.info_hash)
         });
+        let (can_del, _retain_reason) = self.can_safely_delete_torrent(trial_att, None).await?;
         if !same_as_old
-            && trial_att.owned_by_hexgate
+            && can_del
             && !trial_att.info_hash.is_empty()
             && !trial_att.downloader_id.is_empty()
         {
@@ -3013,7 +3149,17 @@ impl PostDeliveryOrchestrator {
             if tr.replaced_attempt_id != Some(orig.id) {
                 continue;
             }
-            if tr.owned_by_hexgate && !tr.info_hash.is_empty() && !tr.downloader_id.is_empty() {
+            let same_as_orig = !orig.info_hash.is_empty()
+                && !tr.info_hash.is_empty()
+                && tr.info_hash.eq_ignore_ascii_case(&orig.info_hash);
+            let (can_del, _retain_reason) = self
+                .can_safely_delete_torrent(&tr, Some(orig))
+                .await?;
+            if !same_as_orig
+                && can_del
+                && !tr.info_hash.is_empty()
+                && !tr.downloader_id.is_empty()
+            {
                 let _ = backend
                     .delete_tasks(&tr.downloader_id, std::slice::from_ref(&tr.info_hash), true)
                     .await;
@@ -4025,6 +4171,7 @@ impl PostDeliveryOrchestrator {
         for &id in unit_ids {
             if let Some(sel) = load_wanted_selection_state(&self.store, id).await?
                 && sel.upgrade_pending
+                && !sel.part_followup_pending
             {
                 return Ok(true);
             }
@@ -4265,8 +4412,12 @@ mod tests {
             _downloader_id: &str,
             _candidate: &ResourceCandidateRow,
             _selected_files: &[i64],
-        ) -> Result<String> {
-            Ok("trial_hash_999".into())
+            _total_files: usize,
+        ) -> Result<TrialTorrentSubmitResult> {
+            Ok(TrialTorrentSubmitResult {
+                info_hash: "trial_hash_999".into(),
+                already_exists: false,
+            })
         }
 
         async fn delete_tasks(
@@ -5730,12 +5881,16 @@ mod tests {
                 _downloader_id: &str,
                 candidate: &ResourceCandidateRow,
                 _selected_files: &[i64],
-            ) -> Result<String> {
+                _total_files: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
                 self.added_fingerprints
                     .lock()
                     .unwrap()
                     .push(candidate.fingerprint.clone());
-                Ok("trial_hash_picked".into())
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: "trial_hash_picked".into(),
+                    already_exists: false,
+                })
             }
             async fn delete_tasks(
                 &self,
@@ -6461,12 +6616,16 @@ mod tests {
                 _downloader_id: &str,
                 _candidate: &ResourceCandidateRow,
                 selected_files: &[i64],
-            ) -> Result<String> {
+                _total_files: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
                 self.captured_selected
                     .lock()
                     .unwrap()
                     .push(selected_files.to_vec());
-                Ok("trial_selective_hash".into())
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: "trial_selective_hash".into(),
+                    already_exists: false,
+                })
             }
             async fn delete_tasks(
                 &self,
@@ -7595,8 +7754,9 @@ mod tests {
                 _downloader_id: &str,
                 _candidate: &ResourceCandidateRow,
                 _selected_files: &[i64],
-            ) -> Result<String> {
-                Ok(String::new())
+                _total_files: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                Ok(TrialTorrentSubmitResult::default())
             }
 
             async fn delete_tasks(
@@ -8544,5 +8704,1281 @@ mod tests {
             .await
             .unwrap();
         assert!(acts.iter().any(|a| a.event_type == "organize_no_matched_files"));
+    }
+
+    #[tokio::test]
+    async fn wave24_a2_per_unit_upgrade_isolates_mixed_missing_and_multi_episode_wash() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "人生切割术".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let mk_wanted = |ep: i64, status: &str, storage: &str, path: &str| {
+            SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: ep,
+                in_scope: true,
+                air_date: "2022-02-18".into(),
+                status: status.into(),
+                search_attempts: 0,
+                current_file_path: path.into(),
+                current_storage_id: storage.into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        };
+        store
+            .upsert_wanted_item(&mk_wanted(1, "wanted", "", ""))
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&mk_wanted(
+                2,
+                "fulfilled",
+                "115-main",
+                "/Media/TV/Severance/S01E02.720p.mkv",
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&mk_wanted(
+                3,
+                "fulfilled",
+                "115-alt",
+                "/Media/TV/Severance/S01E03.1080p.mkv",
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&mk_wanted(4, "wanted", "", ""))
+            .await
+            .unwrap();
+
+        let wanted_rows = store.list_wanted_items(sub_id).await.unwrap();
+        let wid = |ep: i64| {
+            wanted_rows
+                .iter()
+                .find(|w| w.episode_number == ep)
+                .unwrap()
+                .id
+        };
+        let (w1_missing, w2_wash, w3_wash, w4_missing_omitted) =
+            (wid(1), wid(2), wid(3), wid(4));
+
+        let snap_id = store
+            .create_share_transfer_snapshot(&hexgate_db::ShareTransferSnapshotRow {
+                pipeline_job_id: 0,
+                share_code: "sw_mixed_pack".into(),
+                save_path: "/Inbox/Severance.S01.2160p".into(),
+                task_index: 0,
+                top_level_json: r#"["Severance.S01.2160p"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let q720 = QualitySnapshot {
+            resolution: "720p".into(),
+            source_tier: "webdl".into(),
+            ..Default::default()
+        };
+        let q1080 = QualitySnapshot {
+            resolution: "1080p".into(),
+            source_tier: "webdl".into(),
+            ..Default::default()
+        };
+        let q2160 = QualitySnapshot {
+            resolution: "2160p".into(),
+            source_tier: "bluray".into(),
+            ..Default::default()
+        };
+
+        let mut per_unit_upgrade = HashMap::new();
+        per_unit_upgrade.insert(
+            w1_missing,
+            UnitUpgradeMeta {
+                is_upgrade: false,
+                upgrade_from_storage_id: "should-ignore".into(),
+                upgrade_from_file_path: "/should/not/pollute.mkv".into(),
+                upgrade_from_quality: Some(q720.clone()),
+            },
+        );
+        per_unit_upgrade.insert(
+            w2_wash,
+            UnitUpgradeMeta {
+                is_upgrade: true,
+                upgrade_from_storage_id: "115-main".into(),
+                upgrade_from_file_path: "/Media/TV/Severance/S01E02.720p.mkv".into(),
+                upgrade_from_quality: Some(q720.clone()),
+            },
+        );
+        per_unit_upgrade.insert(
+            w3_wash,
+            UnitUpgradeMeta {
+                is_upgrade: true,
+                upgrade_from_storage_id: "115-alt".into(),
+                upgrade_from_file_path: "/Media/TV/Severance/S01E03.1080p.mkv".into(),
+                upgrade_from_quality: Some(q1080.clone()),
+            },
+        );
+
+        let rec = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    wanted_ids: vec![w1_missing, w2_wash, w3_wash, w4_missing_omitted],
+                    delivery_channel: "115_share".into(),
+                    candidate_fingerprint: "fp-season-pack-mixed".into(),
+                    download_hash: "sw_mixed_pack".into(),
+                    remote_path: "/Inbox/Severance.S01.2160p".into(),
+                    snapshot_id: snap_id,
+                    target_quality: Some(q2160.clone()),
+                    // Scalar flag intentionally true to prove non-empty per_unit_upgrade isolates missing units
+                    is_upgrade: true,
+                    upgrade_from_storage_id: "scalar-should-not-leak".into(),
+                    upgrade_from_file_path: "/scalar/should/not/leak.mkv".into(),
+                    per_unit_upgrade,
+                    create_pipeline_job_for_cloud: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+        let job_id = rec.pipeline_job_id.expect("instant cloud job created");
+        let job = store.get_media_pipeline_job(job_id).await.unwrap().unwrap();
+        assert!(
+            job.overwrite_existing,
+            "mixed batch with non-followup upgrade units must enable overwrite_existing"
+        );
+
+        // Missing units (explicit false & omitted) MUST NOT be polluted with upgrade metadata
+        for wid_id in [w1_missing, w4_missing_omitted] {
+            let w_row = store.get_wanted_item(wid_id).await.unwrap().unwrap();
+            assert_eq!(w_row.current_file_path, "/Inbox/Severance.S01.2160p");
+            let sel = load_wanted_selection_state(&store, wid_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!sel.upgrade_pending);
+            assert!(sel.upgrade_from_storage_id.is_empty());
+            assert!(sel.upgrade_from_file_path.is_empty());
+            assert!(sel.upgrade_from_quality.is_none());
+            assert!(sel.upgrade_target_quality.is_none());
+        }
+
+        // Wash units MUST each preserve their own distinct old storage, path & quality
+        let w2_row = store.get_wanted_item(w2_wash).await.unwrap().unwrap();
+        assert_eq!(w2_row.current_file_path, "/Media/TV/Severance/S01E02.720p.mkv");
+        let sel2 = load_wanted_selection_state(&store, w2_wash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sel2.upgrade_pending);
+        assert_eq!(sel2.upgrade_from_storage_id, "115-main");
+        assert_eq!(
+            sel2.upgrade_from_file_path,
+            "/Media/TV/Severance/S01E02.720p.mkv"
+        );
+        assert_eq!(
+            sel2.upgrade_from_quality
+                .as_ref()
+                .map(|q| q.resolution.as_str()),
+            Some("720p")
+        );
+        assert_eq!(
+            sel2.upgrade_target_quality
+                .as_ref()
+                .map(|q| q.resolution.as_str()),
+            Some("2160p")
+        );
+
+        let w3_row = store.get_wanted_item(w3_wash).await.unwrap().unwrap();
+        assert_eq!(w3_row.current_file_path, "/Media/TV/Severance/S01E03.1080p.mkv");
+        let sel3 = load_wanted_selection_state(&store, w3_wash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sel3.upgrade_pending);
+        assert_eq!(sel3.upgrade_from_storage_id, "115-alt");
+        assert_eq!(
+            sel3.upgrade_from_file_path,
+            "/Media/TV/Severance/S01E03.1080p.mkv"
+        );
+        assert_eq!(
+            sel3.upgrade_from_quality
+                .as_ref()
+                .map(|q| q.resolution.as_str()),
+            Some("1080p")
+        );
+
+        // any_unit_has_upgrade returns true for mixed batch and false when only part-followup is pending
+        assert!(
+            orch.any_unit_has_upgrade(&[w1_missing, w2_wash])
+                .await
+                .unwrap()
+        );
+        let mut sel2_followup = sel2.clone();
+        sel2_followup.part_followup_pending = true;
+        save_wanted_selection_state(&store, w2_wash, Some(&sel2_followup))
+            .await
+            .unwrap();
+        assert!(
+            !orch
+                .any_unit_has_upgrade(&[w1_missing, w2_wash])
+                .await
+                .unwrap(),
+            "part-followup unit must not trigger overwrite_existing"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave24_a2_owned_by_hexgate_preserved_in_dispatch_and_trial_already_exists() {
+        struct ExistingSeedTrialBackend {
+            torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+            trial_files: Vec<PtTorrentFile>,
+            captured_total_files: Mutex<Vec<usize>>,
+            deleted: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PtDeliveryBackend for ExistingSeedTrialBackend {
+            async fn get_torrent(
+                &self,
+                _downloader_id: &str,
+                info_hash: &str,
+                _include_files: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+            }
+            async fn inspect_trial_torrent_files(
+                &self,
+                _downloader_id: &str,
+                _candidate: &ResourceCandidateRow,
+            ) -> Result<Vec<PtTorrentFile>> {
+                Ok(self.trial_files.clone())
+            }
+            async fn add_trial_torrent(
+                &self,
+                _downloader_id: &str,
+                _candidate: &ResourceCandidateRow,
+                _selected_files: &[i64],
+                total_files: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                self.captured_total_files.lock().unwrap().push(total_files);
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: "user_existing_seed_hash".into(),
+                    already_exists: true,
+                })
+            }
+            async fn delete_tasks(
+                &self,
+                _downloader_id: &str,
+                hashes: &[String],
+                _delete_files: bool,
+            ) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn check_local_landing_dir(
+                &self,
+                _downloader_id: &str,
+                save_path: &str,
+            ) -> Result<LandingCheckResult> {
+                Ok(LandingCheckResult {
+                    readable: true,
+                    local_dir: save_path.to_owned(),
+                    reason: String::new(),
+                })
+            }
+            async fn stage_and_upload(
+                &self,
+                req: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
+                Ok(PtStageUploadOutcome {
+                    remote_path: format!("/Inbox/pt-{}", req.attempt_id),
+                    snapshot_id: 55,
+                    staged_file_count: 1,
+                    used_hardlink: true,
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 120,
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "人生切割术".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_media_seasons(
+                media_id,
+                &[MediaSeasonRow {
+                    media_item_id: media_id,
+                    season_number: 1,
+                    name: "Season 1".into(),
+                    episode_count: 4,
+                    air_date: "2022-02-18".into(),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        for ep in [1_i64, 2_i64] {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "tv".into(),
+                    season_number: 1,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: "2022-02-18".into(),
+                    status: "wanted".into(),
+                    search_attempts: 0,
+                    current_file_path: String::new(),
+                    current_storage_id: String::new(),
+                    active_info_hash: String::new(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let wanted_rows = store.list_wanted_items(sub_id).await.unwrap();
+        let w1 = wanted_rows.iter().find(|w| w.episode_number == 1).unwrap().id;
+        let w2 = wanted_rows.iter().find(|w| w.episode_number == 2).unwrap().id;
+
+        // 1. record_delivery_dispatch honors owned_by_hexgate = Some(false) and defaults None -> true
+        let r_user_owned = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    wanted_ids: vec![w1],
+                    delivery_channel: "downloader:qb-1".into(),
+                    candidate_fingerprint: "fp-user-existing".into(),
+                    download_hash: "hash_user_existing".into(),
+                    owned_by_hexgate: Some(false),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let att_user = store
+            .get_subscription_attempt(r_user_owned.attempt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!att_user.owned_by_hexgate);
+
+        let r_default_owned = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    wanted_ids: vec![w2],
+                    delivery_channel: "downloader:qb-1".into(),
+                    candidate_fingerprint: "fp-default-owned".into(),
+                    download_hash: "orig_stalled_hash_w2".into(),
+                    owned_by_hexgate: None,
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let mut att_orig = store
+            .get_subscription_attempt(r_default_owned.attempt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(att_orig.owned_by_hexgate);
+        att_orig.stalled_since = Some((now - ChronoDuration::minutes(20)).to_rfc3339());
+        store.save_subscription_attempt(&att_orig).await.unwrap();
+
+        // 2. Alternate candidate whose add_trial_torrent returns already_exists = true
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-alt-already-exists".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Severance.S01.Complete.2022.1080p.WEB-DL.H264.中字".into(),
+                download_url: "https://pt.example/download.php?id=9001&passkey=abc".into(),
+                tmdb_id: 95396,
+                info_hash: "user_existing_seed_hash".into(),
+                size_bytes: 8_000_000_000,
+                seeders: Some(50),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut torrents = HashMap::new();
+        torrents.insert(
+            "orig_stalled_hash_w2".into(),
+            PtTorrentStatus {
+                info_hash: "orig_stalled_hash_w2".into(),
+                state: "stalledDL".into(),
+                save_path: "/downloads/tv".into(),
+                ..Default::default()
+            },
+        );
+        torrents.insert(
+            "hash_user_existing".into(),
+            PtTorrentStatus {
+                info_hash: "hash_user_existing".into(),
+                state: "downloading".into(),
+                download_speed: 1024,
+                save_path: "/downloads/tv".into(),
+                ..Default::default()
+            },
+        );
+        let backend = ExistingSeedTrialBackend {
+            torrents: Mutex::new(torrents),
+            trial_files: vec![
+                PtTorrentFile {
+                    index: 0,
+                    name: "Severance.S01E01.1080p.mkv".into(),
+                    size: 1_000_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 1,
+                    name: "Severance.S01E02.1080p.mkv".into(),
+                    size: 1_000_000_000,
+                    ..Default::default()
+                },
+            ],
+            captured_total_files: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+        };
+
+        let rep1 = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep1.trial_started, 1);
+        assert_eq!(*backend.captured_total_files.lock().unwrap(), vec![2]);
+
+        let trials = store
+            .list_attempts_by_statuses(Some("pt_upload"), &["trial"])
+            .await
+            .unwrap();
+        assert_eq!(trials.len(), 1);
+        let mut trial = trials[0].clone();
+        assert_eq!(trial.info_hash, "user_existing_seed_hash");
+        assert!(
+            !trial.owned_by_hexgate,
+            "already_exists = true MUST set owned_by_hexgate = false"
+        );
+
+        // 3. When that already-existing trial stalls out, it MUST NOT delete the user's seed
+        trial.stalled_since = Some((now - ChronoDuration::minutes(20)).to_rfc3339());
+        store.save_subscription_attempt(&trial).await.unwrap();
+        backend.torrents.lock().unwrap().insert(
+            "user_existing_seed_hash".into(),
+            PtTorrentStatus {
+                info_hash: "user_existing_seed_hash".into(),
+                state: "stalledDL".into(),
+                save_path: "/downloads/tv".into(),
+                ..Default::default()
+            },
+        );
+
+        let rep2 = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep2.trial_failed, 1);
+        assert!(
+            backend.deleted.lock().unwrap().is_empty(),
+            "user-owned pre-existing seed must NEVER be deleted on trial stall"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave24_a2_trial_intercepts_video_torrent_with_empty_selection_and_falls_through() {
+        struct MismatchThenGoodTrialBackend {
+            torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+            files_by_fp: HashMap<String, Vec<PtTorrentFile>>,
+            submitted: Mutex<Vec<(String, Vec<i64>, usize)>>,
+        }
+
+        #[async_trait]
+        impl PtDeliveryBackend for MismatchThenGoodTrialBackend {
+            async fn get_torrent(
+                &self,
+                _downloader_id: &str,
+                info_hash: &str,
+                _include_files: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+            }
+            async fn inspect_trial_torrent_files(
+                &self,
+                _downloader_id: &str,
+                candidate: &ResourceCandidateRow,
+            ) -> Result<Vec<PtTorrentFile>> {
+                Ok(self
+                    .files_by_fp
+                    .get(&candidate.fingerprint)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            async fn add_trial_torrent(
+                &self,
+                _downloader_id: &str,
+                candidate: &ResourceCandidateRow,
+                selected_files: &[i64],
+                total_files: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                self.submitted.lock().unwrap().push((
+                    candidate.fingerprint.clone(),
+                    selected_files.to_vec(),
+                    total_files,
+                ));
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: format!("hash_{}", candidate.fingerprint),
+                    already_exists: false,
+                })
+            }
+            async fn delete_tasks(
+                &self,
+                _downloader_id: &str,
+                _hashes: &[String],
+                _delete_files: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn check_local_landing_dir(
+                &self,
+                _downloader_id: &str,
+                save_path: &str,
+            ) -> Result<LandingCheckResult> {
+                Ok(LandingCheckResult {
+                    readable: true,
+                    local_dir: save_path.to_owned(),
+                    reason: String::new(),
+                })
+            }
+            async fn stage_and_upload(
+                &self,
+                req: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
+                Ok(PtStageUploadOutcome {
+                    remote_path: format!("/Inbox/pt-{}", req.attempt_id),
+                    snapshot_id: 66,
+                    staged_file_count: 1,
+                    used_hardlink: true,
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 120,
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "人生切割术".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_media_seasons(
+                media_id,
+                &[MediaSeasonRow {
+                    media_item_id: media_id,
+                    season_number: 1,
+                    name: "Season 1".into(),
+                    episode_count: 4,
+                    air_date: "2022-02-18".into(),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 3,
+                in_scope: true,
+                air_date: "2022-02-18".into(),
+                status: "grabbed".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: "orig_stalled_ep3".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let w3 = store.list_wanted_items(sub_id).await.unwrap()[0].id;
+
+        store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-orig-ep3".into(),
+                units_json: serde_json::to_string(&vec![w3]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "orig_stalled_ep3".into(),
+                save_path: "/downloads/tv".into(),
+                status: "active".into(),
+                stalled_since: Some((now - ChronoDuration::minutes(20)).to_rfc3339()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Higher-scored 2160p candidate whose torrent video files do NOT contain E03
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-bad-pack-2160p".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Severance.S01.Complete.2022.2160p.WEB-DL.H265.中字".into(),
+                download_url: "https://pt.example/download.php?id=1001&passkey=abc".into(),
+                tmdb_id: 95396,
+                info_hash: "hash_bad_2160p".into(),
+                size_bytes: 12_000_000_000,
+                seeders: Some(100),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Lower-scored 1080p candidate whose torrent files DO contain E03 (index 2 of 3)
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-good-pack-1080p".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Severance.S01.Complete.2022.1080p.WEB-DL.H264.中字".into(),
+                download_url: "https://pt.example/download.php?id=1002&passkey=abc".into(),
+                tmdb_id: 95396,
+                info_hash: "hash_good_1080p".into(),
+                size_bytes: 8_000_000_000,
+                seeders: Some(40),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut torrents = HashMap::new();
+        torrents.insert(
+            "orig_stalled_ep3".into(),
+            PtTorrentStatus {
+                info_hash: "orig_stalled_ep3".into(),
+                state: "stalledDL".into(),
+                save_path: "/downloads/tv".into(),
+                ..Default::default()
+            },
+        );
+        let mut files_by_fp = HashMap::new();
+        files_by_fp.insert(
+            "fp-bad-pack-2160p".into(),
+            vec![
+                PtTorrentFile {
+                    index: 0,
+                    name: "Severance.S01E01.2160p.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 1,
+                    name: "Severance.S01E02.2160p.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+            ],
+        );
+        files_by_fp.insert(
+            "fp-good-pack-1080p".into(),
+            vec![
+                PtTorrentFile {
+                    index: 0,
+                    name: "Severance.S01E01.1080p.mkv".into(),
+                    size: 1_000_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 1,
+                    name: "Severance.S01E02.1080p.mkv".into(),
+                    size: 1_000_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 2,
+                    name: "Severance.S01E03.1080p.mkv".into(),
+                    size: 1_000_000_000,
+                    ..Default::default()
+                },
+            ],
+        );
+        let backend = MismatchThenGoodTrialBackend {
+            torrents: Mutex::new(torrents),
+            files_by_fp,
+            submitted: Mutex::new(Vec::new()),
+        };
+
+        let rep = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep.trial_started, 1);
+
+        let submitted = backend.submitted.lock().unwrap().clone();
+        assert_eq!(
+            submitted,
+            vec![("fp-good-pack-1080p".into(), vec![2], 3)],
+            "mismatched video torrent must be intercepted (never submitted full-pack) and fall through to next candidate"
+        );
+
+        let (acts, _) = store
+            .list_subscription_activities(sub_id, 20, 0)
+            .await
+            .unwrap();
+        assert!(acts.iter().any(|a| a.event_type == "pt_file_mismatch"));
+        assert!(acts.iter().any(|a| a.event_type == "pt_trial_started"));
+    }
+
+    #[tokio::test]
+    async fn wave24_a2_same_info_hash_guard_on_trial_submit_cancel_sibling_and_stall_delete() {
+        struct SameHashGuardBackend {
+            torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+            submit_hash: String,
+            deleted: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PtDeliveryBackend for SameHashGuardBackend {
+            async fn get_torrent(
+                &self,
+                _downloader_id: &str,
+                info_hash: &str,
+                _include_files: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+            }
+            async fn add_trial_torrent(
+                &self,
+                _downloader_id: &str,
+                _candidate: &ResourceCandidateRow,
+                _selected_files: &[i64],
+                _total_files: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: self.submit_hash.clone(),
+                    already_exists: true,
+                })
+            }
+            async fn delete_tasks(
+                &self,
+                _downloader_id: &str,
+                hashes: &[String],
+                _delete_files: bool,
+            ) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn check_local_landing_dir(
+                &self,
+                _downloader_id: &str,
+                save_path: &str,
+            ) -> Result<LandingCheckResult> {
+                Ok(LandingCheckResult {
+                    readable: true,
+                    local_dir: save_path.to_owned(),
+                    reason: String::new(),
+                })
+            }
+            async fn stage_and_upload(
+                &self,
+                req: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
+                Ok(PtStageUploadOutcome {
+                    remote_path: format!("/Inbox/pt-{}", req.attempt_id),
+                    snapshot_id: 88,
+                    staged_file_count: 1,
+                    used_hardlink: true,
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 120,
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                douban_id: String::new(),
+                title: "盗梦空间".into(),
+                original_title: "Inception".into(),
+                year: 2010,
+                status: "Released".into(),
+                release_date: "2010-07-16".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "grabbed".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: "orig_same_hash_123".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let w_movie = store.list_wanted_items(sub_id).await.unwrap()[0].id;
+
+        // Part A: Submit-time same info_hash protection (candidate has empty info_hash in DB,
+        // but downloader resolves to same info_hash as old_att)
+        let orig_a_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-orig-a".into(),
+                units_json: serde_json::to_string(&vec![w_movie]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "orig_same_hash_123".into(),
+                save_path: "/downloads/movies".into(),
+                status: "active".into(),
+                stalled_since: Some((now - ChronoDuration::minutes(20)).to_rfc3339()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-alt-same-hash".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Inception.2010.1080p.BluRay.x264.中字".into(),
+                download_url: "https://pt.example/download.php?id=5555&passkey=abc".into(),
+                tmdb_id: 27205,
+                info_hash: String::new(),
+                size_bytes: 10_000_000_000,
+                seeders: Some(50),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut torrents_a = HashMap::new();
+        torrents_a.insert(
+            "orig_same_hash_123".into(),
+            PtTorrentStatus {
+                info_hash: "orig_same_hash_123".into(),
+                state: "stalledDL".into(),
+                save_path: "/downloads/movies".into(),
+                ..Default::default()
+            },
+        );
+        let backend_a = SameHashGuardBackend {
+            torrents: Mutex::new(torrents_a),
+            submit_hash: "ORIG_SAME_HASH_123".into(),
+            deleted: Mutex::new(Vec::new()),
+        };
+
+        let rep_a = orch.poll_pt_attempts(&backend_a, now).await.unwrap();
+        assert_eq!(rep_a.trial_started, 0);
+        assert!(
+            store
+                .list_attempts_by_statuses(Some("pt_upload"), &["trial"])
+                .await
+                .unwrap()
+                .is_empty(),
+            "same info_hash submit must NOT create a trial attempt row"
+        );
+        assert_eq!(
+            store
+                .get_subscription_attempt(orig_a_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert!(backend_a.deleted.lock().unwrap().is_empty());
+
+        // Part B: cancel_sibling_trials guards against deleting same info_hash or non-owned trial
+        let mut orig_b = store
+            .get_subscription_attempt(orig_a_id)
+            .await
+            .unwrap()
+            .unwrap();
+        orig_b.status = "replacement_pending".into();
+        store.save_subscription_attempt(&orig_b).await.unwrap();
+
+        let tr_same_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-tr-same".into(),
+                units_json: serde_json::to_string(&vec![w_movie]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "ORIG_SAME_HASH_123".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(orig_a_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tr_distinct_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-tr-distinct".into(),
+                units_json: serde_json::to_string(&vec![w_movie]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "distinct_trial_hash_999".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(orig_a_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tr_not_owned_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-tr-user-owned".into(),
+                units_json: serde_json::to_string(&vec![w_movie]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: false,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "user_owned_trial_hash".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(orig_a_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut torrents_b = HashMap::new();
+        torrents_b.insert(
+            "orig_same_hash_123".into(),
+            PtTorrentStatus {
+                info_hash: "orig_same_hash_123".into(),
+                state: "seeding".into(),
+                progress: 1.0,
+                save_path: "/downloads/movies".into(),
+                files: vec![PtTorrentFile {
+                    index: 0,
+                    name: "Inception.2010.mkv".into(),
+                    size: 1_000_000_000,
+                    selected: true,
+                    progress: 1.0,
+                }],
+                ..Default::default()
+            },
+        );
+        let backend_b = SameHashGuardBackend {
+            torrents: Mutex::new(torrents_b),
+            submit_hash: String::new(),
+            deleted: Mutex::new(Vec::new()),
+        };
+
+        let cancelled = orch
+            .cancel_sibling_trials(&orig_b, &backend_b)
+            .await
+            .unwrap();
+        assert_eq!(cancelled.len(), 3);
+        assert_eq!(
+            *backend_b.deleted.lock().unwrap(),
+            vec!["distinct_trial_hash_999".to_owned()],
+            "cancel_sibling_trials must ONLY delete owned trial with distinct info_hash"
+        );
+        for tid in [tr_same_id, tr_distinct_id, tr_not_owned_id] {
+            let row = store.get_subscription_attempt(tid).await.unwrap().unwrap();
+            assert_eq!(row.status, "cancelled");
+            assert!(!row.blacklisted);
+        }
+
+        // Part C: Stalled trial deletion path MUST NOT delete when trial shares orig info_hash
+        let stalled_tr_same_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-stalled-tr-same".into(),
+                units_json: serde_json::to_string(&vec![w_movie]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "ORIG_SAME_HASH_123".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(orig_a_id),
+                stalled_since: Some((now - ChronoDuration::minutes(20)).to_rfc3339()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut torrents_c = HashMap::new();
+        torrents_c.insert(
+            "orig_same_hash_123".into(),
+            PtTorrentStatus {
+                info_hash: "orig_same_hash_123".into(),
+                state: "stalledDL".into(),
+                save_path: "/downloads/movies".into(),
+                ..Default::default()
+            },
+        );
+        torrents_c.insert(
+            "ORIG_SAME_HASH_123".into(),
+            PtTorrentStatus {
+                info_hash: "ORIG_SAME_HASH_123".into(),
+                state: "stalledDL".into(),
+                save_path: "/downloads/movies".into(),
+                ..Default::default()
+            },
+        );
+        let backend_c = SameHashGuardBackend {
+            torrents: Mutex::new(torrents_c),
+            submit_hash: String::new(),
+            deleted: Mutex::new(Vec::new()),
+        };
+
+        let rep_c = orch.poll_pt_attempts(&backend_c, now).await.unwrap();
+        assert_eq!(rep_c.trial_failed, 1);
+        assert!(
+            backend_c.deleted.lock().unwrap().is_empty(),
+            "stalled trial sharing orig info_hash must NEVER delete torrent"
+        );
+        assert_eq!(
+            store
+                .get_subscription_attempt(stalled_tr_same_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(
+            store
+                .get_subscription_attempt(orig_a_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
     }
 }

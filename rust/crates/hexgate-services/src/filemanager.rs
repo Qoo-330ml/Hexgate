@@ -3126,6 +3126,24 @@ impl FileManagerService {
         }
     }
 
+    fn normalize_allowed_local_deletion_roots(raw_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut allowed = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in raw_roots {
+            if raw.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(canon) = fs::canonicalize(raw)
+                && canon.is_dir()
+                && canon.parent().is_some()
+                && seen.insert(canon.clone())
+            {
+                allowed.push(canon);
+            }
+        }
+        allowed
+    }
+
     fn collect_local_deletion_roots(&self, extra_roots: Option<&[PathBuf]>) -> Vec<PathBuf> {
         let mut raw_roots: Vec<PathBuf> = self
             .local
@@ -3137,18 +3155,166 @@ impl FileManagerService {
         if let Some(roots) = extra_roots {
             raw_roots.extend(roots.iter().filter(|p| !p.as_os_str().is_empty()).cloned());
         }
-        let mut allowed = Vec::new();
-        let mut seen = HashSet::new();
-        for raw in raw_roots {
-            if let Ok(canon) = fs::canonicalize(&raw)
-                && canon.is_dir()
-                && canon.parent().is_some()
-                && seen.insert(canon.clone())
-            {
-                allowed.push(canon);
-            }
+        Self::normalize_allowed_local_deletion_roots(&raw_roots)
+    }
+
+    fn resolve_safe_local_deletion_path(
+        candidate: &Path,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Option<PathBuf>> {
+        let canonical_roots = Self::normalize_allowed_local_deletion_roots(allowed_roots);
+        if canonical_roots.is_empty() {
+            warn!(
+                path = %candidate.display(),
+                "blocked pending deletion local file cleanup because no allowed local deletion roots are configured"
+            );
+            return Err(HexError::InvalidInput(
+                "no allowed local deletion roots configured".into(),
+            ));
         }
-        allowed
+
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            warn!(
+                path = %candidate.display(),
+                "blocked pending deletion local file containing path traversal component"
+            );
+            return Err(HexError::InvalidInput(format!(
+                "local_path contains forbidden path traversal: {}",
+                candidate.display()
+            )));
+        }
+
+        match fs::symlink_metadata(candidate) {
+            Ok(sym_meta) => {
+                if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                    warn!(
+                        path = %candidate.display(),
+                        "blocked pending deletion local path that is a symlink or non-regular file"
+                    );
+                    return Err(HexError::InvalidInput(format!(
+                        "local_path is not a regular file: {}",
+                        candidate.display()
+                    )));
+                }
+
+                let canon = fs::canonicalize(candidate).map_err(io_err)?;
+                if !canon.is_file()
+                    || !canonical_roots
+                        .iter()
+                        .any(|root| canon.starts_with(root) && canon != *root)
+                {
+                    warn!(
+                        path = %candidate.display(),
+                        resolved = %canon.display(),
+                        "blocked pending deletion local file outside allowed roots"
+                    );
+                    return Err(HexError::InvalidInput(format!(
+                        "local_path is outside allowed local roots: {}",
+                        candidate.display()
+                    )));
+                }
+
+                Ok(Some(canon))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut suffix_rev: Vec<&std::ffi::OsStr> = Vec::new();
+                let mut cur = candidate;
+                let anc_canon = loop {
+                    let Some(name) = cur.file_name() else {
+                        warn!(
+                            path = %candidate.display(),
+                            "blocked missing pending deletion local path without valid filename component"
+                        );
+                        return Err(HexError::InvalidInput(format!(
+                            "local_path is outside allowed local roots: {}",
+                            candidate.display()
+                        )));
+                    };
+                    suffix_rev.push(name);
+                    let Some(parent) = cur.parent() else {
+                        warn!(
+                            path = %candidate.display(),
+                            "blocked missing pending deletion local path without existing ancestor"
+                        );
+                        return Err(HexError::InvalidInput(format!(
+                            "local_path is outside allowed local roots: {}",
+                            candidate.display()
+                        )));
+                    };
+                    if parent.as_os_str().is_empty() {
+                        warn!(
+                            path = %candidate.display(),
+                            "blocked missing relative pending deletion local path outside allowed roots"
+                        );
+                        return Err(HexError::InvalidInput(format!(
+                            "local_path is outside allowed local roots: {}",
+                            candidate.display()
+                        )));
+                    }
+                    match fs::symlink_metadata(parent) {
+                        Ok(_) => {
+                            let canon = fs::canonicalize(parent).map_err(|err| {
+                                warn!(
+                                    path = %candidate.display(),
+                                    ancestor = %parent.display(),
+                                    error = %err,
+                                    "blocked missing pending deletion local path with unresolvable ancestor"
+                                );
+                                HexError::InvalidInput(format!(
+                                    "local_path ancestor cannot be resolved: {}",
+                                    candidate.display()
+                                ))
+                            })?;
+                            break canon;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            cur = parent;
+                        }
+                        Err(err) => return Err(io_err(err)),
+                    }
+                };
+
+                if !anc_canon.is_dir() {
+                    warn!(
+                        path = %candidate.display(),
+                        ancestor = %anc_canon.display(),
+                        "blocked missing pending deletion local path whose nearest existing ancestor is not a directory"
+                    );
+                    return Err(HexError::InvalidInput(format!(
+                        "local_path ancestor is not a directory: {}",
+                        candidate.display()
+                    )));
+                }
+
+                let mut projected = anc_canon.clone();
+                for seg in suffix_rev.into_iter().rev() {
+                    projected.push(seg);
+                }
+
+                if !canonical_roots.iter().any(|root| {
+                    anc_canon.starts_with(root)
+                        && projected.starts_with(root)
+                        && projected != *root
+                }) {
+                    warn!(
+                        path = %candidate.display(),
+                        ancestor = %anc_canon.display(),
+                        projected = %projected.display(),
+                        "blocked missing pending deletion local path outside allowed roots"
+                    );
+                    return Err(HexError::InvalidInput(format!(
+                        "local_path is outside allowed local roots: {}",
+                        candidate.display()
+                    )));
+                }
+
+                Ok(None)
+            }
+            Err(e) => Err(io_err(e)),
+        }
     }
 
     async fn remove_pending_deletion_local_path(
@@ -3176,51 +3342,16 @@ impl FileManagerService {
             ));
         }
 
+        let mut targets = Vec::new();
         for trimmed in parts {
-            let candidate = Path::new(trimmed);
-            if candidate
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+            if let Some(canon) =
+                Self::resolve_safe_local_deletion_path(Path::new(trimmed), &allowed_roots)?
             {
-                warn!(
-                    path = %trimmed,
-                    "blocked pending deletion local file containing path traversal component"
-                );
-                return Err(HexError::InvalidInput(format!(
-                    "local_path contains forbidden path traversal: {trimmed}"
-                )));
+                targets.push(canon);
             }
-            let sym_meta = match fs::symlink_metadata(candidate) {
-                Ok(m) => m,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io_err(e)),
-            };
-            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-                warn!(
-                    path = %trimmed,
-                    "blocked pending deletion local path that is a symlink or non-regular file"
-                );
-                return Err(HexError::InvalidInput(format!(
-                    "local_path is not a regular file: {trimmed}"
-                )));
-            }
+        }
 
-            let canon = fs::canonicalize(candidate).map_err(io_err)?;
-            if !canon.is_file()
-                || !allowed_roots
-                    .iter()
-                    .any(|root| canon.starts_with(root) && canon != *root)
-            {
-                warn!(
-                    path = %trimmed,
-                    resolved = %canon.display(),
-                    "blocked pending deletion local file outside allowed roots"
-                );
-                return Err(HexError::InvalidInput(format!(
-                    "local_path is outside allowed local roots: {trimmed}"
-                )));
-            }
-
+        for canon in targets {
             if let Err(e) = tokio::fs::remove_file(&canon).await
                 && e.kind() != io::ErrorKind::NotFound
             {
@@ -5286,5 +5417,199 @@ mod tests {
             .await
             .unwrap();
         assert!(!local_file.exists());
+    }
+
+    #[tokio::test]
+    async fn wave24_a3_filemanager_local_delete_not_found_outside_rejected_and_symlink_root_allowed()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let reg = DriverRegistry::new();
+        let fm = FileManagerService::new(reg, store.clone());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("mnt_nas_strm");
+        let outside_dir = tmp.path().join("outside");
+        tokio::fs::create_dir_all(&real_root).await.unwrap();
+        tokio::fs::create_dir_all(&outside_dir).await.unwrap();
+
+        // 1. Fail-closed when allowed_roots is empty or non-existent (no raw-path fallback)
+        let missing_inside = real_root.join("Movies/2026/AlreadyGone.strm");
+        assert!(matches!(
+            fm.remove_pending_deletion_local_path(&missing_inside.to_string_lossy(), None)
+                .await,
+            Err(HexError::InvalidInput(msg)) if msg.contains("no allowed local deletion roots configured")
+        ));
+        let non_existent_root = vec![tmp.path().join("does_not_exist_root")];
+        assert!(matches!(
+            fm.remove_pending_deletion_local_path(
+                &missing_inside.to_string_lossy(),
+                Some(&non_existent_root)
+            )
+            .await,
+            Err(HexError::InvalidInput(msg)) if msg.contains("no allowed local deletion roots configured")
+        ));
+
+        // Configure allowed root (symlink root on Unix to cover Docker/NAS `/data/strm -> /mnt/nas/strm`)
+        #[cfg(unix)]
+        let configured_root = {
+            let symlink_root = tmp.path().join("data_strm");
+            std::os::unix::fs::symlink(&real_root, &symlink_root).unwrap();
+            symlink_root
+        };
+        #[cfg(not(unix))]
+        let configured_root = real_root.clone();
+
+        fm.set_local_roots(&[LocalRootConfig {
+            name: "strm".into(),
+            path: configured_root.to_string_lossy().into_owned(),
+            extra: Default::default(),
+        }])
+        .unwrap();
+
+        // 2. Missing (`NotFound`) file outside allowed roots MUST be rejected (not silently skipped)
+        let missing_outside = outside_dir.join("never_existed.strm");
+        assert!(matches!(
+            fm.remove_pending_deletion_local_path(&missing_outside.to_string_lossy(), None)
+                .await,
+            Err(HexError::InvalidInput(msg)) if msg.contains("outside allowed local roots")
+        ));
+
+        let future = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+        let missing_outside_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: missing_outside.to_string_lossy().into_owned(),
+                size_bytes: 0,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            fm.purge_single_deletion(missing_outside_id).await,
+            Err(HexError::InvalidInput(_))
+        ));
+        assert_eq!(
+            store
+                .get_pending_deletion(missing_outside_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+
+        // 3. Missing file containing `..` traversal MUST be rejected
+        let traversal_missing = configured_root.join("sub").join("..").join("missing.strm");
+        assert!(matches!(
+            fm.remove_pending_deletion_local_path(&traversal_missing.to_string_lossy(), None)
+                .await,
+            Err(HexError::InvalidInput(msg)) if msg.contains("path traversal")
+        ));
+
+        // 4. Root directory itself MUST be rejected
+        assert!(matches!(
+            fm.remove_pending_deletion_local_path(&configured_root.to_string_lossy(), None)
+                .await,
+            Err(HexError::InvalidInput(_))
+        ));
+
+        // 5. Missing file inside allowed root (and via symlink root) is idempotently allowed
+        let missing_via_root = configured_root.join("Nested/Missing/AlreadyGone.strm");
+        fm.remove_pending_deletion_local_path(&missing_via_root.to_string_lossy(), None)
+            .await
+            .unwrap();
+        let missing_inside_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: missing_via_root.to_string_lossy().into_owned(),
+                size_bytes: 0,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.purge_single_deletion(missing_inside_id).await.unwrap();
+        assert_eq!(
+            store
+                .get_pending_deletion(missing_inside_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "purged"
+        );
+
+        // 6. Existing regular file via symlink root is safely deleted
+        let existing_via_root = configured_root.join("Existing.strm");
+        tokio::fs::write(&existing_via_root, "http://example/existing")
+            .await
+            .unwrap();
+        fm.remove_pending_deletion_local_path(&existing_via_root.to_string_lossy(), None)
+            .await
+            .unwrap();
+        assert!(!real_root.join("Existing.strm").exists());
+
+        #[cfg(unix)]
+        {
+            // 7. Dangling symlink ancestor inside allowed root MUST fail canonicalization
+            let dangling_dir = real_root.join("dangling_dir");
+            std::os::unix::fs::symlink(tmp.path().join("ghost_target"), &dangling_dir).unwrap();
+            let under_dangling = configured_root.join("dangling_dir/Missing.strm");
+            assert!(matches!(
+                fm.remove_pending_deletion_local_path(&under_dangling.to_string_lossy(), None)
+                    .await,
+                Err(HexError::InvalidInput(msg)) if msg.contains("ancestor cannot be resolved")
+            ));
+
+            // 8. Symlink directory escaping allowed root with missing child MUST be rejected
+            let escape_dir = real_root.join("escape_dir");
+            std::os::unix::fs::symlink(&outside_dir, &escape_dir).unwrap();
+            let under_escape = configured_root.join("escape_dir/MissingOutside.strm");
+            assert!(matches!(
+                fm.remove_pending_deletion_local_path(&under_escape.to_string_lossy(), None)
+                    .await,
+                Err(HexError::InvalidInput(msg)) if msg.contains("outside allowed local roots")
+            ));
+
+            // 9. Target symlink file (valid or dangling) MUST be rejected and target preserved
+            let keep_file = real_root.join("KeepReal.strm");
+            tokio::fs::write(&keep_file, "http://example/keep")
+                .await
+                .unwrap();
+            let symlink_file = real_root.join("LinkToKeep.strm");
+            std::os::unix::fs::symlink(&keep_file, &symlink_file).unwrap();
+            assert!(matches!(
+                fm.remove_pending_deletion_local_path(&symlink_file.to_string_lossy(), None)
+                    .await,
+                Err(HexError::InvalidInput(msg)) if msg.contains("not a regular file")
+            ));
+            assert!(keep_file.exists());
+
+            let dangling_file = real_root.join("DanglingFile.strm");
+            std::os::unix::fs::symlink(outside_dir.join("missing.strm"), &dangling_file).unwrap();
+            assert!(matches!(
+                fm.remove_pending_deletion_local_path(&dangling_file.to_string_lossy(), None)
+                    .await,
+                Err(HexError::InvalidInput(msg)) if msg.contains("not a regular file")
+            ));
+        }
     }
 }

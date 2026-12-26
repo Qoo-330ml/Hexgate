@@ -32,4 +32,5 @@ pub use local::LocalFsDriver;
 pub use openlist::{OpenListConfig, OpenListDriver};
 pub use pan123::{Pan123AccountInfo, Pan123Config, Pan123Driver, Pan123OfflineStatus};
 pub use registry::{DriverRegistry, DriverSummary};
+pub use util::apply_optional_proxy;
 pub use webdav::{WebDavConfig, WebDavDriver};

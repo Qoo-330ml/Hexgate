@@ -1477,12 +1477,27 @@ pub(crate) fn collect_allowed_local_deletion_roots(
     allowed
 }
 
+fn canonicalize_valid_allowed_root(root: &Path) -> Option<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let root_canon = std::fs::canonicalize(root).ok()?;
+    if root_canon.is_dir() && root_canon.parent().is_some() {
+        Some(root_canon)
+    } else {
+        None
+    }
+}
+
 /// Strictly validate `candidate` as a regular non-symlink local file inside one of `allowed_roots`:
 /// - Fails closed when `allowed_roots` is empty.
 /// - Blocks any `..` (`Component::ParentDir`) path traversal component.
 /// - Checks `symlink_metadata` BEFORE `canonicalize` to reject symlinks (even inside an allowed root)
 ///   and non-regular files (directories, sockets, FIFOs).
-/// - Canonicalizes and verifies `canon` resides strictly inside a canonicalized root (`canon != root_canon`).
+/// - Canonicalizes every allowed root strictly (rejecting uncanonicalizable, empty, non-dir, or
+///   filesystem root `/` entries without ever falling back to raw `root.to_path_buf()`).
+/// - Canonicalizes `candidate` and verifies `canon` resides strictly inside a valid canonicalized
+///   root (`canon != root_canon`).
 pub(crate) fn resolve_safe_local_deletion_path(
     candidate: &Path,
     allowed_roots: &[PathBuf],
@@ -1505,13 +1520,85 @@ pub(crate) fn resolve_safe_local_deletion_path(
         return None;
     }
     if allowed_roots.iter().any(|root| {
-        let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let Some(root_canon) = canonicalize_valid_allowed_root(root) else {
+            return false;
+        };
         canon.starts_with(&root_canon) && canon != root_canon
     }) {
         Some(canon)
     } else {
         None
     }
+}
+
+/// Validate a non-existent (e.g., already-deleted or to-be-created) `candidate` path strictly
+/// within one of `allowed_roots`:
+/// - Fails closed when `allowed_roots` is empty, `candidate` is empty, or `candidate` contains
+///   any `..` (`Component::ParentDir`) traversal component.
+/// - Walks upward using `std::fs::symlink_metadata` to find the nearest existing ancestor `anc`
+///   without skipping dangling symlinks.
+/// - Requires `std::fs::canonicalize(anc)` to succeed (allowing legitimate Docker/NAS symlinked
+///   STRM roots such as `/data/strm -> /mnt/nas/strm`, while failing closed on dangling symlinks)
+///   and `anc_canon.is_dir()`.
+/// - Reconstructs `projected` by appending the missing suffix onto `anc_canon`, and requires at
+///   least one strictly canonicalized valid root (`is_dir() && parent().is_some()`) such that
+///   `anc_canon.starts_with(&root_canon) && projected.starts_with(&root_canon) && projected != root_canon`.
+pub(crate) fn is_nonexistent_path_within_allowed_roots(
+    candidate: &Path,
+    allowed_roots: &[PathBuf],
+) -> bool {
+    if allowed_roots.is_empty() || candidate.as_os_str().is_empty() {
+        return false;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+
+    let mut cur = candidate;
+    let mut suffix_rev: Vec<std::ffi::OsString> = Vec::new();
+    let anc = loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => break cur,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return false;
+                };
+                suffix_rev.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                if parent.as_os_str().is_empty() {
+                    return false;
+                }
+                cur = parent;
+            }
+            Err(_) => return false,
+        }
+    };
+
+    let Ok(anc_canon) = std::fs::canonicalize(anc) else {
+        return false;
+    };
+    if !anc_canon.is_dir() {
+        return false;
+    }
+
+    let mut projected = anc_canon.clone();
+    for seg in suffix_rev.into_iter().rev() {
+        projected.push(seg);
+    }
+
+    allowed_roots.iter().any(|root| {
+        let Some(root_canon) = canonicalize_valid_allowed_root(root) else {
+            return false;
+        };
+        anc_canon.starts_with(&root_canon)
+            && projected.starts_with(&root_canon)
+            && projected != root_canon
+    })
 }
 
 fn strip_115_driver_prefixes(raw: &str) -> &str {
@@ -2760,15 +2847,19 @@ impl AppState {
         let runtime_tasks = TaskRuntimeRegistry::new();
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
-        let strm = StrmGenerator::new(store.clone(), events.clone());
+        let initial_proxy_str = cfg.system.proxy.trim().to_owned();
+        let initial_proxy_owned =
+            (!initial_proxy_str.is_empty()).then(|| initial_proxy_str.clone());
+        let initial_proxy_opt = (!initial_proxy_str.is_empty()).then_some(initial_proxy_str.as_str());
+
+        let strm = StrmGenerator::new(store.clone(), events.clone())
+            .with_system_proxy(initial_proxy_owned);
         strm.set_system_host(cfg.system.host.clone());
         let incremental = IncrementalSyncer::new(store.clone(), Arc::new(strm.clone()));
         let notifier = MediaServerNotifier::new();
         let upload = UploadQueue::new(store.clone(), events.clone(), cfg.upload.concurrency.max(1))
             .with_runtime_registry(runtime_tasks.clone());
         let subscription = SubscriptionEngine::new(store.clone());
-        let initial_proxy_str = cfg.system.proxy.trim().to_owned();
-        let initial_proxy_opt = (!initial_proxy_str.is_empty()).then_some(initial_proxy_str.as_str());
         let initial_open_qps = if cfg.cookies.qps > 0.0 {
             cfg.cookies.qps
         } else {
@@ -4888,6 +4979,9 @@ impl AppState {
 
         if !already_synced_by_persist {
             self.strm.set_system_host(new_cfg.system.host.clone());
+            let new_proxy =
+                (!new_cfg.system.proxy.trim().is_empty()).then(|| new_cfg.system.proxy.trim().to_owned());
+            self.strm.set_system_proxy(new_proxy);
             if new_cfg.emby.url.trim().is_empty() {
                 self.services.segments.clear_emby_config();
             } else {
@@ -4970,8 +5064,9 @@ impl AppState {
             }
         }
 
-        // Keep STRM generator system host, plugin installer live proxy, playback guards & metadata clients synchronized
+        // Keep STRM generator system host & proxy, plugin installer live proxy, playback guards & metadata clients synchronized
         self.strm.set_system_host(cfg.system.host.clone());
+        self.strm.set_system_proxy(proxy.clone());
         self.plugin_installer.set_default_proxy_url(proxy.clone());
         self.read_slot_guard.set_max_slots(cfg.cookies.max_read_slots);
         self.services.playbackstate.configure_detail_preheat(
@@ -5539,16 +5634,9 @@ impl AppState {
                 }
             }
             "pt" | "torznab" => {
-                let token = if !inst.token.trim().is_empty() {
-                    inst.token.clone()
-                } else {
-                    let cookie = extra_str("cookie");
-                    if !cookie.is_empty() {
-                        cookie
-                    } else {
-                        extra_str("api_key")
-                    }
-                };
+                let token = inst.token.trim().to_owned();
+                let cookie = extra_str("cookie");
+                let api_key = extra_str("api_key");
                 let driver_hint = {
                     let d = extra_str("driver");
                     if !d.is_empty() {
@@ -5572,6 +5660,8 @@ impl AppState {
                             base_url: inst.base_url.clone(),
                             api_url: extra_str("api_url"),
                             token: token.clone(),
+                            cookie: cookie.clone(),
+                            api_key: api_key.clone(),
                             passkey: extra_str("passkey"),
                             rss_url: extra_str("rss_url"),
                             feed_mode: extra_str("feed_mode"),
@@ -5619,6 +5709,8 @@ impl AppState {
                             base_url: inst.base_url.clone(),
                             api_url: extra_str("api_url"),
                             token: token.clone(),
+                            cookie: cookie.clone(),
+                            api_key: api_key.clone(),
                             passkey: extra_str("passkey"),
                             rss_url: extra_str("rss_url"),
                             feed_mode: extra_str("feed_mode"),
@@ -5641,11 +5733,16 @@ impl AppState {
                                         error = %e,
                                         "PtSource::from_config failed; falling back to legacy PtTorznabSource"
                                     );
+                                    let torznab_api_key = if !api_key.is_empty() {
+                                        api_key
+                                    } else {
+                                        token
+                                    };
                                     Some(Arc::new(PtTorznabSource::new(
                                         id,
                                         &inst.base_url,
-                                        token,
-                                        extra_str("cookie"),
+                                        torznab_api_key,
+                                        cookie,
                                     )))
                                 } else {
                                     warn!(id, error = %e, "failed to initialize PtSource from_config");
@@ -9903,5 +10000,180 @@ UnixServer(sock, Handler).serve_forever()
         assert_eq!(state.storage_stream_mode("dav-drop"), None);
         assert!(state.sources.get("ps-keep").is_some());
         assert!(state.downloaders.get("qb-keep").is_some());
+    }
+
+    #[test]
+    fn wave24_b1_resolve_safe_local_deletion_path_rejects_empty_and_filesystem_root() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let file = dir.path().join("target.strm");
+        std::fs::write(&file, b"http://127.0.0.1:2083/p/1").unwrap();
+
+        // Empty path root, filesystem root `/`, non-existent root, and regular-file root MUST all be rejected
+        assert_eq!(
+            resolve_safe_local_deletion_path(&file, &[PathBuf::from("")]),
+            None,
+            "empty allowed root must never match arbitrary files"
+        );
+        assert_eq!(
+            resolve_safe_local_deletion_path(&file, &[PathBuf::from("/")]),
+            None,
+            "filesystem root `/` must never be accepted as an allowed deletion root"
+        );
+        assert_eq!(
+            resolve_safe_local_deletion_path(&file, &[dir.path().join("does-not-exist")]),
+            None,
+            "non-existent allowed root must not fall back to raw PathBuf"
+        );
+        assert_eq!(
+            resolve_safe_local_deletion_path(&file, std::slice::from_ref(&file)),
+            None,
+            "regular file must not be accepted as an allowed directory root"
+        );
+    }
+
+    #[test]
+    fn wave24_b1_is_nonexistent_path_within_allowed_roots_handles_symlink_root_and_rejects_invalid()
+    {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let real_strm_root = dir.path().join("mnt_nas_strm");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&real_strm_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Regular non-existent path inside allowed root passes
+        let missing_valid = real_strm_root.join("Movies").join("2025").join("Gone.strm");
+        assert!(is_nonexistent_path_within_allowed_roots(
+            &missing_valid,
+            std::slice::from_ref(&real_strm_root)
+        ));
+
+        // Allowed root itself is rejected (`projected != root_canon`)
+        assert!(!is_nonexistent_path_within_allowed_roots(
+            &real_strm_root,
+            std::slice::from_ref(&real_strm_root)
+        ));
+
+        // Empty allowed_roots, empty root `""`, filesystem root `/`, and `..` traversal are rejected
+        assert!(!is_nonexistent_path_within_allowed_roots(&missing_valid, &[]));
+        assert!(!is_nonexistent_path_within_allowed_roots(
+            &missing_valid,
+            &[PathBuf::from("")]
+        ));
+        assert!(!is_nonexistent_path_within_allowed_roots(
+            &missing_valid,
+            &[PathBuf::from("/")]
+        ));
+        let traversal = real_strm_root.join("Movies").join("..").join("Gone.strm");
+        assert!(!is_nonexistent_path_within_allowed_roots(
+            &traversal,
+            std::slice::from_ref(&real_strm_root)
+        ));
+
+        // Path outside allowed root is rejected
+        let missing_outside = outside_dir.join("sub").join("secret.strm");
+        assert!(!is_nonexistent_path_within_allowed_roots(
+            &missing_outside,
+            std::slice::from_ref(&real_strm_root)
+        ));
+
+        #[cfg(unix)]
+        {
+            // Legitimate Docker/NAS symlinked STRM root: `/data/strm -> /mnt/nas/strm`
+            let symlinked_root = dir.path().join("data_strm");
+            std::os::unix::fs::symlink(&real_strm_root, &symlinked_root).unwrap();
+            let missing_via_symlink_root = symlinked_root.join("Shows").join("S01E01.strm");
+            assert!(
+                is_nonexistent_path_within_allowed_roots(
+                    &missing_via_symlink_root,
+                    std::slice::from_ref(&symlinked_root)
+                ),
+                "non-existent path under legitimate symlinked STRM root must pass"
+            );
+            assert!(
+                is_nonexistent_path_within_allowed_roots(
+                    &missing_via_symlink_root,
+                    std::slice::from_ref(&real_strm_root)
+                ),
+                "non-existent path under symlinked root must also match canonicalized target root"
+            );
+
+            // Escaping symlink dir inside allowed root pointing outside MUST be rejected
+            let escape_dir_link = real_strm_root.join("escape_dir");
+            std::os::unix::fs::symlink(&outside_dir, &escape_dir_link).unwrap();
+            assert!(
+                !is_nonexistent_path_within_allowed_roots(
+                    &escape_dir_link.join("new.strm"),
+                    std::slice::from_ref(&real_strm_root)
+                ),
+                "symlink directory escaping allowed root must be rejected"
+            );
+
+            // Dangling symlink (both as candidate itself and as intermediate ancestor) MUST be rejected
+            let dangling_link = real_strm_root.join("dangling_dir");
+            std::os::unix::fs::symlink(dir.path().join("ghost_target"), &dangling_link).unwrap();
+            assert!(
+                !is_nonexistent_path_within_allowed_roots(
+                    &dangling_link,
+                    std::slice::from_ref(&real_strm_root)
+                ),
+                "dangling symlink itself must fail canonicalize and be rejected"
+            );
+            assert!(
+                !is_nonexistent_path_within_allowed_roots(
+                    &dangling_link.join("child.strm"),
+                    std::slice::from_ref(&real_strm_root)
+                ),
+                "non-existent child under dangling symlink must not skip dangling ancestor"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wave24_b1_sync_runtime_from_config_hot_updates_strm_system_proxy() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let cfg_path = dir.path().join("config.yaml");
+        let mut init_cfg = HexgateConfig::default();
+        init_cfg.system.proxy = "http://127.0.0.1:7890".into();
+        std::fs::write(&cfg_path, serde_yaml_ng::to_string(&init_cfg).unwrap()).unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+
+        // 1. Initial proxy loaded on AppState::initialize via `.with_system_proxy(...)`
+        assert_eq!(
+            state.strm.system_proxy().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // 2. Hot-update to a new proxy via sync_runtime_from_config
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "  http://127.0.0.1:10809  ".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert_eq!(
+            state.strm.system_proxy().as_deref(),
+            Some("http://127.0.0.1:10809")
+        );
+
+        // 3. Clearing system.proxy (whitespace/empty) resets state.strm.system_proxy() to None
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "   ".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert_eq!(state.strm.system_proxy(), None);
     }
 }

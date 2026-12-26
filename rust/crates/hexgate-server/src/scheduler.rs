@@ -77,12 +77,13 @@ use hexgate_sources::{
     SearchQuery, SourceActionResponse, SourceItem,
 };
 use hexgate_strm::{
-    load_baseline_snapshot_with_meta, normalize_baseline_output_dir, resolve_account_key,
-    resolve_effective_task_for_driver, resolve_strm_output_path, scoped_baseline_task_key,
+    resolve_effective_task_for_driver, resolve_strm_output_path,
     scoped_baseline_task_key_for_task, AccountSyncTarget, EmbyStrmWatcher, EmbyStrmWatcherConfig,
-    LoadedBaseline, StrmRunOptions, StrmRunReport,
+    StrmRunOptions, StrmRunReport,
 };
-use hexgate_subscription::orchestrator::DEFAULT_STUCK_DELIVERY_MINS;
+use hexgate_subscription::orchestrator::{
+    TrialTorrentSubmitResult, DEFAULT_STUCK_DELIVERY_MINS,
+};
 use hexgate_subscription::{
     effective_delivery_order, extract_115_share_code, format_part_list_label,
     has_active_part_followup_window, has_part_num, is_locked_dian115_reference, load_rule_set_by_id,
@@ -1344,37 +1345,6 @@ fn is_generic_115_driver_alias(raw: &str) -> bool {
     s.is_empty() || matches!(s.as_str(), "115" | "p115" | "dual115" | "115open" | "default")
 }
 
-fn strip_115_account_prefix(raw: &str) -> &str {
-    let mut s = normalize_storage_id(raw).trim();
-    loop {
-        if s.len() >= 4
-            && s.is_char_boundary(4)
-            && s[..4].eq_ignore_ascii_case("115:")
-        {
-            s = s[4..].trim();
-        } else {
-            let next = normalize_storage_id(s).trim();
-            if next.len() == s.len() {
-                return s;
-            }
-            s = next;
-        }
-    }
-}
-
-fn parse_direct_uid_ref(raw: &str) -> Option<String> {
-    let lower = raw.trim().to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("cookie:uid:")
-        .or_else(|| lower.strip_prefix("uid:"))
-        .map(str::trim)?;
-    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-        Some(rest.to_owned())
-    } else {
-        None
-    }
-}
-
 fn resolve_plugin_storage_driver(
     state: &AppState,
     trimmed: &str,
@@ -1767,91 +1737,6 @@ async fn run_cron_scheduler_loop(
     }
 }
 
-fn resolve_strm_account_key(
-    state: &AppState,
-    task: &StrmTaskConfig,
-    driver: &dyn StorageDriver,
-) -> String {
-    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
-        let target_name = strip_115_account_prefix(&task.storage_name);
-        if !is_generic_115_driver_alias(target_name) {
-            if let Some(uid) = state.pool115.resolve_uid_by_account_ref(target_name) {
-                return format!("uid:{uid}");
-            }
-            if let Some(uid) = parse_direct_uid_ref(target_name) {
-                return format!("uid:{uid}");
-            }
-        }
-        let cookies_cfg = state.config.read().cookies.clone();
-        let matched = if !is_generic_115_driver_alias(target_name) {
-            cookies_cfg
-                .main_cookies
-                .iter()
-                .enumerate()
-                .map(|(idx, a)| (format!("主账号 #{}", idx + 1), a))
-                .chain(
-                    cookies_cfg
-                        .guest_cookies
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, a)| (format!("客号 #{}", idx + 1), a)),
-                )
-                .find(|(synth_name, a)| {
-                    if !a.enabled {
-                        return false;
-                    }
-                    let qk = a.quota_key();
-                    let eff_name = if a.name.trim().is_empty() {
-                        synth_name.as_str()
-                    } else {
-                        a.name.trim()
-                    };
-                    eff_name.eq_ignore_ascii_case(target_name)
-                        || qk.eq_ignore_ascii_case(target_name)
-                        || format!("cookie:{qk}").eq_ignore_ascii_case(target_name)
-                })
-                .map(|(_, a)| a)
-        } else {
-            cookies_cfg
-                .main_cookies
-                .iter()
-                .find(|a| a.enabled && !a.cookie.trim().is_empty())
-        };
-        if let Some(acct) = matched {
-            let qk = acct.quota_key();
-            if !qk.trim().is_empty() {
-                return qk;
-            }
-        }
-        if let Some(uid) = state
-            .pool115
-            .resolve_uid_by_account_ref(driver.account_name())
-        {
-            return format!("uid:{uid}");
-        }
-    }
-    resolve_account_key("", driver)
-}
-
-fn baseline_matches_task_paths(
-    loaded: &LoadedBaseline,
-    expected_root_path: &str,
-    expected_output_dir: &str,
-) -> bool {
-    let loaded_root_raw = loaded.snapshot.root_path.trim();
-    if loaded_root_raw.is_empty() {
-        return false;
-    }
-    let loaded_root = normalize_cloud_path(loaded_root_raw);
-    let expected_root = normalize_cloud_path(expected_root_path);
-    if loaded_root != expected_root {
-        return false;
-    }
-    let loaded_out = normalize_baseline_output_dir(&loaded.output_dir);
-    let expected_out = normalize_baseline_output_dir(expected_output_dir);
-    loaded_out == expected_out
-}
-
 /// Execute one scheduled STRM task run:
 /// - When `!force_full` and a fresh, generation-matching incremental baseline exists on a 115 driver,
 ///   runs incremental STRM sync via `IncrementalSyncer::poll_and_sync_account` (0 full-tree scans).
@@ -1887,7 +1772,10 @@ pub(crate) async fn execute_scheduled_strm_task(
     };
     state.strm.set_system_host(eff_system_host.clone());
 
-    let account_key = resolve_strm_account_key(state, &effective_task, driver.as_ref());
+    let account_key = {
+        let full_cfg = state.config.read();
+        crate::state::resolve_strm_account_key(state, &full_cfg, &effective_task, driver.as_ref())
+    };
     let effective_output_dir = effective_strm_output_dir(&effective_task, strm_cfg);
     let scoped_key = scoped_baseline_task_key_for_task(
         &account_key,
@@ -1903,56 +1791,29 @@ pub(crate) async fn execute_scheduled_strm_task(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-    // P0 #7.3 + D2-P1-2: Prefer incremental STRM sync only when a fresh, generation-matching,
-    // path-matching (`root_path` + `output_dir`) baseline exists.
+    // P0 #7.3 + D2-P1-2 + Wave 24 D2-P2-1: Prefer incremental STRM sync only when a fresh,
+    // generation-matching, path-matching (`root_path` + `output_dir`) baseline exists, using the
+    // unified 3-level fallback shared with `StrmGenerator` and `IncrementalSyncer`.
     if !task_force_full && matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
         let now_unix = Utc::now().timestamp();
-        let trimmed_name = effective_task.name.trim();
-        let allow_legacy_name_fallback = !trimmed_name.is_empty()
-            && strm_cfg
-                .tasks
-                .iter()
-                .filter(|t| t.name.trim().eq_ignore_ascii_case(trimmed_name))
-                .count()
-                <= 1;
-        let baseline_opt = match load_baseline_snapshot_with_meta(&state.store, &scoped_key).await {
-            Ok(Some(b))
-                if baseline_matches_task_paths(&b, &effective_task.path, &effective_output_dir) =>
-            {
-                Some(b)
-            }
-            _ if allow_legacy_name_fallback => {
-                let legacy_scoped = scoped_baseline_task_key(&account_key, trimmed_name);
-                match load_baseline_snapshot_with_meta(&state.store, &legacy_scoped).await {
-                    Ok(Some(b))
-                        if baseline_matches_task_paths(
-                            &b,
-                            &effective_task.path,
-                            &effective_output_dir,
-                        ) =>
-                    {
-                        Some(b)
-                    }
-                    _ => load_baseline_snapshot_with_meta(&state.store, trimmed_name)
-                        .await
-                        .ok()
-                        .flatten()
-                        .filter(|b| {
-                            let stored = b.account_key.trim();
-                            let acct_ok = stored.is_empty()
-                                || stored.eq_ignore_ascii_case(&account_key)
-                                || stored.eq_ignore_ascii_case(driver.account_name());
-                            acct_ok
-                                && baseline_matches_task_paths(
-                                    b,
-                                    &effective_task.path,
-                                    &effective_output_dir,
-                                )
-                        }),
-                }
-            }
-            _ => None,
-        };
+        let key_scope = hexgate_strm::incremental::resolve_baseline_key_scope(
+            &effective_task.name,
+            &strm_cfg.tasks,
+            true,
+        );
+        let baseline_opt = hexgate_strm::incremental::load_task_baseline_with_fallback(
+            &state.store,
+            &account_key,
+            driver.account_name(),
+            &effective_task.name,
+            &effective_task.path,
+            &effective_output_dir,
+            key_scope,
+            false,
+        )
+        .await
+        .ok()
+        .and_then(|(_, loaded)| loaded);
 
         if let Some(loaded) = baseline_opt {
             let gen_ok =
@@ -2587,25 +2448,87 @@ async fn run_115_sign_in_inner(state: &AppState, force: bool) -> (usize, usize, 
 }
 
 async fn run_emby_shadow_sync(state: &AppState, full: bool, trigger: &str) -> Value {
-    match state.services.monitor.sync_emby_shadow_episodes(full).await {
+    match crate::routes::emby_segments::sync_emby_shadow_episodes_parity(state, full).await {
         Ok(sum) => {
-            if sum.episodes_upserted > 0 || sum.stale_deleted > 0 || full {
+            let raw = json!(sum);
+            let effective_full = raw.get("full").and_then(Value::as_bool).unwrap_or(full);
+            let total = raw.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let saved = raw.get("saved").and_then(Value::as_u64).unwrap_or(0);
+            let stale_deleted = raw
+                .get("stale")
+                .and_then(Value::as_u64)
+                .or_else(|| raw.get("stale_deleted").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let skipped_no_tmdb = raw
+                .get("skipped_no_tmdb")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let series_count = raw.get("series_count").and_then(Value::as_u64).unwrap_or(0);
+            let episodes_upserted = raw
+                .get("episodes_upserted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let movies_upserted = raw
+                .get("movies_upserted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let path_cache_updated = raw
+                .get("path_cache_updated")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let synced_at = raw
+                .get("synced_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
+            let summary = json!({
+                "full": effective_full,
+                "total": total,
+                "saved": saved,
+                "stale": stale_deleted,
+                "stale_deleted": stale_deleted,
+                "skipped_no_tmdb": skipped_no_tmdb,
+                "series_count": series_count,
+                "episodes_upserted": episodes_upserted,
+                "movies_upserted": movies_upserted,
+                "path_cache_updated": path_cache_updated,
+                "synced_at": synced_at,
+            });
+
+            if episodes_upserted > 0
+                || movies_upserted > 0
+                || stale_deleted > 0
+                || effective_full
+            {
                 state.emit_system_log(
                     "info",
                     "emby",
                     format!(
-                        "Emby 影子库同步完成（{trigger}，full={}）：剧集 {} 部、更新 {} 集、清理失效 {} 集",
-                        sum.full, sum.series_count, sum.episodes_upserted, sum.stale_deleted
+                        "Emby 影子库同步完成（{trigger}，full={effective_full}）：剧集 {series_count} 部、更新 {episodes_upserted} 条（电影 {movies_upserted} 部）、清理失效 {stale_deleted} 条"
                     ),
-                    Some(json!(sum)),
+                    Some(summary.clone()),
                 );
-                state.emit_topic_event("emby", json!({ "shadow_sync": sum }));
+                state.emit_topic_event(
+                    "emby",
+                    json!({ "shadow_sync": summary, "shadow_synced": true }),
+                );
             }
-            json!(sum)
+            summary
         }
         Err(e) => {
-            warn!(trigger, full, error = %e, "Emby shadow library sync failed");
-            json!({ "error": e.to_string(), "full": full })
+            let err_msg = e.to_string();
+            let emby_unconfigured = {
+                let emby = &state.config.read().emby;
+                emby.url.trim().is_empty() || emby.api_key.trim().is_empty()
+            };
+            if emby_unconfigured {
+                debug!(trigger, full, error = %err_msg, "Emby shadow library sync skipped (not configured)");
+                json!({ "error": err_msg, "full": full, "skipped": true })
+            } else {
+                warn!(trigger, full, error = %err_msg, "Emby shadow library sync failed");
+                json!({ "error": err_msg, "full": full })
+            }
         }
     }
 }
@@ -2793,16 +2716,9 @@ fn build_pt_source_from_instance(
     if id.is_empty() {
         return None;
     }
-    let token = if !inst.token.trim().is_empty() {
-        inst.token.clone()
-    } else {
-        let c = extra_str("cookie");
-        if !c.is_empty() {
-            c
-        } else {
-            extra_str("api_key")
-        }
-    };
+    let token = inst.token.trim().to_owned();
+    let cookie = extra_str("cookie");
+    let api_key = extra_str("api_key");
     let effective_proxy = {
         let p = extra_str("proxy_url");
         if !p.is_empty() {
@@ -2834,6 +2750,8 @@ fn build_pt_source_from_instance(
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
         token,
+        cookie,
+        api_key,
         passkey: extra_str("passkey"),
         rss_url,
         feed_mode: extra_str("feed_mode"),
@@ -5659,7 +5577,15 @@ async fn run_targeted_strm_for_paths(
         let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
         let scope = binding_scope_for_strm_task(idx);
         let binding_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
-        let acct_key = resolve_strm_account_key(state, &effective_task, driver.as_ref());
+        let acct_key = {
+            let full_cfg = state.config.read();
+            crate::state::resolve_strm_account_key(
+                state,
+                &full_cfg,
+                &effective_task,
+                driver.as_ref(),
+            )
+        };
         let effective_out = effective_strm_output_dir(&effective_task, &strm_cfg);
         let opts = StrmRunOptions {
             account_key: Some(acct_key.clone()),
@@ -7722,7 +7648,8 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
         downloader_id: &'life1 str,
         candidate: &'life2 ResourceCandidateRow,
         selected_files: &'life3 [i64],
-    ) -> BoxFuture<'async_trait, Result<String>>
+        total_files: usize,
+    ) -> BoxFuture<'async_trait, Result<TrialTorrentSubmitResult>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -7736,12 +7663,108 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
         let external_id = candidate.external_id.trim().to_owned();
         let download_url = candidate.download_url.trim().to_owned();
         let fallback_hash = candidate.info_hash.trim().to_owned();
+        let candidate_title = candidate.title.trim().to_owned();
         let selected: Vec<usize> = selected_files
             .iter()
             .filter_map(|&i| usize::try_from(i).ok())
             .collect();
+        let paused_for_selection =
+            !selected.is_empty() && (total_files == 0 || selected.len() < total_files);
 
         Box::pin(async move {
+            fn find_trial_hash_in_tasks(
+                tasks: &[hexgate_sources::DownloaderTask],
+                expected_name: &str,
+                candidate_title: &str,
+                submitted_at: i64,
+            ) -> Option<String> {
+                let norm_expected = expected_name.trim().to_ascii_lowercase();
+                let norm_title = candidate_title.trim().to_ascii_lowercase();
+                let mut best: Option<(u8, i64, String)> = None;
+                for task in tasks {
+                    let eff_hash = if !task.info_hash.trim().is_empty() {
+                        task.info_hash.trim()
+                    } else {
+                        task.hash.trim()
+                    };
+                    if eff_hash.is_empty() {
+                        continue;
+                    }
+                    if task.added_at > 0 && task.added_at < submitted_at - 60 {
+                        continue;
+                    }
+                    let has_trial_tag = task
+                        .tags
+                        .iter()
+                        .any(|t| t.trim().eq_ignore_ascii_case("trial"));
+                    let has_hexgate_tag = task
+                        .tags
+                        .iter()
+                        .any(|t| t.trim().eq_ignore_ascii_case("hexgate"))
+                        || task.category.trim().eq_ignore_ascii_case("hexgate");
+                    let task_name_lc = task.name.trim().to_ascii_lowercase();
+                    let name_matches = (!norm_expected.is_empty()
+                        && !task_name_lc.is_empty()
+                        && (task_name_lc == norm_expected
+                            || task_name_lc.contains(&norm_expected)
+                            || norm_expected.contains(&task_name_lc)))
+                        || (!norm_title.is_empty()
+                            && !task_name_lc.is_empty()
+                            && (task_name_lc == norm_title
+                                || task_name_lc.contains(&norm_title)
+                                || norm_title.contains(&task_name_lc)));
+                    let recent = task.added_at >= submitted_at - 10;
+
+                    if !(has_trial_tag || name_matches || (has_hexgate_tag && recent)) {
+                        continue;
+                    }
+                    let mut score = 0u8;
+                    if has_trial_tag {
+                        score += 4;
+                    }
+                    if has_hexgate_tag {
+                        score += 2;
+                    }
+                    if name_matches {
+                        score += 3;
+                    }
+                    if recent {
+                        score += 1;
+                    }
+                    let replace = match &best {
+                        None => true,
+                        Some((best_score, best_added, _)) => {
+                            score > *best_score
+                                || (score == *best_score && task.added_at > *best_added)
+                        }
+                    };
+                    if replace {
+                        best = Some((score, task.added_at, eff_hash.to_owned()));
+                    }
+                }
+                best.map(|(_, _, h)| h)
+            }
+
+            fn selection_matches_target(
+                files: &[hexgate_sources::DownloaderFile],
+                selected_set: &HashSet<usize>,
+            ) -> bool {
+                if files.is_empty() || selected_set.is_empty() {
+                    return false;
+                }
+                let mut matched_selected = 0usize;
+                for f in files {
+                    let want = selected_set.contains(&f.index);
+                    if f.selected != want {
+                        return false;
+                    }
+                    if want {
+                        matched_selected += 1;
+                    }
+                }
+                matched_selected > 0
+            }
+
             let dl = resolve_downloader(&state, &downloader_id).ok_or_else(|| {
                 HexError::NotFound(format!("downloader not found: {downloader_id}"))
             })?;
@@ -7750,16 +7773,25 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 save_path: (!save_dir.trim().is_empty()).then_some(save_dir),
                 category: Some("hexgate".into()),
                 tags: vec!["Hexgate".into(), "subscription".into(), "trial".into()],
-                paused: !selected.is_empty(),
+                paused: paused_for_selection,
                 ..Default::default()
             };
+            let submitted_at = Utc::now().timestamp();
 
             let (sub_res, payload_hash) = if download_url
                 .to_ascii_lowercase()
                 .starts_with("magnet:?")
             {
+                let mag_hash =
+                    hexgate_sources::extract_magnet_info_hash(&download_url).unwrap_or_default();
                 let res = dl.add_url_with_options(&download_url, &opts).await?;
-                (res, String::new())
+                (res, mag_hash)
+            } else if download_url.is_empty() && !fallback_hash.is_empty() {
+                let synthetic_magnet = format!("magnet:?xt=urn:btih:{fallback_hash}");
+                let mag_hash = hexgate_sources::extract_magnet_info_hash(&synthetic_magnet)
+                    .unwrap_or_else(|| fallback_hash.clone());
+                let res = dl.add_url_with_options(&synthetic_magnet, &opts).await?;
+                (res, mag_hash)
             } else {
                 match crate::routes::organizer_sub::fetch_torrent_payload_bytes(
                     &state,
@@ -7780,13 +7812,19 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         url: mag,
                         info_hash,
                     } => {
+                        let mag_hash = if !info_hash.trim().is_empty() {
+                            info_hash
+                        } else {
+                            hexgate_sources::extract_magnet_info_hash(&mag).unwrap_or_default()
+                        };
                         let res = dl.add_url_with_options(&mag, &opts).await?;
-                        (res, info_hash)
+                        (res, mag_hash)
                     }
                 }
             };
 
-            let hash = if !sub_res.info_hash.trim().is_empty() {
+            let already_exists = sub_res.already_exists;
+            let mut hash = if !sub_res.info_hash.trim().is_empty() {
                 sub_res.info_hash.trim().to_owned()
             } else if !payload_hash.trim().is_empty() {
                 payload_hash.trim().to_owned()
@@ -7794,17 +7832,80 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 fallback_hash
             };
 
-            if !selected.is_empty() && !hash.trim().is_empty() {
-                for attempt in 0..3usize {
-                    match dl.set_file_selection(&hash, &selected).await {
-                        Ok(true) => break,
-                        Ok(false) if attempt < 2 => {
-                            tokio::time::sleep(Duration::from_millis(
-                                100 * (attempt as u64 + 1),
-                            ))
-                            .await;
+            if hash.trim().is_empty() {
+                for attempt in 0..4usize {
+                    if let Ok(tasks) = dl.list_tasks().await
+                        && let Some(found) = find_trial_hash_in_tasks(
+                            &tasks,
+                            &sub_res.name,
+                            &candidate_title,
+                            submitted_at,
+                        )
+                    {
+                        hash = found;
+                        break;
+                    }
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
+
+            if hash.trim().is_empty() && paused_for_selection {
+                warn!(
+                    downloader = %downloader_id,
+                    title = %candidate_title,
+                    already_exists,
+                    "trial torrent submitted paused for selective download but info_hash could not be resolved"
+                );
+                return Err(HexError::Other(format!(
+                    "trial torrent submitted paused on {downloader_id} but info_hash could not be resolved for file selection"
+                )));
+            }
+
+            if paused_for_selection {
+                // Short-poll task detail until the torrent file list is populated (or unsupported in mocks).
+                for attempt in 0..4usize {
+                    match dl.get_task_detail(&hash, true, false, false).await {
+                        Ok(Some(detail)) if !detail.files.is_empty() => break,
+                        Err(HexError::Unsupported(_)) => break,
+                        Ok(_) | Err(_) => {
+                            if attempt < 3 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    25 * (attempt as u64 + 1),
+                                ))
+                                .await;
+                            }
                         }
-                        Err(e) if attempt < 2 => {
+                    }
+                }
+
+                let selected_set: HashSet<usize> = selected.iter().copied().collect();
+                let mut selection_applied = false;
+                let mut last_sel_err: Option<String> = None;
+                for attempt in 0..5usize {
+                    match dl.set_file_selection(&hash, &selected).await {
+                        Ok(true) => {
+                            selection_applied = true;
+                            break;
+                        }
+                        Ok(false) => {
+                            if let Ok(Some(detail)) =
+                                dl.get_task_detail(&hash, true, false, false).await
+                                && selection_matches_target(&detail.files, &selected_set)
+                            {
+                                selection_applied = true;
+                                break;
+                            }
+                            last_sel_err = Some("set_file_selection returned false".into());
+                            if attempt < 4 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    50 * (attempt as u64 + 1),
+                                ))
+                                .await;
+                            }
+                        }
+                        Err(e) => {
                             debug!(
                                 downloader = %downloader_id,
                                 info_hash = %hash,
@@ -7812,19 +7913,51 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                 error = %e,
                                 "trial torrent set_file_selection transient failure; retrying"
                             );
-                            tokio::time::sleep(Duration::from_millis(
-                                100 * (attempt as u64 + 1),
-                            ))
-                            .await;
+                            last_sel_err = Some(e.to_string());
+                            if attempt < 4 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    50 * (attempt as u64 + 1),
+                                ))
+                                .await;
+                            }
                         }
-                        Ok(false) | Err(_) => break,
                     }
                 }
-                if opts.paused {
-                    let _ = dl.resume(std::slice::from_ref(&hash)).await;
+
+                if selection_applied {
+                    dl.resume(std::slice::from_ref(&hash)).await?;
+                } else {
+                    let reason = last_sel_err.unwrap_or_else(|| {
+                        "set_file_selection did not confirm selected files".into()
+                    });
+                    warn!(
+                        downloader = %downloader_id,
+                        info_hash = %hash,
+                        already_exists,
+                        selected_count = selected.len(),
+                        error = %reason,
+                        "trial torrent file selection failed; refusing to resume torrent"
+                    );
+                    if !already_exists
+                        && let Err(del_err) = dl.delete(std::slice::from_ref(&hash), true).await
+                    {
+                        warn!(
+                            downloader = %downloader_id,
+                            info_hash = %hash,
+                            error = %del_err,
+                            "failed to clean up owned paused trial torrent after selection failure"
+                        );
+                    }
+                    return Err(HexError::Other(format!(
+                        "trial torrent file selection failed for {hash} on {downloader_id}: {reason}"
+                    )));
                 }
             }
-            Ok(hash)
+
+            Ok(TrialTorrentSubmitResult {
+                info_hash: hash,
+                already_exists,
+            })
         })
     }
 
@@ -12531,37 +12664,6 @@ fn resolve_local_strm_paths_for_deletion(
     out
 }
 
-fn is_nonexistent_path_within_allowed_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
-    if allowed_roots.is_empty() || !path.is_absolute() {
-        return false;
-    }
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return false;
-    }
-    let mut cur = path.parent();
-    while let Some(anc) = cur {
-        match std::fs::symlink_metadata(anc) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return false;
-                }
-                let Ok(canon) = std::fs::canonicalize(anc) else {
-                    return false;
-                };
-                return allowed_roots.iter().any(|root| canon.starts_with(root));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                cur = anc.parent();
-            }
-            Err(_) => return false,
-        }
-    }
-    false
-}
-
 /// Clean local `.strm` files, `path_pickcode`, `files`, `remote_file_cache` (raw + canonical driver key),
 /// and 115 direct cache for one purged deletion row.
 /// All local file deletions (both explicit `item.local_path` and derived `.strm` paths) are strictly
@@ -12671,7 +12773,7 @@ async fn cleanup_caches_and_strm_for_purged_deletion(
 
         match tokio::fs::symlink_metadata(&path).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !is_nonexistent_path_within_allowed_roots(&path, &allowed_roots) {
+                if !crate::state::is_nonexistent_path_within_allowed_roots(&path, &allowed_roots) {
                     let msg = format!(
                         "local deletion path blocked by guardrail (outside allowed roots): {}",
                         path.display()
@@ -17858,6 +17960,7 @@ mod tests {
         assert_eq!(d_115_prefixed.unwrap().account_name(), "主账号A 115 Web");
 
         // resolve_strm_account_key canonicalizes storage:/115:/cookie:uid:/uid:/suffix-stripped & guest refs!
+        let cfg_snap = state.config.read().clone();
         let p115_driver = InMemoryCloudDriver::new(vec![]).with_account_name("115");
         for raw_ref in [
             "storage:主账号A",
@@ -17872,7 +17975,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                resolve_strm_account_key(&state, &task, &p115_driver),
+                crate::state::resolve_strm_account_key(&state, &cfg_snap, &task, &p115_driver),
                 "uid:10001",
                 "ref={raw_ref} must resolve to canonical uid:10001"
             );
@@ -17884,7 +17987,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_strm_account_key(&state, &guest_task, &p115_driver),
+            crate::state::resolve_strm_account_key(&state, &cfg_snap, &guest_task, &p115_driver),
             "uid:20002"
         );
     }
@@ -19589,7 +19692,15 @@ mod tests {
         assert!(!used_inc_t1);
         assert_eq!(rep_t1.strm_written, 1);
 
-        let account_key = resolve_strm_account_key(&state, &task_movies, mock_driver.as_ref());
+        let account_key = {
+            let cfg_snap = state.config.read();
+            crate::state::resolve_strm_account_key(
+                &state,
+                &cfg_snap,
+                &task_movies,
+                mock_driver.as_ref(),
+            )
+        };
         let shared_before = state
             .store
             .get_life_event_state(&account_key)
@@ -21770,7 +21881,10 @@ mod tests {
         assert!(!strm_task_matches_driver(&state, &task, "cookie:uid:990011"));
 
         // Seed an active incremental baseline under the exact scoped key used by scheduled STRM.
-        let acct_key = resolve_strm_account_key(&state, &task, mock_driver.as_ref());
+        let acct_key = {
+            let cfg_snap = state.config.read();
+            crate::state::resolve_strm_account_key(&state, &cfg_snap, &task, mock_driver.as_ref())
+        };
         assert_eq!(acct_key, "uid:778899");
         let scoped_key =
             scoped_baseline_task_key_for_task(&acct_key, &task.name, &task.path, &strm_dir_str);
@@ -21826,7 +21940,7 @@ mod tests {
         assert_eq!(local_strms.len(), 1);
 
         // Active scoped incremental baseline MUST now contain BOTH the prior entry AND the new targeted file!
-        let loaded = load_baseline_snapshot_with_meta(&state.store, &scoped_key)
+        let loaded = hexgate_strm::load_baseline_snapshot_with_meta(&state.store, &scoped_key)
             .await
             .unwrap()
             .expect("active scoped baseline must exist");
@@ -22676,11 +22790,12 @@ mod tests {
         assert!(inspected.iter().any(|f| f.name.contains("Show.S03E02")));
 
         // 2. add_trial_torrent with selected_files -> fetch_torrent_payload_bytes -> add_torrent_bytes(paused=true, category, tags) -> retry set_file_selection -> resume
-        let hash = backend
-            .add_trial_torrent("qb-trial-b5", &cand_http, &[1])
+        let sub_res = backend
+            .add_trial_torrent("qb-trial-b5", &cand_http, &[1], inspected.len())
             .await
             .unwrap();
-        assert_eq!(hash, probe_hash);
+        assert_eq!(sub_res.info_hash, probe_hash);
+        assert!(!sub_res.already_exists);
 
         let bytes_calls = add_bytes_opts.lock().unwrap().clone();
         assert_eq!(bytes_calls.len(), 1);
@@ -22717,11 +22832,12 @@ mod tests {
             download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
             ..Default::default()
         };
-        let mag_hash = backend
-            .add_trial_torrent("qb-trial-b5", &cand_mag, &[])
+        let mag_res = backend
+            .add_trial_torrent("qb-trial-b5", &cand_mag, &[], 0)
             .await
             .unwrap();
-        assert_eq!(mag_hash, "mag_hash_001");
+        assert_eq!(mag_res.info_hash, "mag_hash_001");
+        assert!(!mag_res.already_exists);
         let url_calls = add_url_calls.lock().unwrap().clone();
         assert_eq!(url_calls.len(), 1);
         assert_eq!(url_calls[0].1.category.as_deref(), Some("hexgate"));
@@ -22730,5 +22846,350 @@ mod tests {
             vec!["Hexgate".to_owned(), "subscription".to_owned(), "trial".to_owned()]
         );
         assert!(!url_calls[0].1.paused);
+    }
+
+    #[tokio::test]
+    async fn wave24_b6_add_trial_torrent_selection_failure_never_resumes_and_cleans_owned_and_preserves_already_exists() {
+        type DeleteCallLog = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
+        struct ConfigurableTrialDownloader {
+            already_exists: Arc<AtomicBool>,
+            selection_succeeds: Arc<AtomicBool>,
+            return_empty_hash: Arc<AtomicBool>,
+            tasks: Arc<Mutex<Vec<hexgate_sources::DownloaderTask>>>,
+            add_url_calls: Arc<Mutex<Vec<(String, AddTorrentOptions)>>>,
+            resumed: Arc<Mutex<Vec<String>>>,
+            deleted: DeleteCallLog,
+            selection_attempts: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl DownloaderClient for ConfigurableTrialDownloader {
+            fn id(&self) -> &str {
+                "qb-w24-b6"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> Result<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(self.tasks.lock().unwrap().clone())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn add_url_with_options(
+                &self,
+                url: &str,
+                opts: &AddTorrentOptions,
+            ) -> Result<hexgate_sources::downloaders::SubmitTorrentResult> {
+                self.add_url_calls
+                    .lock()
+                    .unwrap()
+                    .push((url.to_owned(), opts.clone()));
+                let ih = if self.return_empty_hash.load(Ordering::SeqCst) {
+                    String::new()
+                } else {
+                    hexgate_sources::extract_magnet_info_hash(url).unwrap_or_default()
+                };
+                Ok(hexgate_sources::downloaders::SubmitTorrentResult {
+                    info_hash: ih,
+                    name: "TrialPackW24".into(),
+                    already_exists: self.already_exists.load(Ordering::SeqCst),
+                })
+            }
+            async fn pause(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, hashes: &[String]) -> Result<()> {
+                self.resumed.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn delete(&self, hashes: &[String], delete_files: bool) -> Result<()> {
+                self.deleted
+                    .lock()
+                    .unwrap()
+                    .push((hashes.to_vec(), delete_files));
+                Ok(())
+            }
+            async fn get_task_detail(
+                &self,
+                _hash: &str,
+                _include_files: bool,
+                _include_trackers: bool,
+                _include_peers: bool,
+            ) -> Result<Option<hexgate_sources::DownloaderTask>> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn set_file_selection(
+                &self,
+                _hash: &str,
+                _selected_indices: &[usize],
+            ) -> Result<bool> {
+                self.selection_attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(self.selection_succeeds.load(Ordering::SeqCst))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let already_exists = Arc::new(AtomicBool::new(false));
+        let selection_succeeds = Arc::new(AtomicBool::new(false));
+        let return_empty_hash = Arc::new(AtomicBool::new(false));
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let add_url_calls = Arc::new(Mutex::new(Vec::new()));
+        let resumed = Arc::new(Mutex::new(Vec::new()));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let selection_attempts = Arc::new(AtomicUsize::new(0));
+
+        state.downloaders.insert(
+            "qb-w24-b6".into(),
+            Arc::new(ConfigurableTrialDownloader {
+                already_exists: already_exists.clone(),
+                selection_succeeds: selection_succeeds.clone(),
+                return_empty_hash: return_empty_hash.clone(),
+                tasks: tasks.clone(),
+                add_url_calls: add_url_calls.clone(),
+                resumed: resumed.clone(),
+                deleted: deleted.clone(),
+                selection_attempts: selection_attempts.clone(),
+            }),
+        );
+
+        let backend = ServerPtDeliveryBackend { state };
+        let btih = "0123456789abcdef0123456789abcdef01234567";
+        let cand_hash_only = ResourceCandidateRow {
+            title: "TrialPackW24".into(),
+            download_url: String::new(),
+            info_hash: btih.into(),
+            ..Default::default()
+        };
+
+        // 1. Owned selective torrent with empty download_url + non-empty info_hash:
+        //    auto-builds magnet:?xt=urn:btih:..., retries selection 5x, NEVER resumes on failure, and deletes owned paused torrent.
+        let err = backend
+            .add_trial_torrent("qb-w24-b6", &cand_hash_only, &[1], 3)
+            .await
+            .expect_err("selection failure must return Err instead of resuming");
+        assert!(err.to_string().contains("file selection failed"));
+        let urls = add_url_calls.lock().unwrap().clone();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].0, format!("magnet:?xt=urn:btih:{btih}"));
+        assert!(urls[0].1.paused);
+        assert_eq!(selection_attempts.load(Ordering::SeqCst), 5);
+        assert!(resumed.lock().unwrap().is_empty(), "must never call resume on selection failure");
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec![(vec![btih.to_owned()], true)],
+            "owned paused trial torrent must be deleted on selection failure"
+        );
+
+        // 2. Pre-existing torrent (`already_exists = true`) whose selection fails:
+        //    MUST NOT call resume AND MUST NOT delete the pre-existing user torrent.
+        resumed.lock().unwrap().clear();
+        deleted.lock().unwrap().clear();
+        selection_attempts.store(0, Ordering::SeqCst);
+        already_exists.store(true, Ordering::SeqCst);
+        let _ = backend
+            .add_trial_torrent("qb-w24-b6", &cand_hash_only, &[1], 3)
+            .await
+            .expect_err("selection failure on existing torrent must still return Err");
+        assert!(resumed.lock().unwrap().is_empty());
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "already_exists=true torrent must NEVER be deleted on selection failure"
+        );
+
+        // 3. Pre-existing torrent where all files are selected (`selected.len() == total_files`):
+        //    submitted unpaused, preserves `already_exists == true` in TrialTorrentSubmitResult.
+        add_url_calls.lock().unwrap().clear();
+        selection_succeeds.store(true, Ordering::SeqCst);
+        let res_existing = backend
+            .add_trial_torrent("qb-w24-b6", &cand_hash_only, &[0, 1], 2)
+            .await
+            .unwrap();
+        assert_eq!(res_existing.info_hash, btih);
+        assert!(res_existing.already_exists);
+        assert!(
+            !add_url_calls.lock().unwrap()[0].1.paused,
+            "selecting all files must not pause torrent"
+        );
+        assert!(deleted.lock().unwrap().is_empty());
+
+        // 4. Empty info_hash returned by downloader is recovered via list_tasks() polling.
+        resumed.lock().unwrap().clear();
+        already_exists.store(false, Ordering::SeqCst);
+        return_empty_hash.store(true, Ordering::SeqCst);
+        let recovered_hash = "fedcba9876543210fedcba9876543210fedcba98";
+        tasks.lock().unwrap().push(hexgate_sources::DownloaderTask {
+            hash: recovered_hash.into(),
+            info_hash: recovered_hash.into(),
+            name: "RecoveredTrialShow".into(),
+            tags: vec!["Hexgate".into(), "trial".into()],
+            category: "hexgate".into(),
+            added_at: Utc::now().timestamp(),
+            ..Default::default()
+        });
+        let cand_no_hash = ResourceCandidateRow {
+            title: "RecoveredTrialShow".into(),
+            download_url: "magnet:?dn=RecoveredTrialShow".into(),
+            info_hash: String::new(),
+            ..Default::default()
+        };
+        let res_rec = backend
+            .add_trial_torrent("qb-w24-b6", &cand_no_hash, &[0], 2)
+            .await
+            .unwrap();
+        assert_eq!(res_rec.info_hash, recovered_hash);
+        assert!(!res_rec.already_exists);
+        assert_eq!(*resumed.lock().unwrap(), vec![recovered_hash.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn wave24_b6_emby_shadow_sync_preserves_movies_on_full_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let now_iso = Utc::now().to_rfc3339();
+        let stale_iso = (Utc::now() - ChronoDuration::hours(2)).to_rfc3339();
+
+        // Pre-seed an existing movie row and a genuinely stale episode row before full sync.
+        state
+            .store
+            .upsert_emby_shadow_episodes_batch(&[
+                hexgate_db::EmbyShadowEpisodeRow {
+                    id: 0,
+                    item_id: "mov-pre-1".into(),
+                    series_id: "tt15239678".into(),
+                    series_name: "Dune: Part Two".into(),
+                    tmdb_id: 693134,
+                    season_number: 0,
+                    episode_number: 0,
+                    path: "/mnt/local/Dune2.mkv".into(),
+                    emby_date_created: Some(stale_iso.clone()),
+                    emby_date_last_saved: Some(stale_iso.clone()),
+                    seen_at: stale_iso.clone(),
+                    created_at: stale_iso.clone(),
+                    updated_at: stale_iso.clone(),
+                },
+                hexgate_db::EmbyShadowEpisodeRow {
+                    id: 0,
+                    item_id: "ep-stale-99".into(),
+                    series_id: "ser-stale".into(),
+                    series_name: "Deleted Show".into(),
+                    tmdb_id: 999999,
+                    season_number: 1,
+                    episode_number: 99,
+                    path: "/mnt/local/Deleted.S01E99.mkv".into(),
+                    emby_date_created: Some(stale_iso.clone()),
+                    emby_date_last_saved: Some(stale_iso.clone()),
+                    seen_at: stale_iso.clone(),
+                    created_at: stale_iso.clone(),
+                    updated_at: stale_iso.clone(),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let now_clone = now_iso.clone();
+        let items_handler = move |axum::extract::Query(params): axum::extract::Query<
+            HashMap<String, String>,
+        >| {
+            let ts = now_clone.clone();
+            async move {
+                let types = params.get("IncludeItemTypes").cloned().unwrap_or_default();
+                if types.eq_ignore_ascii_case("Series") {
+                    axum::Json(json!({
+                        "TotalRecordCount": 1,
+                        "Items": [{
+                            "Id": "ser-single-1",
+                            "Name": "Single Season Drama",
+                            "ProviderIds": { "Tmdb": "55501" }
+                        }]
+                    }))
+                } else if types.eq_ignore_ascii_case("Episode") {
+                    axum::Json(json!({
+                        "TotalRecordCount": 1,
+                        "Items": [{
+                            "Id": "ep-no-parent-season",
+                            "SeriesId": "ser-single-1",
+                            "SeriesName": "Single Season Drama",
+                            "IndexNumber": 3,
+                            "Path": "/mnt/local/SingleSeason.E03.mkv",
+                            "DateCreated": ts,
+                            "DateLastSaved": ts
+                        }]
+                    }))
+                } else if types.eq_ignore_ascii_case("Movie") {
+                    axum::Json(json!({
+                        "TotalRecordCount": 1,
+                        "Items": [{
+                            "Id": "mov-pre-1",
+                            "Name": "Dune: Part Two",
+                            "ProviderIds": { "Tmdb": "693134", "Imdb": "tt15239678" },
+                            "Path": "/mnt/local/Dune2.mkv",
+                            "DateCreated": ts,
+                            "DateLastSaved": ts
+                        }]
+                    }))
+                } else {
+                    axum::Json(json!({ "TotalRecordCount": 0, "Items": [] }))
+                }
+            }
+        };
+
+        let mock_emby = axum::Router::new()
+            .route("/Items", axum::routing::get(items_handler.clone()))
+            .route("/emby/Items", axum::routing::get(items_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "test-emby-key".into();
+        }
+
+        let summary = run_emby_shadow_sync(&state, true, "daily_0420").await;
+        assert!(
+            summary.get("error").is_none(),
+            "full shadow sync must succeed, got: {summary}"
+        );
+        assert_eq!(summary["full"], true);
+        assert_eq!(summary["movies_upserted"], 1);
+        assert!(summary["episodes_upserted"].as_u64().unwrap_or(0) >= 2);
+        assert!(summary["stale_deleted"].as_u64().unwrap_or(0) >= 1);
+
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT tmdb_id, season_number, episode_number FROM emby_shadow_episodes",
+        )
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap();
+        assert!(
+            rows.contains(&(693134, 0, 0)),
+            "full shadow sync MUST preserve movies (season=0, episode=0); rows={rows:?}"
+        );
+        assert!(
+            rows.contains(&(55501, 1, 3)),
+            "single-season episode omitting ParentIndexNumber must default to season 1; rows={rows:?}"
+        );
+        assert!(
+            !rows.contains(&(999999, 1, 99)),
+            "genuinely stale episode row must be pruned on full sync; rows={rows:?}"
+        );
     }
 }

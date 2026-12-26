@@ -32,7 +32,7 @@ use hexgate_services::{
     TransferProgress,
 };
 use hexgate_strm::{
-    resolve_account_key, resolve_effective_task_for_driver, resolve_strm_output_path,
+    resolve_effective_task_for_driver, resolve_strm_output_path,
     scoped_baseline_task_key_for_task, StrmRunOptions,
 };
 use hexgate_subscription::{extract_115_share_code, inspect_resource_links};
@@ -479,6 +479,27 @@ fn effective_proxy_for_storage_test<'a>(
     }
 }
 
+fn effective_proxy_for_115_cookie_test(
+    extra: &BTreeMap<String, Value>,
+    global_proxy: Option<&str>,
+) -> Option<String> {
+    let instance_proxy = {
+        let p = json_extra_str(extra, "proxy_url");
+        if !p.is_empty() {
+            p
+        } else {
+            json_extra_str(extra, "proxy")
+        }
+    };
+    if !instance_proxy.is_empty() {
+        return Some(instance_proxy);
+    }
+    global_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 async fn test_ephemeral_driver(
     drv: Arc<dyn StorageDriver>,
     display_name: &str,
@@ -667,14 +688,12 @@ async fn test_storage(
                     }
                 };
                 if !cookie.is_empty() {
-                    let cfg = state.config_snapshot();
-                    let proxy = (!cfg.system.proxy.trim().is_empty())
-                        .then_some(cfg.system.proxy.as_str());
+                    let proxy = effective_proxy_for_115_cookie_test(&req.extra, global_proxy);
                     let qps = cfg.cookies.qps.max(0.5);
                     let drv = match Driver115::new_with_pacer_registry(
                         display_name.clone(),
                         &cookie,
-                        proxy,
+                        proxy.as_deref(),
                         state.budgets.clone(),
                         Some(state.pool115.pacers()),
                         qps,
@@ -3366,59 +3385,6 @@ fn common_cloud_ancestor(paths: &[String]) -> Option<String> {
     }
 }
 
-fn is_generic_115_driver_ref(name: &str) -> bool {
-    let t = name.trim();
-    t.is_empty()
-        || t.eq_ignore_ascii_case("115")
-        || t.eq_ignore_ascii_case("p115")
-        || t.eq_ignore_ascii_case("dual115")
-        || t.eq_ignore_ascii_case("115open")
-}
-
-fn resolve_strm_account_key(
-    state: &AppState,
-    cfg: &HexgateConfig,
-    task: &hexgate_core::StrmTaskConfig,
-    driver: &dyn StorageDriver,
-) -> String {
-    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
-        let target_name = strip_115_account_prefix(&task.storage_name);
-        if !is_generic_115_driver_ref(&target_name) {
-            if let Some(uid) = state.pool115.resolve_uid_by_account_ref(&target_name) {
-                return format!("uid:{uid}");
-            }
-            if let Some(uid) = resolve_115_account_uid(state, &target_name) {
-                return format!("uid:{uid}");
-            }
-        }
-        let matched = if !is_generic_115_driver_ref(&target_name) {
-            cfg.cookies
-                .main_cookies
-                .iter()
-                .chain(cfg.cookies.guest_cookies.iter())
-                .find(|a| {
-                    a.enabled
-                        && (a.name.trim().eq_ignore_ascii_case(&target_name)
-                            || a.quota_key().eq_ignore_ascii_case(&target_name)
-                            || format!("cookie:{}", a.quota_key())
-                                .eq_ignore_ascii_case(&target_name))
-                })
-        } else {
-            cfg.cookies
-                .main_cookies
-                .iter()
-                .find(|a| a.enabled && !a.cookie.trim().is_empty())
-        };
-        if let Some(acct) = matched {
-            let qk = acct.quota_key();
-            if !qk.trim().is_empty() {
-                return qk;
-            }
-        }
-    }
-    resolve_account_key("", driver)
-}
-
 fn matching_strm_tasks_for_organizer(
     state: &AppState,
     cfg: &HexgateConfig,
@@ -3499,8 +3465,12 @@ async fn trigger_targeted_strm_for_paths(
             .get_binding_generation(&scope)
             .await
             .unwrap_or(1);
-        let acct_key =
-            resolve_strm_account_key(state, cfg, &effective_strm_task, driver.as_ref());
+        let acct_key = crate::state::resolve_strm_account_key(
+            state,
+            cfg,
+            &effective_strm_task,
+            driver.as_ref(),
+        );
         let effective_out = cfg.strm.effective_output_dir(&effective_strm_task);
         let scoped_key = scoped_baseline_task_key_for_task(
             &acct_key,
@@ -5998,10 +5968,9 @@ async fn apply_deletion_artifact_cleanup(
         if !is_strm && !is_explicit {
             continue;
         }
-        let Some(safe_path) =
-            resolve_safe_local_deletion_path(StdPath::new(strm_path), allowed_roots)
-        else {
-            match std::fs::symlink_metadata(strm_path) {
+        let path = StdPath::new(strm_path);
+        let Some(safe_path) = resolve_safe_local_deletion_path(path, allowed_roots) else {
+            match std::fs::symlink_metadata(path) {
                 Ok(_) => {
                     tracing::warn!(
                         path = %strm_path,
@@ -6013,7 +5982,20 @@ async fn apply_deletion_artifact_cleanup(
                         ));
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !crate::state::is_nonexistent_path_within_allowed_roots(path, allowed_roots)
+                    {
+                        tracing::warn!(
+                            path = %strm_path,
+                            "blocked missing pending deletion local artifact outside allowed roots or unsafe path"
+                        );
+                        if is_explicit {
+                            outcome.explicit_local_errors.push(format!(
+                                "blocked disallowed or unsafe missing local deletion path: {strm_path}"
+                            ));
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(
                         path = %strm_path,
@@ -10680,5 +10662,255 @@ mod tests {
             wd_explicit = wd_explicit.with_proxy_fallback(Some(p));
         }
         assert_eq!(wd_explicit.proxy_url, "http://corp-proxy:3128");
+    }
+
+    #[tokio::test]
+    async fn wave24_b3_not_found_outside_local_path_marks_local_only_failed() {
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let real_strm = dir.path().join("real_strm");
+        std::fs::create_dir_all(&real_strm).unwrap();
+
+        #[cfg(unix)]
+        let configured_strm = {
+            let link = dir.path().join("strm_link");
+            std::os::unix::fs::symlink(&real_strm, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let configured_strm = real_strm.clone();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.strm.output_dir = configured_strm.to_string_lossy().into_owned();
+            cfg.file_manager.local_roots.clear();
+        }
+
+        let past_due = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let outside_missing = "/etc/missing".to_owned();
+        let traversal_missing = format!("{}/../outside/missing.strm", configured_strm.display());
+        let valid_symlink_missing = configured_strm
+            .join("Movies")
+            .join("AlreadyDeleted.strm")
+            .to_string_lossy()
+            .into_owned();
+
+        let mk_row = |local_path: String, reason: &str| PendingDeletionRow {
+            id: 0,
+            source: "emby".into(),
+            driver_name: "local".into(),
+            remote_file_id: String::new(),
+            remote_path: String::new(),
+            local_path,
+            size_bytes: 0,
+            reason: reason.into(),
+            status: "pending".into(),
+            purge_after: past_due.clone(),
+            error_message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let id_outside = state
+            .store
+            .enqueue_pending_deletion(&mk_row(outside_missing.clone(), "outside-missing"))
+            .await
+            .unwrap();
+        let id_traversal = state
+            .store
+            .enqueue_pending_deletion(&mk_row(traversal_missing.clone(), "traversal-missing"))
+            .await
+            .unwrap();
+        let id_valid_symlink = state
+            .store
+            .enqueue_pending_deletion(&mk_row(valid_symlink_missing.clone(), "symlink-root-missing"))
+            .await
+            .unwrap();
+
+        let (st, res) = post_json(
+            &app,
+            "/api/deletions/pending/purge-due",
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "purge-due failed: {res}");
+        assert_eq!(res["purged"], 1, "res={res}");
+        assert_eq!(res["failed"], 2, "res={res}");
+
+        let row_outside = state
+            .store
+            .get_pending_deletion(id_outside)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row_outside.status, "failed",
+            "missing outside path /etc/missing must mark local_only row failed"
+        );
+        assert!(!row_outside.error_message.trim().is_empty());
+
+        let row_traversal = state
+            .store
+            .get_pending_deletion(id_traversal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row_traversal.status, "failed",
+            "missing .. traversal path must mark local_only row failed"
+        );
+        assert!(!row_traversal.error_message.trim().is_empty());
+
+        let row_valid = state
+            .store
+            .get_pending_deletion(id_valid_symlink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row_valid.status, "purged",
+            "missing file inside legitimate symlinked STRM root must be allowed idempotently"
+        );
+
+        // Fail-closed check when allowed_roots is empty
+        let empty_item = mk_row(valid_symlink_missing.clone(), "empty-roots");
+        let empty_snap = DeletionArtifactSnapshot {
+            candidate_strm_paths: vec![valid_symlink_missing],
+            ..Default::default()
+        };
+        let empty_outcome =
+            apply_deletion_artifact_cleanup(&state, &empty_item, &empty_snap, &[]).await;
+        assert!(
+            !empty_outcome.explicit_local_errors.is_empty(),
+            "missing explicit local_path must be rejected when allowed_roots is empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave24_b3_test_storage_115_cookie_honors_instance_proxy_override() {
+        // 1. Direct helper coverage: proxy_url > proxy > global_proxy, plus direct/none/off overrides
+        let mut extra_url = BTreeMap::new();
+        extra_url.insert("proxy_url".into(), json!("http://127.0.0.1:8888"));
+        extra_url.insert("proxy".into(), json!("http://127.0.0.1:9999"));
+        assert_eq!(
+            effective_proxy_for_115_cookie_test(&extra_url, Some("http://127.0.0.1:7890"))
+                .as_deref(),
+            Some("http://127.0.0.1:8888")
+        );
+
+        let mut extra_alias = BTreeMap::new();
+        extra_alias.insert("proxy_url".into(), json!("   "));
+        extra_alias.insert("proxy".into(), json!("http://127.0.0.1:9999"));
+        assert_eq!(
+            effective_proxy_for_115_cookie_test(&extra_alias, Some("http://127.0.0.1:7890"))
+                .as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+
+        for direct_val in ["direct", "DIRECT", "none", "off"] {
+            let mut extra_direct = BTreeMap::new();
+            extra_direct.insert("proxy_url".into(), json!(direct_val));
+            let resolved =
+                effective_proxy_for_115_cookie_test(&extra_direct, Some("://bad-global-proxy"));
+            assert_eq!(resolved.as_deref(), Some(direct_val));
+            // Driver115 must accept the direct override without inheriting the malformed global proxy
+            let drv_res = Driver115::new_with_pacer_registry(
+                "115-direct-test",
+                "UID=123456_A1_1; CID=testcid; SEID=testseid",
+                resolved.as_deref(),
+                Default::default(),
+                None,
+                1.0,
+                1.0,
+                0,
+            );
+            assert!(
+                drv_res.is_ok(),
+                "Driver115 must accept {direct_val} override, got {:?}",
+                drv_res.err()
+            );
+        }
+
+        let empty_extra = BTreeMap::new();
+        assert_eq!(
+            effective_proxy_for_115_cookie_test(&empty_extra, Some("http://127.0.0.1:7890"))
+                .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(effective_proxy_for_115_cookie_test(&empty_extra, Some("  ")), None);
+        assert_eq!(effective_proxy_for_115_cookie_test(&empty_extra, None), None);
+
+        // 2. End-to-end `/api/storages/test` route verification (zero external network IO via invalid proxy sentinels)
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "://bad-global-proxy".into();
+        }
+
+        // Instance extra.proxy_url overrides cfg.system.proxy
+        let (st1, j1) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "type": "115",
+                "storage": "main115",
+                "cookie": "UID=123456_A1_1; CID=testcid; SEID=testseid",
+                "extra": {
+                    "proxy_url": "://bad-instance-proxy",
+                    "proxy": "://bad-alias-proxy"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::BAD_GATEWAY, "j1={j1}");
+        let err1 = j1["error"].as_str().unwrap_or_default();
+        assert!(
+            err1.contains("://bad-instance-proxy"),
+            "expected instance extra.proxy_url to take precedence, got: {err1}"
+        );
+
+        // Instance extra.proxy overrides cfg.system.proxy when extra.proxy_url is blank
+        let (st2, j2) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "type": "115",
+                "storage": "main115",
+                "cookie": "UID=123456_A1_1; CID=testcid; SEID=testseid",
+                "extra": {
+                    "proxy_url": "  ",
+                    "proxy": "://bad-alias-proxy"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::BAD_GATEWAY, "j2={j2}");
+        let err2 = j2["error"].as_str().unwrap_or_default();
+        assert!(
+            err2.contains("://bad-alias-proxy"),
+            "expected instance extra.proxy to take precedence, got: {err2}"
+        );
+
+        // Empty instance proxy falls back to global cfg.system.proxy
+        let (st3, j3) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "type": "115",
+                "storage": "main115",
+                "cookie": "UID=123456_A1_1; CID=testcid; SEID=testseid",
+                "extra": {}
+            }),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::BAD_GATEWAY, "j3={j3}");
+        let err3 = j3["error"].as_str().unwrap_or_default();
+        assert!(
+            err3.contains("://bad-global-proxy"),
+            "expected fallback to cfg.system.proxy, got: {err3}"
+        );
     }
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header as http_header, HeaderMap, StatusCode, Uri};
+use axum::http::{header as http_header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -33,7 +33,7 @@ use hexgate_p115::{
 use hexgate_services::{normalize_storage_id, HexPoolStmCandidate};
 use hexgate_sources::extract_magnet_info_hash;
 use hexgate_strm::{
-    check_strm_ready, resolve_account_key, resolve_effective_task_for_driver,
+    check_strm_ready, resolve_effective_task_for_driver,
     scoped_baseline_task_key_for_task, AccountSyncTarget, StrmRunOptions, StrmRunReport,
 };
 use hexgate_upload::{
@@ -2553,6 +2553,25 @@ fn escape_html(raw: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn oauth_callback_html_response(status: StatusCode, body: impl Into<String>) -> Response {
+    let mut resp = (status, Html(body.into())).into_response();
+    resp.headers_mut().insert(
+        http_header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp.headers_mut()
+        .insert(http_header::PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+fn escape_inline_script_json(raw_json: &str) -> String {
+    raw_json
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 async fn open115_oauth_callback(
     State(app_state): State<AppState>,
     Query(q): Query<OpenCallbackQuery>,
@@ -2569,13 +2588,10 @@ async fn open115_oauth_callback(
     };
 
     let Some(pending) = pending else {
-        return (
+        return oauth_callback_html_response(
             StatusCode::BAD_REQUEST,
-            Html(
-                "<!doctype html><html><meta charset='utf-8'><body><h3>115 开放平台授权失败</h3><p>无效或已过期的 state 参数，请重新发起授权</p></body></html>",
-            ),
-        )
-            .into_response();
+            "<!doctype html><html><meta charset='utf-8'><body><h3>115 开放平台授权失败</h3><p>无效或已过期的 state 参数，请重新发起授权</p></body></html>",
+        );
     };
 
     if !q.error.trim().is_empty() {
@@ -2584,21 +2600,19 @@ async fn open115_oauth_callback(
         } else {
             q.error_description.trim()
         });
-        return (
+        return oauth_callback_html_response(
             StatusCode::BAD_REQUEST,
-            Html(format!(
+            format!(
                 "<!doctype html><html><meta charset='utf-8'><body><h3>115 开放平台授权失败</h3><p>{msg}</p></body></html>"
-            )),
-        )
-            .into_response();
+            ),
+        );
     }
     let code = q.code.trim();
     if code.is_empty() {
-        return (
+        return oauth_callback_html_response(
             StatusCode::BAD_REQUEST,
-            Html("<!doctype html><html><meta charset='utf-8'><body><h3>缺少授权码 code</h3></body></html>"),
-        )
-            .into_response();
+            "<!doctype html><html><meta charset='utf-8'><body><h3>缺少授权码 code</h3></body></html>",
+        );
     }
 
     let client_id = pending.client_id;
@@ -2610,11 +2624,10 @@ async fn open115_oauth_callback(
     let redirect_uri = pending.redirect_uri;
 
     if client_id.trim().is_empty() || client_secret.trim().is_empty() {
-        return (
+        return oauth_callback_html_response(
             StatusCode::BAD_REQUEST,
-            Html("<!doctype html><html><meta charset='utf-8'><body><h3>未配置 115 开放平台 client_id / client_secret</h3></body></html>"),
-        )
-            .into_response();
+            "<!doctype html><html><meta charset='utf-8'><body><h3>未配置 115 开放平台 client_id / client_secret</h3></body></html>",
+        );
     }
 
     let client = match build_open115_client_with_hook(
@@ -2627,13 +2640,12 @@ async fn open115_oauth_callback(
         Ok(c) => c,
         Err(e) => {
             let msg = escape_html(&e.to_string());
-            return (
+            return oauth_callback_html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Html(format!(
+                format!(
                     "<!doctype html><html><meta charset='utf-8'><body><h3>初始化 115 客户端失败</h3><p>{msg}</p></body></html>"
-                )),
-            )
-                .into_response();
+                ),
+            );
         }
     };
 
@@ -2650,13 +2662,12 @@ async fn open115_oauth_callback(
                 format!("115 开放平台 OAuth 换取访问令牌失败: {e}"),
                 Some(json!({ "action": "115open.oauth_failed" })),
             );
-            return (
+            return oauth_callback_html_response(
                 StatusCode::BAD_GATEWAY,
-                Html(format!(
+                format!(
                     "<!doctype html><html><meta charset='utf-8'><body><h3>115 授权换取令牌失败</h3><p>{msg}</p></body></html>"
-                )),
-            )
-                .into_response();
+                ),
+            );
         }
     };
 
@@ -2712,15 +2723,17 @@ async fn open115_oauth_callback(
         })),
     );
 
-    let payload_json = serde_json::to_string(&json!({
-        "type": "hexgate_115_open_oauth",
-        "access_token": bundle.access_token,
-        "refresh_token": bundle.refresh_token,
-        "expires_in": bundle.expires_in,
-        "user_id": resolved_uid,
-        "user_name": resolved_user_name,
-    }))
-    .unwrap_or_else(|_| "{}".into());
+    let payload_json = escape_inline_script_json(
+        &serde_json::to_string(&json!({
+            "type": "hexgate_115_open_oauth",
+            "access_token": bundle.access_token,
+            "refresh_token": bundle.refresh_token,
+            "expires_in": bundle.expires_in,
+            "user_id": resolved_uid,
+            "user_name": resolved_user_name,
+        }))
+        .unwrap_or_else(|_| "{}".into()),
+    );
 
     let escaped_at = escape_html(&bundle.access_token);
     let escaped_rt = escape_html(&bundle.refresh_token);
@@ -2733,7 +2746,7 @@ async fn open115_oauth_callback(
          <script>try{{if(window.opener){{window.opener.postMessage({payload_json}, window.location.origin);}}}}catch(e){{}}</script>\
          </body></html>"
     );
-    Html(html).into_response()
+    oauth_callback_html_response(StatusCode::OK, html)
 }
 
 fn is_storage_plugin_instance(inst: &hexgate_core::config::PluginInstanceConfig) -> bool {
@@ -4029,57 +4042,18 @@ fn effective_strm_output_dir(task: &StrmTaskConfig, global_cfg: &StrmConfig) -> 
     global_cfg.effective_output_dir(task)
 }
 
-fn resolve_strm_account_key(
-    state: &AppState,
-    task: &StrmTaskConfig,
-    driver: &dyn StorageDriver,
-) -> String {
-    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
-        let target_name = normalize_storage_id(&task.storage_name).trim().to_owned();
-        if !is_generic_115_ref(&target_name)
-            && let Some(uid) = state.pool115.resolve_uid_by_account_ref(&target_name)
-        {
-            return format!("uid:{uid}");
-        }
-        let cookies_cfg = state.config.read().cookies.clone();
-        let matched = if !is_generic_115_ref(&target_name) {
-            cookies_cfg
-                .main_cookies
-                .iter()
-                .find(|a| a.enabled && a.name.trim().eq_ignore_ascii_case(&target_name))
-        } else {
-            cookies_cfg
-                .main_cookies
-                .iter()
-                .find(|a| a.enabled && !a.cookie.trim().is_empty())
-        };
-        if let Some(acct) = matched {
-            let qk = acct.quota_key();
-            if !qk.trim().is_empty() {
-                return qk;
-            }
-        }
-    }
-    resolve_account_key("", driver)
-}
-
 async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
-    let (task, strm_cfg, system_host, lux_cfg, emby_cfg) = {
-        let cfg = state.config.read();
-        let Some(task) = cfg.strm.tasks.get(index).cloned() else {
-            return api_err(
-                StatusCode::NOT_FOUND,
-                format!("strm task #{index} not found"),
-            );
-        };
-        (
-            task,
-            cfg.strm.clone(),
-            cfg.system.host.clone(),
-            cfg.lux.clone(),
-            cfg.emby.clone(),
-        )
+    let cfg = state.config_snapshot();
+    let Some(task) = cfg.strm.tasks.get(index).cloned() else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("strm task #{index} not found"),
+        );
     };
+    let strm_cfg = cfg.strm.clone();
+    let system_host = cfg.system.host.clone();
+    let lux_cfg = cfg.lux.clone();
+    let emby_cfg = cfg.emby.clone();
 
     let storage_key = if task.storage_name.trim().is_empty() {
         "115"
@@ -4109,7 +4083,12 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
     };
 
     let effective_output_dir = effective_strm_output_dir(&effective_task, &strm_cfg);
-    let account_key = resolve_strm_account_key(&state, &effective_task, driver.as_ref());
+    let account_key = crate::state::resolve_strm_account_key(
+        &state,
+        &cfg,
+        &effective_task,
+        driver.as_ref(),
+    );
     let scoped_key = scoped_baseline_task_key_for_task(
         &account_key,
         &effective_task.name,
@@ -4595,6 +4574,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                         && !rep.cancelled
                         && !rep.strm_paths.is_empty()
                     {
+                        let cfg_snapshot = bg_state.config_snapshot();
                         let matched_strm = matching_strm_tasks_for_organizer(
                             &bg_state,
                             &strm_cfg,
@@ -4630,8 +4610,9 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                                 .get_binding_generation(&scope)
                                 .await
                                 .unwrap_or(1);
-                            let strm_account_key = resolve_strm_account_key(
+                            let strm_account_key = crate::state::resolve_strm_account_key(
                                 &bg_state,
+                                &cfg_snapshot,
                                 &effective_strm_task,
                                 strm_drv.as_ref(),
                             );
@@ -7623,5 +7604,155 @@ mod tests {
         assert_eq!(j2["baselines_cleared"], 1);
         assert_eq!(count_for(scoped_b.clone()).await, 0, "TaskB scoped dedup key must be cleared");
         assert_eq!(count_for(acct.to_owned()).await, 1, "Account-level dedup key must still stay intact");
+    }
+
+    #[tokio::test]
+    async fn wave24_b3_open115_oauth_callback_escapes_script_and_sets_no_store() {
+        // 1. Helper unit checks for `<`, `>`, U+2028, U+2029 escaping
+        let escaped = escape_inline_script_json("{\"u\":\"</script><script>alert(1)</script>\u{2028}\u{2029}\"}");
+        assert!(!escaped.contains('<'));
+        assert!(!escaped.contains('>'));
+        assert!(!escaped.contains('\u{2028}'));
+        assert!(!escaped.contains('\u{2029}'));
+        assert!(escaped.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
+        assert!(escaped.contains("\\u2028\\u2029"));
+
+        // 2. Mock Open115 server returning a hostile nickname containing `</script>` and line separators
+        let mock = Router::new()
+            .route(
+                "/open/user/info",
+                get(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "user_id": "115009",
+                            "user_name": "evil</script><script>alert(1)</script>\u{2028}\u{2029}"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open/authCodeToToken",
+                post(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "access_token": "oauth-xss-access",
+                            "refresh_token": "oauth-xss-refresh",
+                            "expires_in": 7200
+                        }
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let mock_base = format!("http://{addr}");
+
+        let (_dir, state, app, tok) = setup().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.open_platform.client_id = "test-cid".into();
+            cfg.open_platform.client_secret = "test-secret".into();
+            cfg.open_platform.redirect_uri = "http://localhost:2084/api/115/open/callback".into();
+            for key in ["api_base", "auth_base", "qrcode_base"] {
+                cfg.open_platform.extra.insert(
+                    key.into(),
+                    serde_yaml_ng::Value::String(mock_base.clone()),
+                );
+            }
+        }
+
+        // 3. Error HTML response (invalid state) must set Cache-Control: no-store & Pragma: no-cache
+        let err_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/115/open/callback?code=abc&state=forged-state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            err_resp
+                .headers()
+                .get(header::PRAGMA)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // 4. Success HTML response must escape inline <script> JSON payload & set no-store headers
+        let (st_auth, raw_auth) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/open/authorize_url",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_auth, StatusCode::OK, "raw_auth={raw_auth}");
+        let j_auth: Value = serde_json::from_str(&raw_auth).unwrap();
+        let oauth_state = j_auth["oauth_state"].as_str().unwrap().to_owned();
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/115/open/callback?code=goodcode&state={oauth_state}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::PRAGMA)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let ok_html = String::from_utf8_lossy(&ok_bytes);
+        assert!(
+            !ok_html.contains("evil</script>"),
+            "raw </script> breakout must be escaped in inline script: {ok_html}"
+        );
+        assert!(
+            !ok_html.contains("<script>alert(1)</script>"),
+            "raw <script> injection must be escaped: {ok_html}"
+        );
+        assert!(
+            !ok_html.contains('\u{2028}') && !ok_html.contains('\u{2029}'),
+            "raw U+2028/U+2029 line separators must be escaped"
+        );
+        assert!(
+            ok_html.contains("evil\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\\u2028\\u2029"),
+            "escaped JSON payload must remain intact for postMessage: {ok_html}"
+        );
     }
 }

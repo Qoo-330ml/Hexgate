@@ -679,16 +679,9 @@ fn build_pt_source_from_instance(
             .and_then(|v| v.as_bool())
             .unwrap_or(def)
     };
-    let token = if !inst.token.trim().is_empty() {
-        inst.token.clone()
-    } else {
-        let cookie = extra_str("cookie");
-        if !cookie.is_empty() {
-            cookie
-        } else {
-            extra_str("api_key")
-        }
-    };
+    let token = inst.token.trim().to_owned();
+    let cookie = extra_str("cookie");
+    let api_key = extra_str("api_key");
     let proxy_url = {
         let p = extra_str("proxy_url");
         if !p.is_empty() {
@@ -717,6 +710,8 @@ fn build_pt_source_from_instance(
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
         token,
+        cookie,
+        api_key,
         passkey: extra_str("passkey"),
         rss_url: extra_str("rss_url"),
         feed_mode: extra_str("feed_mode"),
@@ -12651,6 +12646,159 @@ fn resolve_batch_active_part_nums(
     HashMap::new()
 }
 
+fn normalize_non_queued_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("queued") {
+        return None;
+    }
+    Some(normalize_info_hash(trimmed).unwrap_or_else(|| trimmed.to_ascii_lowercase()))
+}
+
+async fn resolve_submitted_torrent_hash(
+    dl: &Arc<dyn hexgate_sources::DownloaderClient>,
+    submitted_hash: &str,
+    fallback_hash: &str,
+    url: &str,
+    candidate_info_hash: Option<&str>,
+    name_hints: &[&str],
+) -> String {
+    if let Some(h) = normalize_non_queued_hash(submitted_hash) {
+        return h;
+    }
+    if let Some(h) = normalize_non_queued_hash(fallback_hash) {
+        return h;
+    }
+    if let Some(h) = extract_magnet_info_hash(url) {
+        return h;
+    }
+    if let Some(h) = candidate_info_hash.and_then(normalize_non_queued_hash) {
+        return h;
+    }
+    let clean_hints: Vec<&str> = name_hints
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean_hints.is_empty()
+        && let Ok(tasks) = dl.list_tasks().await
+    {
+        for task in tasks {
+            let tname = task.name.trim();
+            if tname.is_empty() {
+                continue;
+            }
+            if clean_hints.iter().any(|h| tname.eq_ignore_ascii_case(h))
+                && let Some(h) = normalize_non_queued_hash(&task.info_hash)
+                    .or_else(|| normalize_non_queued_hash(&task.hash))
+            {
+                return h;
+            }
+        }
+    }
+    String::new()
+}
+
+/// D3-P1-1: Wait briefly for downloader file metadata, apply selective file selection with
+/// up to 5 short-backoff retries, and ONLY resume when selection is explicitly confirmed.
+/// If selection fails, NEVER call `dl.resume`; clean up our own newly-added paused torrent
+/// (`!already_exists`) via `dl.delete(&[hash], true)` and return `Err`.
+async fn apply_pt_file_selection_with_retry(
+    dl: &Arc<dyn hexgate_sources::DownloaderClient>,
+    info_hash: &str,
+    selected_usize: &[usize],
+    already_exists: bool,
+    paused_for_selection: bool,
+) -> std::result::Result<(), String> {
+    let hash = info_hash.trim().to_ascii_lowercase();
+    if hash.is_empty() || hash.eq_ignore_ascii_case("queued") {
+        return Err("提交种子后未能获取有效 info_hash，无法执行挑集（已禁止恢复下载）".into());
+    }
+    if selected_usize.is_empty() {
+        return Ok(());
+    }
+
+    let want_set: HashSet<usize> = selected_usize.iter().copied().collect();
+    let poll_delays_ms: [u64; 5] = [0, 30, 60, 120, 200];
+    let mut files_ready = false;
+    let mut detail_unsupported = false;
+    let mut latest_files: Vec<hexgate_sources::DownloaderFile> = Vec::new();
+
+    for (idx, delay_ms) in poll_delays_ms.iter().enumerate() {
+        if idx > 0 && *delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        }
+        match dl.get_task_detail(&hash, true, false, false).await {
+            Ok(Some(detail)) if !detail.files.is_empty() => {
+                files_ready = true;
+                latest_files = detail.files;
+                break;
+            }
+            Err(HexError::Unsupported(_)) => {
+                detail_unsupported = true;
+                break;
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    let select_delays_ms: [u64; 5] = [0, 30, 60, 120, 200];
+    let mut selection_succeeded = false;
+    let mut last_err = String::from("下载器未确认文件挑集生效");
+
+    for (idx, delay_ms) in select_delays_ms.iter().enumerate() {
+        if idx > 0 && *delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        }
+        match dl.set_file_selection(&hash, selected_usize).await {
+            Ok(true) => {
+                selection_succeeded = true;
+                break;
+            }
+            Ok(false) => {
+                if !detail_unsupported
+                    && let Ok(Some(detail)) = dl.get_task_detail(&hash, true, false, false).await
+                    && !detail.files.is_empty()
+                {
+                    files_ready = true;
+                    latest_files = detail.files;
+                }
+                if files_ready
+                    && !latest_files.is_empty()
+                    && latest_files
+                        .iter()
+                        .all(|f| f.selected == want_set.contains(&f.index))
+                {
+                    selection_succeeded = true;
+                    break;
+                }
+                last_err = "set_file_selection 返回 false（文件列表未就绪或挑集未生效）".into();
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    if selection_succeeded {
+        if paused_for_selection
+            && let Err(e) = dl.resume(std::slice::from_ref(&hash)).await
+        {
+            tracing::warn!(
+                downloader_id = %dl.id(),
+                info_hash = %hash,
+                error = %e,
+                "failed to resume torrent after selective file selection"
+            );
+        }
+        Ok(())
+    } else {
+        if !already_exists {
+            let _ = dl.delete(std::slice::from_ref(&hash), true).await;
+        }
+        Err(format!("PT 种子挑集失败，已中止并禁止恢复下载: {last_err}"))
+    }
+}
+
 pub(crate) async fn execute_subscription_dispatch(
     state: &AppState,
     sub_id: i64,
@@ -12988,6 +13136,14 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         info_hash: String,
         selected_files: Vec<i64>,
         selected_file_names: Vec<String>,
+        already_exists: bool,
+    }
+
+    #[derive(Clone)]
+    enum PtExecResult {
+        Delivered(PtExecOutcome),
+        Skipped(String),
+        Err(String),
     }
 
     #[derive(Clone)]
@@ -13002,8 +13158,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     let mut hexpool_cache: HashMap<String, std::result::Result<HexpoolExecOutcome, String>> =
         HashMap::new();
     let mut offline_cache: HashMap<String, std::result::Result<String, String>> = HashMap::new();
-    let mut dl_cache: HashMap<(String, String), std::result::Result<PtExecOutcome, String>> =
-        HashMap::new();
+    let mut dl_cache: HashMap<(String, String), PtExecResult> = HashMap::new();
     let mut unlock_cache: HashMap<(String, String), std::result::Result<UnlockExecOutcome, String>> =
         HashMap::new();
     let mut hexpool_quota_exhausted = false;
@@ -13054,6 +13209,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         upgrade_from_storage_id: String,
         upgrade_from_file_path: String,
         upgrade_from_quality: Option<QualitySnapshot>,
+        per_unit_upgrade: HashMap<i64, hexgate_subscription::orchestrator::UnitUpgradeMeta>,
+        owned_by_hexgate: bool,
     }
     let mut record_batches: BTreeMap<(String, String, String), RecordedBatch> = BTreeMap::new();
 
@@ -13066,6 +13223,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         snapshot_id: i64,
         selected_files: Vec<i64>,
         selected_file_names: Vec<String>,
+        owned_by_hexgate: bool,
     }
 
     enum DispatchUnitResult {
@@ -13437,6 +13595,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     snapshot_id: out.snapshot_id,
                                     selected_files: Vec::new(),
                                     selected_file_names: Vec::new(),
+                                    owned_by_hexgate: true,
                                 }),
                                 Err(err) => DispatchUnitResult::Failed {
                                     attempt_channel: "hexpool_rapid".into(),
@@ -13871,6 +14030,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                             snapshot_id,
                                             selected_files: Vec::new(),
                                             selected_file_names,
+                                            owned_by_hexgate: true,
                                         })
                                     }
                                 }
@@ -13950,6 +14110,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                         snapshot_id: 0,
                                         selected_files: Vec::new(),
                                         selected_file_names: Vec::new(),
+                                        owned_by_hexgate: true,
                                     })
                                 }
                                 Err(err) => DispatchUnitResult::Failed {
@@ -13963,7 +14124,18 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     PlannedDelivery::Downloader { dl, url, is_pt } => {
                         let dl_id = dl.id().to_owned();
                         let m = format!("downloader:{dl_id}");
-                        let cache_key = (dl_id.clone(), url.clone());
+                        let candidate_info_hash = normalize_non_queued_hash(&routed_input.info_hash)
+                            .or_else(|| normalize_non_queued_hash(&scored.input.info_hash));
+                        let effective_url = if url.trim().is_empty() {
+                            if let Some(ref h) = candidate_info_hash {
+                                format!("magnet:?xt=urn:btih:{h}")
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            url.trim().to_owned()
+                        };
+                        let cache_key = (dl_id.clone(), effective_url.clone());
                         let res = if let Some(cached) = dl_cache.get(&cache_key) {
                             cached.clone()
                         } else {
@@ -13977,23 +14149,34 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 tags: vec!["Hexgate".into(), "subscription".into()],
                                 ..Default::default()
                             };
-                            let submitted = if url.to_ascii_lowercase().starts_with("magnet:?") {
-                                dl.add_url_with_options(&url, &opts)
-                                    .await
-                                    .map(|r| {
-                                        let ih = if !r.info_hash.is_empty() {
-                                            r.info_hash
+                            let submitted = if effective_url.is_empty() {
+                                PtExecResult::Err("PT/BT 候选缺少有效下载链接或 info_hash".into())
+                            } else if effective_url.to_ascii_lowercase().starts_with("magnet:?") {
+                                match dl.add_url_with_options(&effective_url, &opts).await {
+                                    Ok(r) => {
+                                        let resolved_ih = resolve_submitted_torrent_hash(
+                                            &dl,
+                                            &r.info_hash,
+                                            "",
+                                            &effective_url,
+                                            candidate_info_hash.as_deref(),
+                                            &[&r.name, &scored.input.title],
+                                        )
+                                        .await;
+                                        let ih = if resolved_ih.is_empty() {
+                                            "queued".to_owned()
                                         } else {
-                                            extract_magnet_info_hash(&url)
-                                                .unwrap_or_else(|| "queued".into())
+                                            resolved_ih
                                         };
-                                        PtExecOutcome {
+                                        PtExecResult::Delivered(PtExecOutcome {
                                             info_hash: ih,
                                             selected_files: Vec::new(),
                                             selected_file_names: Vec::new(),
-                                        }
-                                    })
-                                    .map_err(|e| e.to_string())
+                                            already_exists: r.already_exists,
+                                        })
+                                    }
+                                    Err(e) => PtExecResult::Err(e.to_string()),
+                                }
                             } else {
                                 // Fetch binary .torrent bytes & run PT selective file selection!
                                 // P1-20: Forward `source_instance_id` & `external_id` so M-Team
@@ -14002,13 +14185,15 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     state,
                                     scored.input.source_instance_id.trim(),
                                     scored.input.external_id.trim(),
-                                    &url,
+                                    &effective_url,
                                 )
                                 .await
                                 {
                                     Ok(FetchedTorrentPayload::Torrent { bytes, meta }) => {
+                                        let total_files = meta.files.len();
                                         let mut selected_i64: Vec<i64> = Vec::new();
                                         let mut selected_names: Vec<String> = Vec::new();
+                                        let mut file_mismatch = false;
                                         if let Some(ref media_row) = media_opt
                                             && !meta.files.is_empty()
                                             && !batch_wanted.is_empty()
@@ -14024,105 +14209,167 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                     progress: 0.0,
                                                 })
                                                 .collect();
-                                            if let Ok(plan) = select_pt_torrent_files_for_wanted(
+                                            let has_video_files = meta
+                                                .files
+                                                .iter()
+                                                .any(|f| is_video_file(&f.path));
+                                            match select_pt_torrent_files_for_wanted(
                                                 media_row,
                                                 &seasons,
                                                 &batch_wanted,
                                                 &pt_files,
-                                            ) && !plan.selected_file_indexes.is_empty()
-                                            {
-                                                let sel_set: HashSet<i64> = plan
-                                                    .selected_file_indexes
-                                                    .iter()
-                                                    .copied()
-                                                    .collect();
-                                                selected_names = meta
-                                                    .files
-                                                    .iter()
-                                                    .filter(|f| sel_set.contains(&(f.index as i64)))
-                                                    .map(|f| f.path.clone())
-                                                    .collect();
-                                                selected_i64 = plan.selected_file_indexes;
+                                            ) {
+                                                Ok(plan) if !plan.selected_file_indexes.is_empty() => {
+                                                    let sel_set: HashSet<i64> = plan
+                                                        .selected_file_indexes
+                                                        .iter()
+                                                        .copied()
+                                                        .collect();
+                                                    selected_names = meta
+                                                        .files
+                                                        .iter()
+                                                        .filter(|f| {
+                                                            sel_set.contains(&(f.index as i64))
+                                                        })
+                                                        .map(|f| f.path.clone())
+                                                        .collect();
+                                                    selected_i64 = plan.selected_file_indexes;
+                                                }
+                                                Ok(_) if has_video_files => {
+                                                    file_mismatch = true;
+                                                }
+                                                _ => {}
                                             }
                                         }
-                                        if !selected_i64.is_empty()
-                                            && selected_i64.len() < meta.files.len()
-                                        {
-                                            opts.paused = true;
-                                        }
-                                        let add_res =
-                                            match dl.add_torrent_bytes(&bytes, &opts).await {
-                                                Ok(r) => Ok(if !r.info_hash.is_empty() {
-                                                    r.info_hash
-                                                } else {
-                                                    meta.info_hash
-                                                }),
-                                                Err(HexError::Unsupported(_)) if !is_pt => dl
-                                                    .add_url_with_options(&url, &opts)
-                                                    .await
-                                                    .map(|r| {
-                                                        if !r.info_hash.is_empty() {
-                                                            r.info_hash
-                                                        } else {
-                                                            meta.info_hash
+                                        // D3-P2-1: Refuse submitting video torrents with 0 wanted matches
+                                        // instead of falling back to full-pack download.
+                                        if file_mismatch {
+                                            tracing::warn!(
+                                                subscription_id = sub_id,
+                                                title = %scored.input.title,
+                                                "pt_file_mismatch: torrent contains video files but matched 0 wanted units; blocking full-pack download"
+                                            );
+                                            let _ = state
+                                                .store
+                                                .record_subscription_activity(
+                                                    &SubscriptionActivityRow {
+                                                        subscription_id: sub_id,
+                                                        wanted_item_id: (decision.wanted_id > 0)
+                                                            .then_some(decision.wanted_id),
+                                                        event_type: "pt_file_mismatch".into(),
+                                                        summary: format!(
+                                                            "PT 种子含视频文件但未匹配任何缺失剧集，已拦截禁止全包下载: {}",
+                                                            scored.input.title
+                                                        ),
+                                                        ..Default::default()
+                                                    },
+                                                )
+                                                .await;
+                                            PtExecResult::Skipped(
+                                                "pt_file_mismatch: 种子内视频文件与当前缺失剧集不匹配，已拦截禁止全包下载".into(),
+                                            )
+                                        } else {
+                                            // D3-P1-1: Pause on submit ONLY when partial file selection is required.
+                                            let paused_for_selection = !selected_i64.is_empty()
+                                                && (total_files == 0
+                                                    || selected_i64.len() < total_files);
+                                            if paused_for_selection {
+                                                opts.paused = true;
+                                            }
+                                            let add_res =
+                                                match dl.add_torrent_bytes(&bytes, &opts).await {
+                                                    Ok(r) => Ok(r),
+                                                    Err(HexError::Unsupported(_)) if !is_pt => dl
+                                                        .add_url_with_options(&effective_url, &opts)
+                                                        .await
+                                                        .map_err(|e| e.to_string()),
+                                                    Err(e) => Err(e.to_string()),
+                                                };
+                                            match add_res {
+                                                Ok(r) => {
+                                                    let already_exists = r.already_exists;
+                                                    let ih = resolve_submitted_torrent_hash(
+                                                        &dl,
+                                                        &r.info_hash,
+                                                        &meta.info_hash,
+                                                        &effective_url,
+                                                        candidate_info_hash.as_deref(),
+                                                        &[&r.name, &meta.name, &scored.input.title],
+                                                    )
+                                                    .await;
+                                                    if paused_for_selection {
+                                                        let sel_usize: Vec<usize> = selected_i64
+                                                            .iter()
+                                                            .filter_map(|&i| usize::try_from(i).ok())
+                                                            .collect();
+                                                        match apply_pt_file_selection_with_retry(
+                                                            &dl,
+                                                            &ih,
+                                                            &sel_usize,
+                                                            already_exists,
+                                                            true,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(()) => PtExecResult::Delivered(
+                                                                PtExecOutcome {
+                                                                    info_hash: ih,
+                                                                    selected_files: selected_i64,
+                                                                    selected_file_names:
+                                                                        selected_names,
+                                                                    already_exists,
+                                                                },
+                                                            ),
+                                                            Err(e) => PtExecResult::Err(e),
                                                         }
-                                                    })
-                                                    .map_err(|e| e.to_string()),
-                                                Err(e) => Err(e.to_string()),
-                                            };
-                                        match add_res {
-                                            Ok(ih) => {
-                                                if !selected_i64.is_empty()
-                                                    && !ih.trim().is_empty()
-                                                {
-                                                    let sel_usize: Vec<usize> = selected_i64
-                                                        .iter()
-                                                        .filter_map(|&i| usize::try_from(i).ok())
-                                                        .collect();
-                                                    if !sel_usize.is_empty() {
-                                                        let _ = dl
-                                                            .set_file_selection(&ih, &sel_usize)
-                                                            .await;
-                                                    }
-                                                    if opts.paused {
-                                                        let _ = dl
-                                                            .resume(std::slice::from_ref(&ih))
-                                                            .await;
+                                                    } else {
+                                                        PtExecResult::Delivered(PtExecOutcome {
+                                                            info_hash: ih,
+                                                            selected_files: selected_i64,
+                                                            selected_file_names: selected_names,
+                                                            already_exists,
+                                                        })
                                                     }
                                                 }
-                                                Ok(PtExecOutcome {
-                                                    info_hash: ih,
-                                                    selected_files: selected_i64,
-                                                    selected_file_names: selected_names,
-                                                })
+                                                Err(e) => PtExecResult::Err(e),
                                             }
-                                            Err(e) => Err(e),
                                         }
                                     }
                                     Ok(FetchedTorrentPayload::Magnet {
                                         url: mag,
                                         info_hash,
-                                    }) => dl
-                                        .add_url_with_options(&mag, &opts)
-                                        .await
-                                        .map(|r| {
-                                            let ih = if !r.info_hash.is_empty() {
-                                                r.info_hash
+                                    }) => match dl.add_url_with_options(&mag, &opts).await {
+                                        Ok(r) => {
+                                            let resolved_ih = resolve_submitted_torrent_hash(
+                                                &dl,
+                                                &r.info_hash,
+                                                &info_hash,
+                                                &mag,
+                                                candidate_info_hash.as_deref(),
+                                                &[&r.name, &scored.input.title],
+                                            )
+                                            .await;
+                                            let ih = if resolved_ih.is_empty() {
+                                                "queued".to_owned()
                                             } else {
-                                                info_hash
+                                                resolved_ih
                                             };
-                                            PtExecOutcome {
+                                            PtExecResult::Delivered(PtExecOutcome {
                                                 info_hash: ih,
                                                 selected_files: Vec::new(),
                                                 selected_file_names: Vec::new(),
-                                            }
-                                        })
-                                        .map_err(|e| e.to_string()),
-                                    Err(e) => Err(format!("拉取种子二进制载荷失败: {e}")),
+                                                already_exists: r.already_exists,
+                                            })
+                                        }
+                                        Err(e) => PtExecResult::Err(e.to_string()),
+                                    },
+                                    Err(e) => {
+                                        PtExecResult::Err(format!("拉取种子二进制载荷失败: {e}"))
+                                    }
                                 }
                             };
                             let submitted = match submitted {
-                                Ok(mut out) => {
+                                PtExecResult::Delivered(mut out) => {
                                     // If torrent metadata didn't yield files (e.g. magnet), inspect live
                                     // downloader file list when available and apply selective file selection!
                                     if out.selected_files.is_empty()
@@ -14146,40 +14393,104 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                 progress: f.progress,
                                             })
                                             .collect();
-                                        if let Ok(plan) = select_pt_torrent_files_for_wanted(
+                                        let has_video_files = detail
+                                            .files
+                                            .iter()
+                                            .any(|f| is_video_file(&f.name));
+                                        match select_pt_torrent_files_for_wanted(
                                             media_row,
                                             &seasons,
                                             &batch_wanted,
                                             &pt_files,
-                                        ) && !plan.selected_file_indexes.is_empty()
-                                        {
-                                            let sel_usize: Vec<usize> = plan
-                                                .selected_file_indexes
-                                                .iter()
-                                                .filter_map(|&i| usize::try_from(i).ok())
-                                                .collect();
-                                            if !sel_usize.is_empty() {
-                                                let _ = dl
-                                                    .set_file_selection(&out.info_hash, &sel_usize)
-                                                    .await;
+                                        ) {
+                                            Ok(plan) if !plan.selected_file_indexes.is_empty() => {
+                                                let total_live_files = detail.files.len();
+                                                let needs_partial_selection = total_live_files == 0
+                                                    || plan.selected_file_indexes.len()
+                                                        < total_live_files;
+                                                let sel_usize: Vec<usize> = plan
+                                                    .selected_file_indexes
+                                                    .iter()
+                                                    .filter_map(|&i| usize::try_from(i).ok())
+                                                    .collect();
+                                                let sel_res = if needs_partial_selection
+                                                    && !sel_usize.is_empty()
+                                                {
+                                                    apply_pt_file_selection_with_retry(
+                                                        &dl,
+                                                        &out.info_hash,
+                                                        &sel_usize,
+                                                        out.already_exists,
+                                                        false,
+                                                    )
+                                                    .await
+                                                } else {
+                                                    Ok(())
+                                                };
+                                                match sel_res {
+                                                    Ok(()) => {
+                                                        let sel_set: HashSet<i64> = plan
+                                                            .selected_file_indexes
+                                                            .iter()
+                                                            .copied()
+                                                            .collect();
+                                                        out.selected_file_names = detail
+                                                            .files
+                                                            .iter()
+                                                            .filter(|f| {
+                                                                sel_set.contains(&(f.index as i64))
+                                                            })
+                                                            .map(|f| f.name.clone())
+                                                            .collect();
+                                                        out.selected_files =
+                                                            plan.selected_file_indexes;
+                                                        PtExecResult::Delivered(out)
+                                                    }
+                                                    Err(e) => PtExecResult::Err(e),
+                                                }
                                             }
-                                            let sel_set: HashSet<i64> = plan
-                                                .selected_file_indexes
-                                                .iter()
-                                                .copied()
-                                                .collect();
-                                            out.selected_file_names = detail
-                                                .files
-                                                .iter()
-                                                .filter(|f| sel_set.contains(&(f.index as i64)))
-                                                .map(|f| f.name.clone())
-                                                .collect();
-                                            out.selected_files = plan.selected_file_indexes;
+                                            Ok(_) if has_video_files => {
+                                                if !out.already_exists {
+                                                    let _ = dl
+                                                        .delete(
+                                                            std::slice::from_ref(&out.info_hash),
+                                                            true,
+                                                        )
+                                                        .await;
+                                                }
+                                                tracing::warn!(
+                                                    subscription_id = sub_id,
+                                                    title = %scored.input.title,
+                                                    "pt_file_mismatch: live magnet files contain video but matched 0 wanted units; cleaned up"
+                                                );
+                                                let _ = state
+                                                    .store
+                                                    .record_subscription_activity(
+                                                        &SubscriptionActivityRow {
+                                                            subscription_id: sub_id,
+                                                            wanted_item_id: (decision.wanted_id
+                                                                > 0)
+                                                            .then_some(decision.wanted_id),
+                                                            event_type: "pt_file_mismatch".into(),
+                                                            summary: format!(
+                                                                "PT 磁力种子含视频文件但未匹配任何缺失剧集，已拦截禁止全包下载: {}",
+                                                                scored.input.title
+                                                            ),
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                    .await;
+                                                PtExecResult::Skipped(
+                                                    "pt_file_mismatch: 磁力种子内视频文件与当前缺失剧集不匹配，已拦截禁止全包下载".into(),
+                                                )
+                                            }
+                                            _ => PtExecResult::Delivered(out),
                                         }
+                                    } else {
+                                        PtExecResult::Delivered(out)
                                     }
-                                    Ok(out)
                                 }
-                                Err(e) => Err(e),
+                                other => other,
                             };
                             dl_cache.insert(cache_key, submitted.clone());
                             submitted
@@ -14187,17 +14498,23 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         (
                             m,
                             match res {
-                                Ok(out) => DispatchUnitResult::Delivered(DeliveredChannelInfo {
-                                    channel: "pt_upload".into(),
-                                    downloader_id: dl_id,
-                                    download_hash: out.info_hash,
-                                    offline_task_id: String::new(),
-                                    offline_url: String::new(),
-                                    snapshot_id: 0,
-                                    selected_files: out.selected_files,
-                                    selected_file_names: out.selected_file_names,
-                                }),
-                                Err(err) => DispatchUnitResult::Failed {
+                                PtExecResult::Delivered(out) => {
+                                    DispatchUnitResult::Delivered(DeliveredChannelInfo {
+                                        channel: "pt_upload".into(),
+                                        downloader_id: dl_id,
+                                        download_hash: out.info_hash,
+                                        offline_task_id: String::new(),
+                                        offline_url: String::new(),
+                                        snapshot_id: 0,
+                                        selected_files: out.selected_files,
+                                        selected_file_names: out.selected_file_names,
+                                        owned_by_hexgate: !out.already_exists,
+                                    })
+                                }
+                                PtExecResult::Skipped(reason) => {
+                                    DispatchUnitResult::Skipped(reason)
+                                }
+                                PtExecResult::Err(err) => DispatchUnitResult::Failed {
                                     attempt_channel: "pt_upload".into(),
                                     err,
                                     force_blacklist: false,
@@ -14229,6 +14546,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     snapshot_id: snap_id,
                     selected_files,
                     selected_file_names,
+                    owned_by_hexgate,
                 }) => {
                     let detail = if !dl_hash.is_empty() {
                         dl_hash.clone()
@@ -14244,6 +14562,33 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     );
                     let is_upgrade = decision.action == UnitEvalAction::UpgradeWash;
                     let wash = decision.wash_target.as_ref();
+                    let unit_upgrade_meta = hexgate_subscription::orchestrator::UnitUpgradeMeta {
+                        is_upgrade,
+                        upgrade_from_storage_id: if is_upgrade {
+                            wash.map(|w| w.old_storage_id.clone()).unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        upgrade_from_file_path: if is_upgrade {
+                            wash.map(|w| w.old_remote_path.clone()).unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        upgrade_from_quality: if is_upgrade {
+                            wash.and_then(|w| w.old_quality.clone())
+                        } else {
+                            None
+                        },
+                    };
+                    let eff_wanted_id = if decision.wanted_id > 0 {
+                        decision.wanted_id
+                    } else {
+                        all_wanted_rows
+                            .iter()
+                            .find(|w| w.season_number == season && w.episode_number == episode)
+                            .map(|w| w.id)
+                            .unwrap_or(0)
+                    };
                     let is_primary = scored.input.fingerprint == primary_fp;
                     let (eff_target_quality, eff_locked_series_key) = if is_primary {
                         (
@@ -14295,20 +14640,23 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         target_quality: eff_target_quality,
                         locked_series_key: eff_locked_series_key,
                         is_upgrade,
-                        upgrade_from_storage_id: wash
-                            .map(|w| w.old_storage_id.clone())
-                            .unwrap_or_default(),
-                        upgrade_from_file_path: wash
-                            .map(|w| w.old_remote_path.clone())
-                            .unwrap_or_default(),
-                        upgrade_from_quality: wash.and_then(|w| w.old_quality.clone()),
+                        upgrade_from_storage_id: unit_upgrade_meta.upgrade_from_storage_id.clone(),
+                        upgrade_from_file_path: unit_upgrade_meta.upgrade_from_file_path.clone(),
+                        upgrade_from_quality: unit_upgrade_meta.upgrade_from_quality.clone(),
+                        per_unit_upgrade: HashMap::new(),
+                        owned_by_hexgate,
                     });
+                    entry.is_upgrade |= is_upgrade;
+                    entry.owned_by_hexgate &= owned_by_hexgate;
                     entry.units.push((season, episode));
-                    if decision.wanted_id > 0 && !entry.wanted_ids.contains(&decision.wanted_id) {
-                        entry.wanted_ids.push(decision.wanted_id);
+                    if eff_wanted_id > 0 {
+                        if !entry.wanted_ids.contains(&eff_wanted_id) {
+                            entry.wanted_ids.push(eff_wanted_id);
+                            entry.wanted_units.push((eff_wanted_id, season, episode));
+                        }
                         entry
-                            .wanted_units
-                            .push((decision.wanted_id, season, episode));
+                            .per_unit_upgrade
+                            .insert(eff_wanted_id, unit_upgrade_meta);
                     }
 
                     delivered_count += 1;
@@ -14525,6 +14873,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             upgrade_from_storage_id: batch.upgrade_from_storage_id,
             upgrade_from_file_path: batch.upgrade_from_file_path,
             upgrade_from_quality: batch.upgrade_from_quality,
+            per_unit_upgrade: batch.per_unit_upgrade,
+            owned_by_hexgate: Some(batch.owned_by_hexgate),
             active_part_nums: Vec::new(),
             part_followup_pending: any_followup_pending,
             create_pipeline_job_for_cloud: is_instant_cloud && batch.snapshot_id > 0,
@@ -21729,5 +22079,614 @@ mod tests {
         let row_grabbed = state.store.get_wanted_item(w_grabbed).await.unwrap().unwrap();
         assert_eq!(row_grabbed.status, "grabbed");
         assert_eq!(row_grabbed.active_info_hash, "livehash");
+    }
+
+    struct Wave24MockDownloader {
+        id: String,
+        already_exists: std::sync::atomic::AtomicBool,
+        fail_selection: std::sync::atomic::AtomicBool,
+        added: StdMutex<Vec<(String, bool)>>,
+        selected_files: StdMutex<Vec<(String, Vec<usize>)>>,
+        select_calls: std::sync::atomic::AtomicUsize,
+        resumed: StdMutex<Vec<Vec<String>>>,
+        deleted: StdMutex<Vec<(Vec<String>, bool)>>,
+        detail_task: StdMutex<Option<hexgate_sources::DownloaderTask>>,
+    }
+
+    impl Wave24MockDownloader {
+        fn new(id: &str, already_exists: bool, fail_selection: bool) -> Self {
+            Self {
+                id: id.to_owned(),
+                already_exists: std::sync::atomic::AtomicBool::new(already_exists),
+                fail_selection: std::sync::atomic::AtomicBool::new(fail_selection),
+                added: StdMutex::new(Vec::new()),
+                selected_files: StdMutex::new(Vec::new()),
+                select_calls: std::sync::atomic::AtomicUsize::new(0),
+                resumed: StdMutex::new(Vec::new()),
+                deleted: StdMutex::new(Vec::new()),
+                detail_task: StdMutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl hexgate_sources::DownloaderClient for Wave24MockDownloader {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> &str {
+            "qbittorrent"
+        }
+        async fn list_tasks(&self) -> HexResult<Vec<hexgate_sources::DownloaderTask>> {
+            Ok(self.detail_task.lock().unwrap().iter().cloned().collect())
+        }
+        async fn add_url(
+            &self,
+            url: &str,
+            _save_path: Option<&str>,
+            _category: Option<&str>,
+        ) -> HexResult<()> {
+            let ih = extract_magnet_info_hash(url).unwrap_or_else(|| "mockw24url".into());
+            self.added.lock().unwrap().push((ih, false));
+            Ok(())
+        }
+        async fn add_url_with_options(
+            &self,
+            url: &str,
+            opts: &AddTorrentOptions,
+        ) -> HexResult<hexgate_sources::downloaders::SubmitTorrentResult> {
+            let ih = extract_magnet_info_hash(url)
+                .unwrap_or_else(|| "2424242424242424242424242424242424242424".into());
+            self.added.lock().unwrap().push((ih.clone(), opts.paused));
+            Ok(hexgate_sources::downloaders::SubmitTorrentResult {
+                info_hash: ih,
+                name: "Wave24Mock".into(),
+                already_exists: self
+                    .already_exists
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            })
+        }
+        async fn add_torrent_bytes(
+            &self,
+            bytes: &[u8],
+            opts: &AddTorrentOptions,
+        ) -> HexResult<hexgate_sources::downloaders::SubmitTorrentResult> {
+            let meta = parse_torrent_metadata(bytes)?;
+            let ih = meta.info_hash.clone();
+            self.added.lock().unwrap().push((ih.clone(), opts.paused));
+            Ok(hexgate_sources::downloaders::SubmitTorrentResult {
+                info_hash: ih,
+                name: meta.name,
+                already_exists: self
+                    .already_exists
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            })
+        }
+        async fn get_task_detail(
+            &self,
+            _info_hash: &str,
+            _include_files: bool,
+            _include_trackers: bool,
+            _include_peers: bool,
+        ) -> HexResult<Option<hexgate_sources::DownloaderTask>> {
+            Ok(self.detail_task.lock().unwrap().clone())
+        }
+        async fn set_file_selection(
+            &self,
+            info_hash: &str,
+            selected_indices: &[usize],
+        ) -> HexResult<bool> {
+            self.select_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.selected_files
+                .lock()
+                .unwrap()
+                .push((info_hash.to_owned(), selected_indices.to_vec()));
+            Ok(!self
+                .fail_selection
+                .load(std::sync::atomic::Ordering::SeqCst))
+        }
+        async fn pause(&self, _hashes: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn resume(&self, hashes: &[String]) -> HexResult<()> {
+            self.resumed.lock().unwrap().push(hashes.to_vec());
+            Ok(())
+        }
+        async fn delete(&self, hashes: &[String], delete_files: bool) -> HexResult<()> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((hashes.to_vec(), delete_files));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wave24_b4_mixed_season_pack_upgrade_isolates_per_unit_meta_and_preserves_already_exists() {
+        use hexgate_sources::bencode::{
+            build_probe_file_payload, build_probe_torrent, ProbeTorrentFile,
+        };
+        use hexgate_subscription::WantedSelectionState;
+
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(MockShareDriver::new(false));
+        state.drivers.register("115", drv);
+
+        let (pack_bytes, pack_hash) = build_probe_torrent(
+            "Wave24Show.S01.2024.Complete.2160p.WEB-DL.H265.CHS",
+            16 * 1024,
+            &[
+                ProbeTorrentFile {
+                    name: "Wave24Show.S01E01.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24mix", 0, 16 * 1024),
+                },
+                ProbeTorrentFile {
+                    name: "Wave24Show.S01E02.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24mix", 1, 16 * 1024),
+                },
+                ProbeTorrentFile {
+                    name: "Wave24Show.S01E03.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24mix", 2, 16 * 1024),
+                },
+                ProbeTorrentFile {
+                    name: "Wave24Show.S01E04.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24mix", 3, 16 * 1024),
+                },
+            ],
+        );
+        let pack_bytes_srv = pack_bytes.clone();
+        let router = axum::Router::new().route(
+            "/pack.torrent",
+            get(move || {
+                let b = pack_bytes_srv.clone();
+                async move { (StatusCode::OK, b) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let dl = Arc::new(Wave24MockDownloader::new("qb-w24-mix", true, false));
+        *dl.detail_task.lock().unwrap() = Some(hexgate_sources::DownloaderTask {
+            info_hash: pack_hash.clone(),
+            hash: pack_hash.clone(),
+            name: "Wave24Show.S01.2024.Complete.2160p.WEB-DL.H265.CHS".into(),
+            state: "pausedDL".into(),
+            files: vec![
+                hexgate_sources::DownloaderFile {
+                    index: 0,
+                    name: "Wave24Show.S01E01.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+                hexgate_sources::DownloaderFile {
+                    index: 1,
+                    name: "Wave24Show.S01E02.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+                hexgate_sources::DownloaderFile {
+                    index: 2,
+                    name: "Wave24Show.S01E03.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+                hexgate_sources::DownloaderFile {
+                    index: 3,
+                    name: "Wave24Show.S01E04.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+                hexgate_sources::DownloaderFile {
+                    index: 4,
+                    name: "sentinel.bin".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+            ],
+            ..Default::default()
+        });
+        state.downloaders.insert("qb-w24-mix".into(), dl.clone());
+
+        let tv = test_media_row("tv", 942401, "Wave24Show", 2024, "2024-01-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(1, 3)], "115")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscriptions SET upgrade_enabled = 1 WHERE id = ?")
+            .bind(sub_id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference("sub_delivery_order", &sub_id.to_string(), r#"["pt_upload"]"#)
+            .await
+            .unwrap();
+
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        let w1 = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 1)
+            .unwrap()
+            .id;
+        let w2 = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 2)
+            .unwrap()
+            .id;
+        let w3 = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 3)
+            .unwrap()
+            .id;
+
+        // S01E01 remains missing (`wanted`); S01E02 (1080p) and S01E03 (720p) are fulfilled upgrades
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'fulfilled', current_storage_id = ?, current_file_path = ? WHERE id = ?",
+        )
+        .bind("115")
+        .bind("/TV/Wave24Show/Season 01/Wave24Show.S01E02.1080p.WEB-DL.mkv")
+        .bind(w2)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        save_wanted_selection_state(
+            &state.store,
+            w2,
+            Some(&WantedSelectionState {
+                current_quality: Some(QualitySnapshot {
+                    resolution: "1080p".into(),
+                    source_tier: "web-dl".into(),
+                    subtitle_languages: vec!["zh".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'fulfilled', current_storage_id = ?, current_file_path = ? WHERE id = ?",
+        )
+        .bind("115-archive")
+        .bind("/TV/Wave24Show/Season 01/Wave24Show.S01E03.720p.HDTV.mkv")
+        .bind(w3)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        save_wanted_selection_state(
+            &state.store,
+            w3,
+            Some(&WantedSelectionState {
+                current_quality: Some(QualitySnapshot {
+                    resolution: "720p".into(),
+                    source_tier: "hdtv".into(),
+                    subtitle_languages: vec!["zh".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let pack_cand = CandidateInput {
+            fingerprint: "fp-w24-mixed-pack".into(),
+            source_kind: "pt".into(),
+            provider: "pt".into(),
+            tmdb_id: 942401,
+            title: "Wave24Show.S01.2024.Complete.2160p.WEB-DL.H265.CHS".into(),
+            download_url: format!("{base_url}/pack.torrent"),
+            size_bytes: 20_000_000_000,
+            seeders: Some(40),
+            hit_and_run: Some(false),
+            download_factor: Some(0.0),
+            ..Default::default()
+        };
+
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            942401,
+            &[pack_cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        srv_handle.abort();
+
+        assert_eq!(out.delivered_count, 3, "all 3 units must be delivered: {out:?}");
+        let attempts = state
+            .store
+            .list_subscription_attempts(sub_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1, "season pack must produce 1 attempt");
+        assert!(
+            !attempts[0].owned_by_hexgate,
+            "already_exists=true must propagate to owned_by_hexgate=false"
+        );
+        assert_eq!(attempts[0].selected_files_json, "[0,1,2]");
+
+        // Verify per-unit upgrade metadata isolation across missing + 2 distinct upgrade units
+        let st1 = load_wanted_selection_state(&state.store, w1)
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            !st1.upgrade_pending,
+            "missing unit S01E01 must NOT be marked upgrade_pending: {st1:?}"
+        );
+        assert!(
+            st1.upgrade_from_file_path.is_empty(),
+            "missing unit S01E01 must NOT be polluted with upgrade_from_file_path: {st1:?}"
+        );
+        assert!(st1.upgrade_from_storage_id.is_empty());
+
+        let st2 = load_wanted_selection_state(&state.store, w2)
+            .await
+            .unwrap()
+            .expect("S01E02 selection state must exist");
+        assert!(st2.upgrade_pending, "S01E02 must be marked upgrade_pending");
+        assert_eq!(st2.upgrade_from_storage_id, "115");
+        assert_eq!(
+            st2.upgrade_from_file_path,
+            "/TV/Wave24Show/Season 01/Wave24Show.S01E02.1080p.WEB-DL.mkv"
+        );
+        assert_eq!(
+            st2.upgrade_from_quality
+                .as_ref()
+                .map(|q| q.resolution.as_str()),
+            Some("1080p")
+        );
+
+        let st3 = load_wanted_selection_state(&state.store, w3)
+            .await
+            .unwrap()
+            .expect("S01E03 selection state must exist");
+        assert!(st3.upgrade_pending, "S01E03 must be marked upgrade_pending");
+        assert_eq!(st3.upgrade_from_storage_id, "115-archive");
+        assert_eq!(
+            st3.upgrade_from_file_path,
+            "/TV/Wave24Show/Season 01/Wave24Show.S01E03.720p.HDTV.mkv"
+        );
+        assert_eq!(
+            st3.upgrade_from_quality
+                .as_ref()
+                .map(|q| q.resolution.as_str()),
+            Some("720p")
+        );
+    }
+
+    #[tokio::test]
+    async fn wave24_b4_pt_file_mismatch_intercepted_and_selection_failure_never_resumes() {
+        use hexgate_sources::bencode::{
+            build_probe_file_payload, build_probe_torrent, ProbeTorrentFile,
+        };
+
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(MockShareDriver::new(false));
+        state.drivers.register("115", drv);
+
+        // 1. Mismatch torrent: contains Season 2 video files while subscription wants S01E02
+        let (mismatch_bytes, _mismatch_hash) = build_probe_torrent(
+            "Wave24Guard.S01.2024.2160p.WEB-DL.H265.CHS",
+            16 * 1024,
+            &[
+                ProbeTorrentFile {
+                    name: "Wave24Guard.S02E01.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24mm", 0, 16 * 1024),
+                },
+                ProbeTorrentFile {
+                    name: "Wave24Guard.S02E02.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24mm", 1, 16 * 1024),
+                },
+            ],
+        );
+        // 2. Partial-selection torrent: contains S01E01 + S01E02 (+ sentinel.bin), only S01E02 wanted
+        let (partial_bytes, partial_hash) = build_probe_torrent(
+            "Wave24Guard.S01.2024.Complete.2160p.WEB-DL.H265.CHS",
+            16 * 1024,
+            &[
+                ProbeTorrentFile {
+                    name: "Wave24Guard.S01E01.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24pf", 0, 16 * 1024),
+                },
+                ProbeTorrentFile {
+                    name: "Wave24Guard.S01E02.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    payload: build_probe_file_payload("w24pf", 1, 16 * 1024),
+                },
+            ],
+        );
+
+        let mismatch_srv = mismatch_bytes.clone();
+        let partial_srv = partial_bytes.clone();
+        let router = axum::Router::new()
+            .route(
+                "/mismatch.torrent",
+                get(move || {
+                    let b = mismatch_srv.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            )
+            .route(
+                "/partial.torrent",
+                get(move || {
+                    let b = partial_srv.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let dl = Arc::new(Wave24MockDownloader::new("qb-w24-guard", false, true));
+        *dl.detail_task.lock().unwrap() = Some(hexgate_sources::DownloaderTask {
+            info_hash: partial_hash.clone(),
+            hash: partial_hash.clone(),
+            name: "Wave24Guard.S01.2024.Complete.2160p.WEB-DL.H265.CHS".into(),
+            state: "pausedDL".into(),
+            files: vec![
+                hexgate_sources::DownloaderFile {
+                    index: 0,
+                    name: "Wave24Guard.S01E01.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+                hexgate_sources::DownloaderFile {
+                    index: 1,
+                    name: "Wave24Guard.S01E02.2160p.WEB-DL.H265.CHS.mkv".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+                hexgate_sources::DownloaderFile {
+                    index: 2,
+                    name: "sentinel.bin".into(),
+                    size: 16 * 1024,
+                    progress: 0.0,
+                    priority: 1,
+                    selected: true,
+                },
+            ],
+            ..Default::default()
+        });
+        state.downloaders.insert("qb-w24-guard".into(), dl.clone());
+
+        let tv = test_media_row("tv", 942402, "Wave24Guard", 2024, "2024-01-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(1, 2)], "115")
+            .await
+            .unwrap();
+        // Mark S01E01 fulfilled so ONLY S01E02 is wanted
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE subscription_id = ? AND season_number = 1 AND episode_number = 1",
+        )
+        .bind(sub_id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        state
+            .store
+            .put_user_preference("sub_delivery_order", &sub_id.to_string(), r#"["pt_upload"]"#)
+            .await
+            .unwrap();
+
+        // Part A: video torrent with 0 matched wanted units must be intercepted (NOT submitted)
+        let mismatch_cand = CandidateInput {
+            fingerprint: "fp-w24-mismatch".into(),
+            source_kind: "pt".into(),
+            provider: "pt".into(),
+            tmdb_id: 942402,
+            title: "Wave24Guard.S01.2024.Complete.2160p.WEB-DL.H265.CHS".into(),
+            download_url: format!("{base_url}/mismatch.torrent"),
+            size_bytes: 12_000_000_000,
+            seeders: Some(50),
+            hit_and_run: Some(false),
+            download_factor: Some(0.0),
+            ..Default::default()
+        };
+        let out_mm = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            942402,
+            &[mismatch_cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_mm.delivered_count, 0);
+        assert!(
+            dl.added.lock().unwrap().is_empty(),
+            "video torrent with 0 wanted matches must NEVER be submitted to downloader"
+        );
+        let (acts, _) = state
+            .store
+            .list_subscription_activities(sub_id, 20, 0)
+            .await
+            .unwrap();
+        assert!(
+            acts.iter().any(|a| a.event_type == "pt_file_mismatch"),
+            "pt_file_mismatch activity must be recorded: {acts:?}"
+        );
+
+        // Part B: partial-selection torrent where set_file_selection fails must NEVER call resume
+        // and must delete our own newly-added paused torrent (`!already_exists`)
+        let partial_cand = CandidateInput {
+            fingerprint: "fp-w24-select-fail".into(),
+            source_kind: "pt".into(),
+            provider: "pt".into(),
+            tmdb_id: 942402,
+            title: "Wave24Guard.S01.2024.Complete.2160p.WEB-DL.H265.CHS".into(),
+            download_url: format!("{base_url}/partial.torrent"),
+            size_bytes: 12_000_000_000,
+            seeders: Some(50),
+            hit_and_run: Some(false),
+            download_factor: Some(0.0),
+            ..Default::default()
+        };
+        let out_sf = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            942402,
+            &[partial_cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        srv_handle.abort();
+
+        assert_eq!(
+            out_sf.delivered_count, 0,
+            "selection failure must fail submission: {out_sf:?}"
+        );
+        let added = dl.added.lock().unwrap().clone();
+        assert_eq!(added.len(), 1);
+        assert!(
+            added[0].1,
+            "partial selection torrent must be submitted with paused=true"
+        );
+        assert!(
+            dl.select_calls.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+            "set_file_selection must retry up to 5 times"
+        );
+        assert!(
+            dl.resumed.lock().unwrap().is_empty(),
+            "dl.resume must NEVER be called when set_file_selection fails"
+        );
+        let deleted = dl.deleted.lock().unwrap().clone();
+        assert_eq!(
+            deleted,
+            vec![(vec![partial_hash], true)],
+            "newly added paused torrent (!already_exists) must be cleaned up via delete(hash, true)"
+        );
     }
 }

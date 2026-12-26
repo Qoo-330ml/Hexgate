@@ -50,6 +50,23 @@ use crate::routes::{api_err, verify_webhook_or_admin};
 use crate::state::AppState;
 
 static SHADOW_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct ShadowSyncGuard;
+
+impl ShadowSyncGuard {
+    fn try_acquire() -> Option<Self> {
+        SHADOW_SYNC_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ShadowSyncGuard {
+    fn drop(&mut self) {
+        SHADOW_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 static NEXT_PREHEAT_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
 static SELF_HEAL_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
 static WEBHOOK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
@@ -1610,12 +1627,48 @@ async fn resolve_cloud_deletion_target_from_strm(
     resolved.is_resolved().then_some(resolved)
 }
 
+fn is_generic_115_driver_alias(raw: &str) -> bool {
+    let trimmed = normalize_storage_id(raw).trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("115")
+        || trimmed.eq_ignore_ascii_case("p115")
+        || trimmed.eq_ignore_ascii_case("pan115")
+        || trimmed.eq_ignore_ascii_case("dual115")
+        || trimmed.eq_ignore_ascii_case("115open")
+        || trimmed.eq_ignore_ascii_case("default")
+}
+
 async fn enrich_cloud_deletion_target_from_driver(
     state: &AppState,
     cloud: &mut ResolvedCloudDeletionTarget,
 ) -> Option<Arc<dyn StorageDriver>> {
     let driver_opt = resolve_delete_storage_driver(state, &cloud.driver_name);
     if !cloud.remote_file_id.trim().is_empty() {
+        return driver_opt;
+    }
+
+    let trimmed = normalize_storage_id(&cloud.driver_name).trim().to_owned();
+    let is_generic_115 = is_generic_115_driver_alias(&trimmed);
+    let p115_driver = if is_generic_115 {
+        state.pool115.primary_driver()
+    } else {
+        state.resolve_115_driver_strict(&trimmed)
+    };
+    let is_115_family = driver_opt.as_ref().is_some_and(|d| {
+        matches!(
+            d.kind(),
+            hexgate_core::VfsKind::P115 | hexgate_core::VfsKind::P115Open
+        )
+    }) || p115_driver.is_some();
+
+    // 0. Prefer zero-request offline pick_code decode for 115 / 115Open before any network call
+    if is_115_family
+        && cloud.remote_file_id.trim().is_empty()
+        && !cloud.pick_code.trim().is_empty()
+        && !cloud.pick_code.trim().starts_with('/')
+        && let Some(fid) = hexgate_core::pick_code_to_id_string(cloud.pick_code.trim())
+    {
+        cloud.remote_file_id = fid;
         return driver_opt;
     }
 
@@ -1651,33 +1704,28 @@ async fn enrich_cloud_deletion_target_from_driver(
         }
     }
 
-    // 2. Fallback: resolve via 115 pick_code when `remote_file_id` is still missing
-    if cloud.remote_file_id.trim().is_empty() && !cloud.pick_code.trim().is_empty() {
-        let trimmed = normalize_storage_id(&cloud.driver_name).trim().to_owned();
-        let is_generic_115 = trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("115")
-            || trimmed.eq_ignore_ascii_case("p115")
-            || trimmed.eq_ignore_ascii_case("pan115")
-            || trimmed.eq_ignore_ascii_case("default");
-        let p115_driver = if is_generic_115 {
-            state.pool115.primary_driver()
-        } else {
-            state.resolve_115_driver_strict(&trimmed)
-        };
-        if let Some(d115) = p115_driver
-            && let Ok(f) = d115
-                .get_file_info_by_pick_code(cloud.pick_code.trim())
-                .await
-        {
-            if !f.id.trim().is_empty() {
-                cloud.remote_file_id = f.id.trim().to_owned();
-            }
-            if cloud.remote_path.trim().is_empty() && !f.path.trim().is_empty() {
-                cloud.remote_path = normalize_cloud_path(&f.path);
-            }
-            if cloud.size_bytes <= 0 && f.size > 0 {
-                cloud.size_bytes = f.size;
-            }
+    // 2. Fallback: resolve via 115 Cookie driver `get_file_info_by_pick_code` ONLY when
+    // offline decode failed and a Cookie (`VfsKind::P115`) driver is targeted
+    let allow_cookie_lookup = driver_opt
+        .as_ref()
+        .map(|d| d.kind() == hexgate_core::VfsKind::P115)
+        .unwrap_or(true);
+    if allow_cookie_lookup
+        && cloud.remote_file_id.trim().is_empty()
+        && !cloud.pick_code.trim().is_empty()
+        && let Some(d115) = p115_driver
+        && let Ok(f) = d115
+            .get_file_info_by_pick_code(cloud.pick_code.trim())
+            .await
+    {
+        if !f.id.trim().is_empty() {
+            cloud.remote_file_id = f.id.trim().to_owned();
+        }
+        if cloud.remote_path.trim().is_empty() && !f.path.trim().is_empty() {
+            cloud.remote_path = normalize_cloud_path(&f.path);
+        }
+        if cloud.size_bytes <= 0 && f.size > 0 {
+            cloud.size_bytes = f.size;
         }
     }
 
@@ -1689,16 +1737,31 @@ fn resolve_delete_storage_driver(
     driver_name: &str,
 ) -> Option<Arc<dyn StorageDriver>> {
     let trimmed = normalize_storage_id(driver_name).trim();
-    let is_generic_115 = trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("115")
-        || trimmed.eq_ignore_ascii_case("p115")
-        || trimmed.eq_ignore_ascii_case("pan115")
-        || trimmed.eq_ignore_ascii_case("default");
-    if is_generic_115 {
+    if !trimmed.is_empty()
+        && let Some(d) = state.drivers.get(trimmed)
+    {
+        return Some(d);
+    }
+    if is_generic_115_driver_alias(trimmed) {
         return state
             .drivers
             .get("115")
+            .or_else(|| state.drivers.get("115open"))
+            .or_else(|| state.drivers.get("dual115"))
             .or_else(|| state.drivers.default_115())
+            .or_else(|| {
+                state
+                    .drivers
+                    .list()
+                    .into_iter()
+                    .find(|s| {
+                        matches!(
+                            s.kind,
+                            hexgate_core::VfsKind::P115 | hexgate_core::VfsKind::P115Open
+                        )
+                    })
+                    .and_then(|s| state.drivers.get(&s.name))
+            })
             .or_else(|| {
                 state
                     .pool115
@@ -1706,11 +1769,28 @@ fn resolve_delete_storage_driver(
                     .map(|d| d as Arc<dyn StorageDriver>)
             });
     }
-    if let Some(d) = state.drivers.get(trimmed) {
-        return Some(d);
+    for prefix in ["115:", "p115:", "dual115:", "115open:"] {
+        if trimmed.len() > prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty()
+                && let Some(d) = state.drivers.get(rest)
+            {
+                return Some(d);
+            }
+        }
     }
     if let Some(d115) = state.resolve_115_driver_strict(trimmed) {
         return Some(d115 as Arc<dyn StorageDriver>);
+    }
+    for summary in state.drivers.list() {
+        if let Some(d) = state.drivers.get(&summary.name)
+            && d.account_name().trim().eq_ignore_ascii_case(trimmed)
+        {
+            return Some(d);
+        }
     }
     let cfg = state.config.read();
     for inst in &cfg.plugins.instances {
@@ -1741,6 +1821,29 @@ async fn cleanup_caches_after_immediate_delete(
     remote_path: &str,
     pick_code: &str,
 ) {
+    let canonical_driver = state
+        .services
+        .filemanager
+        .resolve_canonical_driver_key(driver_name);
+    let mut driver_keys: Vec<String> = Vec::new();
+    let drv_trimmed = driver_name.trim();
+    if !drv_trimmed.is_empty() {
+        driver_keys.push(drv_trimmed.to_owned());
+    }
+    let canon_trimmed = canonical_driver.trim();
+    if !canon_trimmed.is_empty() && !driver_keys.iter().any(|k| k == canon_trimmed) {
+        driver_keys.push(canon_trimmed.to_owned());
+    }
+    if let Some(drv) = resolve_delete_storage_driver(state, driver_name) {
+        let acct = drv.account_name().trim();
+        if !acct.is_empty() && !driver_keys.iter().any(|k| k == acct) {
+            driver_keys.push(acct.to_owned());
+        }
+    }
+    if driver_keys.is_empty() {
+        driver_keys.push(String::new());
+    }
+
     let norm_path = normalize_cloud_path(remote_path);
     if !norm_path.is_empty() && norm_path != "/" {
         let _ = state.store.delete_path_pickcode_by_path(&norm_path).await;
@@ -1749,10 +1852,13 @@ async fn cleanup_caches_after_immediate_delete(
         {
             let _ = state.store.delete_path_pickcode_by_path(trimmed).await;
         }
-        let _ = state
-            .store
-            .delete_remote_file_by_path(driver_name, &norm_path)
-            .await;
+        for key in &driver_keys {
+            let _ = state
+                .store
+                .delete_remote_file_by_path(key, &norm_path)
+                .await;
+        }
+        let _ = state.store.delete_file_by_path(&norm_path).await;
         let _ = state.pool115.evict_direct_cache_key(&norm_path);
     }
     let pc = pick_code.trim();
@@ -1762,17 +1868,18 @@ async fn cleanup_caches_after_immediate_delete(
     }
     let fid = remote_file_id.trim();
     if !fid.is_empty() {
-        let _ = state
-            .store
-            .delete_remote_file_by_remote_id(driver_name, fid)
-            .await;
+        for key in &driver_keys {
+            let _ = state
+                .store
+                .delete_remote_file_by_remote_id(key, fid)
+                .await;
+        }
     }
-    let drv_trimmed = driver_name.trim();
-    if !drv_trimmed.is_empty()
-        && !drv_trimmed.eq_ignore_ascii_case("115")
-        && !drv_trimmed.eq_ignore_ascii_case("p115")
-    {
+    if !drv_trimmed.is_empty() && !is_generic_115_driver_alias(drv_trimmed) {
         let _ = state.evict_non115_url_cache(Some(drv_trimmed));
+        if !canon_trimmed.is_empty() && canon_trimmed != drv_trimmed {
+            let _ = state.evict_non115_url_cache(Some(canon_trimmed));
+        }
     }
 }
 
@@ -2577,21 +2684,17 @@ async fn emby_webhook_event(
         }
         if !emby_cfg.url.trim().is_empty()
             && !emby_cfg.api_key.trim().is_empty()
-            && SHADOW_SYNC_RUNNING
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+            && let Some(guard) = ShadowSyncGuard::try_acquire()
         {
             shadow_synced = true;
             let bg_state = state.clone();
             tokio::spawn(async move {
-                let res = sync_emby_shadow_episodes_parity(&bg_state, false).await;
-                SHADOW_SYNC_RUNNING.store(false, Ordering::SeqCst);
+                let _guard = guard;
+                let res = sync_emby_shadow_episodes_parity_locked(&bg_state, false).await;
+                drop(_guard);
                 match res {
-                    Ok(sync_res) => {
+                    Ok(_) => {
                         bg_state.emit_topic_event("emby", json!({ "shadow_synced": true }));
-                        if sync_res.episodes_upserted > 0 || sync_res.stale > 0 {
-                            reconcile_active_subscriptions_with_shadow(bg_state).await;
-                        }
                     }
                     Err(e) => {
                         warn!(error = %e, "webhook incremental shadow sync failed");
@@ -3716,17 +3819,17 @@ struct ShadowSyncReq {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
-struct ShadowSyncParityResult {
-    total: usize,
-    saved: usize,
-    stale: u64,
-    full: bool,
-    skipped_no_tmdb: usize,
-    series_count: usize,
-    episodes_upserted: usize,
-    movies_upserted: usize,
-    path_cache_updated: usize,
-    synced_at: String,
+pub(crate) struct ShadowSyncParityResult {
+    pub(crate) total: usize,
+    pub(crate) saved: usize,
+    pub(crate) stale: u64,
+    pub(crate) full: bool,
+    pub(crate) skipped_no_tmdb: usize,
+    pub(crate) series_count: usize,
+    pub(crate) episodes_upserted: usize,
+    pub(crate) movies_upserted: usize,
+    pub(crate) path_cache_updated: usize,
+    pub(crate) synced_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -4006,10 +4109,20 @@ async fn fetch_emby_shadow_movies_paged(
     Ok(out)
 }
 
-async fn sync_emby_shadow_episodes_parity(
+pub(crate) async fn sync_emby_shadow_episodes_parity(
     state: &AppState,
     full: bool,
-) -> Result<ShadowSyncParityResult, String> {
+) -> std::result::Result<ShadowSyncParityResult, String> {
+    let Some(_guard) = ShadowSyncGuard::try_acquire() else {
+        return Err("Emby 影子库正在同步中，请稍后再试".into());
+    };
+    sync_emby_shadow_episodes_parity_locked(state, full).await
+}
+
+async fn sync_emby_shadow_episodes_parity_locked(
+    state: &AppState,
+    full: bool,
+) -> std::result::Result<ShadowSyncParityResult, String> {
     let emby_cfg = state.config.read().emby.clone();
     let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
         return Err("Emby 未配置".into());
@@ -4300,6 +4413,10 @@ async fn sync_emby_shadow_episodes_parity(
         .set_emby_shadow_sync_state(SHADOW_SYNC_STATE_NAME, &sync_started_iso)
         .await
         .map_err(|e| e.to_string())?;
+
+    if total_upserted > 0 || movies_synced > 0 || new_saved > 0 || stale > 0 {
+        reconcile_active_subscriptions_with_shadow(state.clone()).await;
+    }
 
     Ok(ShadowSyncParityResult {
         total: total_scanned,
@@ -4639,15 +4756,12 @@ async fn trigger_emby_shadow_sync(
     // Empty POST body / omitted `full` defaults to `true` (full sync, matching Go & frontend).
     let full = body_req.full.or(q.full).unwrap_or(true);
 
-    if SHADOW_SYNC_RUNNING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let Some(_guard) = ShadowSyncGuard::try_acquire() else {
         return api_err(StatusCode::CONFLICT, "Emby 影子库正在同步中，请稍后再试");
-    }
+    };
 
-    let result = sync_emby_shadow_episodes_parity(&state, full).await;
-    SHADOW_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    let result = sync_emby_shadow_episodes_parity_locked(&state, full).await;
+    drop(_guard);
 
     match result {
         Ok(sync_res) => {
@@ -4677,10 +4791,6 @@ async fn trigger_emby_shadow_sync(
                 })),
             );
             state.emit_topic_event("emby", json!({ "shadow_synced": true }));
-            if sync_res.episodes_upserted > 0 || sync_res.saved > 0 || sync_res.stale > 0 {
-                let recon_state = state.clone();
-                tokio::spawn(reconcile_active_subscriptions_with_shadow(recon_state));
-            }
             Json(json!({
                 "ok": true,
                 "result": &sync_res,
@@ -6097,6 +6207,7 @@ async fn set_group_disabled(
     let emby_cfg = state.config.read().emby.clone();
     let emby_client = EmbyHttpClient::from_config(&emby_cfg);
     let now_iso = Utc::now().to_rfc3339();
+    let ban_message = format!("disabled by admin group: {gid}");
 
     let mut success_count: usize = 0;
     let mut fail_count: usize = 0;
@@ -6124,27 +6235,76 @@ async fn set_group_disabled(
             continue;
         }
 
-        let db_res = sqlx::query(
-            "UPDATE emby_user_accounts SET enabled = ?, updated_at = ? WHERE emby_user_id = ?",
-        )
-        .bind(!req.disabled)
-        .bind(&now_iso)
-        .bind(uid)
-        .execute(state.store.pool())
+        let db_res: std::result::Result<(), String> = async {
+            let mut tx = state
+                .store
+                .begin_immediate()
+                .await
+                .map_err(|e| e.to_string())?;
+            sqlx::query(
+                "UPDATE emby_user_accounts SET enabled = ?, updated_at = ? WHERE emby_user_id = ?",
+            )
+            .bind(!req.disabled)
+            .bind(&now_iso)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+            if req.disabled {
+                let user_name: String = sqlx::query_scalar(
+                    "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
+                )
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+                sqlx::query(
+                    r#"INSERT INTO emby_user_ban_states
+                       (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at)
+                       VALUES (?, ?, 'admin_manual', 1, ?, ?, ?, NULL)
+                       ON CONFLICT(emby_user_id) DO UPDATE SET
+                         emby_user_name = CASE
+                           WHEN excluded.emby_user_name != '' THEN excluded.emby_user_name
+                           ELSE emby_user_ban_states.emby_user_name
+                         END,
+                         reason = 'admin_manual',
+                         active = 1,
+                         message = excluded.message,
+                         updated_at = excluded.updated_at,
+                         cleared_at = NULL"#,
+                )
+                .bind(uid)
+                .bind(&user_name)
+                .bind(&ban_message)
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            } else {
+                sqlx::query(
+                    "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1",
+                )
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+
+            tx.commit().await.map_err(|e| e.to_string())
+        }
         .await;
 
         match db_res {
-            Ok(_) => {
-                if !req.disabled {
-                    let _ = sqlx::query("DELETE FROM emby_user_ban_states WHERE emby_user_id = ?")
-                        .bind(uid)
-                        .execute(state.store.pool())
-                        .await;
-                }
+            Ok(()) => {
                 success_count += 1;
             }
             Err(e) => {
-                warn!(user_id = %uid, group_id = %gid, error = %e, "failed to update local enabled flag for group member");
+                warn!(user_id = %uid, group_id = %gid, error = %e, "failed to update local enabled/ban state for group member");
                 fail_count += 1;
                 failed_user_ids.push(uid.clone());
             }
@@ -10942,5 +11102,520 @@ mod tests {
             "expired missing webhook must break 'done' deadlock and re-fetch Intro segment"
         );
         assert!(introdb_hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn wave24_b2_group_disabled_route_syncs_admin_manual_ban_state() {
+        let mock_emby = Router::new()
+            .route(
+                "/Users/{uid}",
+                get(|AxumPath(uid): AxumPath<String>| async move {
+                    Json(json!({
+                        "Id": uid,
+                        "Name": format!("User-{uid}"),
+                        "Policy": { "IsDisabled": false }
+                    }))
+                }),
+            )
+            .route(
+                "/Users/{uid}/Policy",
+                post(|AxumPath(_uid): AxumPath<String>| async move { StatusCode::NO_CONTENT }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let (_dir, state, app, tok) = setup_test_app().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-wave24-b2".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let (_, grp) = send_json(
+            &app,
+            "POST",
+            "/api/users/emby/groups",
+            Some(&tok),
+            Some(json!({ "name": "Wave24BanGroup" })),
+        )
+        .await;
+        let gid = grp["id"].as_str().unwrap().to_owned();
+
+        state
+            .services
+            .economy
+            .ensure_user_account("u-w24-new", "Alice")
+            .await
+            .unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-w24-grace", "Bob")
+            .await
+            .unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-w24-outside", "Carol")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .add_group_member(&gid, "u-w24-new")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .add_group_member(&gid, "u-w24-grace")
+            .await
+            .unwrap();
+
+        let old_ts = "2026-01-01T00:00:00Z";
+        for (uid, uname) in [("u-w24-grace", "Bob"), ("u-w24-outside", "Carol")] {
+            sqlx::query(
+                "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES (?, ?, 'expired_grace_exhausted', 1, 'grace exhausted', ?, ?, NULL)",
+            )
+            .bind(uid)
+            .bind(uname)
+            .bind(old_ts)
+            .bind(old_ts)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        }
+
+        // 1. Disable group -> writes `admin_manual` for new member and overwrites `expired_grace_exhausted`
+        let (st_dis, res_dis) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/users/emby/groups/{gid}/disabled"),
+            Some(&tok),
+            Some(json!({ "disabled": true })),
+        )
+        .await;
+        assert_eq!(st_dis, StatusCode::OK, "group disable failed: {res_dis}");
+        assert_eq!(res_dis["success_count"], 2);
+        assert_eq!(res_dis["fail_count"], 0);
+
+        let expected_msg = format!("disabled by admin group: {gid}");
+        for (uid, expected_name) in [("u-w24-new", "Alice"), ("u-w24-grace", "Bob")] {
+            assert!(
+                !state
+                    .services
+                    .monitor
+                    .get_user_by_id(uid)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .enabled
+            );
+            let (uname, reason, active, message, cleared_at): (
+                String,
+                String,
+                i64,
+                String,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT emby_user_name, reason, active, message, cleared_at FROM emby_user_ban_states WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+            assert_eq!(uname, expected_name);
+            assert_eq!(reason, "admin_manual");
+            assert_eq!(active, 1);
+            assert_eq!(message, expected_msg);
+            assert!(cleared_at.is_none());
+        }
+
+        // Outside user remains untouched
+        let (out_reason, out_active, out_cleared): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-w24-outside'",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(out_reason, "expired_grace_exhausted");
+        assert_eq!(out_active, 1);
+        assert!(out_cleared.is_none());
+
+        // 2. Re-enable group -> preserves audit row with `active = 0` and non-NULL `cleared_at`
+        let (st_en, res_en) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/users/emby/groups/{gid}/disabled"),
+            Some(&tok),
+            Some(json!({ "disabled": false })),
+        )
+        .await;
+        assert_eq!(st_en, StatusCode::OK, "group enable failed: {res_en}");
+        assert_eq!(res_en["success_count"], 2);
+        assert_eq!(res_en["fail_count"], 0);
+
+        for uid in ["u-w24-new", "u-w24-grace"] {
+            assert!(
+                state
+                    .services
+                    .monitor
+                    .get_user_by_id(uid)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .enabled
+            );
+            let (reason, active, cleared_at): (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+            assert_eq!(reason, "admin_manual");
+            assert_eq!(active, 0);
+            assert!(
+                cleared_at.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                "group enable must set cleared_at instead of deleting audit row"
+            );
+        }
+
+        // 3. Re-disable group -> reactivates `admin_manual` and clears `cleared_at` back to NULL
+        let (st_re, _) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/users/emby/groups/{gid}/disabled"),
+            Some(&tok),
+            Some(json!({ "disabled": true })),
+        )
+        .await;
+        assert_eq!(st_re, StatusCode::OK);
+        for uid in ["u-w24-new", "u-w24-grace"] {
+            let (reason, active, cleared_at): (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+            assert_eq!(reason, "admin_manual");
+            assert_eq!(active, 1);
+            assert!(cleared_at.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn wave24_b2_immediate_delete_p115open_offline_pickcode_decode_and_canonical_cache_cleanup()
+    {
+        struct MockP115OpenImmediateDeleteDriver {
+            dir_lookups: Arc<std::sync::atomic::AtomicUsize>,
+            list_calls: Arc<std::sync::atomic::AtomicUsize>,
+            deleted_ids: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageDriver for MockP115OpenImmediateDeleteDriver {
+            fn kind(&self) -> hexgate_core::VfsKind {
+                hexgate_core::VfsKind::P115Open
+            }
+            fn account_name(&self) -> &str {
+                "open_primary"
+            }
+            async fn get_dir_by_path(
+                &self,
+                _path: &str,
+            ) -> hexgate_core::Result<hexgate_core::VfsFile> {
+                self.dir_lookups.fetch_add(1, Ordering::SeqCst);
+                Err(HexError::Unsupported("must not call get_dir_by_path".into()))
+            }
+            async fn list_dir(
+                &self,
+                _dir_id: &str,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Err(HexError::Unsupported("must not call list_dir".into()))
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_download(
+                &self,
+                _pick_code: &str,
+                _user_agent: &str,
+            ) -> hexgate_core::Result<hexgate_core::DownloadInfo> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn move_files(
+                &self,
+                _dst_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> hexgate_core::Result<()> {
+                self.deleted_ids.lock().extend(file_ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &Path,
+                _target_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+            async fn space_info(&self) -> hexgate_core::Result<hexgate_core::SpaceInfo> {
+                Ok(hexgate_core::SpaceInfo::default())
+            }
+        }
+
+        let (dir, state, app, _tok) = setup_test_app().await;
+        let strm_root = dir.path().join("strm_open115_imm");
+        std::fs::create_dir_all(&strm_root).unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-wave24-b2-open".into();
+            cfg.strm.output_dir = strm_root.to_string_lossy().into_owned();
+            cfg.emby.emby_strm_path = "/media/strm".into();
+            cfg.emby.hexgate_strm_path = strm_root.to_string_lossy().into_owned();
+            cfg.emby.delete_sync_enabled = true;
+            cfg.emby.delete_remote_115_enabled = true;
+            cfg.emby.delayed_delete_enabled = false;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // Pure P115Open setup: NO Cookie driver in pool115
+        assert!(state.pool115.primary_driver().is_none());
+        let dir_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        state.drivers.register(
+            "115open",
+            Arc::new(MockP115OpenImmediateDeleteDriver {
+                dir_lookups: dir_lookups.clone(),
+                list_calls: list_calls.clone(),
+                deleted_ids: deleted_ids.clone(),
+            }),
+        );
+
+        // 1. Zero-request offline pick_code decode ("a0xxxx" -> "15") + canonical & raw remote_file_cache cleanup by remote_id
+        state
+            .store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                driver_name: "open_primary".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/OpenByCanonId.mkv".into(),
+                file_id: "15".into(),
+                name: "OpenByCanonId.mkv".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                driver_name: "115open".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/OpenByRawId.mkv".into(),
+                file_id: "15".into(),
+                name: "OpenByRawId.mkv".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let strm_1 = strm_root.join("OpenZeroReq.strm");
+        std::fs::write(
+            &strm_1,
+            "http://127.0.0.1:2083/strm/api/302?storage=115open&pickcode=a0xxxx",
+        )
+        .unwrap();
+
+        let (st1, res1) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-wave24-b2-open",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "emby-open-imm-1",
+                    "Name": "OpenZeroReq",
+                    "Path": "/media/strm/OpenZeroReq.strm"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "immediate delete webhook 1 failed: {res1}");
+        assert_eq!(res1["delete_action"]["mode"], "deleted_remote_immediately");
+        assert_eq!(res1["delete_action"]["remote_file_id"], "15");
+        assert_eq!(res1["delete_action"]["local_removed"], true);
+        assert!(!strm_1.exists());
+        assert_eq!(
+            dir_lookups.load(Ordering::SeqCst),
+            0,
+            "P115Open offline pick_code decode must issue zero get_dir_by_path calls"
+        );
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            0,
+            "P115Open offline pick_code decode must issue zero list_dir calls"
+        );
+        assert_eq!(*deleted_ids.lock(), vec!["15".to_owned()]);
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("open_primary", "/Movies/OpenByCanonId.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "canonical remote_file_cache entry must be cleaned after immediate delete"
+        );
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("115open", "/Movies/OpenByRawId.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "raw driver remote_file_cache entry must be cleaned after immediate delete"
+        );
+
+        // 2. Verify `dual115` alias zero-request offline decode even when remote_path is populated,
+        // plus canonical remote_file_cache & `files` table cleanup by path
+        let mut dual_target = ResolvedCloudDeletionTarget {
+            driver_name: "dual115".into(),
+            remote_file_id: String::new(),
+            remote_path: "/Movies/DualAliasUncached.mkv".into(),
+            pick_code: "fa0xxxx".into(),
+            size_bytes: 0,
+        };
+        let dual_drv = enrich_cloud_deletion_target_from_driver(&state, &mut dual_target).await;
+        assert!(
+            dual_drv.is_some(),
+            "dual115 alias must resolve to registered P115Open driver"
+        );
+        assert_eq!(dual_target.remote_file_id, "15");
+        assert_eq!(dir_lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+        state
+            .store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                driver_name: "open_primary".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/OpenPathClean.mkv".into(),
+                file_id: String::new(),
+                name: "OpenPathClean.mkv".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                driver_name: "115open".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/OpenPathClean.mkv".into(),
+                file_id: String::new(),
+                name: "OpenPathClean.mkv".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_file(&hexgate_db::FileRow {
+                fid: "15".into(),
+                name: "OpenPathClean.mkv".into(),
+                path: "/Movies/OpenPathClean.mkv".into(),
+                pick_code: "fa0xxxx".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let strm_2 = strm_root.join("OpenPathClean.strm");
+        std::fs::write(
+            &strm_2,
+            "http://127.0.0.1:2083/strm/api/302?storage=115open&pickcode=fa0xxxx&path=/Movies/OpenPathClean.mkv",
+        )
+        .unwrap();
+
+        let (st2, res2) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-wave24-b2-open",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "emby-open-imm-2",
+                    "Name": "OpenPathClean",
+                    "Path": "/media/strm/OpenPathClean.strm"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "immediate delete webhook 2 failed: {res2}");
+        assert_eq!(res2["delete_action"]["mode"], "deleted_remote_immediately");
+        assert_eq!(res2["delete_action"]["remote_file_id"], "15");
+        assert!(!strm_2.exists());
+        assert_eq!(dir_lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("open_primary", "/Movies/OpenPathClean.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "canonical remote_file_cache row by path must be cleaned"
+        );
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("115open", "/Movies/OpenPathClean.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "raw remote_file_cache row by path must be cleaned"
+        );
+        assert!(
+            state
+                .store
+                .get_file_by_path("/Movies/OpenPathClean.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "files table row must be cleaned by delete_file_by_path"
+        );
     }
 }

@@ -1466,18 +1466,21 @@ impl EmbyMonitorService {
             .map_err(|e| HexError::Other(e.to_string()))
     }
 
-    pub async fn set_user_disabled(&self, emby_user_id: &str, disabled: bool) -> Result<()> {
-        if let Some(client) = self.build_emby_client() {
-            client.set_user_disabled(emby_user_id, disabled).await?;
-        }
-        let now = Utc::now().to_rfc3339();
-        sqlx::query(
+    async fn sync_local_user_disabled_state(
+        &self,
+        emby_user_id: &str,
+        disabled: bool,
+        ban_message: &str,
+        now: &str,
+    ) -> Result<u64> {
+        let mut tx = self.store.begin_immediate().await?;
+        let res = sqlx::query(
             "UPDATE emby_user_accounts SET enabled = ?, updated_at = ? WHERE emby_user_id = ?",
         )
         .bind(!disabled)
-        .bind(&now)
+        .bind(now)
         .bind(emby_user_id)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
         if disabled {
@@ -1485,14 +1488,14 @@ impl EmbyMonitorService {
                 "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
             )
             .bind(emby_user_id)
-            .fetch_optional(self.store.pool())
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?
             .unwrap_or_default();
             sqlx::query(
                 r#"INSERT INTO emby_user_ban_states
                    (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at)
-                   VALUES (?, ?, 'admin_manual', 1, 'disabled by admin', ?, ?, NULL)
+                   VALUES (?, ?, 'admin_manual', 1, ?, ?, ?, NULL)
                    ON CONFLICT(emby_user_id) DO UPDATE SET
                      emby_user_name = CASE
                        WHEN excluded.emby_user_name != '' THEN excluded.emby_user_name
@@ -1506,22 +1509,36 @@ impl EmbyMonitorService {
             )
             .bind(emby_user_id)
             .bind(&user_name)
-            .bind(&now)
-            .bind(&now)
-            .execute(self.store.pool())
+            .bind(ban_message)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
         } else {
             sqlx::query(
                 "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1",
             )
-            .bind(&now)
-            .bind(&now)
+            .bind(now)
+            .bind(now)
             .bind(emby_user_id)
-            .execute(self.store.pool())
+            .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
         }
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn set_user_disabled(&self, emby_user_id: &str, disabled: bool) -> Result<()> {
+        if let Some(client) = self.build_emby_client() {
+            client.set_user_disabled(emby_user_id, disabled).await?;
+        }
+        let now = Utc::now().to_rfc3339();
+        self.sync_local_user_disabled_state(emby_user_id, disabled, "disabled by admin", &now)
+            .await?;
         Ok(())
     }
 
@@ -1740,6 +1757,7 @@ impl EmbyMonitorService {
 
     /// Enable or disable all members of an Emby user group in local SQLite AND synchronously
     /// call Emby `POST /Users/{id}/Policy` (`IsDisabled`) when Emby is configured.
+    /// Synchronizes `emby_user_ban_states` identically to `set_user_disabled`.
     pub async fn set_group_disabled(&self, group_id: &str, disabled: bool) -> Result<u64> {
         let members: Vec<(String,)> = sqlx::query_as(
             "SELECT user_id FROM emby_user_group_members WHERE group_id = ?",
@@ -1749,26 +1767,29 @@ impl EmbyMonitorService {
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        if let Some(client) = self.build_emby_client() {
-            for (uid,) in &members {
-                if let Err(err) = client.set_user_disabled(uid, disabled).await {
-                    warn!(user_id = %uid, group_id = %group_id, error = %err, "failed to sync Emby Policy IsDisabled for group member");
-                }
+        let client = self.build_emby_client();
+        let now = Utc::now().to_rfc3339();
+        let ban_message = format!("disabled by admin group: {group_id}");
+        let mut updated = 0u64;
+
+        for (uid,) in &members {
+            if let Some(ref emby) = client
+                && let Err(err) = emby.set_user_disabled(uid, disabled).await
+            {
+                warn!(
+                    user_id = %uid,
+                    group_id = %group_id,
+                    error = %err,
+                    "failed to sync Emby Policy IsDisabled for group member"
+                );
+                continue;
             }
+            updated += self
+                .sync_local_user_disabled_state(uid, disabled, &ban_message, &now)
+                .await?;
         }
 
-        let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
-            r#"UPDATE emby_user_accounts SET enabled = ?, updated_at = ?
-               WHERE emby_user_id IN (SELECT user_id FROM emby_user_group_members WHERE group_id = ?)"#,
-        )
-        .bind(!disabled)
-        .bind(&now)
-        .bind(group_id)
-        .execute(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
-        Ok(res.rows_affected())
+        Ok(updated)
     }
 
     // -------------------------------------------------------------------------
@@ -2734,5 +2755,131 @@ mod tests {
         assert_eq!(reason_re, "admin_manual");
         assert_eq!(active_re, 1);
         assert!(cleared_re.is_none());
+    }
+
+    #[tokio::test]
+    async fn wave24_a3_set_group_disabled_syncs_admin_manual_ban_state() {
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let monitor = EmbyMonitorService::new(store.clone());
+        let now = Utc::now().to_rfc3339();
+
+        let group = monitor.create_group("VIP Group").await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at) VALUES ('u-grp-1', 'alice', 'Alice', 1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at) VALUES ('u-grp-2', 'bob', 'Bob', 0, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at) VALUES ('u-outside', 'charlie', 'Charlie', 1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('u-grp-2', 'bob', 'expired_grace_exhausted', 1, 'grace exhausted', ?, ?, NULL)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        monitor.add_group_member(&group.id, "u-grp-1").await.unwrap();
+        monitor.add_group_member(&group.id, "u-grp-2").await.unwrap();
+
+        // 1. Group disable writes `admin_manual` for new user and overwrites `expired_grace_exhausted`
+        let disabled_count = monitor.set_group_disabled(&group.id, true).await.unwrap();
+        assert_eq!(disabled_count, 2);
+        assert!(!monitor.get_user_by_id("u-grp-1").await.unwrap().unwrap().enabled);
+        assert!(!monitor.get_user_by_id("u-grp-2").await.unwrap().unwrap().enabled);
+        assert!(monitor.get_user_by_id("u-outside").await.unwrap().unwrap().enabled);
+
+        for (uid, expected_name) in [("u-grp-1", "alice"), ("u-grp-2", "bob")] {
+            let (ban_user_name, reason, active, message, cleared_at): (
+                String,
+                String,
+                i64,
+                String,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT emby_user_name, reason, active, message, cleared_at FROM emby_user_ban_states WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(ban_user_name, expected_name);
+            assert_eq!(reason, "admin_manual");
+            assert_eq!(active, 1);
+            assert!(
+                message.contains(&group.id),
+                "ban message should record group disable operation, got: {message}"
+            );
+            assert!(cleared_at.is_none());
+        }
+
+        let outside_ban: Option<(i64,)> = sqlx::query_as(
+            "SELECT active FROM emby_user_ban_states WHERE emby_user_id = 'u-outside'",
+        )
+        .fetch_optional(store.pool())
+        .await
+        .unwrap();
+        assert!(outside_ban.is_none(), "non-member must not be affected");
+
+        // 2. Group enable marks ban states inactive (`active = 0`) and fills `cleared_at` while preserving audit rows
+        let enabled_count = monitor.set_group_disabled(&group.id, false).await.unwrap();
+        assert_eq!(enabled_count, 2);
+        assert!(monitor.get_user_by_id("u-grp-1").await.unwrap().unwrap().enabled);
+        assert!(monitor.get_user_by_id("u-grp-2").await.unwrap().unwrap().enabled);
+
+        for uid in ["u-grp-1", "u-grp-2"] {
+            let (reason, active, cleared_at): (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(reason, "admin_manual");
+            assert_eq!(active, 0);
+            assert!(
+                cleared_at.as_deref().is_some_and(|s| !s.is_empty()),
+                "cleared_at must be populated when re-enabling group"
+            );
+        }
+
+        // 3. Re-disabling group reactivates `admin_manual` and clears `cleared_at` back to NULL
+        let redisabled_count = monitor.set_group_disabled(&group.id, true).await.unwrap();
+        assert_eq!(redisabled_count, 2);
+        for uid in ["u-grp-1", "u-grp-2"] {
+            let (reason, active, cleared_at): (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(reason, "admin_manual");
+            assert_eq!(active, 1);
+            assert!(cleared_at.is_none());
+        }
     }
 }

@@ -17,8 +17,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::baseline::{
-    load_baseline_snapshot, load_baseline_snapshot_with_meta, save_baseline_snapshot,
-    BaselineFileEntry, BaselineSnapshot, ObservedFile,
+    load_baseline_snapshot_with_meta, save_baseline_snapshot, BaselineFileEntry, BaselineSnapshot,
+    ObservedFile,
 };
 
 const SIDECAR_USER_AGENT: &str = "Hexgate-Rust/1.0";
@@ -305,6 +305,9 @@ pub struct StrmGenerator {
     store: Store,
     events: EventBus,
     http: reqwest::Client,
+    http_no_proxy: reqwest::Client,
+    system_proxy: Arc<RwLock<Option<String>>>,
+    proxy_http_cache: Arc<RwLock<Option<(String, reqwest::Client)>>>,
     write_concurrency: usize,
     skip_existing_override: Option<bool>,
     default_system_host: Arc<RwLock<String>>,
@@ -316,10 +319,18 @@ impl StrmGenerator {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .unwrap_or_default();
+        let http_no_proxy = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
         Self {
             store,
             events,
             http,
+            http_no_proxy,
+            system_proxy: Arc::new(RwLock::new(None)),
+            proxy_http_cache: Arc::new(RwLock::new(None)),
             write_concurrency: 16,
             skip_existing_override: None,
             default_system_host: Arc::new(RwLock::new(String::new())),
@@ -353,6 +364,82 @@ impl StrmGenerator {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Configure the generator's `system_proxy` for sidecar metadata downloads.
+    pub fn with_system_proxy(self, proxy: Option<String>) -> Self {
+        self.set_system_proxy(proxy);
+        self
+    }
+
+    /// Hot-update the generator's `system_proxy` used by sidecar metadata downloads.
+    /// Accepts `None` / empty string (default client), `"direct"`/`"none"`/`"off"` (`.no_proxy()`),
+    /// or a proxy URL (`http://...`, `socks5://...`).
+    pub fn set_system_proxy(&self, proxy: Option<String>) {
+        let normalized = proxy
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        {
+            let mut guard = self
+                .system_proxy
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == normalized {
+                return;
+            }
+            *guard = normalized;
+        }
+        let mut cache = self
+            .proxy_http_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *cache = None;
+    }
+
+    /// Read the generator's current `system_proxy`.
+    pub fn system_proxy(&self) -> Option<String> {
+        self.system_proxy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn sidecar_http_client_for_url(&self, raw_url: &str) -> Result<reqwest::Client> {
+        if is_private_or_loopback_url(raw_url) {
+            return Ok(self.http_no_proxy.clone());
+        }
+        let Some(proxy) = self.system_proxy() else {
+            return Ok(self.http.clone());
+        };
+        if matches!(
+            proxy.to_ascii_lowercase().as_str(),
+            "direct" | "none" | "off"
+        ) {
+            return Ok(self.http_no_proxy.clone());
+        }
+        if let Some((cached_proxy, cached_client)) = self
+            .proxy_http_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && cached_proxy == &proxy
+        {
+            return Ok(cached_client.clone());
+        }
+        let proxy_obj = reqwest::Proxy::all(&proxy)
+            .map_err(|e| HexError::Config(format!("invalid system proxy {proxy}: {e}")))?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .proxy(proxy_obj)
+            .build()
+            .map_err(|e| {
+                HexError::Network(format!("failed to build sidecar proxy HTTP client: {e}"))
+            })?;
+        *self
+            .proxy_http_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((proxy, client.clone()));
+        Ok(client)
     }
 
     fn resolve_system_host(&self, override_host: &str) -> String {
@@ -1193,33 +1280,62 @@ impl StrmGenerator {
             normalized_targets.push((norm, parent_path, file_name_owned, is_media));
         }
 
+        let driver_account_name = driver.account_name().trim();
         let account_key = opts
             .account_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| driver.account_name().trim());
+            .unwrap_or(driver_account_name);
         let task_name = task.name.trim();
-        let baseline_key = opts
-            .baseline_task_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(task_name);
-        let mut updated_snapshot = if !baseline_key.is_empty() {
-            load_baseline_snapshot(&self.store, baseline_key)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
+        let key_scope = crate::incremental::resolve_baseline_key_scope(
+            task_name,
+            &global_cfg.tasks,
+            false,
+        );
+        let mut updated_snapshot = match crate::incremental::load_task_baseline_with_fallback(
+            &self.store,
+            account_key,
+            driver_account_name,
+            task_name,
+            &root_path,
+            &output_dir_str,
+            key_scope,
+            false,
+        )
+        .await
+        {
+            Ok((resolved_key, Some(loaded))) => {
+                let mut snap = loaded.snapshot;
+                snap.task_key = resolved_key;
+                Some(snap)
+            }
+            _ => None,
         };
-        if updated_snapshot.is_none() && !account_key.is_empty() && !task_name.is_empty() {
-            let scoped_fallback_key =
-                crate::incremental::scoped_baseline_task_key(account_key, task_name);
-            if scoped_fallback_key != baseline_key
+        if updated_snapshot.is_none()
+            && let Some(explicit_key) = opts
+                .baseline_task_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let path_key = crate::incremental::scoped_baseline_task_key_for_task(
+                account_key,
+                task_name,
+                &root_path,
+                &output_dir_str,
+            );
+            let scoped_key = crate::incremental::scoped_baseline_task_key(account_key, task_name);
+            if explicit_key != path_key
+                && explicit_key != scoped_key
+                && explicit_key != task_name
                 && let Ok(Some(loaded)) =
-                    load_baseline_snapshot_with_meta(&self.store, &scoped_fallback_key).await
+                    load_baseline_snapshot_with_meta(&self.store, explicit_key).await
+                && crate::incremental::baseline_account_compatible(
+                    &loaded,
+                    account_key,
+                    driver_account_name,
+                )
                 && crate::incremental::baseline_matches_task_paths(
                     &loaded,
                     &root_path,
@@ -1227,7 +1343,7 @@ impl StrmGenerator {
                 )
             {
                 let mut snap = loaded.snapshot;
-                snap.task_key = scoped_fallback_key;
+                snap.task_key = explicit_key.to_owned();
                 updated_snapshot = Some(snap);
             }
         }
@@ -1651,7 +1767,8 @@ impl StrmGenerator {
         let bytes = if let Some(local_src) = info.url.strip_prefix("file://") {
             fs::read(local_src).await?
         } else {
-            let mut req = self.http.get(&info.url);
+            let client = self.sidecar_http_client_for_url(&info.url)?;
+            let mut req = client.get(&info.url);
             let has_ua = info
                 .headers
                 .keys()
@@ -1675,6 +1792,55 @@ impl StrmGenerator {
 
         write_bytes_atomic(out_path, &bytes).await
     }
+}
+
+fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_private_or_loopback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return true;
+    }
+    let ip_candidate = host.split('%').next().unwrap_or(host);
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        return is_private_or_loopback_ip(ip);
+    }
+    false
 }
 
 async fn resolve_sidecar_download_key(
@@ -3695,7 +3861,7 @@ mod tests {
             .unwrap();
         assert_eq!(rep.strm_written, 1);
 
-        let updated = load_baseline_snapshot(&store, &two_seg_key)
+        let updated = crate::baseline::load_baseline_snapshot(&store, &two_seg_key)
             .await
             .unwrap()
             .expect("2-segment baseline must be updated in place");
@@ -3704,7 +3870,7 @@ mod tests {
             "2-segment baseline must record targeted media file"
         );
         assert!(
-            load_baseline_snapshot(&store, &four_seg_match)
+            crate::baseline::load_baseline_snapshot(&store, &four_seg_match)
                 .await
                 .unwrap()
                 .is_none(),
@@ -3741,13 +3907,379 @@ mod tests {
             .unwrap();
         assert_eq!(rep_other.strm_written, 1);
 
-        let untouched = load_baseline_snapshot(&store, &two_seg_key)
+        let untouched = crate::baseline::load_baseline_snapshot(&store, &two_seg_key)
             .await
             .unwrap()
             .unwrap();
         assert!(
             !untouched.file_map.contains_key("f_other_1"),
             "mismatched task paths must NOT contaminate unrelated 2-segment baseline"
+        );
+    }
+
+    #[test]
+    fn wave24_a1_is_private_or_loopback_url_matrix() {
+        for priv_url in [
+            "http://localhost:8080/sub.srt",
+            "http://LOCALHOST./sub.srt",
+            "http://emby.localhost:8096/a.nfo",
+            "http://nas.local/a.srt",
+            "http://127.0.0.1:5244/d/a.srt",
+            "http://127.10.20.30/a.srt",
+            "http://10.0.0.8:5244/a.srt",
+            "http://172.16.0.1/a.srt",
+            "http://172.31.255.254/a.srt",
+            "http://192.168.1.100:8080/a.srt",
+            "http://169.254.10.20/a.srt",
+            "http://[::1]:5244/a.srt",
+            "http://[fc00::1]/a.srt",
+            "http://[fd12:3456::1]:8080/a.srt",
+            "http://[fe80::1]/a.srt",
+            "http://[::ffff:192.168.1.5]/a.srt",
+        ] {
+            assert!(
+                is_private_or_loopback_url(priv_url),
+                "expected private/loopback: {priv_url}"
+            );
+        }
+
+        for pub_url in [
+            "https://cdn.example.com/sub.srt",
+            "http://172.15.255.254/a.srt",
+            "http://172.32.0.1/a.srt",
+            "http://192.169.1.1/a.srt",
+            "http://8.8.8.8/a.srt",
+            "https://[2001:4860:4860::8888]/a.srt",
+            "not-a-url",
+        ] {
+            assert!(
+                !is_private_or_loopback_url(pub_url),
+                "expected public/non-private: {pub_url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wave24_a1_download_sidecar_proxy_hot_reload_and_lan_bypass() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct UrlMapDriver {
+            urls: HashMap<String, String>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for UrlMapDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::WebDav
+            }
+            fn account_name(&self) -> &str {
+                "dav-proxy-test"
+            }
+            async fn get_dir_by_path(&self, _path: &str) -> Result<VfsFile> {
+                Ok(VfsFile::default())
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_download(
+                &self,
+                pick_code: &str,
+                _user_agent: &str,
+            ) -> Result<DownloadInfo> {
+                let url = self
+                    .urls
+                    .get(pick_code)
+                    .cloned()
+                    .ok_or_else(|| HexError::NotFound(pick_code.to_owned()))?;
+                Ok(DownloadInfo {
+                    url,
+                    headers: HashMap::new(),
+                    ..Default::default()
+                })
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("1".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        // Mock HTTP proxy server
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits_srv = proxy_hits.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let hits = proxy_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nPROXY-DATA";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Mock local/loopback server
+        let lan_hits = Arc::new(AtomicUsize::new(0));
+        let lan_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_addr = lan_listener.local_addr().unwrap();
+        let lan_hits_srv = lan_hits.clone();
+        let lan_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = lan_listener.accept().await {
+                let hits = lan_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nLAN-DATA";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut urls = HashMap::new();
+        urls.insert(
+            "/pub.srt".to_owned(),
+            "http://example.invalid/sidecar/pub.srt".to_owned(),
+        );
+        urls.insert(
+            "/lan.srt".to_owned(),
+            format!("http://{lan_addr}/sidecar/lan.srt"),
+        );
+        let driver: Arc<dyn StorageDriver> = Arc::new(UrlMapDriver { urls });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Hot-update system_proxy -> public URL routes through proxy
+        generator.set_system_proxy(Some(format!("http://{proxy_addr}")));
+        assert_eq!(generator.system_proxy(), Some(format!("http://{proxy_addr}")));
+
+        let pub_file = VfsFile {
+            name: "pub.srt".into(),
+            path: "/pub.srt".into(),
+            ..Default::default()
+        };
+        let pub_out = tmp.path().join("pub.srt");
+        generator
+            .download_sidecar(&driver, &pub_file, &pub_out)
+            .await
+            .expect("public sidecar must download via hot-reloaded proxy");
+        assert_eq!(tokio::fs::read_to_string(&pub_out).await.unwrap(), "PROXY-DATA");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Loopback/LAN URL MUST bypass system_proxy (`.no_proxy()`)
+        let lan_file = VfsFile {
+            name: "lan.srt".into(),
+            path: "/lan.srt".into(),
+            ..Default::default()
+        };
+        let lan_out = tmp.path().join("lan.srt");
+        generator
+            .download_sidecar(&driver, &lan_file, &lan_out)
+            .await
+            .expect("loopback sidecar must bypass proxy");
+        assert_eq!(tokio::fs::read_to_string(&lan_out).await.unwrap(), "LAN-DATA");
+        assert_eq!(lan_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Hot-reload system_proxy to "direct" -> public URL no longer hits old proxy
+        generator.set_system_proxy(Some("direct".into()));
+        let pub_out2 = tmp.path().join("pub2.srt");
+        let err = generator
+            .download_sidecar(&driver, &pub_file, &pub_out2)
+            .await;
+        assert!(err.is_err(), "direct mode must not route through old proxy");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        proxy_srv.abort();
+        lan_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave24_a1_apply_targeted_paths_uses_unified_three_level_baseline_fallback() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = StrmGenerator::new(store.clone(), EventBus::new(16))
+            .with_system_host("10.0.0.8");
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("movies").to_string_lossy().into_owned();
+
+        let driver: Arc<dyn StorageDriver> = Arc::new(MockDriver {
+            files: vec![VfsFile {
+                id: "f_m1".into(),
+                name: "Dune.mkv".into(),
+                path: "/Movies/Dune.mkv".into(),
+                size: 4096,
+                is_dir: false,
+                pick_code: "pc_dune".into(),
+                ..Default::default()
+            }],
+        });
+
+        let task = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: out_dir.clone(),
+            enabled: true,
+            ..Default::default()
+        };
+        let global_single = StrmConfig {
+            tasks: vec![task.clone()],
+            ..Default::default()
+        };
+
+        // 1. Seed a 4-segment baseline and call `apply_targeted_paths` WITHOUT explicit baseline_task_key
+        let four_seg_key = crate::incremental::scoped_baseline_task_key_for_task(
+            "mock115",
+            "movies",
+            "/Movies",
+            &out_dir,
+        );
+        let mut snap4 = BaselineSnapshot {
+            task_key: four_seg_key.clone(),
+            root_path: "/Movies".into(),
+            root_dir_id: "dir:/Movies".into(),
+            cursor: "id:10".into(),
+            captured_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        };
+        snap4.dir_map.insert("dir:/Movies".into(), "/Movies".into());
+        save_baseline_snapshot(&store, "mock115", &out_dir, 1, "dir:/Movies", &snap4)
+            .await
+            .unwrap();
+
+        let rep = generator
+            .apply_targeted_paths(
+                driver.clone(),
+                &global_single,
+                &task,
+                &["/Movies/Dune.mkv".into()],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.strm_written, 1);
+        let updated4 = crate::baseline::load_baseline_snapshot(&store, &four_seg_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            updated4.file_map.contains_key("f_m1"),
+            "apply_targeted_paths without baseline_task_key must find and update 4-segment baseline"
+        );
+
+        // 2. Delete 4-segment baseline, seed 1-segment baseline -> 3-level fallback updates 1-segment baseline
+        store.delete_strm_baseline(&four_seg_key).await.unwrap();
+        let mut snap1 = BaselineSnapshot {
+            task_key: "movies".into(),
+            root_path: "/Movies".into(),
+            root_dir_id: "dir:/Movies".into(),
+            cursor: "id:11".into(),
+            captured_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        };
+        snap1.dir_map.insert("dir:/Movies".into(), "/Movies".into());
+        save_baseline_snapshot(&store, "mock115", &out_dir, 1, "dir:/Movies", &snap1)
+            .await
+            .unwrap();
+
+        let _ = generator
+            .apply_targeted_paths_with_options(
+                driver.clone(),
+                &global_single,
+                &task,
+                &["/Movies/Dune.mkv".into()],
+                1,
+                StrmRunOptions::default().with_baseline_task_key(four_seg_key.clone()),
+            )
+            .await
+            .unwrap();
+        let updated1 = crate::baseline::load_baseline_snapshot(&store, "movies")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            updated1.file_map.contains_key("f_m1"),
+            "must fall back through 4-seg -> 2-seg -> 1-seg even when opts.baseline_task_key is set"
+        );
+
+        // 3. Duplicate task names in global_cfg MUST block fallback to 1-segment baseline
+        let mut snap1_clean = BaselineSnapshot {
+            task_key: "movies".into(),
+            root_path: "/Movies".into(),
+            root_dir_id: "dir:/Movies".into(),
+            cursor: "id:12".into(),
+            captured_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        };
+        snap1_clean
+            .dir_map
+            .insert("dir:/Movies".into(), "/Movies".into());
+        save_baseline_snapshot(&store, "mock115", &out_dir, 1, "dir:/Movies", &snap1_clean)
+            .await
+            .unwrap();
+
+        let global_dup = StrmConfig {
+            tasks: vec![
+                task.clone(),
+                StrmTaskConfig {
+                    name: "Movies".into(),
+                    path: "/Movies2".into(),
+                    output_dir: tmp.path().join("movies2").to_string_lossy().into_owned(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = generator
+            .apply_targeted_paths(
+                driver,
+                &global_dup,
+                &task,
+                &["/Movies/Dune.mkv".into()],
+                1,
+            )
+            .await
+            .unwrap();
+        let untouched1 = crate::baseline::load_baseline_snapshot(&store, "movies")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !untouched1.file_map.contains_key("f_m1"),
+            "duplicate task names must prevent falling back to shared 1-segment baseline"
         );
     }
 }

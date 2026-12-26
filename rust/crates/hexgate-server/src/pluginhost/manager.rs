@@ -1102,6 +1102,24 @@ impl PluginHostManager {
             .map(RunningPlugin::snapshot)
     }
 
+    /// Returns the snapshot for `plugin_id`: prefers the live running snapshot from
+    /// [`Self::get_running_plugin`], and falls back to the preserved `known_snapshots` entry
+    /// (with `running = false`) when the plugin has crashed or is restarting. Preserved
+    /// snapshots are only cleared on explicit `stop_plugin` / uninstall.
+    pub fn get_known_external_plugin(&self, plugin_id: &str) -> Option<ExternalPluginSnapshot> {
+        let id = normalize_plugin_id(plugin_id);
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(live) = self.get_running_plugin(&id) {
+            return Some(live);
+        }
+        self.known_snapshots.read().get(&id).cloned().map(|mut snap| {
+            snap.running = false;
+            snap
+        })
+    }
+
     fn derive_category_from_snapshot(snap: &ExternalPluginSnapshot) -> Option<String> {
         let cat = snap.category.trim();
         if !cat.is_empty()
@@ -2365,5 +2383,83 @@ srv.serve_forever()
         assert_eq!(mgr.resolve_external_category("lazydrv"), None);
 
         mgr.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn wave24_b1_get_known_external_plugin_retains_snapshot_after_crash_and_clears_on_stop() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let drivers_dir = data_dir.join("plugins/drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let bin_path = drivers_dir.join("hexgate-driver-knowndemo");
+        write_mock_vfs_plugin_script(&bin_path, "knowndemo", "storage", "2.1.0");
+
+        let cfg = PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugins/state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: HashSet::new(),
+        };
+        let mgr = PluginHostManager::new(cfg);
+
+        // 1. Unknown / unstarted plugin returns None
+        assert!(mgr.get_known_external_plugin("knowndemo").is_none());
+        assert!(mgr.get_known_external_plugin("   ").is_none());
+
+        // 2. While running, returns live snapshot with running == true
+        let started = mgr.start_plugin("knowndemo").await.expect("start plugin");
+        let live = mgr
+            .get_known_external_plugin("KnownDemo")
+            .expect("live snapshot must be returned");
+        assert!(live.running);
+        assert_eq!(live.boot_id, started.boot_id);
+        assert_eq!(
+            live.manifest.get("version").and_then(Value::as_str),
+            Some("2.1.0")
+        );
+
+        // 3. After unexpected crash (before teardown), get_running_plugin is None,
+        //    while get_known_external_plugin returns preserved snapshot with running == false
+        assert!(mgr.kill_child_for_test("knowndemo"));
+        assert!(mgr.get_running_plugin("knowndemo").is_none());
+        let after_kill = mgr
+            .get_known_external_plugin("knowndemo")
+            .expect("crashed plugin must still return preserved known snapshot");
+        assert!(!after_kill.running);
+        assert_eq!(after_kill.id, "knowndemo");
+        assert_eq!(
+            after_kill.manifest.get("version").and_then(Value::as_str),
+            Some("2.1.0")
+        );
+
+        // 4. Even after teardown + failed restart moves it out of `running`, snapshot stays preserved
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+        assert!(mgr.ensure_client("knowndemo").await.is_err());
+
+        let after_failed_restart = mgr
+            .get_known_external_plugin("knowndemo")
+            .expect("preserved snapshot must survive teardown/failed restart");
+        assert!(!after_failed_restart.running);
+        assert_eq!(
+            after_failed_restart
+                .manifest
+                .get("display_name")
+                .and_then(Value::as_str),
+            Some("Mock knowndemo")
+        );
+
+        // 5. Explicit stop_plugin clears known_snapshots
+        mgr.stop_plugin("knowndemo").await.unwrap();
+        assert!(
+            mgr.get_known_external_plugin("knowndemo").is_none(),
+            "explicit stop_plugin must clear known_snapshots"
+        );
     }
 }
