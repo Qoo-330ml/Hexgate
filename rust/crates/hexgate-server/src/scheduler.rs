@@ -5,15 +5,18 @@
 //! - Stale playback session GC
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hexgate_sources::{ResourceSource, SearchQuery};
 use hexgate_strm::StrmRunReport;
 use hexgate_subscription::QualityPreference;
+use hexgate_upload::DirectoryWatcher;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::routes::emby_segments::poll_emby_sessions_once;
 use crate::routes::organizer_sub::execute_subscription_dispatch;
 use crate::state::AppState;
 
@@ -130,20 +133,164 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
     total_delivered
 }
 
+/// Consume queued `media_pipeline_jobs` in the background (runs configured STRM tasks + notifies media servers).
+pub(crate) async fn process_queued_media_pipelines(state: &AppState) -> usize {
+    let jobs = match state.store.list_media_pipeline_jobs(50).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(error = %e, "media pipeline consumer failed to list jobs");
+            return 0;
+        }
+    };
+    let queued: Vec<_> = jobs
+        .into_iter()
+        .filter(|j| j.status == "queued")
+        .take(5)
+        .collect();
+    let mut processed = 0usize;
+
+    for job in queued {
+        if let Err(e) = state
+            .store
+            .update_media_pipeline_job_state(job.id, "processing", "running", "", true)
+            .await
+        {
+            warn!(job_id = job.id, error = %e, "failed to claim media pipeline job");
+            continue;
+        }
+
+        let mut error_msg: Option<String> = None;
+        let mut reports: Vec<StrmRunReport> = Vec::new();
+        if job.auto_generate_strm {
+            let indexes: Vec<usize> =
+                serde_json::from_str(&job.strm_task_indexes_json).unwrap_or_default();
+            let (strm_cfg, tasks) = {
+                let cfg = state.config.read();
+                (cfg.strm.clone(), cfg.strm.tasks.clone())
+            };
+            for idx in indexes {
+                let Some(task) = tasks.get(idx) else {
+                    continue;
+                };
+                if !task.enabled {
+                    continue;
+                }
+                let Some(driver) = state
+                    .drivers
+                    .get(&task.storage_type)
+                    .or_else(|| state.pool115.primary_driver().map(|d| d as Arc<_>))
+                else {
+                    error_msg = Some(format!("storage driver not available: {}", task.storage_type));
+                    break;
+                };
+                match state.strm.run_task(driver, &strm_cfg, task, 1).await {
+                    Ok(rep) => reports.push(rep),
+                    Err(e) => {
+                        error_msg = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = error_msg {
+            let _ = state
+                .store
+                .update_media_pipeline_job_state(job.id, "failed", "failed", &err, false)
+                .await;
+        } else {
+            notify_media_servers_if_changed(state, &reports).await;
+            let _ = state
+                .store
+                .update_media_pipeline_job_state(job.id, "completed", "done", "", false)
+                .await;
+        }
+        processed += 1;
+    }
+    processed
+}
+
+/// Spawn `DirectoryWatcher` loops for all enabled upload tasks with `watch == true` and existing `local_dir`.
+fn spawn_upload_directory_watchers(state: &AppState) {
+    let tasks = state.config.read().upload.tasks.clone();
+    for task in tasks
+        .into_iter()
+        .filter(|t| t.enabled && t.watch && !t.local_dir.trim().is_empty())
+    {
+        if !Path::new(&task.local_dir).is_dir() {
+            warn!(task = %task.name, dir = %task.local_dir, "skipping upload watcher: directory does not exist");
+            continue;
+        }
+        match DirectoryWatcher::watch(&task.local_dir, Duration::from_secs(5)) {
+            Ok((watcher, mut rx)) => {
+                info!(task = %task.name, dir = %task.local_dir, "started upload directory watcher");
+                let st = state.clone();
+                let task_name = task.name.clone();
+                tokio::spawn(async move {
+                    let _keep_alive = watcher;
+                    while let Some(_path) = rx.recv().await {
+                        // Drain any burst of simultaneously stabilized paths before running the upload task once.
+                        while rx.try_recv().is_ok() {}
+                        let Some(driver) = st
+                            .drivers
+                            .get("115")
+                            .or_else(|| st.pool115.primary_driver().map(|d| d as Arc<_>))
+                        else {
+                            warn!(task = %task_name, "upload watcher triggered but no 115 driver active");
+                            continue;
+                        };
+                        if let Err(e) = st.upload.run_task(driver, &task, 0).await {
+                            warn!(task = %task_name, error = %e, "watched upload task run failed");
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                warn!(task = %task.name, dir = %task.local_dir, error = %e, "failed to start upload directory watcher");
+            }
+        }
+    }
+}
+
 pub fn spawn_background_scheduler(state: AppState) -> JoinHandle<()> {
+    spawn_upload_directory_watchers(&state);
+
     tokio::spawn(async move {
+        let mut tick_fast = tokio::time::interval(Duration::from_secs(15));
         let mut tick_gc = tokio::time::interval(Duration::from_secs(60));
         let mut tick_incremental = tokio::time::interval(Duration::from_secs(120));
         let mut tick_purge = tokio::time::interval(Duration::from_secs(600));
         let mut last_sub_sweep = Instant::now();
+        let mut last_emby_poll = Instant::now();
 
         // Skip immediate startup ticks to keep boot fast and minimal-request friendly.
+        tick_fast.tick().await;
         tick_gc.tick().await;
         tick_incremental.tick().await;
         tick_purge.tick().await;
 
         loop {
             tokio::select! {
+                _ = tick_fast.tick() => {
+                    let processed = process_queued_media_pipelines(&state).await;
+                    if processed > 0 {
+                        debug!(processed, "background consumer processed media pipeline jobs");
+                    }
+                    let (emby_enabled, poll_secs) = {
+                        let cfg = state.config.read();
+                        (
+                            cfg.emby_monitor.enabled,
+                            cfg.emby_monitor.poll_interval_seconds.max(10),
+                        )
+                    };
+                    if emby_enabled && last_emby_poll.elapsed() >= Duration::from_secs(poll_secs) {
+                        last_emby_poll = Instant::now();
+                        let active = poll_emby_sessions_once(&state).await;
+                        if active > 0 {
+                            debug!(active, "Emby /Sessions poll refreshed active sessions");
+                        }
+                    }
+                }
                 _ = tick_gc.tick() => {
                     let evicted = state.services.monitor.gc_stale_sessions();
                     if evicted > 0 {

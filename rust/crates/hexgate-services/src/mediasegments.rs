@@ -128,7 +128,8 @@ impl MediaSegmentsService {
                 return Ok(vec![row]);
             }
 
-        // Query IntroDB if imdb_id is available and circuit is closed.
+        // Query IntroDB (/segments multi-segment API) if imdb_id is available and circuit is closed.
+        let mut fetched: Vec<(String, i64, i64, f64, &'static str)> = Vec::new();
         if !query.imdb_id.is_empty()
             && query.season_number > 0
             && query.episode_number > 0
@@ -138,48 +139,86 @@ impl MediaSegmentsService {
                 .fetch_introdb(&query.imdb_id, query.season_number, query.episode_number)
                 .await
             {
-                Ok(Some((start_ms, end_ms))) => {
+                Ok(segs) => {
                     self.record_success("introdb");
-                    let row = MediaSegmentRow {
-                        id: 0,
-                        item_id: query.item_id.clone(),
-                        segment_type: "intro".into(),
-                        series_id: query.series_id.clone(),
-                        series_key: format!("{series_key}:S{}", query.season_number),
-                        series_name: query.series_name.clone(),
-                        episode_name: query.episode_name.clone(),
-                        imdb_id: query.imdb_id.clone(),
-                        tmdb_id: query.tmdb_id,
-                        season_number: query.season_number,
-                        episode_number: query.episode_number,
-                        start_ms,
-                        end_ms,
-                        source: "introdb".into(),
-                        confidence: 0.9,
-                        status: "ok".into(),
-                        anomaly_reason: String::new(),
-                        checked_at: Utc::now().to_rfc3339(),
-                        created_at: Utc::now().to_rfc3339(),
-                        updated_at: Utc::now().to_rfc3339(),
-                    };
-                    self.store.upsert_media_segment(&row).await?;
-                    return Ok(vec![row]);
+                    for (seg_type, start_ms, end_ms, conf) in segs {
+                        fetched.push((seg_type, start_ms, end_ms, conf, "introdb"));
+                    }
                 }
-                Ok(None) => self.record_success("introdb"),
                 Err(_) => self.record_failure("introdb"),
             }
+        }
+
+        // Fallback to TheIntroDB v4 (/v4/media) when IntroDB returned no segments.
+        if fetched.is_empty()
+            && (query.tmdb_id > 0 || !query.imdb_id.is_empty())
+            && query.season_number > 0
+            && query.episode_number > 0
+            && !self.is_circuit_open("theintrodb")
+        {
+            match self
+                .fetch_theintrodb(
+                    query.tmdb_id,
+                    &query.imdb_id,
+                    query.season_number,
+                    query.episode_number,
+                )
+                .await
+            {
+                Ok(segs) => {
+                    self.record_success("theintrodb");
+                    for (seg_type, start_ms, end_ms, conf) in segs {
+                        fetched.push((seg_type, start_ms, end_ms, conf, "theintrodb"));
+                    }
+                }
+                Err(_) => self.record_failure("theintrodb"),
+            }
+        }
+
+        if !fetched.is_empty() {
+            let now_iso = Utc::now().to_rfc3339();
+            let mut rows = Vec::with_capacity(fetched.len());
+            for (seg_type, start_ms, end_ms, confidence, source) in fetched {
+                let row = MediaSegmentRow {
+                    id: 0,
+                    item_id: query.item_id.clone(),
+                    segment_type: seg_type,
+                    series_id: query.series_id.clone(),
+                    series_key: format!("{series_key}:S{}", query.season_number),
+                    series_name: query.series_name.clone(),
+                    episode_name: query.episode_name.clone(),
+                    imdb_id: query.imdb_id.clone(),
+                    tmdb_id: query.tmdb_id,
+                    season_number: query.season_number,
+                    episode_number: query.episode_number,
+                    start_ms,
+                    end_ms,
+                    source: source.into(),
+                    confidence,
+                    status: "ok".into(),
+                    anomaly_reason: String::new(),
+                    checked_at: now_iso.clone(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                };
+                self.store.upsert_media_segment(&row).await?;
+                rows.push(row);
+            }
+            return Ok(rows);
         }
 
         Ok(Vec::new())
     }
 
     pub async fn save_manual_segment(&self, row: &MediaSegmentRow) -> Result<()> {
-        if row.end_ms <= row.start_ms {
-            return Err(HexError::InvalidInput("segment end_ms must exceed start_ms".into()));
-        }
         let mut normalized = row.clone();
         if !normalized.segment_type.trim().is_empty() {
             normalized.segment_type = normalized.segment_type.trim().to_ascii_lowercase();
+        }
+        let open_ended_trailing = normalized.end_ms == -1
+            && matches!(normalized.segment_type.as_str(), "credits" | "outro");
+        if !open_ended_trailing && normalized.end_ms <= normalized.start_ms {
+            return Err(HexError::InvalidInput("segment end_ms must exceed start_ms".into()));
         }
         self.store.upsert_media_segment(&normalized).await
     }
@@ -313,9 +352,9 @@ impl MediaSegmentsService {
         imdb_id: &str,
         season: i64,
         episode: i64,
-    ) -> Result<Option<(i64, i64)>> {
+    ) -> Result<Vec<(String, i64, i64, f64)>> {
         let url = format!(
-            "https://api.introdb.app/intro?imdb_id={}&season={}&episode={}",
+            "https://api.introdb.app/segments?imdb_id={}&season={}&episode={}",
             urlencoding::encode(imdb_id),
             season,
             episode
@@ -327,7 +366,7 @@ impl MediaSegmentsService {
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
         if resp.status().as_u16() == 404 {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
@@ -339,13 +378,44 @@ impl MediaSegmentsService {
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
-        let start_s = body.get("start_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let end_s = body.get("end_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if end_s > start_s {
-            Ok(Some(((start_s * 1000.0) as i64, (end_s * 1000.0) as i64)))
+        Ok(parse_introdb_segments(&body))
+    }
+
+    async fn fetch_theintrodb(
+        &self,
+        tmdb_id: i64,
+        imdb_id: &str,
+        season: i64,
+        episode: i64,
+    ) -> Result<Vec<(String, i64, i64, f64)>> {
+        let id_param = if tmdb_id > 0 {
+            format!("tmdbId={tmdb_id}")
         } else {
-            Ok(None)
+            format!("imdbId={}", urlencoding::encode(imdb_id.trim()))
+        };
+        let url = format!(
+            "https://api.theintrodb.org/v4/media?{id_param}&season={season}&episode={episode}"
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(Vec::new());
         }
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: "theintrodb v4 error".into(),
+            });
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(e.to_string()))?;
+        Ok(parse_theintrodb_v4_segments(&body))
     }
 
     fn is_circuit_open(&self, source: &str) -> bool {
@@ -375,5 +445,185 @@ impl MediaSegmentsService {
         if entry.consecutive_failures >= 3 {
             entry.open_until = Some(Instant::now() + Duration::from_secs(300));
         }
+    }
+}
+
+fn normalize_segment_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "intro" | "opening" | "op" => "intro".into(),
+        "recap" => "recap".into(),
+        "credits" | "outro" | "ending" | "ed" => "credits".into(),
+        "preview" => "preview".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn extract_segment_range(
+    obj: &serde_json::Value,
+    seg_type: &str,
+    allow_null_start: bool,
+    allow_null_end_for_credits: bool,
+) -> Option<(i64, i64, f64)> {
+    let start_ms = if let Some(v) = obj.get("start_ms") {
+        if v.is_null() && allow_null_start {
+            0
+        } else {
+            v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))?
+        }
+    } else if let Some(v) = obj.get("start_sec") {
+        if v.is_null() && allow_null_start {
+            0
+        } else {
+            (v.as_f64()? * 1000.0).round() as i64
+        }
+    } else if allow_null_start {
+        0
+    } else {
+        return None;
+    };
+
+    let end_ms = if let Some(v) = obj.get("end_ms") {
+        if v.is_null() && allow_null_end_for_credits && seg_type == "credits" {
+            -1
+        } else {
+            v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))?
+        }
+    } else {
+        let v = obj.get("end_sec")?;
+        if v.is_null() && allow_null_end_for_credits && seg_type == "credits" {
+            -1
+        } else {
+            (v.as_f64()? * 1000.0).round() as i64
+        }
+    };
+
+    let valid = (end_ms == -1 && allow_null_end_for_credits && seg_type == "credits")
+        || (start_ms >= 0 && end_ms > start_ms);
+    if !valid {
+        return None;
+    }
+    let confidence = obj
+        .get("confidence")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.9);
+    Some((start_ms, end_ms, confidence))
+}
+
+/// Parse IntroDB `/segments` (or legacy `/intro`) JSON into `(segment_type, start_ms, end_ms, confidence)`.
+pub fn parse_introdb_segments(body: &serde_json::Value) -> Vec<(String, i64, i64, f64)> {
+    let mut out = Vec::new();
+    let mut push_one = |seg_type: &str, obj: &serde_json::Value| {
+        let norm = normalize_segment_type(seg_type);
+        if let Some((s, e, c)) = extract_segment_range(obj, &norm, false, false) {
+            out.push((norm, s, e, c));
+        }
+    };
+
+    // 1. Named top-level segment fields (`intro`, `recap`, `credits`, `outro`, `preview`)
+    for key in ["intro", "recap", "credits", "outro", "preview"] {
+        if let Some(val) = body.get(key) {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    push_one(key, item);
+                }
+            } else if val.is_object() {
+                push_one(key, val);
+            }
+        }
+    }
+
+    // 2. Explicit array of segments (`segments` / `items`)
+    for key in ["segments", "items"] {
+        if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                let kind = item
+                    .get("type")
+                    .or_else(|| item.get("segment_type"))
+                    .or_else(|| item.get("kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("intro");
+                push_one(kind, item);
+            }
+        }
+    }
+
+    // 3. Legacy flat `/intro` object (`{start_sec, end_sec}`)
+    if out.is_empty()
+        && let Some((s, e, c)) = extract_segment_range(body, "intro", false, false)
+    {
+        out.push(("intro".into(), s, e, c));
+    }
+
+    out
+}
+
+/// Parse TheIntroDB v4 `/v4/media` JSON into `(segment_type, start_ms, end_ms, confidence)`.
+/// Maps `start_ms: null` -> `0` and preserves open-ended trailing `credits`/`outro` (`end_ms: null` -> `-1`).
+pub fn parse_theintrodb_v4_segments(body: &serde_json::Value) -> Vec<(String, i64, i64, f64)> {
+    let mut out = Vec::new();
+    let mut push_one = |seg_type: &str, obj: &serde_json::Value| {
+        let norm = normalize_segment_type(seg_type);
+        if let Some((s, e, c)) = extract_segment_range(obj, &norm, true, true) {
+            out.push((norm, s, e, c));
+        }
+    };
+
+    for key in ["intro", "recap", "credits", "outro", "preview"] {
+        if let Some(val) = body.get(key) {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    push_one(key, item);
+                }
+            } else if val.is_object() {
+                push_one(key, val);
+            }
+        }
+    }
+    if let Some(arr) = body.get("segments").and_then(|v| v.as_array()) {
+        for item in arr {
+            let kind = item
+                .get("type")
+                .or_else(|| item.get("segment_type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("intro");
+            push_one(kind, item);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_introdb_multi_segment_payload() {
+        let body = json!({
+            "intro": { "start_sec": 12.5, "end_sec": 95.0, "confidence": 0.95 },
+            "recap": { "start_sec": 0.0, "end_sec": 12.0 },
+            "outro": { "start_ms": 2400000, "end_ms": 2520000 }
+        });
+        let segs = parse_introdb_segments(&body);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].0, "intro");
+        assert_eq!((segs[0].1, segs[0].2), (12500, 95000));
+        assert_eq!(segs[1].0, "recap");
+        assert_eq!(segs[2].0, "credits");
+        assert_eq!((segs[2].1, segs[2].2), (2400000, 2520000));
+    }
+
+    #[test]
+    fn parses_theintrodb_v4_with_null_start_and_open_ended_credits() {
+        let body = json!({
+            "intro": [{ "start_ms": null, "end_ms": 88000, "confidence": 0.88 }],
+            "credits": [{ "start_ms": 2500000, "end_ms": null }]
+        });
+        let segs = parse_theintrodb_v4_segments(&body);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].0, "intro");
+        assert_eq!((segs[0].1, segs[0].2), (0, 88000));
+        assert_eq!(segs[1].0, "credits");
+        assert_eq!((segs[1].1, segs[1].2), (2500000, -1));
     }
 }

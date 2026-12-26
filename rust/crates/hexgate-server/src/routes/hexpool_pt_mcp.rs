@@ -6,8 +6,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use hexgate_core::config::PtCookieSyncConfig;
 use hexgate_db::{CustomPtAdapterRow, HexPoolPublishedFileRow};
-use hexgate_services::ChallengeRequest;
+use hexgate_services::{
+    fetch_cookiecloud, format_cookie_header, match_domain_cookies, ChallengeRequest,
+};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -61,6 +64,11 @@ pub fn routes() -> Router<AppState> {
             "/api/pt/custom-adapters/{id}",
             delete(delete_custom_pt_adapter),
         )
+        .route(
+            "/api/pt/cookie-sync/config",
+            get(get_pt_cookie_sync_config).put(put_pt_cookie_sync_config),
+        )
+        .route("/api/pt/cookie-sync/run", post(run_pt_cookie_sync))
         .route(
             "/api/pt/cookie-sync/extension-token/rotate",
             post(rotate_pt_ext_token),
@@ -363,6 +371,92 @@ async fn delete_custom_pt_adapter(
         Ok(n) => Json(json!({ "deleted": n })).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn get_pt_cookie_sync_config(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
+    let masked = state.config.read().masked_for_api().pt_cookie_sync;
+    Json(json!({ "data": masked }))
+}
+
+async fn put_pt_cookie_sync_config(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(raw): Json<Value>,
+) -> Response {
+    let payload = match raw.get("data") {
+        Some(inner) if inner.is_object() => inner.clone(),
+        _ => raw,
+    };
+    let cfg_patch: PtCookieSyncConfig = match serde_json::from_value(payload) {
+        Ok(c) => c,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid pt_cookie_sync config: {e}"),
+            );
+        }
+    };
+    let existing = state.config.read().clone();
+    let mut next = existing.clone();
+    next.pt_cookie_sync = cfg_patch;
+    next.merge_secrets_from(&existing);
+    let masked = next.masked_for_api().pt_cookie_sync;
+    match state.save_config(next) {
+        Ok(()) => Json(json!({ "saved": true, "data": masked })).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn run_pt_cookie_sync(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let (sync_cfg, proxy) = {
+        let cfg = state.config.read();
+        (cfg.pt_cookie_sync.clone(), cfg.system.proxy.clone())
+    };
+    let payload = match fetch_cookiecloud(
+        &sync_cfg.cookiecloud_url,
+        &sync_cfg.cookiecloud_uuid,
+        &sync_cfg.cookiecloud_password,
+        (!proxy.trim().is_empty()).then_some(proxy.as_str()),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+
+    let mut updated_instances = Vec::new();
+    let mut next = state.config.read().clone();
+    for inst in &mut next.plugins.instances {
+        let kind = inst.plugin_type.trim().to_ascii_lowercase();
+        if !matches!(kind.as_str(), "pt" | "torznab") || inst.base_url.trim().is_empty() {
+            continue;
+        }
+        let matched = match_domain_cookies(&payload, &inst.base_url);
+        let header = format_cookie_header(&matched);
+        if !header.is_empty() {
+            inst.extra
+                .insert("cookie".into(), serde_yaml_ng::Value::String(header));
+            updated_instances.push(inst.id.clone());
+        }
+    }
+    if !updated_instances.is_empty()
+        && let Err(e) = state.save_config(next)
+    {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let domain_count = payload.cookie_data.len();
+    let summary = json!({
+        "synced": true,
+        "domains": domain_count,
+        "update_time": payload.update_time,
+        "updated_instances": updated_instances,
+    });
+    let _ = state
+        .store
+        .put_user_preference("pt_cookie_sync", "last_run", &summary.to_string())
+        .await;
+    Json(summary).into_response()
 }
 
 async fn rotate_pt_ext_token(_auth: AdminAuth, State(state): State<AppState>) -> Response {

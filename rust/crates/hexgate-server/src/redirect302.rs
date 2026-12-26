@@ -225,15 +225,35 @@ async fn resolve_internal(
         .get(driver_name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("storage driver not found: {driver_name}")))?;
 
-    let normalized = if path.starts_with('/') {
-        path.to_owned()
-    } else {
-        format!("/{path}")
+    let normalized = hexgate_core::normalize_cloud_path(path);
+    // Resolve non-115 file paths by locating the parent directory and matching the file entry,
+    // because ID-based drivers (123pan, Cloud189, Guangya) only match folders in `get_dir_by_path`.
+    let file = {
+        let trimmed = normalized.trim_end_matches('/');
+        let resolved_via_parent = if let Some((parent_raw, file_name)) = trimmed.rsplit_once('/')
+            && !file_name.is_empty()
+        {
+            let parent_path = if parent_raw.is_empty() { "/" } else { parent_raw };
+            if let Ok(parent_dir) = driver.get_dir_by_path(parent_path).await
+                && let Ok(entries) = driver.list_dir(&parent_dir.id).await
+            {
+                entries
+                    .into_iter()
+                    .find(|e| !e.is_dir && e.name == file_name)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match resolved_via_parent {
+            Some(found) => found,
+            None => driver
+                .get_dir_by_path(&normalized)
+                .await
+                .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?,
+        }
     };
-    let file = driver
-        .get_dir_by_path(&normalized)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
     let target_key = if file.pick_code.is_empty() {
         file.id.as_str()

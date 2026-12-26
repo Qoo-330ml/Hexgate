@@ -29,17 +29,18 @@ impl GuangyaDriver {
             .unwrap_or_default();
         Self {
             name: name.into(),
-            api_base: if base.trim().is_empty() {
-                "https://api.guangyapan.com".to_owned()
-            } else {
-                base.trim_end_matches('/').to_owned()
-            },
+            api_base: base.trim().trim_end_matches('/').to_owned(),
             token: token.into(),
             http,
         }
     }
 
     async fn post_json(&self, path: &str, body: Value) -> Result<Value> {
+        if self.api_base.is_empty() {
+            return Err(HexError::Config(
+                "guangya api_base is required (no default upstream endpoint)".into(),
+            ));
+        }
         self.http
             .post(format!("{}{path}", self.api_base))
             .bearer_auth(&self.token)
@@ -207,19 +208,47 @@ impl StorageDriver for GuangyaDriver {
     ) -> Result<UploadOutcome> {
         let data = tokio::fs::read(local_path).await?;
         let size = data.len() as i64;
-        let _ = self
+        let val = self
             .post_json(
                 "/v1/file/upload/init",
                 json!({ "parent_id": remote_dir_id, "name": remote_name, "size": size }),
             )
             .await?;
+        let rapid = val
+            .pointer("/data/rapid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let file_id = val
+            .pointer("/data/id")
+            .or_else(|| val.pointer("/data/file_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        if !rapid {
+            let upload_url = val
+                .pointer("/data/upload_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if upload_url.is_empty() {
+                return Err(HexError::upstream(
+                    "guangya non-rapid upload missing data.upload_url",
+                ));
+            }
+            self.http
+                .put(upload_url)
+                .body(data)
+                .send()
+                .await
+                .map_err(|e| HexError::Network(e.to_string()))?
+                .error_for_status()
+                .map_err(|e| HexError::upstream(format!("guangya upload PUT failed: {e}")))?;
+        }
         Ok(UploadOutcome {
-            rapid: false,
+            rapid,
             file_name: remote_name.to_owned(),
             file_size: size,
             sha1: String::new(),
             remote_dir_id: remote_dir_id.to_owned(),
-            pick_code: None,
+            pick_code: file_id,
         })
     }
 

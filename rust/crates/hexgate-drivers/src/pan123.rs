@@ -41,11 +41,16 @@ impl Pan123Driver {
         }
     }
 
-    async fn ensure_token(&self) -> Result<String> {
-        if let Ok(t) = self.access_token.read()
-            && !t.is_empty() {
-                return Ok(t.clone());
-            }
+    fn can_refresh(&self) -> bool {
+        !self.client_id.trim().is_empty() && !self.client_secret.trim().is_empty()
+    }
+
+    async fn refresh_token(&self) -> Result<String> {
+        if !self.can_refresh() {
+            return Err(HexError::Auth(
+                "123pan missing client_id/client_secret for token refresh".into(),
+            ));
+        }
         let val: Value = self
             .http
             .post(format!("{PAN123_API}/api/v1/access_token"))
@@ -54,6 +59,8 @@ impl Pan123Driver {
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| HexError::Auth(format!("123pan access_token HTTP error: {e}")))?
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
@@ -71,49 +78,84 @@ impl Pan123Driver {
         Ok(tok)
     }
 
-    async fn api_get(&self, path: &str) -> Result<Value> {
-        let tok = self.ensure_token().await?;
-        let val: Value = self
-            .http
-            .get(format!("{PAN123_API}{path}"))
-            .header("Platform", "open_platform")
-            .bearer_auth(tok)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
-        if val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
-            return Err(HexError::upstream(format!(
-                "123pan error: {}",
-                val.get("message").and_then(|v| v.as_str()).unwrap_or("")
-            )));
+    async fn ensure_token(&self) -> Result<String> {
+        if let Ok(t) = self.access_token.read()
+            && !t.is_empty()
+        {
+            return Ok(t.clone());
         }
-        Ok(val)
+        self.refresh_token().await
+    }
+
+    async fn api_get(&self, path: &str) -> Result<Value> {
+        for attempt in 0..2 {
+            let tok = self.ensure_token().await?;
+            let resp = self
+                .http
+                .get(format!("{PAN123_API}{path}"))
+                .header("Platform", "open_platform")
+                .bearer_auth(tok)
+                .send()
+                .await
+                .map_err(|e| HexError::Network(e.to_string()))?;
+            let status = resp.status();
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| HexError::Parse(e.to_string()))?;
+            let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if (status.as_u16() == 401 || code == 401) && attempt == 0 && self.can_refresh() {
+                if let Ok(mut w) = self.access_token.write() {
+                    w.clear();
+                }
+                self.refresh_token().await?;
+                continue;
+            }
+            if !status.is_success() || code != 0 {
+                return Err(HexError::upstream(format!(
+                    "123pan error ({code}): {}",
+                    val.get("message").and_then(|v| v.as_str()).unwrap_or("")
+                )));
+            }
+            return Ok(val);
+        }
+        Err(HexError::Auth("123pan token refresh retry exhausted".into()))
     }
 
     async fn api_post(&self, path: &str, body: Value) -> Result<Value> {
-        let tok = self.ensure_token().await?;
-        let val: Value = self
-            .http
-            .post(format!("{PAN123_API}{path}"))
-            .header("Platform", "open_platform")
-            .bearer_auth(tok)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
-        if val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
-            return Err(HexError::upstream(format!(
-                "123pan error: {}",
-                val.get("message").and_then(|v| v.as_str()).unwrap_or("")
-            )));
+        for attempt in 0..2 {
+            let tok = self.ensure_token().await?;
+            let resp = self
+                .http
+                .post(format!("{PAN123_API}{path}"))
+                .header("Platform", "open_platform")
+                .bearer_auth(tok)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| HexError::Network(e.to_string()))?;
+            let status = resp.status();
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| HexError::Parse(e.to_string()))?;
+            let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            if (status.as_u16() == 401 || code == 401) && attempt == 0 && self.can_refresh() {
+                if let Ok(mut w) = self.access_token.write() {
+                    w.clear();
+                }
+                self.refresh_token().await?;
+                continue;
+            }
+            if !status.is_success() || code != 0 {
+                return Err(HexError::upstream(format!(
+                    "123pan error ({code}): {}",
+                    val.get("message").and_then(|v| v.as_str()).unwrap_or("")
+                )));
+            }
+            return Ok(val);
         }
-        Ok(val)
+        Err(HexError::Auth("123pan token refresh retry exhausted".into()))
     }
 }
 
@@ -302,10 +344,67 @@ impl StorageDriver for Pan123Driver {
             )
             .await?;
         let reuse = val.pointer("/data/reuse").and_then(|v| v.as_bool()).unwrap_or(false);
-        let file_id = val
+        let mut file_id = val
             .pointer("/data/fileID")
             .and_then(|v| v.as_i64())
+            .filter(|&i| i > 0)
             .map(|i| i.to_string());
+        if !reuse {
+            let preupload_id = val
+                .pointer("/data/preuploadID")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let slice_size = val
+                .pointer("/data/sliceSize")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if preupload_id.is_empty() || slice_size == 0 {
+                return Err(HexError::upstream(
+                    "123pan non-rapid upload missing preuploadID/sliceSize",
+                ));
+            }
+            for (idx, chunk) in data.chunks(slice_size).enumerate() {
+                let slice_no = idx + 1;
+                let url_val = self
+                    .api_post(
+                        "/upload/v1/file/get_upload_url",
+                        json!({
+                            "preuploadID": preupload_id,
+                            "sliceNo": slice_no
+                        }),
+                    )
+                    .await?;
+                let presigned = url_val
+                    .pointer("/data/presignedURL")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if presigned.is_empty() {
+                    return Err(HexError::upstream(format!(
+                        "123pan missing presignedURL for slice {slice_no}"
+                    )));
+                }
+                self.http
+                    .put(presigned)
+                    .body(chunk.to_vec())
+                    .send()
+                    .await
+                    .map_err(|e| HexError::Network(e.to_string()))?
+                    .error_for_status()
+                    .map_err(|e| HexError::upstream(format!("123pan slice PUT failed: {e}")))?;
+            }
+            let done_val = self
+                .api_post(
+                    "/upload/v1/file/upload_complete",
+                    json!({ "preuploadID": preupload_id }),
+                )
+                .await?;
+            file_id = done_val
+                .pointer("/data/fileID")
+                .and_then(|v| v.as_i64())
+                .filter(|&i| i > 0)
+                .map(|i| i.to_string())
+                .or(file_id);
+        }
         Ok(UploadOutcome {
             rapid: reuse,
             file_name: remote_name.to_owned(),

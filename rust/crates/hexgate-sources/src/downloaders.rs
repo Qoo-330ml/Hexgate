@@ -81,6 +81,47 @@ impl QBittorrentClient {
                 resp.status()
             )));
         }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        if !body.trim().eq_ignore_ascii_case("Ok.") {
+            return Err(HexError::Auth(format!(
+                "qbittorrent login rejected: {}",
+                body.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn post_action_with_v5_fallback(
+        &self,
+        legacy_path: &str,
+        v5_path: &str,
+        hashes: &[String],
+    ) -> Result<()> {
+        self.login().await?;
+        let joined = hashes.join("|");
+        let resp = self
+            .http
+            .post(format!("{}{legacy_path}", self.base_url))
+            .form(&[("hashes", joined.as_str())])
+            .send()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        if resp.status().as_u16() == 404 {
+            self.http
+                .post(format!("{}{v5_path}", self.base_url))
+                .form(&[("hashes", joined.as_str())])
+                .send()
+                .await
+                .map_err(|e| HexError::Network(e.to_string()))?
+                .error_for_status()
+                .map_err(|e| HexError::upstream(format!("qbittorrent {v5_path} failed: {e}")))?;
+            return Ok(());
+        }
+        resp.error_for_status()
+            .map_err(|e| HexError::upstream(format!("qbittorrent {legacy_path} failed: {e}")))?;
         Ok(())
     }
 }
@@ -157,27 +198,17 @@ impl DownloaderClient for QBittorrentClient {
     }
 
     async fn pause(&self, hashes: &[String]) -> Result<()> {
-        self.login().await?;
-        let joined = hashes.join("|");
-        self.http
-            .post(format!("{}/api/v2/torrents/pause", self.base_url))
-            .form(&[("hashes", joined.as_str())])
-            .send()
+        self.post_action_with_v5_fallback("/api/v2/torrents/pause", "/api/v2/torrents/stop", hashes)
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
-        Ok(())
     }
 
     async fn resume(&self, hashes: &[String]) -> Result<()> {
-        self.login().await?;
-        let joined = hashes.join("|");
-        self.http
-            .post(format!("{}/api/v2/torrents/resume", self.base_url))
-            .form(&[("hashes", joined.as_str())])
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
-        Ok(())
+        self.post_action_with_v5_fallback(
+            "/api/v2/torrents/resume",
+            "/api/v2/torrents/start",
+            hashes,
+        )
+        .await
     }
 
     async fn delete(&self, hashes: &[String], delete_files: bool) -> Result<()> {
@@ -189,7 +220,9 @@ impl DownloaderClient for QBittorrentClient {
             .form(&[("hashes", joined.as_str()), ("deleteFiles", df)])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(|e| HexError::Network(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| HexError::upstream(format!("qbittorrent delete failed: {e}")))?;
         Ok(())
     }
 }
@@ -264,6 +297,13 @@ impl TransmissionClient {
                 .json()
                 .await
                 .map_err(|e| HexError::Parse(e.to_string()))?;
+            let rpc_res = val.get("result").and_then(|v| v.as_str()).unwrap_or("");
+            if rpc_res != "success" {
+                return Err(HexError::upstream(format!(
+                    "transmission rpc {method} failed: {}",
+                    if rpc_res.is_empty() { "unknown error" } else { rpc_res }
+                )));
+            }
             return Ok(val);
         }
         Err(HexError::upstream("transmission 409 handshake failed"))

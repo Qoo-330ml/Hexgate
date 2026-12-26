@@ -1048,6 +1048,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",
@@ -1064,7 +1065,10 @@ dependencies = [
 name = "hexgate-services"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "async-trait",
+ "base64 0.22.1",
+ "cbc",
  "chrono",
  "dashmap",
  "hex",
@@ -1074,6 +1078,7 @@ dependencies = [
  "hexgate-p115",
  "hmac 0.12.1",
  "md-5 0.10.6",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",

@@ -1,6 +1,7 @@
 //! Domain services hub: HexPool, MediaSegments, EmbyMonitor, Notification,
 //! IpLocation, Economy, Payment, and Unified FileManager.
 
+pub mod cookiesync;
 pub mod economy;
 pub mod embymonitor;
 pub mod filemanager;
@@ -14,6 +15,10 @@ use hexgate_db::Store;
 use hexgate_drivers::DriverRegistry;
 use hexgate_p115::Pool115;
 
+pub use cookiesync::{
+    decrypt_cookiecloud_payload, encrypt_cookiecloud_payload, fetch_cookiecloud,
+    format_cookie_header, match_domain_cookies, CookieCloudItem, CookieCloudPayload,
+};
 pub use economy::{
     CheckinResult, CouponClaimResult, EconomyService, EconomyStats, PointsCouponRow,
     PointsRedeemOrderRow, PointsShopItemRow, WalletTransactionRow,

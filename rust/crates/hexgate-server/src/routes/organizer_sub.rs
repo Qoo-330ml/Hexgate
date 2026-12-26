@@ -665,20 +665,49 @@ pub(crate) struct SubscriptionDispatchOutcome {
     pub deliveries: Vec<DeliveryAttemptOutcome>,
 }
 
-async fn resolve_target_dir_id(state: &AppState, storage: &str, default_save_dir: &str) -> String {
+async fn resolve_target_dir_id(
+    state: &AppState,
+    storage: &str,
+    default_save_dir: &str,
+) -> hexgate_core::Result<String> {
     let trimmed = default_save_dir.trim();
     if trimmed.is_empty() || trimmed == "/" {
-        return "0".to_owned();
+        if let Some(driver) = state.drivers.get(storage).or_else(|| state.drivers.default_115())
+            && let Ok(root) = driver.get_dir_by_path("/").await
+        {
+            return Ok(root.id);
+        }
+        return Ok("0".to_owned());
     }
     if trimmed.starts_with('/') {
-        if let Some(driver) = state.drivers.get(storage).or_else(|| state.drivers.default_115())
-            && let Ok(dir) = driver.get_dir_by_path(trimmed).await
-        {
-            return dir.id;
-        }
-        return "0".to_owned();
+        let driver = state
+            .drivers
+            .get(storage)
+            .or_else(|| state.drivers.default_115())
+            .ok_or_else(|| {
+                hexgate_core::HexError::NotFound(format!(
+                    "storage driver not configured to resolve save dir {trimmed}"
+                ))
+            })?;
+        let dir = driver.get_dir_by_path(trimmed).await.map_err(|e| {
+            hexgate_core::HexError::NotFound(format!(
+                "failed to resolve target save_dir '{trimmed}' on storage '{storage}': {e}"
+            ))
+        })?;
+        return Ok(dir.id);
     }
-    trimmed.to_owned()
+    Ok(trimmed.to_owned())
+}
+
+fn is_pt_protected_candidate(scored: &hexgate_subscription::ScoredCandidate, url: &str) -> bool {
+    if scored.input.source_kind.eq_ignore_ascii_case("pt") {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.contains("passkey=")
+        || lower.contains("downhash=")
+        || lower.contains("download.php?")
+        || (lower.ends_with(".torrent") && !lower.contains("mikanani.me"))
 }
 
 pub(crate) async fn execute_subscription_dispatch(
@@ -738,16 +767,20 @@ pub(crate) async fn execute_subscription_dispatch(
                 } else {
                     scored.input.receive_code.trim()
                 };
-                let dir_id = resolve_target_dir_id(state, target_storage, &default_save_dir).await;
-                let res = state
-                    .services
-                    .filemanager
-                    .share_transfer(target_storage, &link.share_code, pwd, &dir_id)
-                    .await
-                    .map(|()| format!("share:{}", link.share_code));
+                let res = match resolve_target_dir_id(state, target_storage, &default_save_dir).await
+                {
+                    Ok(dir_id) => state
+                        .services
+                        .filemanager
+                        .share_transfer(target_storage, &link.share_code, pwd, &dir_id)
+                        .await
+                        .map(|()| format!("share:{}", link.share_code)),
+                    Err(e) => Err(e),
+                };
                 ("115_share".to_owned(), res)
             } else if !url.is_empty() {
-                // Priority: explicit subscription downloader -> 115 offline (when driver exists) -> first registered downloader
+                // Priority: explicit subscription downloader -> (if PT: fallback downloader only, NEVER 115 offline!)
+                // -> otherwise 115 offline (when driver exists) -> fallback downloader.
                 let explicit_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> =
                     if !sub.downloader_id.trim().is_empty() {
                         state
@@ -763,6 +796,7 @@ pub(crate) async fn execute_subscription_dispatch(
                     } else {
                         None
                     };
+                let is_pt = is_pt_protected_candidate(scored, url);
                 if let Some(dl) = explicit_dl {
                     let m = format!("downloader:{}", dl.id());
                     let res = dl
@@ -770,19 +804,40 @@ pub(crate) async fn execute_subscription_dispatch(
                         .await
                         .map(|()| "queued".to_owned());
                     (m, res)
+                } else if is_pt {
+                    if let Some(dl) = fallback_dl {
+                        let m = format!("downloader:{}", dl.id());
+                        let res = dl
+                            .add_url(url, save_dir_opt, Some("hexgate"))
+                            .await
+                            .map(|()| "queued".to_owned());
+                        (m, res)
+                    } else {
+                        (
+                            "pt_blocked_115".to_owned(),
+                            Err(hexgate_core::HexError::InvalidInput(
+                                "PT candidates must use a local downloader (never 115 offline) and no downloader is configured".into(),
+                            )),
+                        )
+                    }
                 } else if state.drivers.get(target_storage).is_some()
                     && (url.starts_with("magnet:")
                         || url.starts_with("ed2k://")
                         || url.starts_with("http://")
                         || url.starts_with("https://"))
                 {
-                    let dir_id =
-                        resolve_target_dir_id(state, target_storage, &default_save_dir).await;
-                    let res = state
-                        .services
-                        .filemanager
-                        .add_offline(target_storage, url, &dir_id)
-                        .await;
+                    let res = match resolve_target_dir_id(state, target_storage, &default_save_dir)
+                        .await
+                    {
+                        Ok(dir_id) => {
+                            state
+                                .services
+                                .filemanager
+                                .add_offline(target_storage, url, &dir_id)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
                     ("115_offline".to_owned(), res)
                 } else if let Some(dl) = fallback_dl {
                     let m = format!("downloader:{}", dl.id());
@@ -1068,9 +1123,25 @@ async fn list_downloaders(_auth: AdminAuth, State(state): State<AppState>) -> Js
     Json(json!({ "downloaders": items }))
 }
 
-async fn list_downloader_tasks(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct DownloaderTasksQuery {
+    #[serde(default)]
+    downloader_id: String,
+}
+
+async fn list_downloader_tasks(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<DownloaderTasksQuery>,
+) -> Json<Value> {
+    let filter_id = q.downloader_id.trim();
     let mut tasks = Vec::new();
-    let dls: Vec<_> = state.downloaders.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
+    let dls: Vec<_> = state
+        .downloaders
+        .iter()
+        .filter(|e| filter_id.is_empty() || e.key() == filter_id)
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
     for (id, dl) in dls {
         if let Ok(list) = dl.list_tasks().await {
             for t in list {

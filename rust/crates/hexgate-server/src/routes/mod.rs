@@ -11,11 +11,12 @@
 
 mod auth_sys;
 mod economy_pay;
-mod emby_segments;
+pub(crate) mod emby_segments;
 mod files_storage;
 mod hexpool_pt_mcp;
 pub(crate) mod organizer_sub;
 mod p115_strm;
+mod plugins;
 
 use std::path::PathBuf;
 
@@ -165,7 +166,8 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
         .merge(files_storage::routes())
         .merge(emby_segments::routes())
         .merge(economy_pay::routes())
-        .merge(hexpool_pt_mcp::routes());
+        .merge(hexpool_pt_mcp::routes())
+        .merge(plugins::routes());
 
     let avatars_dir = ensure_avatars_dir(&state);
     router = router.nest_service("/uploads/avatars", ServeDir::new(avatars_dir));

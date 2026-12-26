@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
 use hexgate_core::HexgateConfig;
-use hexgate_services::NotificationMessage;
+use hexgate_services::{NotificationChannel, NotificationMessage};
 use hexgate_sources::SearchQuery;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -358,6 +358,8 @@ struct NotifyTestReq {
     title: String,
     #[serde(default = "default_test_body")]
     body: String,
+    #[serde(default)]
+    channel: Option<NotificationChannel>,
 }
 fn default_test_title() -> String {
     "Hexgate Rust Test".into()
@@ -377,11 +379,53 @@ async fn test_notification(
         throttle_key: None,
         throttle_secs: 0,
     };
-    let suppressed = state
-        .services
-        .notifications
-        .should_suppress("test-ping", 0);
-    Json(json!({ "sent": !suppressed, "title": msg.title })).into_response()
+
+    if let Some(ch) = req.channel {
+        return match state.services.notifications.send(&ch, &msg).await {
+            Ok(sent) => Json(json!({
+                "sent": sent,
+                "delivered": usize::from(sent),
+                "title": msg.title,
+            }))
+            .into_response(),
+            Err(e) => api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("notification send failed: {e}"),
+            ),
+        };
+    }
+
+    let enabled_count = {
+        let cfg = state.config.read();
+        cfg.notifications
+            .channels
+            .iter()
+            .filter(|c| c.enabled && AppState::build_notification_channel(c).is_some())
+            .count()
+    };
+    if enabled_count == 0 {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "no enabled notification channel configured",
+        );
+    }
+
+    let (delivered, errors) = state.notify_configured_channels(&msg).await;
+    if delivered > 0 {
+        Json(json!({
+            "sent": true,
+            "delivered": delivered,
+            "total": enabled_count,
+            "errors": errors,
+            "title": msg.title,
+        }))
+        .into_response()
+    } else {
+        api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("all notification channels failed: {}", errors.join("; ")),
+        )
+    }
 }
 
 async fn get_system_host(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {

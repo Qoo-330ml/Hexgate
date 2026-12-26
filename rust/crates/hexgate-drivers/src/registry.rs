@@ -30,6 +30,10 @@ impl DriverRegistry {
         self.drivers.remove(name);
     }
 
+    pub fn clear(&self) {
+        self.drivers.clear();
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn StorageDriver>> {
         self.drivers.get(name).map(|v| v.value().clone())
     }

@@ -31,7 +31,7 @@ impl Cloud189Driver {
     }
 
     async fn api_get(&self, path: &str) -> Result<Value> {
-        let val: Value = self
+        let resp = self
             .http
             .get(format!("{CLOUD189_API}{path}"))
             .header("Cookie", &self.cookie)
@@ -39,16 +39,42 @@ impl Cloud189Driver {
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| HexError::upstream(e.to_string()))?;
+        let val: Value = resp
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
+        Self::check_res_code(&val)?;
+        Ok(val)
+    }
+
+    fn check_res_code(val: &Value) -> Result<()> {
         if val.get("res_code").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
             return Err(HexError::upstream(format!(
                 "cloud189 error: {}",
                 val.get("res_message").and_then(|v| v.as_str()).unwrap_or("")
             )));
         }
-        Ok(val)
+        Ok(())
+    }
+
+    async fn check_post_response(resp: reqwest::Response) -> Result<Value> {
+        let resp = resp
+            .error_for_status()
+            .map_err(|e| HexError::upstream(format!("cloud189 HTTP error: {e}")))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            Self::check_res_code(&val)?;
+            return Ok(val);
+        }
+        Ok(Value::String(text))
     }
 }
 
@@ -182,17 +208,15 @@ impl StorageDriver for Cloud189Driver {
     }
 
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
-        let val: Value = self
+        let resp = self
             .http
             .post(format!("{CLOUD189_API}/createFolder.action"))
             .header("Cookie", &self.cookie)
             .form(&[("parentFolderId", parent_id), ("folderName", name)])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let val = Self::check_post_response(resp).await?;
         Ok(val
             .get("id")
             .and_then(|v| v.as_i64())
@@ -205,7 +229,8 @@ impl StorageDriver for Cloud189Driver {
             .iter()
             .map(|id| json!({ "fileId": id, "isFolder": 0 }))
             .collect();
-        self.http
+        let resp = self
+            .http
             .post("https://cloud.189.cn/api/open/batch/createBatchTask.action")
             .header("Cookie", &self.cookie)
             .form(&[
@@ -216,18 +241,21 @@ impl StorageDriver for Cloud189Driver {
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
+        Self::check_post_response(resp).await?;
         Ok(())
     }
 
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
         for (fid, name) in renames {
-            self.http
+            let resp = self
+                .http
                 .post(format!("{CLOUD189_API}/renameFile.action"))
                 .header("Cookie", &self.cookie)
                 .form(&[("fileId", fid.as_str()), ("destFileName", name.as_str())])
                 .send()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
+            Self::check_post_response(resp).await?;
         }
         Ok(())
     }
@@ -237,7 +265,8 @@ impl StorageDriver for Cloud189Driver {
             .iter()
             .map(|id| json!({ "fileId": id, "isFolder": 0 }))
             .collect();
-        self.http
+        let resp = self
+            .http
             .post("https://cloud.189.cn/api/open/batch/createBatchTask.action")
             .header("Cookie", &self.cookie)
             .form(&[
@@ -247,6 +276,7 @@ impl StorageDriver for Cloud189Driver {
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
+        Self::check_post_response(resp).await?;
         Ok(())
     }
 

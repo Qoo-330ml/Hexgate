@@ -223,8 +223,12 @@ impl EmbyMonitorService {
         Ok(None)
     }
 
-    pub fn stop_session(&self, session_id: &str) {
-        self.sessions.remove(session_id);
+    pub fn stop_session(&self, session_id: &str) -> bool {
+        self.sessions.remove(session_id).is_some()
+    }
+
+    pub fn active_session_ids(&self) -> Vec<String> {
+        self.sessions.iter().map(|e| e.key().clone()).collect()
     }
 
     pub fn gc_stale_sessions(&self) -> usize {
@@ -315,6 +319,14 @@ impl EmbyMonitorService {
     pub async fn list_users(&self) -> Result<Vec<EmbyUserAccountRow>> {
         sqlx::query_as("SELECT * FROM emby_user_accounts ORDER BY id ASC")
             .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))
+    }
+
+    pub async fn get_user_by_id(&self, emby_user_id: &str) -> Result<Option<EmbyUserAccountRow>> {
+        sqlx::query_as("SELECT * FROM emby_user_accounts WHERE emby_user_id = ?")
+            .bind(emby_user_id)
+            .fetch_optional(self.store.pool())
             .await
             .map_err(|e| HexError::Other(e.to_string()))
     }
@@ -634,6 +646,15 @@ impl EmbyMonitorService {
         code: &str,
         username: &str,
     ) -> Result<EmbyUserAccountRow> {
+        self.register_with_invite_and_id(code, username, None).await
+    }
+
+    pub async fn register_with_invite_and_id(
+        &self,
+        code: &str,
+        username: &str,
+        explicit_emby_user_id: Option<&str>,
+    ) -> Result<EmbyUserAccountRow> {
         let username = username.trim();
         if username.is_empty() {
             return Err(HexError::InvalidInput("username required".into()));
@@ -666,7 +687,11 @@ impl EmbyMonitorService {
             return Err(HexError::InvalidInput("invite expired or exhausted".into()));
         }
 
-        let emby_user_id = format!("usr_{}", &Uuid::now_v7().simple().to_string()[..12]);
+        let emby_user_id = explicit_emby_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("usr_{}", &Uuid::now_v7().simple().to_string()[..12]));
         let expires_at = if inv.account_valid_days > 0 {
             Some((now + ChronoDuration::days(inv.account_valid_days)).to_rfc3339())
         } else {

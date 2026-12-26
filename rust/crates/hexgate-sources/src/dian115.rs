@@ -77,6 +77,8 @@ impl ResourceSource for Dian115Source {
         let arr = val
             .get("115")
             .or_else(|| val.get("items"))
+            .or_else(|| val.get("data").and_then(|d| d.get("items")))
+            .or_else(|| val.get("data").and_then(|d| d.get("list")))
             .or_else(|| val.get("data"))
             .and_then(|v| v.as_array());
         if let Some(items) = arr {
@@ -84,6 +86,7 @@ impl ResourceSource for Dian115Source {
                 let link = item
                     .get("share_link")
                     .or_else(|| item.get("url"))
+                    .or_else(|| item.get("link"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
@@ -92,20 +95,24 @@ impl ResourceSource for Dian115Source {
                 }
                 let title = item
                     .get("title")
+                    .or_else(|| item.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or(&query.keyword)
                     .to_owned();
                 let size = item.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+                let receive_code = item
+                    .get("receive_code")
+                    .or_else(|| item.get("access_code"))
+                    .or_else(|| item.get("password"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
                 out.push(CandidateInput {
                     fingerprint: make_fingerprint("dian115", link),
                     source_kind: "dian115".into(),
                     title,
                     download_url: link.to_owned(),
-                    receive_code: item
-                        .get("receive_code")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned(),
+                    receive_code,
                     size_bytes: size,
                     seeders: None,
                     hit_and_run: None,

@@ -1383,4 +1383,304 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn wave4_plugins_downloaders_emby_webhook_notify_cookiecloud_and_filemanager() {
+        let dir = tempfile::tempdir().unwrap();
+        let media_dir = dir.path().join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("sample.mkv"), b"hello-video").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.server.media_dir = media_dir.to_string_lossy().into_owned();
+            cfg.system.webhook_api_key = "hook-secret-w4".into();
+            cfg.emby_monitor.max_concurrent_ips = 1;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let app = build_router(state.clone());
+        let (_, admin_login) = send_json(
+            &app,
+            "POST",
+            "/api/login",
+            None,
+            Some(serde_json::json!({"username":"admin","password":"admin123"})),
+        )
+        .await;
+        let admin_tok = admin_login["token"].as_str().unwrap().to_owned();
+
+        // 1. LocalFsDriver root listing via FileManagerService works without hardcoded "0"
+        let listed = state
+            .services
+            .filemanager
+            .list("local", "/")
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "sample.mkv");
+
+        // 2. Plugin instance CRUD hot-reloads downloader + masks/preserves secrets
+        let (st, created) = send_json(
+            &app,
+            "POST",
+            "/api/plugins/qbittorrent/instances",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "id": "qb-main",
+                "name": "Home qB",
+                "enabled": true,
+                "base_url": "http://127.0.0.1:8080",
+                "username": "admin",
+                "password": "qb-real-password"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(created["instance"]["password"], "********");
+        assert!(state.downloaders.contains_key("qb-main"));
+
+        // PUT with masked password preserves original secret
+        let (st, _) = send_json(
+            &app,
+            "PUT",
+            "/api/plugins/qbittorrent/instances/qb-main",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "name": "Home qB Renamed",
+                "enabled": true,
+                "base_url": "http://127.0.0.1:8080",
+                "username": "admin",
+                "password": "********"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            state.config.read().plugins.instances[0].password,
+            "qb-real-password"
+        );
+
+        let (st, plugins_list) = send_json(
+            &app,
+            "GET",
+            "/api/plugins?category=downloader",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(plugins_list["instances"].as_array().unwrap().len(), 1);
+
+        let (st, health) = send_json(
+            &app,
+            "GET",
+            "/api/downloaders/landing-health",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["downloader_count"], 1);
+
+        let (st, _) = send_json(
+            &app,
+            "DELETE",
+            "/api/plugins/qbittorrent/instances/qb-main",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!state.downloaders.contains_key("qb-main"));
+
+        // 3. Notification test returns 400 when no channel is configured (never fake sent:true)
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/notification/test",
+            Some(&admin_tok),
+            Some(serde_json::json!({"title":"check","body":"ping"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 4. Native Emby Webhook JSON: 2 concurrent IPs triggers risk_alert; playback.stop removes session
+        let (st, ev1) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=hook-secret-w4",
+            None,
+            Some(serde_json::json!({
+                "Event": "playback.start",
+                "User": { "Id": "emby-u1", "Name": "Alice" },
+                "Item": { "Id": "item-1", "Name": "Severance S02E01" },
+                "Session": {
+                    "Id": "sess-1",
+                    "RemoteEndPoint": "1.2.3.4",
+                    "Client": "Infuse",
+                    "DeviceName": "Apple TV"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(ev1["risk_alert"].is_null());
+
+        let (st, ev2) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=hook-secret-w4",
+            None,
+            Some(serde_json::json!({
+                "Event": "playback.start",
+                "User": { "Id": "emby-u1", "Name": "Alice" },
+                "Item": { "Id": "item-2", "Name": "Severance S02E02" },
+                "Session": {
+                    "Id": "sess-2",
+                    "RemoteEndPoint": "5.6.7.8",
+                    "Client": "VidHub",
+                    "DeviceName": "iPhone"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ev2["risk_alert"]["distinct_ips"], 2);
+
+        let (st, stopped) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=hook-secret-w4",
+            None,
+            Some(serde_json::json!({
+                "Event": "playback.stop",
+                "Session": { "Id": "sess-1" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(stopped["stopped"], true);
+        assert_eq!(state.services.monitor.status().active_sessions, 1);
+
+        // 5. PT CookieCloud config masks and preserves password
+        let (st, saved_cc) = send_json(
+            &app,
+            "PUT",
+            "/api/pt/cookie-sync/config",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "cookiecloud_enabled": true,
+                "cookiecloud_url": "https://cc.example.com",
+                "cookiecloud_uuid": "my-uuid",
+                "cookiecloud_password": "cc-secret-password"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(saved_cc["data"]["cookiecloud_password"], "********");
+
+        let (st, _) = send_json(
+            &app,
+            "PUT",
+            "/api/pt/cookie-sync/config",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "cookiecloud_enabled": false,
+                "cookiecloud_url": "https://cc.example.com",
+                "cookiecloud_uuid": "my-uuid",
+                "cookiecloud_password": "********"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            state.config.read().pt_cookie_sync.cookiecloud_password,
+            "cc-secret-password"
+        );
+
+        // 6. PT candidate must NEVER leak to 115 offline when no downloader is registered
+        let (st, sub) = send_json(
+            &app,
+            "POST",
+            "/api/subscriptions",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "media": {
+                    "id": 0,
+                    "kind": "tv",
+                    "tmdb_id": 95396,
+                    "imdb_id": "",
+                    "douban_id": "",
+                    "title": "Severance",
+                    "original_title": "Severance",
+                    "year": 2022,
+                    "status": "Returning Series",
+                    "release_date": "2022-02-18",
+                    "poster_path": "",
+                    "backdrop_path": "",
+                    "created_at": "",
+                    "updated_at": ""
+                },
+                "target_storage_id": "115",
+                "seasons_episodes": [[2, 1]]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sub_id = sub["id"].as_i64().unwrap();
+        let (st, disp) = send_json(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/dispatch"),
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "tmdb_id": 95396,
+                "candidates": [{
+                    "fingerprint": "pt-leak-test",
+                    "source_kind": "pt",
+                    "title": "Severance.S02E01.2160p.WEB-DL.mkv",
+                    "download_url": "https://tracker.example/download.php?id=123&passkey=secret",
+                    "receive_code": "",
+                    "size_bytes": 4000000000_i64,
+                    "seeders": 30
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(disp["delivered_count"], 0);
+        assert_eq!(disp["failed_count"], 1);
+        assert!(state.store.list_episode_claims(10).await.unwrap().is_empty());
+
+        // 7. Background media pipeline consumer processes queued jobs
+        let (st, pipe_res) = send_json(
+            &app,
+            "POST",
+            "/api/media-pipelines",
+            Some(&admin_tok),
+            Some(serde_json::json!({
+                "media_type": "movie",
+                "tmdb_id": 438631,
+                "canonical_title": "Dune",
+                "media_year": 2021
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pipe_id = pipe_res["id"].as_i64().unwrap();
+        let consumed = crate::scheduler::process_queued_media_pipelines(&state).await;
+        assert_eq!(consumed, 1);
+        let job = state
+            .store
+            .get_media_pipeline_job(pipe_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "done");
+    }
 }

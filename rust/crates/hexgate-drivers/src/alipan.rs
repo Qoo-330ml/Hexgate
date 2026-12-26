@@ -16,7 +16,7 @@ pub struct AlipanDriver {
     name: String,
     drive_id: RwLock<String>,
     access_token: RwLock<String>,
-    refresh_token: String,
+    refresh_token: RwLock<String>,
     oauth_token_url: String,
     http: reqwest::Client,
 }
@@ -37,38 +37,79 @@ impl AlipanDriver {
             name: name.into(),
             drive_id: RwLock::new(drive_id.into()),
             access_token: RwLock::new(access_token.into()),
-            refresh_token: refresh_token.into(),
+            refresh_token: RwLock::new(refresh_token.into()),
             oauth_token_url: oauth_token_url.into(),
             http,
         }
     }
 
-    async fn ensure_token(&self) -> Result<String> {
-        if let Ok(t) = self.access_token.read()
-            && !t.is_empty() {
-                return Ok(t.clone());
-            }
-        if self.refresh_token.is_empty() || self.oauth_token_url.is_empty() {
-            return Err(HexError::Auth("alipan missing access_token/refresh_token".into()));
+    fn can_refresh(&self) -> bool {
+        let rt_nonempty = self
+            .refresh_token
+            .read()
+            .map(|r| !r.trim().is_empty())
+            .unwrap_or(false);
+        rt_nonempty && !self.oauth_token_url.trim().is_empty()
+    }
+
+    async fn refresh_access_token(&self) -> Result<String> {
+        let rt = self
+            .refresh_token
+            .read()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        if rt.trim().is_empty() || self.oauth_token_url.trim().is_empty() {
+            return Err(HexError::Auth(
+                "alipan missing access_token/refresh_token".into(),
+            ));
         }
-        let val: Value = self
+        let resp = self
             .http
             .post(&self.oauth_token_url)
-            .json(&json!({ "grant_type": "refresh_token", "refresh_token": self.refresh_token }))
+            .json(&json!({ "grant_type": "refresh_token", "refresh_token": rt }))
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(HexError::Auth(format!(
+                "alipan refresh HTTP {st}: {txt}"
+            )));
+        }
+        let val: Value = resp
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
-        let tok = val.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let tok = val
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
         if tok.is_empty() {
             return Err(HexError::Auth("alipan refresh returned empty token".into()));
         }
         if let Ok(mut w) = self.access_token.write() {
             *w = tok.clone();
         }
+        if let Some(new_rt) = val
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            && let Ok(mut w) = self.refresh_token.write()
+        {
+            *w = new_rt.to_owned();
+        }
         Ok(tok)
+    }
+
+    async fn ensure_token(&self) -> Result<String> {
+        if let Ok(t) = self.access_token.read()
+            && !t.is_empty()
+        {
+            return Ok(t.clone());
+        }
+        self.refresh_access_token().await
     }
 
     async fn ensure_drive_id(&self) -> Result<String> {
@@ -90,21 +131,36 @@ impl AlipanDriver {
     }
 
     async fn api_post(&self, endpoint: &str, body: Value) -> Result<Value> {
-        let tok = self.ensure_token().await?;
-        let resp = self
-            .http
-            .post(format!("{ALIPAN_API}{endpoint}"))
-            .bearer_auth(tok)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
-        if !resp.status().is_success() {
+        for attempt in 0..2 {
+            let tok = self.ensure_token().await?;
+            let resp = self
+                .http
+                .post(format!("{ALIPAN_API}{endpoint}"))
+                .bearer_auth(tok)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| HexError::Network(e.to_string()))?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(HexError::upstream(format!("alipan HTTP {status}: {text}")));
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                let is_token_err = status.as_u16() == 401
+                    || text.contains("AccessTokenInvalid")
+                    || text.contains("AccessTokenExpired");
+                if attempt == 0 && is_token_err && self.can_refresh() {
+                    if let Ok(mut w) = self.access_token.write() {
+                        w.clear();
+                    }
+                    self.refresh_access_token().await?;
+                    continue;
+                }
+                return Err(HexError::upstream(format!(
+                    "alipan HTTP {status}: {text}"
+                )));
+            }
+            return resp.json().await.map_err(|e| HexError::Parse(e.to_string()));
         }
-        resp.json().await.map_err(|e| HexError::Parse(e.to_string()))
+        Err(HexError::Auth("alipan token refresh retry exhausted".into()))
     }
 }
 
@@ -316,6 +372,39 @@ impl StorageDriver for AlipanDriver {
             .await?;
         let rapid = val.get("rapid_upload").and_then(|v| v.as_bool()).unwrap_or(false);
         let file_id = val.get("file_id").and_then(|v| v.as_str()).map(str::to_owned);
+        if !rapid {
+            let upload_id = val
+                .get("upload_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let upload_url = val
+                .pointer("/part_info_list/0/upload_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let fid = file_id.as_deref().unwrap_or("");
+            if upload_url.is_empty() || upload_id.is_empty() || fid.is_empty() {
+                return Err(HexError::upstream(
+                    "alipan non-rapid upload missing part upload_url or upload_id",
+                ));
+            }
+            self.http
+                .put(upload_url)
+                .body(data)
+                .send()
+                .await
+                .map_err(|e| HexError::Network(e.to_string()))?
+                .error_for_status()
+                .map_err(|e| HexError::upstream(format!("alipan part PUT failed: {e}")))?;
+            self.api_post(
+                "/adrive/v1.0/openFile/complete",
+                json!({
+                    "drive_id": drive_id,
+                    "file_id": fid,
+                    "upload_id": upload_id
+                }),
+            )
+            .await?;
+        }
         Ok(UploadOutcome {
             rapid,
             file_name: remote_name.to_owned(),

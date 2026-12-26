@@ -14,6 +14,7 @@ use quick_xml::Reader;
 pub struct WebDavDriver {
     name: String,
     base_url: String,
+    base_path: String,
     username: String,
     password: String,
     http: reqwest::Client,
@@ -30,9 +31,12 @@ impl WebDavDriver {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_default();
+        let trimmed_base = base_url.into().trim_end_matches('/').to_owned();
+        let base_path = extract_url_path(&trimmed_base);
         Self {
             name: name.into(),
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            base_url: trimmed_base,
+            base_path,
             username: username.into(),
             password: password.into(),
             http,
@@ -74,12 +78,43 @@ impl WebDavDriver {
     }
 }
 
+fn extract_url_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        match after_scheme.find('/') {
+            Some(idx) => normalize_cloud_path(&after_scheme[idx..]),
+            None => "/".to_owned(),
+        }
+    } else if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        normalize_cloud_path(trimmed)
+    }
+}
+
 /// Parse WebDAV `<multistatus>` XML response into `VfsFile` entries.
 pub fn parse_propfind_xml(xml: &str, parent_path: &str) -> Result<Vec<VfsFile>> {
+    parse_propfind_xml_with_base(xml, parent_path, "")
+}
+
+/// Parse WebDAV `<multistatus>` XML response stripping an optional `base_path` prefix (e.g. `"/dav"`).
+pub fn parse_propfind_xml_with_base(
+    xml: &str,
+    parent_path: &str,
+    base_path: &str,
+) -> Result<Vec<VfsFile>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut out = Vec::new();
     let norm_parent = normalize_cloud_path(parent_path);
+    let norm_base = if base_path.trim().is_empty() {
+        "/".to_owned()
+    } else {
+        normalize_cloud_path(base_path)
+    };
 
     let mut in_response = false;
     let mut cur_tag = String::new();
@@ -127,11 +162,32 @@ pub fn parse_propfind_xml(xml: &str, parent_path: &str) -> Result<Vec<VfsFile>> 
                 let local = local_name(e.name().as_ref());
                 if local.eq_ignore_ascii_case("response") && in_response {
                     in_response = false;
-                    let decoded = urlencoding::decode(href.trim())
+                    let raw_href_path = extract_url_path(href.trim());
+                    let decoded = urlencoding::decode(&raw_href_path)
                         .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| href.clone());
-                    let clean_href = decoded.trim_end_matches('/');
-                    let name = clean_href
+                        .unwrap_or(raw_href_path);
+                    let norm_href = normalize_cloud_path(&decoded);
+                    let rel_href = if norm_base != "/" {
+                        if norm_href == norm_base {
+                            "/".to_owned()
+                        } else if let Some(rest) = norm_href.strip_prefix(&format!("{norm_base}/"))
+                        {
+                            normalize_cloud_path(rest)
+                        } else {
+                            norm_href.clone()
+                        }
+                    } else {
+                        norm_href.clone()
+                    };
+
+                    // Skip the self-directory entry returned by PROPFIND Depth: 1
+                    if rel_href == norm_parent || rel_href == "/" {
+                        cur_tag.clear();
+                        continue;
+                    }
+
+                    let name = rel_href
+                        .trim_end_matches('/')
                         .rsplit('/')
                         .next()
                         .unwrap_or("")
@@ -142,10 +198,7 @@ pub fn parse_propfind_xml(xml: &str, parent_path: &str) -> Result<Vec<VfsFile>> 
                         format!("{norm_parent}/{name}")
                     };
                     let norm_full = normalize_cloud_path(&full_path);
-                    // Skip the self-directory entry returned by PROPFIND Depth: 1
-                    if !name.is_empty()
-                        && !clean_href.ends_with(norm_parent.trim_end_matches('/'))
-                    {
+                    if !name.is_empty() {
                         out.push(VfsFile {
                             id: norm_full.clone(),
                             parent_id: norm_parent.clone(),
@@ -216,7 +269,7 @@ impl StorageDriver for WebDavDriver {
             .text()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        parse_propfind_xml(&xml, dir_id)
+        parse_propfind_xml_with_base(&xml, dir_id, &self.base_path)
     }
 
     async fn list_flat_tree(
@@ -264,10 +317,16 @@ impl StorageDriver for WebDavDriver {
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
         let child = normalize_cloud_path(&format!("{parent_id}/{name}"));
         let method = reqwest::Method::from_bytes(b"MKCOL").unwrap();
-        self.apply_auth(self.http.request(method, self.url_for_path(&child)))
+        let resp = self
+            .apply_auth(self.http.request(method, self.url_for_path(&child)))
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
+        let status = resp.status();
+        // RFC 4918: 201 Created, 405 Method Not Allowed when collection already exists
+        if !status.is_success() && status.as_u16() != 405 {
+            return Err(HexError::upstream(format!("webdav MKCOL HTTP {status}")));
+        }
         Ok(child)
     }
 
@@ -385,5 +444,45 @@ mod tests {
         assert_eq!(items[0].name, "Movie 2024.mkv");
         assert_eq!(items[0].size, 4294967296);
         assert!(!items[0].is_dir);
+    }
+
+    #[test]
+    fn parses_webdav_propfind_xml_at_root_and_with_base_prefix() {
+        let root_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/</D:href>
+            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/Movies/</D:href>
+            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/Sample.mkv</D:href>
+            <D:propstat><D:prop><D:getcontentlength>1024</D:getcontentlength><D:resourcetype/></D:prop></D:propstat>
+          </D:response>
+        </D:multistatus>"#;
+        let root_items = parse_propfind_xml(root_xml, "/").unwrap();
+        assert_eq!(root_items.len(), 2);
+        assert_eq!(root_items[0].name, "Movies");
+        assert!(root_items[0].is_dir);
+        assert_eq!(root_items[1].name, "Sample.mkv");
+        assert_eq!(root_items[1].size, 1024);
+
+        let prefixed_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/</D:href>
+            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/TV/</D:href>
+            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+          </D:response>
+        </D:multistatus>"#;
+        let prefixed_items = parse_propfind_xml_with_base(prefixed_xml, "/", "/dav").unwrap();
+        assert_eq!(prefixed_items.len(), 1);
+        assert_eq!(prefixed_items[0].path, "/TV");
     }
 }

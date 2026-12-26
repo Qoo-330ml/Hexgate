@@ -38,6 +38,14 @@ pub struct HexgateConfig {
     #[serde(default)]
     pub subscription: SubscriptionConfig,
     #[serde(default)]
+    pub plugins: PluginsConfig,
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub emby_monitor: EmbyMonitorConfig,
+    #[serde(default)]
+    pub pt_cookie_sync: PtCookieSyncConfig,
+    #[serde(default)]
     pub server: ServerConfig,
     /// Preserve unknown YAML sections (e.g., legacy Go config sections) across saves.
     #[serde(flatten)]
@@ -346,6 +354,125 @@ pub struct SubscriptionConfig {
     pub auto_strm: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginsConfig {
+    #[serde(default)]
+    pub instances: Vec<PluginInstanceConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginInstanceConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, rename = "type", alias = "plugin_id", alias = "kind")]
+    pub plugin_type: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub token: String,
+    /// Plugin-specific settings (e.g., `drive_id`, `refresh_token`, `client_id`, `channels`, `save_path`).
+    #[serde(default)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotificationsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub channels: Vec<NotificationChannelConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotificationChannelConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// `telegram` | `bark` | `server_chan` | `ding_talk` | `we_com` | `webhook`
+    #[serde(default, alias = "type")]
+    pub kind: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub send_key: String,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbyMonitorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_emby_poll_secs")]
+    pub poll_interval_seconds: u64,
+    #[serde(default = "default_max_concurrent_ips")]
+    pub max_concurrent_ips: usize,
+    /// `alert` | `kick` | `ban`
+    #[serde(default = "default_monitor_action")]
+    pub action: String,
+}
+
+impl Default for EmbyMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_interval_seconds: default_emby_poll_secs(),
+            max_concurrent_ips: default_max_concurrent_ips(),
+            action: default_monitor_action(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtCookieSyncConfig {
+    #[serde(default)]
+    pub cookiecloud_enabled: bool,
+    #[serde(default)]
+    pub cookiecloud_url: String,
+    #[serde(default)]
+    pub cookiecloud_uuid: String,
+    #[serde(default)]
+    pub cookiecloud_password: String,
+    #[serde(default = "default_cookiecloud_interval_min")]
+    pub cookiecloud_interval_min: u64,
+    #[serde(default)]
+    pub cookiecloud_auto_create: bool,
+}
+
+impl Default for PtCookieSyncConfig {
+    fn default() -> Self {
+        Self {
+            cookiecloud_enabled: false,
+            cookiecloud_url: String::new(),
+            cookiecloud_uuid: String::new(),
+            cookiecloud_password: String::new(),
+            cookiecloud_interval_min: default_cookiecloud_interval_min(),
+            cookiecloud_auto_create: false,
+        }
+    }
+}
+
 impl HexgateConfig {
     /// Normalize legacy Go top-level `admin: { user, password }` into `server.admin_*` fields.
     pub fn normalize_legacy_fields(&mut self) {
@@ -388,6 +515,26 @@ impl HexgateConfig {
             mask_if_nonempty(&mut acc.refresh_token);
             mask_if_nonempty(&mut acc.access_token);
         }
+        for inst in &mut out.plugins.instances {
+            mask_if_nonempty(&mut inst.password);
+            mask_if_nonempty(&mut inst.token);
+            for (k, v) in &mut inst.extra {
+                if is_secret_key_name(k)
+                    && let Some(s) = v.as_str()
+                    && !s.trim().is_empty()
+                {
+                    *v = serde_yaml_ng::Value::String(MASKED_SECRET_SENTINEL.to_owned());
+                }
+            }
+        }
+        for ch in &mut out.notifications.channels {
+            mask_if_nonempty(&mut ch.bot_token);
+            mask_if_nonempty(&mut ch.send_key);
+            mask_if_nonempty(&mut ch.webhook_url);
+            mask_if_nonempty(&mut ch.secret);
+            mask_if_nonempty(&mut ch.endpoint);
+        }
+        mask_if_nonempty(&mut out.pt_cookie_sync.cookiecloud_password);
         out
     }
 
@@ -446,6 +593,41 @@ impl HexgateConfig {
                 restore_secret(&mut acc.access_token, &old.access_token);
             }
         }
+        for inst in &mut self.plugins.instances {
+            if let Some(old) = existing
+                .plugins
+                .instances
+                .iter()
+                .find(|o| !inst.id.is_empty() && o.id == inst.id)
+            {
+                restore_secret(&mut inst.password, &old.password);
+                restore_secret(&mut inst.token, &old.token);
+                for (k, v) in &mut inst.extra {
+                    if is_secret_key_name(k)
+                        && v.as_str().is_some_and(is_masked_or_empty)
+                        && let Some(old_val) = old.extra.get(k)
+                    {
+                        *v = old_val.clone();
+                    }
+                }
+            }
+        }
+        for ch in &mut self.notifications.channels {
+            if let Some(old) = existing.notifications.channels.iter().find(|o| {
+                (!ch.id.is_empty() && o.id == ch.id)
+                    || (!ch.name.is_empty() && o.name == ch.name && o.kind == ch.kind)
+            }) {
+                restore_secret(&mut ch.bot_token, &old.bot_token);
+                restore_secret(&mut ch.send_key, &old.send_key);
+                restore_secret(&mut ch.webhook_url, &old.webhook_url);
+                restore_secret(&mut ch.secret, &old.secret);
+                restore_secret(&mut ch.endpoint, &old.endpoint);
+            }
+        }
+        restore_secret(
+            &mut self.pt_cookie_sync.cookiecloud_password,
+            &existing.pt_cookie_sync.cookiecloud_password,
+        );
         // Preserve unknown legacy YAML sections not sent back by the frontend.
         for (k, v) in &existing.extra {
             self.extra.entry(k.clone()).or_insert_with(|| v.clone());
@@ -498,6 +680,16 @@ impl HexgateConfig {
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("token")
+        || lower.contains("cookie")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
 }
 
 fn mask_if_nonempty(slot: &mut String) {
@@ -622,6 +814,18 @@ fn default_tv_template() -> String {
 }
 fn default_sub_interval_minutes() -> u64 {
     30
+}
+fn default_emby_poll_secs() -> u64 {
+    30
+}
+fn default_max_concurrent_ips() -> usize {
+    3
+}
+fn default_monitor_action() -> String {
+    "alert".to_owned()
+}
+fn default_cookiecloud_interval_min() -> u64 {
+    60
 }
 fn default_strm_exts() -> Vec<String> {
     [

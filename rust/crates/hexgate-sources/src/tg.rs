@@ -55,6 +55,83 @@ pub fn extract_cloud_and_magnet_links(text: &str) -> Vec<(String, String)> {
     out
 }
 
+fn re_html_tags() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"<[^>]+>").unwrap())
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    let with_newlines = html
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("</p>", "\n");
+    let stripped = re_html_tags().replace_all(&with_newlines, " ");
+    stripped
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+/// Extract per-message `(title, url, receive_code)` candidates from Telegram public channel HTML,
+/// preserving episode/quality metadata (e.g. `S01E02`, `2160p`, `中字`) inside each message block.
+pub fn extract_tg_html_candidates(
+    html: &str,
+    channel: &str,
+    fallback_keyword: &str,
+) -> Vec<(String, String, String)> {
+    let marker = "tgme_widget_message_text";
+    let mut results = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+
+    if html.contains(marker) {
+        for block in html.split(marker).skip(1) {
+            let chunk = block.split("tgme_widget_message_wrap").next().unwrap_or(block);
+            let links = extract_cloud_and_magnet_links(chunk);
+            if links.is_empty() {
+                continue;
+            }
+            let text_body = chunk.split_once('>').map(|(_, rest)| rest).unwrap_or(chunk);
+            let plain = strip_html_to_text(text_body);
+            let cleaned_title = plain
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| {
+                    !l.is_empty()
+                        && !l.starts_with("http://")
+                        && !l.starts_with("https://")
+                        && !l.starts_with("magnet:")
+                        && !l.starts_with("ed2k://")
+                })
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let title: String = if cleaned_title.is_empty() {
+                format!("{fallback_keyword} [@{channel}]")
+            } else {
+                let truncated: String = cleaned_title.chars().take(180).collect();
+                format!("{truncated} [@{channel}]")
+            };
+            for (link, pwd) in links {
+                if seen_urls.insert(link.clone()) {
+                    results.push((title.clone(), link, pwd));
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        for (link, pwd) in extract_cloud_and_magnet_links(html) {
+            if seen_urls.insert(link.clone()) {
+                results.push((format!("{fallback_keyword} [@{channel}]"), link, pwd));
+            }
+        }
+    }
+    results
+}
 /// Telegram public channel web scraper (`https://t.me/s/{channel}?q={keyword}`).
 pub struct TgChannelSource {
     id: String,
@@ -102,11 +179,11 @@ impl ResourceSource for TgChannelSource {
                 Ok(r) => r.text().await.unwrap_or_default(),
                 Err(e) => return Err(HexError::Network(e.to_string())),
             };
-            for (link, pwd) in extract_cloud_and_magnet_links(&html) {
+            for (title, link, pwd) in extract_tg_html_candidates(&html, channel, &query.keyword) {
                 out.push(CandidateInput {
                     fingerprint: make_fingerprint("tg", &link),
                     source_kind: "tg".into(),
-                    title: format!("{} [@{channel}]", query.keyword),
+                    title,
                     download_url: link,
                     receive_code: pwd,
                     size_bytes: 0,
@@ -131,5 +208,29 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].1, "9x8z");
         assert!(links[1].0.starts_with("magnet:?xt=urn:btih:"));
+    }
+
+    #[test]
+    fn extracts_per_message_titles_preserving_season_episode_and_quality() {
+        let html = r#"
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message_text js-message_text">
+            Severance S02E03 2160p WEB-DL HDR 中字<br/>
+            <a href="https://115cdn.com/s/sw3ep03?password=ab12">https://115cdn.com/s/sw3ep03?password=ab12</a>
+          </div>
+        </div>
+        <div class="tgme_widget_message_wrap">
+          <div class="tgme_widget_message_text js-message_text">
+            Severance S02E04 1080p<br/>
+            magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567
+          </div>
+        </div>"#;
+        let parsed = extract_tg_html_candidates(html, "pan115", "Severance");
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].0.contains("S02E03"));
+        assert!(parsed[0].0.contains("2160p"));
+        assert_eq!(parsed[0].2, "ab12");
+        assert!(parsed[1].0.contains("S02E04"));
+        assert!(parsed[1].1.starts_with("magnet:?"));
     }
 }

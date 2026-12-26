@@ -1,3 +1,4 @@
+use chrono::{Duration as ChronoDuration, Utc};
 use hexgate_core::Result;
 use hexgate_db::{MediaItemRow, Store, SubscriptionRow, SubscriptionWantedItemRow};
 use serde::{Deserialize, Serialize};
@@ -204,6 +205,7 @@ impl SubscriptionEngine {
                 continue;
             };
             let scope_key = format!("tmdb:{tmdb_id}:s{}", gap.season_number);
+            let expires_at = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
             let claimed = self
                 .store
                 .try_claim_episode(
@@ -213,7 +215,7 @@ impl SubscriptionEngine {
                     &best.input.fingerprint,
                     &best.input.source_kind,
                     "subscription_engine",
-                    None,
+                    Some(&expires_at),
                 )
                 .await?;
             if claimed {

@@ -33,7 +33,7 @@ impl FileManagerService {
     pub async fn list(&self, storage: &str, path: &str) -> Result<Vec<VfsFile>> {
         let driver = self.resolve_driver(storage)?;
         let dir_id = if path.trim().is_empty() || path.trim() == "/" {
-            "0".to_owned()
+            driver.get_dir_by_path("/").await?.id
         } else if path.starts_with('/') {
             driver.get_dir_by_path(path).await?.id
         } else {
@@ -56,11 +56,7 @@ impl FileManagerService {
             Some((p, n)) => (p, n),
             None => ("/", trimmed),
         };
-        let parent_id = if parent_path == "/" {
-            "0".to_owned()
-        } else {
-            driver.get_dir_by_path(parent_path).await?.id
-        };
+        let parent_id = driver.get_dir_by_path(parent_path).await?.id;
         driver.mkdir(&parent_id, name).await
     }
 
