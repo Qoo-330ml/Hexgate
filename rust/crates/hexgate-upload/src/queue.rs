@@ -431,6 +431,11 @@ pub struct UploadRunOptions {
     pub rapid_cooldowns_override: Option<Vec<Duration>>,
     /// Bypass task-level cooldown check (e.g. manual force retry).
     pub ignore_task_cooldown: bool,
+    /// When `true`, executes as an isolated ad-hoc/ephemeral upload (e.g. PT Scheme A/B staging):
+    /// never occupies `running_tasks[0]` or `progress_by_task[0]`, allows concurrent execution
+    /// alongside configured task `#0` and sibling ephemeral runs, and auto-registers in
+    /// `TaskRuntimeRegistry` under a unique `"upload:adhoc:{run_id}"` ID.
+    pub ephemeral: bool,
 }
 
 impl UploadRunOptions {
@@ -456,6 +461,11 @@ impl UploadRunOptions {
 
     pub fn with_ignore_task_cooldown(mut self, ignore: bool) -> Self {
         self.ignore_task_cooldown = ignore;
+        self
+    }
+
+    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
         self
     }
 
@@ -590,7 +600,7 @@ pub(crate) fn is_task_busy_error(err: &HexError) -> bool {
 }
 
 struct UploadProgressTracker {
-    task_index: usize,
+    task_index: Option<usize>,
     run_id: u64,
     progress_by_task: Arc<Mutex<HashMap<usize, UploadTaskProgress>>>,
     running_tasks: Arc<Mutex<HashMap<usize, u64>>>,
@@ -598,6 +608,20 @@ struct UploadProgressTracker {
 }
 
 impl UploadProgressTracker {
+    /// Create a non-indexed tracker for an isolated ephemeral/ad-hoc upload run.
+    /// Never touches `running_tasks` or `progress_by_task` so it cannot collide with configured
+    /// upload task `#0` or sibling concurrent ephemeral uploads.
+    fn start_ephemeral(queue: &UploadQueue) -> Self {
+        let run_id = queue.next_run_id.fetch_add(1, Ordering::Relaxed);
+        Self {
+            task_index: None,
+            run_id,
+            progress_by_task: queue.progress_by_task.clone(),
+            running_tasks: queue.running_tasks.clone(),
+            finished: false,
+        }
+    }
+
     /// Atomically acquire exclusive execution ownership for `task_index`.
     /// Rejects concurrent runs on the same `task_index` with a clear error instead of
     /// overwriting running state or clobbering progress snapshots.
@@ -637,7 +661,7 @@ impl UploadProgressTracker {
             );
         }
         Ok(Self {
-            task_index,
+            task_index: Some(task_index),
             run_id,
             progress_by_task: queue.progress_by_task.clone(),
             running_tasks: queue.running_tasks.clone(),
@@ -646,18 +670,21 @@ impl UploadProgressTracker {
     }
 
     fn update(&self, f: impl FnOnce(&mut UploadTaskProgress)) {
+        let Some(task_index) = self.task_index else {
+            return;
+        };
         let running = self
             .running_tasks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if running.get(&self.task_index) != Some(&self.run_id) {
+        if running.get(&task_index) != Some(&self.run_id) {
             return;
         }
         let mut map = self
             .progress_by_task
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = map.get_mut(&self.task_index) {
+        if let Some(p) = map.get_mut(&task_index) {
             f(p);
         }
     }
@@ -873,20 +900,23 @@ impl UploadProgressTracker {
             return;
         }
         self.finished = true;
+        let Some(task_index) = self.task_index else {
+            return;
+        };
         let now = Utc::now().to_rfc3339();
         let mut running = self
             .running_tasks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if running.get(&self.task_index) != Some(&self.run_id) {
+        if running.get(&task_index) != Some(&self.run_id) {
             return;
         }
-        running.remove(&self.task_index);
+        running.remove(&task_index);
         let mut map = self
             .progress_by_task
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = map.get_mut(&self.task_index) {
+        if let Some(p) = map.get_mut(&task_index) {
             p.running = false;
             p.end_time = Some(now.clone());
             p.finished_at = Some(now);
@@ -915,10 +945,15 @@ impl Drop for UploadProgressTracker {
     }
 }
 
+struct ConcurrencyGate {
+    limit: usize,
+    semaphore: Arc<Semaphore>,
+}
+
 /// Concurrent rapid-upload-first uploader backed by any `StorageDriver`.
 ///
 /// Features:
-/// - True bounded concurrency via `tokio::sync::Semaphore` + `tokio::task::JoinSet`
+/// - True bounded concurrency via hot-updatable `tokio::sync::Semaphore` + `tokio::task::JoinSet`
 /// - Cooperative cancellation (`TaskRuntimeRegistry` / `TaskCancelToken`)
 /// - Single-pass streaming SHA-1 + eD2k hashing with `.hexgate-upload-cache.json` local manifest
 /// - Go-aligned rule filters (`include_exts`, `exclude_exts`, `exclude_dirs`), conflict resolution
@@ -929,7 +964,7 @@ impl Drop for UploadProgressTracker {
 pub struct UploadQueue {
     store: Store,
     events: EventBus,
-    semaphore: Arc<Semaphore>,
+    concurrency: Arc<RwLock<ConcurrencyGate>>,
     filters: UploadFilterRules,
     rapid_prober: Arc<RwLock<Option<Arc<dyn RapidUploadProber>>>>,
     post_hooks: Arc<RwLock<Vec<Arc<dyn PostUploadHook>>>>,
@@ -946,10 +981,14 @@ pub struct UploadQueue {
 
 impl UploadQueue {
     pub fn new(store: Store, events: EventBus, concurrency: usize) -> Self {
+        let limit = concurrency.max(1);
         Self {
             store,
             events,
-            semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
+            concurrency: Arc::new(RwLock::new(ConcurrencyGate {
+                limit,
+                semaphore: Arc::new(Semaphore::new(limit)),
+            })),
             filters: UploadFilterRules::default(),
             rapid_prober: Arc::new(RwLock::new(None)),
             post_hooks: Arc::new(RwLock::new(Vec::new())),
@@ -963,6 +1002,38 @@ impl UploadQueue {
             next_run_id: Arc::new(AtomicU64::new(1)),
             retrying_records: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Return the currently active maximum concurrent upload count.
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .limit
+    }
+
+    /// Hot-update the upload concurrency limit at runtime (shared across all cloned handles).
+    /// Values `< 1` are clamped to `1`. Takes effect immediately for subsequent upload batches,
+    /// single-file uploads, and retries while letting in-flight workers finish cleanly.
+    pub fn set_concurrency(&self, concurrency: usize) {
+        let next_limit = concurrency.max(1);
+        let mut guard = self
+            .concurrency
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.limit == next_limit {
+            return;
+        }
+        guard.limit = next_limit;
+        guard.semaphore = Arc::new(Semaphore::new(next_limit));
+    }
+
+    fn current_semaphore(&self) -> Arc<Semaphore> {
+        self.concurrency
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .semaphore
+            .clone()
     }
 
     pub fn with_filter_rules(mut self, filters: UploadFilterRules) -> Self {
@@ -1187,6 +1258,29 @@ impl UploadQueue {
         .await
     }
 
+    /// Upload a targeted batch of stabilized local paths as an isolated ephemeral/ad-hoc run
+    /// (e.g. PT Scheme A/B staging or internal one-off uploads).
+    ///
+    /// Never occupies `running_tasks[0]` / `progress_by_task[0]`, allowing concurrent execution
+    /// alongside configured upload task `#0` and sibling ephemeral uploads, and auto-registers in
+    /// `TaskRuntimeRegistry` under a unique `"upload:adhoc:{run_id}"` runtime ID.
+    pub async fn run_ephemeral_task_for_paths(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        task: &UploadTaskConfig,
+        paths: &[PathBuf],
+        binding_generation: i64,
+    ) -> Result<UploadTaskSummary> {
+        self.run_task_for_paths_with_options(
+            driver,
+            task,
+            paths,
+            binding_generation,
+            UploadRunOptions::default().with_ephemeral(true),
+        )
+        .await
+    }
+
     pub async fn run_task_for_paths_with_options(
         &self,
         driver: Arc<dyn StorageDriver>,
@@ -1279,21 +1373,41 @@ impl UploadQueue {
         let conflict_mode = ConflictMode::from_task(task);
         let filter = UploadTaskFilter::from_task(&self.filters, task);
 
-        let mut progress_tracker =
-            UploadProgressTracker::try_start(self, effective_task_index, &task.name)?;
+        let mut progress_tracker = if opts.ephemeral {
+            UploadProgressTracker::start_ephemeral(self)
+        } else {
+            UploadProgressTracker::try_start(self, effective_task_index, &task.name)?
+        };
+        let run_id = progress_tracker.run_id;
+        let is_ephemeral = opts.ephemeral;
 
         // Attach runtime handle (explicit > auto-registered when registry is attached)
         let owned_handle = if opts.task_handle.is_some() {
             None
         } else if let Some(ref reg) = self.runtime {
-            let tid = format!("upload:{}", task.name);
-            reg.start(
-                tid,
-                TaskKind::Upload,
-                task.name.clone(),
-                Some(effective_task_index),
-            )
-            .ok()
+            if is_ephemeral {
+                let tid = format!("upload:adhoc:{run_id}");
+                let display_name = if task.name.trim().is_empty() {
+                    format!("Upload adhoc #{run_id}")
+                } else {
+                    task.name.trim().to_owned()
+                };
+                reg.start(tid, TaskKind::Upload, display_name, None).ok()
+            } else {
+                let tid = format!("upload:{effective_task_index}");
+                let display_name = if task.name.trim().is_empty() {
+                    format!("Upload #{effective_task_index}")
+                } else {
+                    task.name.trim().to_owned()
+                };
+                reg.start(
+                    tid,
+                    TaskKind::Upload,
+                    display_name,
+                    Some(effective_task_index),
+                )
+                .ok()
+            }
         } else {
             None
         };
@@ -1624,6 +1738,7 @@ impl UploadQueue {
                 .is_some_and(|p| p.supports_driver(driver.as_ref()));
 
         if !fatal_aborted && !summary.cancelled && !prepared_jobs.is_empty() {
+            let batch_semaphore = self.current_semaphore();
             let mut join_set: JoinSet<(String, u64, WorkerOutcome)> = JoinSet::new();
             let mut cancel_wait = cancel_token.clone();
 
@@ -1643,7 +1758,7 @@ impl UploadQueue {
                         summary.cancelled = true;
                         break;
                     }
-                    res = self.semaphore.clone().acquire_owned() => {
+                    res = batch_semaphore.clone().acquire_owned() => {
                         match res {
                             Ok(p) => p,
                             Err(_) => return Err(HexError::Other("upload semaphore closed".into())),
@@ -1674,6 +1789,7 @@ impl UploadQueue {
                 let cooldowns_c = cooldowns.clone();
                 let handle_c = task_handle.clone();
                 let progress_map_c = self.progress_by_task.clone();
+                let running_tasks_c = self.running_tasks.clone();
 
                 join_set.spawn(async move {
                     let _permit = permit;
@@ -1682,16 +1798,23 @@ impl UploadQueue {
                     if let Some(ref h) = handle_c {
                         h.set_current_item(&item_label, "uploading");
                     }
-                    {
-                        let mut guard = progress_map_c
+                    if !is_ephemeral {
+                        let still_owner = running_tasks_c
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(p) = guard.get_mut(&effective_task_index) {
-                            p.current_file = item_label.clone();
-                            if let Some(entry) =
-                                p.files.iter_mut().find(|f| f.rel_path == item_label)
-                            {
-                                entry.status = "uploading".into();
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&effective_task_index)
+                            == Some(&run_id);
+                        if still_owner {
+                            let mut guard = progress_map_c
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Some(p) = guard.get_mut(&effective_task_index) {
+                                p.current_file = item_label.clone();
+                                if let Some(entry) =
+                                    p.files.iter_mut().find(|f| f.rel_path == item_label)
+                                {
+                                    entry.status = "uploading".into();
+                                }
                             }
                         }
                     }
@@ -2238,8 +2361,11 @@ impl UploadQueue {
         let effective_gen = self.resolve_binding_generation(binding_generation).await;
         let effective_task_index = opts.resolve_task_index();
         let conflict_mode = ConflictMode::from_task(task);
-        let mut progress_tracker =
-            UploadProgressTracker::try_start(self, effective_task_index, &task.name)?;
+        let mut progress_tracker = if opts.ephemeral {
+            UploadProgressTracker::start_ephemeral(self)
+        } else {
+            UploadProgressTracker::try_start(self, effective_task_index, &task.name)?
+        };
         let file_name = local_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -2403,8 +2529,8 @@ impl UploadQueue {
         progress_tracker.mark_file_status(&rel_path, "uploading", "uploading");
 
         let _permit = self
-            .semaphore
-            .acquire()
+            .current_semaphore()
+            .acquire_owned()
             .await
             .map_err(|_| HexError::Other("upload semaphore closed".into()))?;
 
@@ -2666,8 +2792,8 @@ impl UploadQueue {
             }
         };
         let _permit = self
-            .semaphore
-            .acquire()
+            .current_semaphore()
+            .acquire_owned()
             .await
             .map_err(|_| HexError::Other("upload semaphore closed".into()))?;
 
@@ -3867,7 +3993,8 @@ mod tests {
         // 6 * 120ms = 720ms serially; with concurrency=3 should finish in ~240ms (+ overhead < 600ms)
         assert!(elapsed < Duration::from_millis(600), "elapsed={elapsed:?}");
 
-        let snap = registry.get("upload:concurrent-batch").unwrap();
+        let snap = registry.get("upload:0").unwrap();
+        assert_eq!(snap.task_name, "concurrent-batch");
         assert_eq!(snap.status, crate::runtime::TaskStatus::Completed);
         assert_eq!(snap.processed, 6);
         assert_eq!(snap.total, 6);
@@ -4738,7 +4865,7 @@ mod tests {
         // Verify generation guard: a stale tracker with a different run_id cannot clobber a newer run
         let mut active_tracker = UploadProgressTracker::try_start(&queue, 7, "new-run").unwrap();
         let mut stale_tracker = UploadProgressTracker {
-            task_index: 7,
+            task_index: Some(7),
             run_id: active_tracker.run_id.wrapping_sub(1),
             progress_by_task: queue.progress_by_task.clone(),
             running_tasks: queue.running_tasks.clone(),
@@ -4802,5 +4929,339 @@ mod tests {
         let mut names = driver.uploaded_names.lock().unwrap().clone();
         names.sort();
         assert_eq!(names, vec!["Featurette.mkv", "Movie.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_uploads_run_concurrently_with_task_zero_without_clobbering_progress_or_runtime_ids()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry = TaskRuntimeRegistry::new();
+        let queue = UploadQueue::new(db.store(), EventBus::new(32), 4)
+            .with_runtime_registry(registry.clone());
+
+        let tmp0 = tempfile::tempdir().unwrap();
+        let tmp_pt1 = tempfile::tempdir().unwrap();
+        let tmp_pt2 = tempfile::tempdir().unwrap();
+        let f0 = tmp0.path().join("cfg_task0.mkv");
+        let f_pt1 = tmp_pt1.path().join("pt_release_1.mkv");
+        let f_pt2 = tmp_pt2.path().join("pt_release_2.mkv");
+        tokio::fs::write(&f0, b"configured-task-zero-payload")
+            .await
+            .unwrap();
+        tokio::fs::write(&f_pt1, b"ephemeral-pt-one")
+            .await
+            .unwrap();
+        tokio::fs::write(&f_pt2, b"ephemeral-pt-two")
+            .await
+            .unwrap();
+
+        let slow_driver0 = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(180),
+            rapid_result: false,
+            ..MockUploadDriver::new()
+        });
+        let driver_pt1 = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(80),
+            rapid_result: false,
+            ..MockUploadDriver::new()
+        });
+        let driver_pt2 = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(80),
+            rapid_result: false,
+            ..MockUploadDriver::new()
+        });
+
+        let task0 = UploadTaskConfig {
+            name: "configured-zero".into(),
+            local_dir: tmp0.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/Zero".into(),
+            ..Default::default()
+        };
+        let task_pt1 = UploadTaskConfig {
+            name: "pt-scheme-a".into(),
+            local_dir: tmp_pt1.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/PT1".into(),
+            ..Default::default()
+        };
+        let task_pt2 = UploadTaskConfig {
+            name: "pt-scheme-a".into(),
+            local_dir: tmp_pt2.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/PT2".into(),
+            ..Default::default()
+        };
+
+        // Start configured task #0 first
+        let q0 = queue.clone();
+        let d0 = slow_driver0.clone();
+        let t0 = task0.clone();
+        let h0 = tokio::spawn(async move {
+            q0.run_task_with_options(
+                d0,
+                &t0,
+                1,
+                UploadRunOptions::default().with_task_index(0),
+            )
+            .await
+        });
+
+        // Wait until task #0 is actively running in slot 0
+        let mut task0_active = false;
+        for _ in 0..40 {
+            if queue.is_task_running(0) {
+                task0_active = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(task0_active, "task #0 should enter running state");
+
+        // Launch TWO concurrent ephemeral PT uploads while task #0 is still running!
+        let (res_pt1, res_pt2) = tokio::join!(
+            queue.run_ephemeral_task_for_paths(
+                driver_pt1,
+                &task_pt1,
+                std::slice::from_ref(&f_pt1),
+                1
+            ),
+            queue.run_ephemeral_task_for_paths(
+                driver_pt2,
+                &task_pt2,
+                std::slice::from_ref(&f_pt2),
+                1
+            )
+        );
+        let s_pt1 = res_pt1.expect("first ephemeral upload must not collide with task #0");
+        let s_pt2 = res_pt2.expect("second ephemeral upload must not collide with task #0 or #1");
+        assert_eq!(s_pt1.uploaded_oss, 1);
+        assert_eq!(s_pt2.uploaded_oss, 1);
+
+        // Task #0 must finish cleanly and its progress snapshot MUST NOT be polluted by ephemeral runs
+        let s0 = h0.await.unwrap().unwrap();
+        assert_eq!(s0.uploaded_oss, 1);
+        assert!(!queue.is_task_running(0));
+
+        let prog0 = queue.task_progress(0).expect("task #0 progress must exist");
+        assert_eq!(prog0.task_index, 0);
+        assert_eq!(prog0.task_name, "configured-zero");
+        assert_eq!(prog0.total, 1);
+        assert_eq!(prog0.completed, 1);
+        assert_eq!(prog0.files.len(), 1);
+        assert_eq!(prog0.files[0].rel_path, "cfg_task0.mkv");
+
+        // Runtime registry has upload:0 AND two distinct upload:adhoc:{run_id} entries
+        let snap0 = registry.get("upload:0").expect("upload:0 registered");
+        assert_eq!(snap0.status, crate::runtime::TaskStatus::Completed);
+        assert_eq!(snap0.task_index, Some(0));
+
+        let adhoc_snaps: Vec<_> = registry
+            .list(Some(TaskKind::Upload))
+            .into_iter()
+            .filter(|s| s.task_id.starts_with("upload:adhoc:"))
+            .collect();
+        assert_eq!(
+            adhoc_snaps.len(),
+            2,
+            "both concurrent ephemeral uploads must register distinct upload:adhoc:<run_id> entries"
+        );
+        assert_ne!(adhoc_snaps[0].task_id, adhoc_snaps[1].task_id);
+        assert!(adhoc_snaps
+            .iter()
+            .all(|s| s.status == crate::runtime::TaskStatus::Completed && s.task_index.is_none()));
+    }
+
+    #[tokio::test]
+    async fn non_ephemeral_tasks_auto_register_upload_index_id_for_empty_and_duplicate_names_and_cancel()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry = TaskRuntimeRegistry::new();
+        let queue = UploadQueue::new(db.store(), EventBus::new(32), 2)
+            .with_runtime_registry(registry.clone());
+
+        // 1. Empty-name task at index 3 -> tid = "upload:3", fallback display name = "Upload #3"
+        let tmp_empty = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp_empty.path().join("a.mkv"), b"empty-name-task")
+            .await
+            .unwrap();
+        let empty_task = UploadTaskConfig {
+            name: String::new(),
+            local_dir: tmp_empty.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/EmptyName".into(),
+            ..Default::default()
+        };
+        let s_empty = queue
+            .run_task_with_options(
+                Arc::new(MockUploadDriver::new()),
+                &empty_task,
+                1,
+                UploadRunOptions::default().with_task_index(3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s_empty.uploaded_rapid, 1);
+        let snap3 = registry.get("upload:3").expect("empty-name task uses upload:3");
+        assert_eq!(snap3.task_name, "Upload #3");
+        assert_eq!(snap3.task_index, Some(3));
+        assert_eq!(snap3.status, crate::runtime::TaskStatus::Completed);
+
+        // 2. Duplicate-name tasks at indices 5 and 6 -> independent "upload:5" & "upload:6",
+        //    and cancelling "upload:5" cancels ONLY index 5 cleanly.
+        let tmp5 = tempfile::tempdir().unwrap();
+        let tmp6 = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            tokio::fs::write(tmp5.path().join(format!("slow_{i}.mkv")), b"slow-dup-5")
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(tmp6.path().join("fast_6.mkv"), b"fast-dup-6")
+            .await
+            .unwrap();
+
+        let dup_task5 = UploadTaskConfig {
+            name: "dup-name".into(),
+            local_dir: tmp5.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/Dup5".into(),
+            ..Default::default()
+        };
+        let dup_task6 = UploadTaskConfig {
+            name: "dup-name".into(),
+            local_dir: tmp6.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/Dup6".into(),
+            ..Default::default()
+        };
+
+        let slow_drv5 = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(400),
+            ..MockUploadDriver::new()
+        });
+        let q5 = queue.clone();
+        let h5 = tokio::spawn(async move {
+            q5.run_task_with_options(
+                slow_drv5,
+                &dup_task5,
+                1,
+                UploadRunOptions::default().with_task_index(5),
+            )
+            .await
+        });
+
+        // Wait until upload:5 is registered and running
+        let mut reg5_seen = false;
+        for _ in 0..40 {
+            if registry
+                .get("upload:5")
+                .is_some_and(|s| s.status == crate::runtime::TaskStatus::Running)
+            {
+                reg5_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(reg5_seen, "upload:5 must auto-register while running");
+
+        // Run duplicate-named index 6 concurrently without colliding on runtime ID
+        let s6 = queue
+            .run_task_with_options(
+                Arc::new(MockUploadDriver::new()),
+                &dup_task6,
+                1,
+                UploadRunOptions::default().with_task_index(6),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s6.uploaded_rapid, 1);
+        let snap6 = registry.get("upload:6").expect("upload:6 registered");
+        assert_eq!(snap6.task_name, "dup-name");
+        assert_eq!(snap6.task_index, Some(6));
+        assert_eq!(snap6.status, crate::runtime::TaskStatus::Completed);
+
+        // Cancel upload:5 via its unified runtime ID
+        assert!(registry.cancel("upload:5"));
+        let s5 = h5.await.unwrap().unwrap();
+        assert!(s5.cancelled, "cancelling upload:5 must cancel task index 5");
+        assert_eq!(
+            registry.get("upload:5").unwrap().status,
+            crate::runtime::TaskStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn set_concurrency_hot_updates_parallelism_for_subsequent_batches() {
+        let db = Database::open_in_memory().await.unwrap();
+        let queue = UploadQueue::new(db.store(), EventBus::new(32), 1);
+        let queue_clone = queue.clone();
+        assert_eq!(queue.concurrency(), 1);
+
+        // Clamping 0 -> 1
+        queue_clone.set_concurrency(0);
+        assert_eq!(queue.concurrency(), 1);
+
+        // Batch 1 with concurrency = 1 must never exceed 1 concurrent upload
+        let tmp1 = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            tokio::fs::write(tmp1.path().join(format!("b1_{i}.mkv")), format!("b1-{i}"))
+                .await
+                .unwrap();
+        }
+        let drv1 = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(50),
+            ..MockUploadDriver::new()
+        });
+        let task1 = UploadTaskConfig {
+            name: "conc-batch-1".into(),
+            local_dir: tmp1.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/Conc1".into(),
+            ..Default::default()
+        };
+        let s1 = queue
+            .run_task_with_options(
+                drv1.clone(),
+                &task1,
+                1,
+                UploadRunOptions::default().with_task_index(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s1.uploaded_rapid, 3);
+        assert_eq!(
+            drv1.max_concurrent_uploads.load(Ordering::SeqCst),
+            1,
+            "concurrency=1 must serialize uploads"
+        );
+
+        // Hot-update concurrency -> 4 via cloned handle (mirrors sync_runtime_from_config)
+        queue_clone.set_concurrency(4);
+        assert_eq!(queue.concurrency(), 4);
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            tokio::fs::write(tmp2.path().join(format!("b2_{i}.mkv")), format!("b2-{i}"))
+                .await
+                .unwrap();
+        }
+        let drv2 = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(120),
+            ..MockUploadDriver::new()
+        });
+        let task2 = UploadTaskConfig {
+            name: "conc-batch-2".into(),
+            local_dir: tmp2.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/Conc2".into(),
+            ..Default::default()
+        };
+        let s2 = queue
+            .run_task_with_options(
+                drv2.clone(),
+                &task2,
+                1,
+                UploadRunOptions::default().with_task_index(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2.uploaded_rapid, 4);
+        assert!(
+            drv2.max_concurrent_uploads.load(Ordering::SeqCst) >= 3,
+            "hot-updated concurrency=4 should run >=3 uploads in parallel, observed {}",
+            drv2.max_concurrent_uploads.load(Ordering::SeqCst)
+        );
     }
 }

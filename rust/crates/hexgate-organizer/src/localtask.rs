@@ -862,6 +862,7 @@ impl LocalOrganizer {
                             mode,
                             opts.cross_device_policy,
                             &custom_subtitle_ext_set,
+                            effective_overwrite,
                         )
                     } else {
                         0
@@ -1261,6 +1262,7 @@ impl LocalOrganizer {
                                 mode,
                                 opts.cross_device_policy,
                                 &custom_subtitle_ext_set,
+                                effective_overwrite,
                             )
                         } else {
                             0
@@ -2003,22 +2005,47 @@ pub fn transfer_local_file(
             Err(e) => Err(HexError::Io(e)),
         },
         LocalTransferMode::Hardlink => {
-            if dst.exists() {
-                if dst.is_dir() {
-                    return Err(HexError::InvalidInput(format!(
-                        "目标路径已存在且是目录: {}",
-                        dst.display()
-                    )));
-                }
-                std::fs::remove_file(dst).map_err(HexError::Io)?;
+            if dst.is_dir() {
+                return Err(HexError::InvalidInput(format!(
+                    "目标路径已存在且是目录: {}",
+                    dst.display()
+                )));
             }
-            match std::fs::hard_link(src, dst) {
-                Ok(()) => Ok(()),
-                Err(e) if is_cross_device_err(&e) => match cross_device {
-                    CrossDevicePolicy::CopyFallback => atomic_copy_file(src, dst),
-                    CrossDevicePolicy::Error => Err(HexError::Io(e)),
-                },
-                Err(e) => Err(HexError::Io(e)),
+            if dst.exists() || dst.symlink_metadata().is_ok() {
+                let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+                let seq = COPY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(
+                    ".hexgate-hardlink-{}-{seq}-{}.tmp",
+                    std::process::id(),
+                    dst.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                );
+                let tmp_path = parent.join(tmp_name);
+                match std::fs::hard_link(src, &tmp_path) {
+                    Ok(()) => std::fs::rename(&tmp_path, dst).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        HexError::Io(e)
+                    }),
+                    Err(e) if is_cross_device_err(&e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        match cross_device {
+                            CrossDevicePolicy::CopyFallback => atomic_copy_file(src, dst),
+                            CrossDevicePolicy::Error => Err(HexError::Io(e)),
+                        }
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        Err(HexError::Io(e))
+                    }
+                }
+            } else {
+                match std::fs::hard_link(src, dst) {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_cross_device_err(&e) => match cross_device {
+                        CrossDevicePolicy::CopyFallback => atomic_copy_file(src, dst),
+                        CrossDevicePolicy::Error => Err(HexError::Io(e)),
+                    },
+                    Err(e) => Err(HexError::Io(e)),
+                }
             }
         }
         LocalTransferMode::Copy => atomic_copy_file(src, dst),
@@ -2053,17 +2080,26 @@ pub fn follow_sidecar_files(
     mode: LocalTransferMode,
     cross_device: CrossDevicePolicy,
 ) -> usize {
-    follow_sidecar_files_with_exts(src_video, dst_video, mode, cross_device, &HashSet::new())
+    follow_sidecar_files_with_exts(
+        src_video,
+        dst_video,
+        mode,
+        cross_device,
+        &HashSet::new(),
+        false,
+    )
 }
 
 /// Move/hardlink/copy matching sidecar files alongside the renamed main video using
 /// optional normalized custom subtitle extensions (empty set falls back to built-in sidecar list).
+/// When `overwrite_existing` is `false`, any pre-existing destination sidecar is preserved.
 pub fn follow_sidecar_files_with_exts(
     src_video: &Path,
     dst_video: &Path,
     mode: LocalTransferMode,
     cross_device: CrossDevicePolicy,
     custom_subtitle_exts: &HashSet<String>,
+    overwrite_existing: bool,
 ) -> usize {
     let (Some(src_dir), Some(dst_dir)) = (src_video.parent(), dst_video.parent()) else {
         return 0;
@@ -2097,6 +2133,9 @@ pub fn follow_sidecar_files_with_exts(
             continue;
         }
         let dst_sidecar = dst_dir.join(format!("{dst_stem}{suffix}"));
+        if !overwrite_existing && (dst_sidecar.exists() || dst_sidecar.symlink_metadata().is_ok()) {
+            continue;
+        }
         if transfer_local_file(&path, &dst_sidecar, mode, cross_device).is_ok() {
             followed += 1;
         }
@@ -3513,6 +3552,114 @@ mod tests {
                 .exists(),
             "2004 remake folder must exist"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn transfer_local_file_hardlink_overwrite_is_atomic_and_preserves_dst_on_failure() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!(
+                "hexgate-localorg-atomic-hardlink-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("src");
+        let dst_dir = tmp_root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let dst = dst_dir.join("Movie (2024).mkv");
+        std::fs::write(&dst, b"precious-original-video").unwrap();
+
+        // 1. Failing hardlink overwrite (non-existent src) MUST NOT delete existing `dst`
+        let missing_src = src_dir.join("does-not-exist.mkv");
+        let err = transfer_local_file(
+            &missing_src,
+            &dst,
+            LocalTransferMode::Hardlink,
+            CrossDevicePolicy::Error,
+        );
+        assert!(err.is_err());
+        assert!(dst.exists(), "existing dst must survive failed hardlink");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"precious-original-video");
+
+        // Ensure no stray `.hexgate-hardlink-*.tmp` files were left behind
+        let leftovers: Vec<String> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with(".hexgate-hardlink-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        // 2. Successful hardlink overwrite atomically replaces `dst` with a hardlink to `new_src`
+        let new_src = src_dir.join("Movie.2024.2160p.mkv");
+        std::fs::write(&new_src, b"upgraded-4k-video").unwrap();
+        transfer_local_file(
+            &new_src,
+            &dst,
+            LocalTransferMode::Hardlink,
+            CrossDevicePolicy::Error,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"upgraded-4k-video");
+        assert!(is_same_inode(&new_src, &dst), "dst must share inode with new_src");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn follow_sidecar_files_respects_overwrite_existing_flag() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!(
+                "hexgate-localorg-sidecar-overwrite-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("src");
+        let dst_dir = tmp_root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_video = src_dir.join("Show.S01E01.mkv");
+        let dst_video = dst_dir.join("Show S01E01.mkv");
+        std::fs::write(&src_video, b"vid").unwrap();
+        std::fs::write(&dst_video, b"vid").unwrap();
+        std::fs::write(src_dir.join("Show.S01E01.zh.srt"), b"new-subtitle").unwrap();
+        let existing_sub = dst_dir.join("Show S01E01.zh.srt");
+        std::fs::write(&existing_sub, b"curated-existing-subtitle").unwrap();
+
+        // 1. overwrite_existing = false MUST skip and preserve existing subtitle
+        let followed_no = follow_sidecar_files_with_exts(
+            &src_video,
+            &dst_video,
+            LocalTransferMode::Copy,
+            CrossDevicePolicy::CopyFallback,
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(followed_no, 0);
+        assert_eq!(
+            std::fs::read(&existing_sub).unwrap(),
+            b"curated-existing-subtitle"
+        );
+
+        // 2. overwrite_existing = true replaces existing subtitle
+        let followed_yes = follow_sidecar_files_with_exts(
+            &src_video,
+            &dst_video,
+            LocalTransferMode::Copy,
+            CrossDevicePolicy::CopyFallback,
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(followed_yes, 1);
+        assert_eq!(std::fs::read(&existing_sub).unwrap(), b"new-subtitle");
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

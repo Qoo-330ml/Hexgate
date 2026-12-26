@@ -24,6 +24,7 @@ use crate::identity::{
     match_candidate_identity, match_candidate_to_pending_units, parse_candidate,
     prepare_media_identity, CandidateIdentityInput, MediaIdentity,
 };
+use crate::scorer::CandidateInput;
 use crate::smart::WantedSelectionState;
 
 pub const SHARE_LIST_CACHE_TTL_DAYS: i64 = 7;
@@ -965,6 +966,14 @@ pub struct PartFollowupPlan {
     pub fulfilled_parts: Vec<i32>,
     pub candidate_fingerprint: String,
     pub candidate_title: String,
+    /// All non-blacklisted, non-delivered candidate fingerprints matching this
+    /// `(wanted_id, missing_part_num)` without truncating at the first match.
+    #[serde(default)]
+    pub candidate_fingerprints: Vec<String>,
+    /// Complete candidate set matching this `(wanted_id, missing_part_num)` for downstream
+    /// unified source filtering, rule/smart evaluation, delivery routing, and failover.
+    #[serde(default)]
+    pub candidates: Vec<CandidateInput>,
 }
 
 /// Detects variety / split-episode part index (`上`=1, `中`=2, `下`=3, optional `加更`=4, `Part1..9`).
@@ -1156,8 +1165,9 @@ pub fn plan_part_followup_candidates(
     }
 
     let prepared = prepare_media_identity(media.clone());
-    let mut plans = Vec::new();
-    let mut planned_keys: HashSet<(i64, i32)> = HashSet::new();
+    let mut plans: Vec<PartFollowupPlan> = Vec::new();
+    let mut plan_index_by_key: HashMap<(i64, i32), usize> = HashMap::new();
+    let mut seen_fps_by_key: HashMap<(i64, i32), HashSet<String>> = HashMap::new();
 
     for cand in candidates {
         if blacklisted_fps.contains(&cand.fingerprint) || delivered_fps.contains(&cand.fingerprint)
@@ -1197,7 +1207,21 @@ pub fn plan_part_followup_candidates(
             if has_part_num(&fulfilled, part_num) {
                 continue;
             }
-            if planned_keys.insert((u.id, part_num)) {
+            let key = (u.id, part_num);
+            let fp_trimmed = cand.fingerprint.trim().to_owned();
+            if !fp_trimmed.is_empty()
+                && !seen_fps_by_key.entry(key).or_default().insert(fp_trimmed)
+            {
+                continue;
+            }
+            let cand_input = CandidateInput::from(cand);
+            if let Some(&idx) = plan_index_by_key.get(&key) {
+                let plan = &mut plans[idx];
+                plan.candidate_fingerprints.push(cand.fingerprint.clone());
+                plan.candidates.push(cand_input);
+            } else {
+                let idx = plans.len();
+                plan_index_by_key.insert(key, idx);
                 plans.push(PartFollowupPlan {
                     wanted_id: u.id,
                     season_number: u.season_number,
@@ -1206,6 +1230,8 @@ pub fn plan_part_followup_candidates(
                     fulfilled_parts: fulfilled,
                     candidate_fingerprint: cand.fingerprint.clone(),
                     candidate_title: cand.title.clone(),
+                    candidate_fingerprints: vec![cand.fingerprint.clone()],
+                    candidates: vec![cand_input],
                 });
             }
         }
@@ -1730,5 +1756,123 @@ mod tests {
             .expect("legacy uncompressed row should still load");
         assert_eq!(loaded_legacy.entries.len(), 1);
         assert_eq!(loaded_legacy.entries[0].id, "f100");
+    }
+
+    #[test]
+    fn plan_part_followup_candidates_preserves_all_candidates_for_same_wanted_and_part() {
+        let now = Utc::now();
+        let media = MediaIdentity {
+            kind: "tv".into(),
+            tmdb_id: 888001,
+            title: "大侦探".into(),
+            original_title: "大侦探".into(),
+            year: 2024,
+            ..Default::default()
+        };
+        let opts = PartFollowupOptions {
+            include_jiageng: true,
+        };
+        let st1 = commit_part_state_on_fulfilled(None, "大侦探.S09E01(上).2160p.mkv", now, &opts)
+            .unwrap();
+        let wanted = SubscriptionWantedItemRow {
+            id: 42,
+            subscription_id: 7,
+            media_item_id: 99,
+            kind: "tv".into(),
+            season_number: 9,
+            episode_number: 1,
+            in_scope: true,
+            air_date: "2024-03-01".into(),
+            status: "fulfilled".into(),
+            search_attempts: 1,
+            current_file_path: "/tv/大侦探/Season 9/大侦探 S09E01 - part1.mkv".into(),
+            current_storage_id: "115-main".into(),
+            active_info_hash: String::new(),
+            emby_synced: true,
+            grabbed_at: None,
+            fulfilled_at: Some(now.to_rfc3339()),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let candidates = vec![
+            ResourceCandidateRow {
+                fingerprint: "fp-down-1".into(),
+                source_instance_id: "src-a".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01(下).1080p.WEB-DL.mkv".into(),
+                download_url: "https://115cdn.com/s/swdown1".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-down-2".into(),
+                source_instance_id: "src-b".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01(下).2160p.WEB-DL.mkv".into(),
+                download_url: "https://115cdn.com/s/swdown2".into(),
+                ..Default::default()
+            },
+            // Duplicate fingerprint should be deduplicated
+            ResourceCandidateRow {
+                fingerprint: "fp-down-2".into(),
+                source_instance_id: "src-b".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01(下).2160p.WEB-DL.mkv".into(),
+                download_url: "https://115cdn.com/s/swdown2".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-down-3".into(),
+                source_instance_id: "src-c".into(),
+                source_kind: "pt".into(),
+                title: "大侦探.S09E01(下).2160p.HDR.WEB-DL.mkv".into(),
+                download_url: "https://pt.example.com/download.php?id=3".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-down-blacklisted".into(),
+                source_instance_id: "src-bad".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01(下).720p.mkv".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-down-delivered".into(),
+                source_instance_id: "src-old".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01(下).1080p.mkv".into(),
+                ..Default::default()
+            },
+        ];
+
+        let blacklisted: HashSet<String> = ["fp-down-blacklisted".to_owned()].into_iter().collect();
+        let delivered: HashSet<String> = ["fp-down-delivered".to_owned()].into_iter().collect();
+
+        let plans = plan_part_followup_candidates(
+            &media,
+            &[],
+            &[(wanted, st1)],
+            &candidates,
+            &blacklisted,
+            &delivered,
+            &opts,
+            now + ChronoDuration::hours(2),
+        );
+        assert_eq!(plans.len(), 1);
+        let plan = &plans[0];
+        assert_eq!(plan.wanted_id, 42);
+        assert_eq!(plan.missing_part_num, 3);
+        // Backwards-compatible primary candidate fields
+        assert_eq!(plan.candidate_fingerprint, "fp-down-1");
+        assert_eq!(plan.candidate_title, "大侦探.S09E01(下).1080p.WEB-DL.mkv");
+        // Full candidate set preserved without truncation!
+        assert_eq!(
+            plan.candidate_fingerprints,
+            vec!["fp-down-1", "fp-down-2", "fp-down-3"]
+        );
+        assert_eq!(plan.candidates.len(), 3);
+        assert_eq!(plan.candidates[0].source_instance_id, "src-a");
+        assert_eq!(plan.candidates[1].source_instance_id, "src-b");
+        assert_eq!(plan.candidates[2].source_instance_id, "src-c");
     }
 }

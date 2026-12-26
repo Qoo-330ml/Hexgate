@@ -1505,19 +1505,27 @@ async fn admin_list_points_items(_auth: AdminAuth, State(state): State<AppState>
     }
 }
 
+fn shop_item_err_response(err: HexError) -> Response {
+    let status = match err {
+        HexError::NotFound(_) => StatusCode::NOT_FOUND,
+        HexError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    api_err(status, err.to_string())
+}
+
 async fn admin_save_points_item(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Json(req): Json<AdminShopItemReq>,
 ) -> Response {
-    if req.name.trim().is_empty() || req.cost_granules <= 0 {
-        return api_err(
-            StatusCode::BAD_REQUEST,
-            "name and positive cost_granules are required",
-        );
-    }
     let row = req.into_row(None);
-    match state.services.economy.save_shop_item(&row).await {
+    let save_res = if row.id.trim().is_empty() {
+        state.services.economy.save_shop_item(&row).await
+    } else {
+        state.services.economy.update_shop_item(&row).await
+    };
+    match save_res {
         Ok(id) => {
             let saved = state
                 .services
@@ -1530,7 +1538,7 @@ async fn admin_save_points_item(
                 .unwrap_or_else(|| json!({ "id": id }));
             api_ok(json!({ "id": id, "data": saved }))
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => shop_item_err_response(e),
     }
 }
 
@@ -1541,7 +1549,7 @@ async fn admin_update_points_item(
     Json(req): Json<AdminShopItemReq>,
 ) -> Response {
     let row = req.into_row(Some(id));
-    match state.services.economy.save_shop_item(&row).await {
+    match state.services.economy.update_shop_item(&row).await {
         Ok(saved_id) => {
             let saved = state
                 .services
@@ -1554,7 +1562,7 @@ async fn admin_update_points_item(
                 .unwrap_or_else(|| json!({ "id": saved_id }));
             api_ok(json!({ "id": saved_id, "data": saved }))
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => shop_item_err_response(e),
     }
 }
 

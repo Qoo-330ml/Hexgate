@@ -375,6 +375,72 @@ async fn wait_for_shutdown_watch(mut rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Maximum time to wait for active management HTTP connections (such as streaming `/d/*`
+/// proxies) to drain after shutdown is signaled, matching Go `srv.Shutdown(5s)` (D6-P1-2).
+const MANAGEMENT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run the management Axum listener with graceful shutdown and a bounded drain timeout (D6-P1-2).
+///
+/// Once `shutdown_fut` resolves, broadcasts `shutdown_tx` so graceful shutdown starts and waits
+/// at most `drain_timeout` for in-flight HTTP connections to drain. If long-lived streaming
+/// connections remain open past `drain_timeout`, aborts the management listener task and logs a
+/// warning so downstream cleanup proceeds without hanging indefinitely.
+async fn serve_management_with_drain_timeout<F>(
+    listener: TcpListener,
+    app: Router,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    shutdown_fut: F,
+    drain_timeout: Duration,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mgmt_shutdown_rx = shutdown_tx.subscribe();
+    let mut mgmt_task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown_watch(mgmt_shutdown_rx))
+        .await
+    });
+
+    let mut shutdown_fut = Box::pin(shutdown_fut);
+
+    tokio::select! {
+        res = &mut mgmt_task => {
+            let _ = shutdown_tx.send(true);
+            match res {
+                Ok(serve_res) => serve_res?,
+                Err(join_err) if !join_err.is_cancelled() => {
+                    warn!(error = %join_err, "management HTTP server task terminated unexpectedly");
+                }
+                Err(_) => {}
+            }
+        }
+        () = &mut shutdown_fut => {
+            let _ = shutdown_tx.send(true);
+            match tokio::time::timeout(drain_timeout, &mut mgmt_task).await {
+                Ok(Ok(serve_res)) => serve_res?,
+                Ok(Err(join_err)) if !join_err.is_cancelled() => {
+                    warn!(error = %join_err, "management HTTP server task panicked during graceful shutdown");
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    warn!(
+                        timeout_secs = drain_timeout.as_secs_f64(),
+                        "management HTTP server did not drain active connections within timeout; aborting listener task to proceed with cleanup"
+                    );
+                    mgmt_task.abort();
+                    let _ = mgmt_task.await;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Boot a standalone Hexgate Rust HTTP server (isolated `:2083` 302/Emby gateway + `:2084` REST API/SPA + scheduler).
 pub async fn run_server(config_path: PathBuf, db_path: PathBuf) -> Result<()> {
     let db = Database::connect(&db_path).await?;
@@ -390,6 +456,17 @@ pub async fn run_server(config_path: PathBuf, db_path: PathBuf) -> Result<()> {
 ///   isolated `build_playback_router` (302 engine + Emby proxy + `/healthz` ONLY, zero management APIs)
 /// - Additional Emby server ports (`emby.additional_servers`): isolated `build_playback_router_for_server`
 pub async fn run_server_with_shutdown<F>(state: AppState, shutdown_fut: F) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_server_with_shutdown_timeout(state, shutdown_fut, MANAGEMENT_SHUTDOWN_DRAIN_TIMEOUT).await
+}
+
+async fn run_server_with_shutdown_timeout<F>(
+    state: AppState,
+    shutdown_fut: F,
+    mgmt_drain_timeout: Duration,
+) -> Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -513,24 +590,19 @@ where
         manager_bg.shutdown_all().await;
     }));
 
-    // Trigger watch shutdown broadcast when `shutdown_fut` resolves (P0-08: closes SSE & WS cleanly)
-    let shutdown_tx = state.shutdown_tx.clone();
-    let shutdown_trigger = tokio::spawn(async move {
-        shutdown_fut.await;
-        let _ = shutdown_tx.send(true);
-    });
-
-    let mgmt_shutdown_rx = state.shutdown_rx();
-    axum::serve(
+    // Serve management port with bounded drain timeout (D6-P1-2: matches Go 5s `srv.Shutdown`
+    // so long-lived `/d/*` streaming proxy connections cannot block cleanup indefinitely).
+    let serve_result = serve_management_with_drain_timeout(
         listener,
-        management_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        management_app,
+        state.shutdown_tx.clone(),
+        shutdown_fut,
+        mgmt_drain_timeout,
     )
-    .with_graceful_shutdown(wait_for_shutdown_watch(mgmt_shutdown_rx))
-    .await?;
+    .await;
 
     // Ensure shutdown broadcast is sent even if `serve` exited early
     let _ = state.shutdown_tx.send(true);
-    shutdown_trigger.abort();
     state.services.playbackstate.cancel_all_detail_preheats();
     if tokio::time::timeout(Duration::from_secs(10), scheduler_handle.shutdown())
         .await
@@ -550,7 +622,7 @@ where
 
     state.logs.flush().await;
     state.db.pool().close().await;
-    Ok(())
+    serve_result
 }
 
 #[cfg(test)]
@@ -3732,5 +3804,141 @@ mod tests {
             matches!(next_ev, None | Some(Ok(TungMsg::Close(_))) | Some(Err(_))),
             "expected WS Close/EOF after listener hot-reload shutdown, got {next_ev:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn d6_p1_2_management_shutdown_drain_timeout_aborts_hung_connection() {
+        use axum::routing::get;
+        use tokio::sync::{oneshot, Notify};
+
+        let handler_entered = Arc::new(Notify::new());
+        let entered_srv = handler_entered.clone();
+        let app = Router::new().route(
+            "/d/slow-stream",
+            get(move || {
+                let entered = entered_srv.clone();
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    StatusCode::OK
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let (trigger_tx, trigger_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(serve_management_with_drain_timeout(
+            listener,
+            app,
+            shutdown_tx.clone(),
+            async move {
+                let _ = trigger_rx.await;
+            },
+            Duration::from_millis(200),
+        ));
+
+        // Open an active long-hanging streaming request
+        let client_task = tokio::spawn(async move {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let _ = client.get(format!("http://{addr}/d/slow-stream")).send().await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), handler_entered.notified())
+            .await
+            .expect("client must reach hanging /d/slow-stream handler");
+
+        let t0 = std::time::Instant::now();
+        let _ = trigger_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("management server must exit promptly after drain timeout instead of hanging")
+            .unwrap();
+        assert!(res.is_ok(), "drain timeout shutdown should return Ok");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(1500),
+            "expected shutdown to wait ~200ms drain timeout before aborting, took {elapsed:?}"
+        );
+        assert!(*shutdown_tx.borrow(), "shutdown watch must be broadcast");
+
+        client_task.abort();
+    }
+
+    #[tokio::test]
+    async fn d6_p1_2_run_server_with_shutdown_runs_cleanup_after_drain_timeout() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let mgmt_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        {
+            let mut cfg = state.config.write();
+            cfg.server.listen_addr = format!("127.0.0.1:{mgmt_port}");
+            cfg.server.playback_listen_addr = "off".into();
+        }
+
+        let (trigger_tx, trigger_rx) = oneshot::channel::<()>();
+        let st_run = state.clone();
+        let run_task = tokio::spawn(run_server_with_shutdown_timeout(
+            st_run,
+            async move {
+                let _ = trigger_rx.await;
+            },
+            Duration::from_millis(250),
+        ));
+
+        // Wait until management port is accepting TCP connections
+        let mut conn = None;
+        for _ in 0..40 {
+            if let Ok(s) = tokio::net::TcpStream::connect(("127.0.0.1", mgmt_port)).await {
+                conn = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut stream = conn.expect("management port should accept connections");
+        // Keep an HTTP request actively in-flight (declared body never finishes) so graceful
+        // shutdown cannot drain it on its own.
+        stream
+            .write_all(
+                b"POST /api/public/my/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"username\":\"neo\"",
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let t0 = std::time::Instant::now();
+        let _ = trigger_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("run_server_with_shutdown_timeout must complete after drain timeout")
+            .unwrap();
+        assert!(res.is_ok(), "graceful shutdown should complete cleanly: {res:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "shutdown + cleanup took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            *state.shutdown_rx().borrow(),
+            "shutdown watch must be marked true"
+        );
+        assert!(
+            state.db.pool().is_closed(),
+            "post-drain cleanup must close the SQLite pool"
+        );
+        drop(stream);
     }
 }

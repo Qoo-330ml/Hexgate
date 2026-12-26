@@ -441,9 +441,10 @@ pub fn render_target_path(
 
     let is_tv = parsed.season.is_some()
         || parsed.episode.is_some()
+        || matches!(parsed.kind, Some(MediaKind::Tv | MediaKind::Anime))
         || tmdb.is_some_and(|t| t.media_type.eq_ignore_ascii_case("tv"));
 
-    let effective_template = if template.trim().is_empty() {
+    let base_template = if template.trim().is_empty() {
         if is_tv {
             DEFAULT_TV_TEMPLATE
         } else {
@@ -451,6 +452,28 @@ pub fn render_target_path(
         }
     } else {
         template
+    };
+
+    let effective_template_owned: String;
+    let effective_template = if is_tv
+        && parsed.keep_episode_part
+        && parsed.episode_part_num > 0
+        && !base_template.contains("{part}")
+    {
+        let part_suffix = format!(" - part{}", parsed.episode_part_num);
+        if let Some(pos) = base_template.rfind("{ext}") {
+            effective_template_owned = format!(
+                "{}{}{}",
+                &base_template[..pos],
+                part_suffix,
+                &base_template[pos..]
+            );
+        } else {
+            effective_template_owned = format!("{base_template}{part_suffix}");
+        }
+        effective_template_owned.as_str()
+    } else {
+        base_template
     };
 
     let has_explicit_end = effective_template.contains("{episode_end");
@@ -473,6 +496,13 @@ pub fn render_target_path(
     let audio_lang_str = parsed.audio_languages.join(" ");
     let subtitle_str = parsed.subtitles.join(" ");
     let custom_str = parsed.custom_attrs.join(" ");
+    let part_str = if !parsed.part.is_empty() {
+        parsed.part.clone()
+    } else if is_tv && parsed.keep_episode_part && parsed.episode_part_num > 0 {
+        format!("part{}", parsed.episode_part_num)
+    } else {
+        String::new()
+    };
 
     let rendered = effective_template
         .replace("{title}", &sanitize_filename(title))
@@ -500,7 +530,7 @@ pub fn render_target_path(
         .replace("{release_group}", &sanitize_filename(&parsed.release_group))
         .replace("{color_depth}", &parsed.color_depth)
         .replace("{frame_rate}", &parsed.frame_rate)
-        .replace("{part}", &parsed.part)
+        .replace("{part}", &part_str)
         .replace("{custom}", &custom_str)
         .replace("{ext}", &parsed.ext);
 
@@ -776,5 +806,61 @@ mod tests {
         assert!(formatted.contains("DDP 5.1"), "got: {formatted}");
         assert!(!formatted.contains("DDP 5.1 - 5.1"), "channels should not duplicate: {formatted}");
         assert!(formatted.contains("10-bit") && formatted.contains("60fps"));
+    }
+
+    #[test]
+    fn default_tv_template_appends_part_number_for_variety_split_episodes() {
+        let mut p1 = parse_media_filename("再见爱人.第4季.20241107.第03期上.1080p.mp4");
+        p1.season = Some(4);
+        p1.episode = Some(3);
+        p1.keep_episode_part = true;
+        p1.episode_part_num = 1;
+
+        let mut p2 = parse_media_filename("再见爱人.第4季.20241107.第03期下.1080p.mp4");
+        p2.season = Some(4);
+        p2.episode = Some(3);
+        p2.keep_episode_part = true;
+        p2.episode_part_num = 2;
+
+        let tm = TmdbMatch {
+            tmdb_id: 2,
+            title: "再见爱人".into(),
+            original_title: "再见爱人".into(),
+            year: Some(2021),
+            media_type: "tv".into(),
+            ..Default::default()
+        };
+
+        let out1 = render_target_path("/Media/TV", "", &p1, Some(&tm));
+        let out2 = render_target_path("/Media/TV", "", &p2, Some(&tm));
+        assert_eq!(
+            out1,
+            "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03 - part1.mp4"
+        );
+        assert_eq!(
+            out2,
+            "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03 - part2.mp4"
+        );
+        assert_ne!(out1, out2);
+
+        // Explicit `{part}` template must NOT duplicate `part1`
+        let explicit = render_target_path(
+            "/Media/TV",
+            "{title} ({year})/Season {season}/{title} S{season:02}E{episode:02} - {part}{ext}",
+            &p1,
+            Some(&tm),
+        );
+        assert_eq!(
+            explicit,
+            "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03 - part1.mp4"
+        );
+
+        // When `keep_episode_part` is false, default TV template omits part suffix
+        p1.keep_episode_part = false;
+        let without_part = render_target_path("/Media/TV", "", &p1, Some(&tm));
+        assert_eq!(
+            without_part,
+            "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03.mp4"
+        );
     }
 }

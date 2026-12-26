@@ -60,7 +60,7 @@ pub fn dian115_scheduled_actions() -> Vec<Dian115ScheduledActionSpec> {
         enable_extra_key: "auto_signin".into(),
         mode_extra_key: "signin_mode".into(),
         catchup_after_hour: 8,
-        enabled_by_default: true,
+        enabled_by_default: false,
     }]
 }
 const DEFAULT_USER_AGENT: &str =
@@ -1544,6 +1544,12 @@ impl Dian115Client {
         Ok(pol)
     }
 
+    pub fn invalidate_policy_cache(&self) {
+        if let Ok(mut cache) = self.policy_cache.lock() {
+            *cache = None;
+        }
+    }
+
     async fn acquire_turnstile_token(&self, action: &str) -> Result<String> {
         let pol = self.get_policy().await?;
         if !pol.turnstile_enabled {
@@ -1570,23 +1576,45 @@ impl Dian115Client {
         if self.email.is_empty() || self.password.is_empty() {
             return Err(HexError::Auth("未配置登录邮箱与密码或 portal_token".into()));
         }
-        let turnstile_token = self.acquire_turnstile_token("portal_login").await?;
-        let mut payload = json!({
-            "email": self.email,
-            "password": self.password,
-        });
-        if !turnstile_token.is_empty() {
-            payload["turnstile_token"] = json!(turnstile_token);
+        let mut status = 0u16;
+        let mut body = Vec::new();
+        let mut headers = reqwest::header::HeaderMap::new();
+        for attempt in 0..2 {
+            let turnstile_token = self.acquire_turnstile_token("portal_login").await?;
+            let mut payload = json!({
+                "email": self.email,
+                "password": self.password,
+            });
+            if !turnstile_token.is_empty() {
+                payload["turnstile_token"] = json!(turnstile_token);
+            }
+            let (st, bd, hdr) = self
+                .signed_request_raw(
+                    "POST",
+                    "/api/portal/auth/login",
+                    "/login",
+                    Some(&payload),
+                    false,
+                )
+                .await?;
+            status = st;
+            body = bd;
+            headers = hdr;
+            let probe: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let code_lower = probe
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if (code_lower == "turnstile_failed" || code_lower == "turnstile_required")
+                && attempt == 0
+            {
+                self.invalidate_policy_cache();
+                continue;
+            }
+            break;
         }
-        let (status, body, headers) = self
-            .signed_request_raw(
-                "POST",
-                "/api/portal/auth/login",
-                "/login",
-                Some(&payload),
-                false,
-            )
-            .await?;
         let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let code = val.get("code").and_then(Value::as_str).unwrap_or("");
         if !(200..300).contains(&status) || (!code.is_empty() && code != "ok") {
@@ -1836,11 +1864,25 @@ impl Dian115Client {
             ent.usage.date = today.clone();
         }
         if let Ok(mut es) = self.entitlements.lock() {
-            if ent.benefits.unlock_daily >= 0 && ent.remaining.unlock_daily <= 0 {
-                es.daily_exhausted_date = today.clone();
-            }
-            if ent.benefits.big_package_daily >= 0 && ent.remaining.big_package_daily <= 0 {
-                es.big_pkg_exhausted_date = today;
+            if ent.usage.date.is_empty() || ent.usage.date == today {
+                if ent.benefits.unlock_daily >= 0 && ent.remaining.unlock_daily <= 0 {
+                    es.daily_exhausted_date = today.clone();
+                } else if es.daily_exhausted_date == today
+                    && (ent.benefits.unlock_daily < 0
+                        || ent.remaining.unlock_daily > 0
+                        || ent.remaining.unlock_daily < 0)
+                {
+                    es.daily_exhausted_date = String::new();
+                }
+                if ent.benefits.big_package_daily >= 0 && ent.remaining.big_package_daily <= 0 {
+                    es.big_pkg_exhausted_date = today;
+                } else if es.big_pkg_exhausted_date == today
+                    && (ent.benefits.big_package_daily < 0
+                        || ent.remaining.big_package_daily > 0
+                        || ent.remaining.big_package_daily < 0)
+                {
+                    es.big_pkg_exhausted_date = String::new();
+                }
             }
             es.cached = Some(ent.clone());
             es.cached_at = Some(Instant::now());
@@ -2047,36 +2089,56 @@ impl Dian115Client {
                 failover_safe: true,
             });
         }
-        let turnstile_tok = self
-            .acquire_turnstile_token("portal_unlock")
-            .await
-            .map_err(|e| UnlockRejection {
-                code: "turnstile_failed".into(),
-                message: e.to_string(),
-                failover_safe: false,
-            })?;
-        let mut req_body = json!({ "share_id": share_id });
-        if resource_id > 0 {
-            req_body["resource_id"] = json!(resource_id);
-        }
-        if !turnstile_tok.is_empty() {
-            req_body["turnstile_token"] = json!(turnstile_tok);
-        }
+        let mut status = 0u16;
+        let mut body = Vec::new();
+        for attempt in 0..2 {
+            let turnstile_tok = self
+                .acquire_turnstile_token("portal_unlock")
+                .await
+                .map_err(|e| UnlockRejection {
+                    code: "turnstile_failed".into(),
+                    message: e.to_string(),
+                    failover_safe: false,
+                })?;
+            let mut req_body = json!({ "share_id": share_id });
+            if resource_id > 0 {
+                req_body["resource_id"] = json!(resource_id);
+            }
+            if !turnstile_tok.is_empty() {
+                req_body["turnstile_token"] = json!(turnstile_tok);
+            }
 
-        let (status, body, _) = self
-            .signed_request_raw(
-                "POST",
-                "/api/portal/unlock",
-                &share_page_path(share_id),
-                Some(&req_body),
-                true,
-            )
-            .await
-            .map_err(|e| UnlockRejection {
-                code: "request_error".into(),
-                message: e.to_string(),
-                failover_safe: false,
-            })?;
+            let (st, bd, _) = self
+                .signed_request_raw(
+                    "POST",
+                    "/api/portal/unlock",
+                    &share_page_path(share_id),
+                    Some(&req_body),
+                    true,
+                )
+                .await
+                .map_err(|e| UnlockRejection {
+                    code: "request_error".into(),
+                    message: e.to_string(),
+                    failover_safe: false,
+                })?;
+            status = st;
+            body = bd;
+            let probe: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let code_lower = probe
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if (code_lower == "turnstile_failed" || code_lower == "turnstile_required")
+                && attempt == 0
+            {
+                self.invalidate_policy_cache();
+                continue;
+            }
+            break;
+        }
 
         let raw: Value = serde_json::from_slice(&body).map_err(|e| UnlockRejection {
             code: "parse_error".into(),
@@ -3429,8 +3491,10 @@ impl Dian115Source {
             return self.unlock_share_payload(sid, 0, allow_paid_unlock).await;
         }
 
-        // 4. Resource URL (`/r/<encoded_key>` or `/resource/<id>`) or `resource:<id>`.
-        if let Some(rest) = raw.strip_prefix("resource:")
+        // 4. Resource URL (`/r/<encoded_key>` or `/resource/<id>`), `resource:<id>`, or legacy `dian115-res:<id>`.
+        if let Some(rest) = low
+            .strip_prefix("resource:")
+            .or_else(|| low.strip_prefix("dian115-res:"))
             && let Ok(rid) = rest.trim().parse::<i64>()
             && rid > 0
         {
@@ -4570,7 +4634,7 @@ impl Dian115Source {
                             .trim();
                         if rid > 0 && !title.is_empty() {
                             items.push(SourceItem {
-                                external_id: format!("dian115-res:{rid}"),
+                                external_id: format!("resource:{rid}"),
                                 source_kind: "cloud_share".into(),
                                 provider: "115".into(),
                                 title: title.to_owned(),
@@ -5637,12 +5701,16 @@ extra:
         let src_arr = Dian115Source::from_plugin_instance(&inst_arr, None, None).unwrap();
         assert_eq!(src_arr.account_count(), 2);
 
-        // 3. Scheduled action spec helper exposes daily_signin at 08:05 ("5 8 * * *")
+        // 3. Scheduled action spec helper exposes daily_signin at 08:05 ("5 8 * * *"), disabled by default
         let scheds = Dian115Source::scheduled_actions();
         assert_eq!(scheds.len(), 1);
         assert_eq!(scheds[0].id, "daily_signin");
         assert_eq!(scheds[0].action_id, "checkin");
         assert_eq!(scheds[0].cron, "5 8 * * *");
+        assert!(
+            !scheds[0].enabled_by_default,
+            "daily_signin must default to disabled (aligned with Go manifest)"
+        );
     }
 
     #[tokio::test]
@@ -6731,6 +6799,518 @@ extra:
             elapsed >= Duration::from_millis(150),
             "expected >=150ms pacing across 3 requests with 80ms interval, got {elapsed:?}"
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn keyword_fallback_emits_resource_id_and_resolve_share_link_accepts_legacy_dian115_res() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut cl: Option<usize> = None;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            for line in String::from_utf8_lossy(&data[..pos]).lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    cl = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if let Some(c) = cl {
+                                if data.len() >= hend + c {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&data).to_string();
+                    let full_path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = full_path.split('?').next().unwrap_or("/");
+                    let expected_key = resource_by_id_key(500);
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "code": "ok", "proof": "pf-res", "ttl": 300 }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "server_time_ms": Utc::now().timestamp_millis(),
+                                "ttl": 300
+                            })
+                            .to_string(),
+                            "Set-Cookie: __Host-portal_browser=br-res; Path=/; HttpOnly\r\n",
+                        )
+                    } else if path == "/api/portal/auth/policy" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "turnstile_enabled": false, "turnstile_site_key": "" })
+                                .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resources" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "items": [{
+                                    "resource": { "id": 500, "title": "Severance Complete" },
+                                    "max_size_bytes": 50_000_000_000_i64,
+                                    "is_unlocked": false,
+                                    "min_unlock_cost": 10
+                                }]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail"
+                        && full_path.contains(&expected_key)
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "resource": { "id": 500, "media_type": "tv", "tmdb_id": 95396, "title": "Severance" },
+                                "shares": [{
+                                    "id": 5001,
+                                    "resource_id": 500,
+                                    "status": "active",
+                                    "share_kind": "115",
+                                    "unlock_cost": 0,
+                                    "is_unlocked": false
+                                }]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/unlock" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "payload": {
+                                    "url_115": "https://115cdn.com/s/sw500unlocked?password=z999",
+                                    "receive_code": "z999"
+                                },
+                                "unlock": { "cost_points": 0, "already": false }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({ "code": "not_found" }).to_string(), "")
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-res-test".into(),
+            base_url: format!("http://{addr}"),
+            token: "tok-res".into(),
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. No-TMDB keyword fallback emits canonical `resource:<rid>`
+        let cands = src
+            .search(&SearchQuery {
+                keyword: "Severance".into(),
+                tmdb_id: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].external_id, "resource:500");
+
+        // 2. Both canonical `resource:500` and legacy `dian115-res:500` resolve & unlock
+        let p_legacy = src
+            .resolve_share_link("dian115-res:500", false)
+            .await
+            .unwrap();
+        assert_eq!(p_legacy.kind, "link");
+        assert_eq!(p_legacy.url, "https://115cdn.com/s/sw500unlocked?password=z999");
+        assert_eq!(p_legacy.receive_code, "z999");
+
+        let p_canonical = src
+            .resolve_share_link(&cands[0].external_id, false)
+            .await
+            .unwrap();
+        assert_eq!(p_canonical.url, "https://115cdn.com/s/sw500unlocked?password=z999");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn get_entitlements_clears_daily_and_big_pkg_exhausted_markers_on_quota_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_srv = phase.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let phase_ref = phase_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/");
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "code": "ok", "proof": "pf-ent", "ttl": 300 }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "server_time_ms": Utc::now().timestamp_millis(),
+                                "ttl": 300
+                            })
+                            .to_string(),
+                            "Set-Cookie: __Host-portal_browser=br-ent; Path=/; HttpOnly\r\n",
+                        )
+                    } else if path == "/api/portal/me/entitlements" {
+                        let p = phase_ref.load(Ordering::SeqCst);
+                        let (u_lim, u_rem, bp_lim, bp_rem) = match p {
+                            0 | 2 => (10, 0, 2, 0),
+                            1 => (10, 4, 2, 1),
+                            _ => (-1, -1, -1, -1),
+                        };
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "entitlements": {
+                                    "membership": "member",
+                                    "benefits": { "unlock_daily": u_lim, "big_package_daily": bp_lim },
+                                    "usage": { "unlocks": 0, "big_package_unlocks": 0 },
+                                    "remaining": { "unlock_daily": u_rem, "big_package_daily": bp_rem }
+                                }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else {
+                        ("HTTP/1.1 200 OK", json!({ "code": "ok" }).to_string(), "")
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-ent-clear".into(),
+            base_url: format!("http://{addr}"),
+            token: "tok-ent".into(),
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let cli = &src.accounts[0].client;
+
+        // Phase 0: exhausted
+        cli.get_entitlements(true).await.unwrap();
+        assert!(cli.check_daily_unlock_quota(false, 0, false).is_err());
+        assert!(cli.check_daily_unlock_quota(true, 0, false).is_err());
+
+        // Phase 1: quota recovered (> 0) -> exhausted markers cleared
+        phase.store(1, Ordering::SeqCst);
+        cli.get_entitlements(true).await.unwrap();
+        let (eff_daily, _, _) = cli.check_daily_unlock_quota(false, 0, false).unwrap();
+        assert_eq!(eff_daily, 4);
+        let (eff_bp, _, _) = cli.check_daily_unlock_quota(true, 0, false).unwrap();
+        assert_eq!(eff_bp, 1);
+
+        // Phase 2: exhausted again
+        phase.store(2, Ordering::SeqCst);
+        cli.get_entitlements(true).await.unwrap();
+        assert!(cli.check_daily_unlock_quota(false, 0, false).is_err());
+        assert!(cli.check_daily_unlock_quota(true, 0, false).is_err());
+
+        // Phase 3: upgraded to unlimited (-1) -> exhausted markers cleared
+        phase.store(3, Ordering::SeqCst);
+        cli.get_entitlements(true).await.unwrap();
+        let (eff_unlim, _, _) = cli.check_daily_unlock_quota(false, 0, false).unwrap();
+        assert_eq!(eff_unlim, -1);
+        assert!(cli.check_daily_unlock_quota(true, 0, false).is_ok());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn turnstile_dynamic_enable_invalidates_policy_cache_and_retries_login_and_unlock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let policy_enabled = Arc::new(AtomicBool::new(false));
+        let policy_calls = Arc::new(AtomicUsize::new(0));
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let unlock_calls = Arc::new(AtomicUsize::new(0));
+        let solve_calls = Arc::new(AtomicUsize::new(0));
+
+        let pe = policy_enabled.clone();
+        let pc = policy_calls.clone();
+        let lc = login_calls.clone();
+        let uc = unlock_calls.clone();
+        let sc = solve_calls.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let pe = pe.clone();
+                let pc = pc.clone();
+                let lc = lc.clone();
+                let uc = uc.clone();
+                let sc = sc.clone();
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut cl: Option<usize> = None;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            for line in String::from_utf8_lossy(&data[..pos]).lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    cl = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if let Some(c) = cl {
+                                if data.len() >= hend + c {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&data).to_string();
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/");
+                    let body_str = header_end
+                        .map(|h| String::from_utf8_lossy(&data[h..]).to_string())
+                        .unwrap_or_default();
+                    let body_json: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "code": "ok", "proof": "pf-ts", "ttl": 300 }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "server_time_ms": Utc::now().timestamp_millis(),
+                                "ttl": 300
+                            })
+                            .to_string(),
+                            "Set-Cookie: __Host-portal_browser=br-ts; Path=/; HttpOnly\r\n",
+                        )
+                    } else if path == "/api/portal/auth/policy" {
+                        pc.fetch_add(1, Ordering::SeqCst);
+                        let enabled = pe.load(Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "turnstile_enabled": enabled,
+                                "turnstile_site_key": if enabled { "site-key-123" } else { "" }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/solve" {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                        let action = body_json
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "token": format!("solved-{action}") }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/login" {
+                        lc.fetch_add(1, Ordering::SeqCst);
+                        let ts_tok = body_json
+                            .get("turnstile_token")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if ts_tok != "solved-portal_login" {
+                            // Server dynamically turned on Turnstile after client cached disabled policy
+                            pe.store(true, Ordering::SeqCst);
+                            (
+                                "HTTP/1.1 403 Forbidden",
+                                json!({ "code": "turnstile_required", "msg": "需要 Turnstile 验证" })
+                                    .to_string(),
+                                "",
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({ "code": "ok" }).to_string(),
+                                "Set-Cookie: __Host-portal_token=tok-ts-ok; Path=/; HttpOnly\r\n",
+                            )
+                        }
+                    } else if path == "/api/portal/unlock" {
+                        uc.fetch_add(1, Ordering::SeqCst);
+                        let ts_tok = body_json
+                            .get("turnstile_token")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if ts_tok != "solved-portal_unlock" {
+                            pe.store(true, Ordering::SeqCst);
+                            (
+                                "HTTP/1.1 403 Forbidden",
+                                json!({ "code": "turnstile_required", "msg": "需要 Turnstile 验证" })
+                                    .to_string(),
+                                "",
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "code": "ok",
+                                    "payload": {
+                                        "url_115": "https://115cdn.com/s/swtsretry?password=ok11",
+                                        "receive_code": "ok11"
+                                    },
+                                    "unlock": { "cost_points": 0, "already": false }
+                                })
+                                .to_string(),
+                                "",
+                            )
+                        }
+                    } else {
+                        ("HTTP/1.1 200 OK", json!({ "code": "ok" }).to_string(), "")
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-ts-retry".into(),
+            base_url: format!("http://{addr}"),
+            email: "ts@example.com".into(),
+            password: "secret".into(),
+            turnstile_solver_url: format!("http://{addr}"),
+            turnstile_solver_key: "key-1".into(),
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let cli = &src.accounts[0].client;
+
+        // 1. Login: cached policy initially disabled -> turnstile_required -> invalidate + re-fetch policy + solve -> retry succeeds
+        cli.login_with_credentials().await.unwrap();
+        assert_eq!(policy_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(solve_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Unlock: reset policy to disabled and prime cache, then server dynamically requires turnstile
+        policy_enabled.store(false, Ordering::SeqCst);
+        cli.invalidate_policy_cache();
+        let primed = cli.get_policy().await.unwrap();
+        assert!(!primed.turnstile_enabled);
+        let policy_before_unlock = policy_calls.load(Ordering::SeqCst);
+
+        let unlocked = cli.unlock_share(888, 500).await.unwrap();
+        assert_eq!(unlocked.url, "https://115cdn.com/s/swtsretry?password=ok11");
+        assert_eq!(policy_calls.load(Ordering::SeqCst), policy_before_unlock + 1);
+        assert_eq!(unlock_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(solve_calls.load(Ordering::SeqCst), 2);
 
         srv.abort();
     }

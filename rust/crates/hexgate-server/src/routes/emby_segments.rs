@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::config::{normalize_monitor_risk_action, ClientControlRule, EmbyConfig};
-use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig};
+use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
 use hexgate_db::{
     EmbyPlaybackSessionQuery, EmbyRiskEventQuery, EmbyShadowEpisodeRow, MediaSegmentQuery,
     MediaSegmentRow, PendingDeletionRow, PlaybackStatEvent,
@@ -29,7 +29,7 @@ use hexgate_services::emby_client::{
 };
 use hexgate_services::{
     format_episode_display_title, is_notification_event_enabled, join_emby_endpoint,
-    normalize_imdb_id, ActivePlaybackSession, EmbyHttpClient, EmbyUser,
+    normalize_imdb_id, normalize_storage_id, ActivePlaybackSession, EmbyHttpClient, EmbyUser,
     MediaSegmentBackfillWorker, RichNotificationPayload, RiskAlert, SeasonIntroMarkRow,
     SegmentItemMeta, SegmentLookupQuery,
 };
@@ -59,7 +59,10 @@ static RISK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock:
 const ARRIVAL_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
 const RISK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
 const PLAYBACK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(7200);
+const NEXT_PREHEAT_DEDUPE_TTL: Duration = Duration::from_secs(600);
+const SELF_HEAL_DEDUPE_TTL: Duration = Duration::from_secs(30);
 const MAX_NOTIFY_DEDUPE_ENTRIES: usize = 4096;
+const MAX_PLAYBACK_DEDUPE_ENTRIES: usize = 4096;
 const EMBY_SHADOW_MOVIE_IMDB_USER_KEY: &str = "__emby_shadow_movie_imdb__";
 
 fn next_preheat_dedupe() -> &'static DashMap<String, Instant> {
@@ -68,6 +71,59 @@ fn next_preheat_dedupe() -> &'static DashMap<String, Instant> {
 
 fn self_heal_dedupe() -> &'static DashMap<String, Instant> {
     SELF_HEAL_DEDUPE.get_or_init(DashMap::new)
+}
+
+/// Claim a TTL deduplication slot in a bounded `DashMap<String, Instant>`.
+/// Prunes expired entries and enforces `max_entries` before inserting to prevent unbounded growth.
+fn claim_ttl_dedupe_slot(
+    map: &DashMap<String, Instant>,
+    key: &str,
+    ttl: Duration,
+    max_entries: usize,
+    now: Instant,
+) -> bool {
+    if key.is_empty() {
+        return true;
+    }
+    if map.get(key).is_some_and(|entry| *entry.value() > now) {
+        return false;
+    }
+    map.retain(|_, exp| *exp > now);
+    if max_entries > 0 && map.len() >= max_entries {
+        let remove_count = map.len() - max_entries + 1;
+        if remove_count == 1 {
+            let oldest = map
+                .iter()
+                .min_by_key(|e| *e.value())
+                .map(|e| e.key().clone());
+            if let Some(old_key) = oldest {
+                map.remove(&old_key);
+            }
+        } else {
+            let mut entries: Vec<(String, Instant)> = map
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect();
+            entries.sort_unstable_by_key(|(_, exp)| *exp);
+            for (old_key, _) in entries.into_iter().take(remove_count) {
+                map.remove(&old_key);
+            }
+        }
+    }
+    match map.entry(key.to_owned()) {
+        dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+            if *occ.get() > now {
+                false
+            } else {
+                *occ.get_mut() = now + ttl;
+                true
+            }
+        }
+        dashmap::mapref::entry::Entry::Vacant(vac) => {
+            vac.insert(now + ttl);
+            true
+        }
+    }
 }
 
 fn webhook_notify_dedupe() -> &'static Mutex<HashMap<String, (String, Instant)>> {
@@ -559,8 +615,9 @@ fn is_library_new_event(ev: &str) -> bool {
 }
 
 fn is_playback_event(ev: &str) -> bool {
+    let normalized = normalize_emby_event_name(ev);
     matches!(
-        ev,
+        normalized.as_str(),
         "playback.start"
             | "playback.pause"
             | "playback.resume"
@@ -568,6 +625,13 @@ fn is_playback_event(ev: &str) -> bool {
             | "playback.stop"
             | "playback.progress"
     )
+}
+
+fn is_playback_stop_event(ev: &str) -> bool {
+    let normalized = normalize_emby_event_name(ev);
+    matches!(normalized.as_str(), "playback.stop" | "stop" | "end")
+        || (normalized.contains("playback")
+            && (normalized.contains("stop") || normalized.contains("end")))
 }
 
 fn emby_event_allowed(configured: &[String], event_name: &str) -> bool {
@@ -1546,61 +1610,345 @@ async fn resolve_cloud_deletion_target_from_strm(
     resolved.is_resolved().then_some(resolved)
 }
 
+fn resolve_delete_storage_driver(
+    state: &AppState,
+    driver_name: &str,
+) -> Option<Arc<dyn StorageDriver>> {
+    let trimmed = normalize_storage_id(driver_name).trim();
+    let is_generic_115 = trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("115")
+        || trimmed.eq_ignore_ascii_case("p115")
+        || trimmed.eq_ignore_ascii_case("pan115")
+        || trimmed.eq_ignore_ascii_case("default");
+    if is_generic_115 {
+        return state
+            .drivers
+            .get("115")
+            .or_else(|| state.drivers.default_115())
+            .or_else(|| {
+                state
+                    .pool115
+                    .primary_driver()
+                    .map(|d| d as Arc<dyn StorageDriver>)
+            });
+    }
+    if let Some(d) = state.drivers.get(trimmed) {
+        return Some(d);
+    }
+    if let Some(d115) = state.resolve_115_driver_strict(trimmed) {
+        return Some(d115 as Arc<dyn StorageDriver>);
+    }
+    let cfg = state.config.read();
+    for inst in &cfg.plugins.instances {
+        let ptype = inst.plugin_type.trim().to_ascii_lowercase();
+        if ptype == "115" || ptype == "p115" {
+            continue;
+        }
+        if inst.id.eq_ignore_ascii_case(trimmed) || inst.name.eq_ignore_ascii_case(trimmed) {
+            if !inst.id.trim().is_empty()
+                && let Some(d) = state.drivers.get(inst.id.trim())
+            {
+                return Some(d);
+            }
+            if !inst.name.trim().is_empty()
+                && let Some(d) = state.drivers.get(inst.name.trim())
+            {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+async fn cleanup_caches_after_immediate_delete(
+    state: &AppState,
+    driver_name: &str,
+    remote_file_id: &str,
+    remote_path: &str,
+    pick_code: &str,
+) {
+    let norm_path = normalize_cloud_path(remote_path);
+    if !norm_path.is_empty() && norm_path != "/" {
+        let _ = state.store.delete_path_pickcode_by_path(&norm_path).await;
+        if let Some(trimmed) = norm_path.strip_prefix('/')
+            && !trimmed.is_empty()
+        {
+            let _ = state.store.delete_path_pickcode_by_path(trimmed).await;
+        }
+        let _ = state
+            .store
+            .delete_remote_file_by_path(driver_name, &norm_path)
+            .await;
+        let _ = state.pool115.evict_direct_cache_key(&norm_path);
+    }
+    let pc = pick_code.trim();
+    if !pc.is_empty() {
+        let _ = state.store.delete_path_pickcode_by_pick_code(pc).await;
+        let _ = state.pool115.evict_direct_cache_by_pickcode(pc);
+    }
+    let fid = remote_file_id.trim();
+    if !fid.is_empty() {
+        let _ = state
+            .store
+            .delete_remote_file_by_remote_id(driver_name, fid)
+            .await;
+    }
+    let drv_trimmed = driver_name.trim();
+    if !drv_trimmed.is_empty()
+        && !drv_trimmed.eq_ignore_ascii_case("115")
+        && !drv_trimmed.eq_ignore_ascii_case("p115")
+    {
+        let _ = state.evict_non115_url_cache(Some(drv_trimmed));
+    }
+}
+
+fn emby_url_for_prefix_mode(base_url: &str, path_with_query: &str, use_emby_prefix: bool) -> String {
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let root = if trimmed_base.len() >= 5
+        && trimmed_base.as_bytes()[trimmed_base.len() - 5..].eq_ignore_ascii_case(b"/emby")
+    {
+        &trimmed_base[..trimmed_base.len() - 5]
+    } else {
+        trimmed_base
+    };
+    let clean_path = if path_with_query.starts_with('/') {
+        path_with_query
+    } else {
+        path_with_query.trim_start_matches('/')
+    };
+    let normalized_path = if clean_path.starts_with('/') {
+        clean_path.to_owned()
+    } else {
+        format!("/{clean_path}")
+    };
+    let without_emby = if normalized_path.len() >= 6
+        && normalized_path.as_bytes()[..6].eq_ignore_ascii_case(b"/emby/")
+    {
+        &normalized_path[5..]
+    } else {
+        &normalized_path
+    };
+    if use_emby_prefix {
+        format!("{root}/emby{without_emby}")
+    } else {
+        format!("{root}{without_emby}")
+    }
+}
+
+async fn emby_get_json_with_fallback(
+    http: &reqwest::Client,
+    emby_cfg: &EmbyConfig,
+    preferred_prefix: Option<bool>,
+    path_with_query: &str,
+) -> Option<Value> {
+    let base = emby_cfg.url.trim();
+    let api_key = emby_cfg.api_key.trim();
+    if base.is_empty() || api_key.is_empty() {
+        return None;
+    }
+    let try_emby_first = preferred_prefix.unwrap_or_else(|| {
+        let clean = base.trim_end_matches('/');
+        clean.len() >= 5 && clean.as_bytes()[clean.len() - 5..].eq_ignore_ascii_case(b"/emby")
+    });
+    let primary_url = emby_url_for_prefix_mode(base, path_with_query, try_emby_first);
+    let resp = match http
+        .get(&primary_url)
+        .header("X-Emby-Token", api_key)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return None,
+    };
+    let final_resp = if resp.status().as_u16() == 404 {
+        let fallback_url = emby_url_for_prefix_mode(base, path_with_query, !try_emby_first);
+        match http
+            .get(&fallback_url)
+            .header("X-Emby-Token", api_key)
+            .send()
+            .await
+        {
+            Ok(fb) => fb,
+            Err(_) => return None,
+        }
+    } else {
+        resp
+    };
+    if !final_resp.status().is_success() {
+        return None;
+    }
+    final_resp.json::<Value>().await.ok()
+}
+
+fn episode_item_position(item: &Value) -> Option<(i64, i64)> {
+    let ep = first_nested_opt_i64(item, &["/IndexNumber", "/index_number"])?;
+    let season = first_nested_opt_i64(item, &["/ParentIndexNumber", "/parent_index_number"])
+        .unwrap_or(0);
+    Some((season, ep))
+}
+
+fn episode_is_after(cur: (i64, i64), cand: (i64, i64)) -> bool {
+    if cand.0 != cur.0 {
+        cand.0 > cur.0
+    } else {
+        cand.1 > cur.1
+    }
+}
+
+/// Select the closest episode strictly after `current_item_id` using `(ParentIndexNumber, IndexNumber)`
+/// (matching Go `episodeAfter` semantics: same season `ep > cur_ep` first, then next higher season).
+/// Never wraps around or falls back to S01E01.
+fn select_next_episode_from_items<'a>(
+    items: &'a [Value],
+    current_item_id: &str,
+    current_pos: Option<(i64, i64)>,
+) -> Option<&'a Value> {
+    let resolved_pos = current_pos.or_else(|| {
+        items
+            .iter()
+            .find(|it| {
+                it.get("Id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty() && id == current_item_id)
+            })
+            .and_then(episode_item_position)
+    });
+
+    if let Some(cur) = resolved_pos {
+        return items
+            .iter()
+            .filter_map(|it| {
+                let id = it.get("Id").and_then(Value::as_str).unwrap_or("").trim();
+                if id.is_empty() || id == current_item_id {
+                    return None;
+                }
+                let pos = episode_item_position(it)?;
+                episode_is_after(cur, pos).then_some((pos, it))
+            })
+            .min_by_key(|(pos, _)| *pos)
+            .map(|(_, it)| it);
+    }
+
+    // Fallback ONLY if current episode exists in the list by ID; never default to items[0] (S01E01).
+    let cur_idx = items.iter().position(|it| {
+        it.get("Id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty() && id == current_item_id)
+    })?;
+    items.get(cur_idx + 1).filter(|it| {
+        it.get("Id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty() && id != current_item_id)
+    })
+}
+
+async fn resolve_prewarm_target_from_episode(
+    emby_cfg: &EmbyConfig,
+    next: &Value,
+) -> Option<ParsedStrmTarget> {
+    let next_path = next.get("Path").and_then(Value::as_str).unwrap_or("").trim();
+    if !next_path.is_empty() {
+        let local_strm = emby_path_to_hexgate(emby_cfg, next_path);
+        if let Ok(txt) = tokio::fs::read_to_string(&local_strm).await
+            && let Some(parsed) = parse_strm_cloud_target(&txt)
+        {
+            return Some(parsed);
+        }
+        if let Some(parsed) = parse_strm_cloud_target(next_path) {
+            return Some(parsed);
+        }
+    }
+    if let Some(sources) = next.get("MediaSources").and_then(Value::as_array) {
+        for src in sources {
+            let sp = src.get("Path").and_then(Value::as_str).unwrap_or("").trim();
+            if sp.is_empty() {
+                continue;
+            }
+            let local_strm = emby_path_to_hexgate(emby_cfg, sp);
+            if let Ok(txt) = tokio::fs::read_to_string(&local_strm).await
+                && let Some(parsed) = parse_strm_cloud_target(&txt)
+            {
+                return Some(parsed);
+            }
+            if let Some(parsed) = parse_strm_cloud_target(sp) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 async fn prewarm_next_episode_task(
     state: AppState,
     emby_cfg: EmbyConfig,
     user_id: String,
-    series_id: String,
+    mut series_id: String,
     current_item_id: String,
+    current_pos: Option<(i64, i64)>,
     client_ip: String,
 ) {
-    let base = emby_cfg.url.trim();
-    let api_key = emby_cfg.api_key.trim();
-    if base.is_empty() || api_key.is_empty() {
+    let Some(emby_client) = EmbyHttpClient::from_config(&emby_cfg) else {
+        return;
+    };
+    let mut effective_pos = current_pos;
+    if (series_id.trim().is_empty() || (user_id.trim().is_empty() && effective_pos.is_none()))
+        && let Ok(Some(detail)) = emby_client.get_item_detail(&current_item_id).await
+    {
+        if series_id.trim().is_empty() && !detail.series_id.trim().is_empty() {
+            series_id = detail.series_id.trim().to_owned();
+        }
+        if effective_pos.is_none() && (detail.parent_index_number > 0 || detail.index_number > 0) {
+            effective_pos = Some((detail.parent_index_number, detail.index_number));
+        }
+    }
+    if series_id.trim().is_empty() {
         return;
     }
+
     let http = emby_http_client();
-    let url = if !series_id.is_empty() && !user_id.is_empty() {
-        format!(
-            "{}?SeriesId={}&UserId={}&Limit=2&Fields=Path",
-            emby_endpoint(base, "/Shows/NextUp"),
-            urlencoding::encode(&series_id),
-            urlencoding::encode(&user_id)
-        )
-    } else if !series_id.is_empty() {
-        format!(
-            "{}?Fields=Path&Limit=20",
-            emby_endpoint(base, &format!("/Shows/{}/Episodes", urlencoding::encode(&series_id)))
-        )
-    } else {
-        return;
-    };
+    let preferred_prefix = emby_client.use_emby_prefix();
 
-    let Ok(resp) = http.get(&url).header("X-Emby-Token", api_key).send().await else {
-        return;
-    };
-    if !resp.status().is_success() {
-        return;
+    let mut next_item_owned: Option<Value> = None;
+    if !user_id.trim().is_empty() {
+        let nextup_path = format!(
+            "/Shows/NextUp?SeriesId={}&UserId={}&Limit=2&Fields=Path,MediaSources",
+            urlencoding::encode(series_id.trim()),
+            urlencoding::encode(user_id.trim())
+        );
+        if let Some(body) =
+            emby_get_json_with_fallback(&http, &emby_cfg, preferred_prefix, &nextup_path).await
+            && let Some(items) = body.get("Items").and_then(Value::as_array)
+        {
+            next_item_owned = items
+                .iter()
+                .find(|it| {
+                    it.get("Id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty() && id != current_item_id)
+                })
+                .cloned();
+        }
     }
-    let body: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let Some(items) = body.get("Items").and_then(Value::as_array) else {
-        return;
-    };
 
-    let next_item = items.iter().find(|it| {
-        it.get("Id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty() && id != current_item_id)
-    });
-    let Some(next) = next_item else {
+    if next_item_owned.is_none() {
+        let episodes_path = format!(
+            "/Shows/{}/Episodes?Fields=Path,MediaSources",
+            urlencoding::encode(series_id.trim())
+        );
+        if let Some(body) =
+            emby_get_json_with_fallback(&http, &emby_cfg, preferred_prefix, &episodes_path).await
+            && let Some(items) = body.get("Items").and_then(Value::as_array)
+        {
+            next_item_owned =
+                select_next_episode_from_items(items, &current_item_id, effective_pos).cloned();
+        }
+    }
+
+    let Some(next) = next_item_owned else {
         return;
     };
     let next_id = next.get("Id").and_then(Value::as_str).unwrap_or("").trim();
-    let next_path = next.get("Path").and_then(Value::as_str).unwrap_or("").trim();
-    if next_id.is_empty() || next_path.is_empty() {
+    if next_id.is_empty() {
         return;
     }
 
@@ -1612,49 +1960,76 @@ async fn prewarm_next_episode_task(
         return;
     };
 
-    let local_strm = emby_path_to_hexgate(&emby_cfg, next_path);
-    let content = tokio::fs::read_to_string(&local_strm).await.ok();
-    if let Some(txt) = content
-        && let Some(parsed) = parse_strm_cloud_target(&txt)
-    {
-        let resolved_pc = if let Some(pc) = parsed.pick_code {
-            Some(pc)
-        } else if let Some(ref p) = parsed.cloud_path {
-            resolve_pickcode_from_cloud_path_readonly(&state, &parsed.storage, p).await
+    if let Some(parsed) = resolve_prewarm_target_from_episode(&emby_cfg, &next).await {
+        let storage = if parsed.storage.eq_ignore_ascii_case("p115") {
+            "115"
+        } else {
+            parsed.storage.trim()
+        };
+        let is_115 = storage.is_empty() || storage.eq_ignore_ascii_case("115");
+        let resolved_pc = if is_115 {
+            if parsed.pick_code.is_some() {
+                parsed.pick_code.clone()
+            } else if let Some(ref p) = parsed.cloud_path {
+                resolve_pickcode_from_cloud_path_readonly(&state, storage, p).await
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        if let Some(pc) = resolved_pc {
-            let route_ctx = PlaybackRouteContext {
-                emby_user_id: user_id.clone(),
-                client_ip: client_ip.clone(),
-                user_agent: "Mozilla/5.0".into(),
-                ..Default::default()
-            };
-            let req = hexgate_core::StreamRequest {
-                path: parsed.cloud_path.unwrap_or_default(),
-                pick_code: Some(pc.clone()),
-                user_agent: "Mozilla/5.0".into(),
-                client_ip,
-                force_refresh: false,
-            };
-            match state
-                .pool115
-                .resolve_download_with_context(&req, &route_ctx)
-                .await
+        let user_groups = if !user_id.trim().is_empty() {
+            crate::redirect302::fetch_emby_user_group_ids(&state, &user_id).await
+        } else {
+            Vec::new()
+        };
+        let route_ctx = PlaybackRouteContext {
+            emby_user_id: user_id.clone(),
+            client_ip: client_ip.clone(),
+            user_agent: "Mozilla/5.0".into(),
+            ..Default::default()
+        }
+        .with_groups(&user_groups);
+
+        let cloud_path = parsed.cloud_path.as_deref().unwrap_or("");
+        if resolved_pc.is_some() || !cloud_path.is_empty() {
+            match crate::redirect302::resolve_source_with_context(
+                &state,
+                storage,
+                cloud_path,
+                resolved_pc,
+                &route_ctx,
+                false,
+            )
+            .await
             {
-                Ok(_) => {
-                    info!(next_item_id = %next_id, pick_code = %pc, "next episode direct link preheated");
+                Ok(res) => {
+                    info!(
+                        next_item_id = %next_id,
+                        storage = %storage,
+                        pick_code = %res.pick_code,
+                        "next episode direct link preheated"
+                    );
                     state.emit_system_log(
                         "info",
                         "playback",
                         format!("已预热下一集直链缓存 (item={next_id})"),
-                        Some(json!({ "action": "emby.next_preheat", "next_item_id": next_id })),
+                        Some(json!({
+                            "action": "emby.next_preheat",
+                            "next_item_id": next_id,
+                            "storage": storage,
+                        })),
                     );
                 }
-                Err(e) => {
-                    warn!(next_item_id = %next_id, error = %e, "next episode preheat resolve failed");
+                Err((status, msg)) => {
+                    warn!(
+                        next_item_id = %next_id,
+                        storage = %storage,
+                        status = %status,
+                        error = %msg,
+                        "next episode preheat resolve failed"
+                    );
                 }
             }
         }
@@ -1799,7 +2174,7 @@ async fn emby_webhook_event(
             "/SeriesName",
         ],
     );
-    let season_number = first_nested_i64(
+    let season_number_opt = first_nested_opt_i64(
         &val,
         &[
             "/Item/ParentIndexNumber",
@@ -1809,7 +2184,7 @@ async fn emby_webhook_event(
             "/ParentIndexNumber",
         ],
     );
-    let episode_number = first_nested_i64(
+    let episode_number_opt = first_nested_opt_i64(
         &val,
         &[
             "/Item/IndexNumber",
@@ -1819,6 +2194,8 @@ async fn emby_webhook_event(
             "/IndexNumber",
         ],
     );
+    let season_number = season_number_opt.unwrap_or(0);
+    let episode_number = episode_number_opt.unwrap_or(0);
     let overview = first_nested_str(
         &val,
         &[
@@ -1964,20 +2341,20 @@ async fn emby_webhook_event(
     // Linkage 2: Progress >= 90% -> Next Episode Direct-Link Preheat
     // -------------------------------------------------------------------------
     if emby_cfg.playback_preheat_enabled
+        && (!has_native_shape || is_playback_event(&event_name))
         && !item_id.is_empty()
         && progress_pct >= 90.0
         && !emby_cfg.url.trim().is_empty()
         && !emby_cfg.api_key.trim().is_empty()
     {
         let dedupe_key = format!("next|{user_id}|{item_id}");
-        let now = Instant::now();
-        let should_preheat = match next_preheat_dedupe().get(&dedupe_key) {
-            Some(entry) if *entry.value() > now => false,
-            _ => {
-                next_preheat_dedupe().insert(dedupe_key, now + Duration::from_secs(600));
-                true
-            }
-        };
+        let should_preheat = claim_ttl_dedupe_slot(
+            next_preheat_dedupe(),
+            &dedupe_key,
+            NEXT_PREHEAT_DEDUPE_TTL,
+            MAX_PLAYBACK_DEDUPE_ENTRIES,
+            Instant::now(),
+        );
         if should_preheat {
             next_preheated = true;
             tokio::spawn(prewarm_next_episode_task(
@@ -1986,6 +2363,7 @@ async fn emby_webhook_event(
                 user_id.clone(),
                 series_id.clone(),
                 item_id.clone(),
+                season_number_opt.zip(episode_number_opt),
                 client_ip.clone(),
             ));
         }
@@ -2331,23 +2709,14 @@ async fn emby_webhook_event(
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
 
-            // Strictly require `delete_remote_115_enabled` BEFORE enqueuing any `pending_deletions`
-            // row, and ALWAYS resolve the real cloud target from the local `.strm` file (NEVER
-            // put Emby `item_id` into `pending_deletions.remote_file_id`!).
+            // Strictly require `delete_remote_115_enabled` BEFORE touching remote cloud files or
+            // enqueuing `pending_deletions`, and ALWAYS resolve the real cloud target from the
+            // local `.strm` file (NEVER put Emby `item_id` into `remote_file_id`!).
             if emby_cfg.delete_remote_115_enabled {
                 if within_strm && is_strm_file && local_path.is_file() {
-                    if let Some(cloud) =
+                    if let Some(mut cloud) =
                         resolve_cloud_deletion_target_from_strm(&state, &local_path).await
                     {
-                        let purge_after = if emby_cfg.delayed_delete_enabled {
-                            (Utc::now()
-                                + ChronoDuration::hours(
-                                    emby_cfg.effective_delayed_delete_hours() as i64,
-                                ))
-                            .to_rfc3339()
-                        } else {
-                            Utc::now().to_rfc3339()
-                        };
                         let remote_path_val = if !cloud.remote_path.is_empty() {
                             cloud.remote_path.clone()
                         } else if !cloud.pick_code.is_empty() {
@@ -2355,69 +2724,250 @@ async fn emby_webhook_event(
                         } else {
                             String::new()
                         };
-                        let row = PendingDeletionRow {
-                            id: 0,
-                            source: "emby_webhook".into(),
-                            driver_name: cloud.driver_name.clone(),
-                            remote_file_id: cloud.remote_file_id.clone(),
-                            remote_path: remote_path_val.clone(),
-                            local_path: hexgate_path.clone(),
-                            size_bytes: cloud.size_bytes,
-                            reason: format!("emby:{event_name}"),
-                            status: "pending".into(),
-                            purge_after: purge_after.clone(),
-                            error_message: String::new(),
-                            created_at: String::new(),
-                            updated_at: String::new(),
-                        };
-                        if let Ok(id) = state.store.enqueue_pending_deletion(&row).await {
-                            let local_removed = if !emby_cfg.delayed_delete_enabled {
-                                tokio::fs::remove_file(&local_path).await.is_ok()
-                            } else {
-                                false
+                        if emby_cfg.delayed_delete_enabled {
+                            let purge_after = (Utc::now()
+                                + ChronoDuration::hours(
+                                    emby_cfg.effective_delayed_delete_hours() as i64,
+                                ))
+                            .to_rfc3339();
+                            let row = PendingDeletionRow {
+                                id: 0,
+                                source: "emby_webhook".into(),
+                                driver_name: cloud.driver_name.clone(),
+                                remote_file_id: cloud.remote_file_id.clone(),
+                                remote_path: remote_path_val.clone(),
+                                local_path: hexgate_path.clone(),
+                                size_bytes: cloud.size_bytes,
+                                reason: format!("emby:{event_name}"),
+                                status: "pending".into(),
+                                purge_after: purge_after.clone(),
+                                error_message: String::new(),
+                                created_at: String::new(),
+                                updated_at: String::new(),
                             };
-                            delete_action = Some(json!({
-                                "mode": if emby_cfg.delayed_delete_enabled { "delayed" } else { "queued_remote" },
-                                "pending_deletion_id": id,
-                                "purge_after": purge_after,
-                                "local_path": hexgate_path,
-                                "local_removed": local_removed,
-                                "driver_name": cloud.driver_name,
-                                "remote_file_id": cloud.remote_file_id,
-                                "remote_path": remote_path_val,
-                            }));
-                            state.emit_system_log(
-                                "info",
-                                "emby",
-                                format!("Emby 删片已加入云端清理队列 #{id}（到期 {purge_after}）"),
-                                Some(json!({
+                            if let Ok(id) = state.store.enqueue_pending_deletion(&row).await {
+                                delete_action = Some(json!({
+                                    "mode": "delayed",
                                     "pending_deletion_id": id,
-                                    "item_id": item_id,
+                                    "purge_after": purge_after,
+                                    "local_path": hexgate_path,
+                                    "local_removed": false,
+                                    "driver_name": cloud.driver_name,
                                     "remote_file_id": cloud.remote_file_id,
                                     "remote_path": remote_path_val,
-                                })),
-                            );
+                                }));
+                                state.emit_system_log(
+                                    "info",
+                                    "emby",
+                                    format!("Emby 删片已加入云端清理队列 #{id}（到期 {purge_after}）"),
+                                    Some(json!({
+                                        "pending_deletion_id": id,
+                                        "item_id": item_id,
+                                        "remote_file_id": cloud.remote_file_id,
+                                        "remote_path": remote_path_val,
+                                    })),
+                                );
+                            }
+                        } else {
+                            // Immediate remote deletion (`delete_remote_115_enabled=true` &
+                            // `delayed_delete_enabled=false`): delete from cloud storage directly
+                            // and ONLY remove local `.strm` after cloud deletion succeeds so we
+                            // never leave orphaned cloud files.
+                            let driver_opt =
+                                resolve_delete_storage_driver(&state, &cloud.driver_name);
+                            if let Some(driver) = driver_opt {
+                                if cloud.remote_file_id.trim().is_empty()
+                                    && !cloud.remote_path.trim().is_empty()
+                                {
+                                    let norm = normalize_cloud_path(&cloud.remote_path);
+                                    if let Some((parent, name)) = norm.rsplit_once('/') {
+                                        let parent_dir = if parent.is_empty() { "/" } else { parent };
+                                        if !name.is_empty()
+                                            && let Ok(dir) = driver.get_dir_by_path(parent_dir).await
+                                            && let Ok(Some(f)) =
+                                                driver.search_file_in_dir(&dir.id, name).await
+                                        {
+                                            if !f.id.trim().is_empty() {
+                                                cloud.remote_file_id = f.id.trim().to_owned();
+                                            }
+                                            if cloud.pick_code.is_empty()
+                                                && !f.pick_code.trim().is_empty()
+                                            {
+                                                cloud.pick_code = f.pick_code.trim().to_owned();
+                                            }
+                                        }
+                                    }
+                                }
+                                let remote_fid = cloud.remote_file_id.trim().to_owned();
+                                if remote_fid.is_empty() {
+                                    let err_msg =
+                                        "failed to resolve remote_file_id for immediate cloud deletion";
+                                    warn!(
+                                        item_id = %item_id,
+                                        driver_name = %cloud.driver_name,
+                                        local_path = %hexgate_path,
+                                        "{err_msg}; keeping local STRM"
+                                    );
+                                    state.emit_system_log(
+                                        "warn",
+                                        "emby",
+                                        format!(
+                                            "Emby 立即删片跳过：无法解析云端文件 ID，保留本地 STRM: {hexgate_path}"
+                                        ),
+                                        Some(json!({
+                                            "item_id": item_id,
+                                            "driver_name": cloud.driver_name,
+                                            "remote_path": remote_path_val,
+                                            "error": err_msg,
+                                        })),
+                                    );
+                                    delete_action = Some(json!({
+                                        "mode": "delete_remote_failed",
+                                        "remote_deleted": false,
+                                        "local_path": hexgate_path,
+                                        "local_removed": false,
+                                        "driver_name": cloud.driver_name,
+                                        "remote_file_id": remote_fid,
+                                        "remote_path": remote_path_val,
+                                        "error": err_msg,
+                                    }));
+                                } else {
+                                    match driver.delete_files(std::slice::from_ref(&remote_fid)).await {
+                                        Ok(()) => {
+                                            cleanup_caches_after_immediate_delete(
+                                                &state,
+                                                &cloud.driver_name,
+                                                &remote_fid,
+                                                &cloud.remote_path,
+                                                &cloud.pick_code,
+                                            )
+                                            .await;
+                                            let local_removed =
+                                                tokio::fs::remove_file(&local_path).await.is_ok();
+                                            delete_action = Some(json!({
+                                                "mode": "deleted_remote_immediately",
+                                                "remote_deleted": true,
+                                                "local_path": hexgate_path,
+                                                "local_removed": local_removed,
+                                                "driver_name": cloud.driver_name,
+                                                "remote_file_id": remote_fid,
+                                                "remote_path": remote_path_val,
+                                            }));
+                                            state.emit_system_log(
+                                                "info",
+                                                "emby",
+                                                format!(
+                                                    "Emby 删片已立即删除云端文件并清理本地 STRM: {hexgate_path}"
+                                                ),
+                                                Some(json!({
+                                                    "item_id": item_id,
+                                                    "driver_name": cloud.driver_name,
+                                                    "remote_file_id": remote_fid,
+                                                    "remote_path": remote_path_val,
+                                                    "local_removed": local_removed,
+                                                })),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let err_msg = e.to_string();
+                                            warn!(
+                                                item_id = %item_id,
+                                                driver_name = %cloud.driver_name,
+                                                remote_file_id = %remote_fid,
+                                                error = %err_msg,
+                                                "Emby immediate remote delete failed; keeping local STRM"
+                                            );
+                                            state.emit_system_log(
+                                                "warn",
+                                                "emby",
+                                                format!(
+                                                    "Emby 立即删片云端删除失败，已保留本地 STRM: {hexgate_path} ({err_msg})"
+                                                ),
+                                                Some(json!({
+                                                    "item_id": item_id,
+                                                    "driver_name": cloud.driver_name,
+                                                    "remote_file_id": remote_fid,
+                                                    "remote_path": remote_path_val,
+                                                    "error": err_msg,
+                                                })),
+                                            );
+                                            delete_action = Some(json!({
+                                                "mode": "delete_remote_failed",
+                                                "remote_deleted": false,
+                                                "local_path": hexgate_path,
+                                                "local_removed": false,
+                                                "driver_name": cloud.driver_name,
+                                                "remote_file_id": remote_fid,
+                                                "remote_path": remote_path_val,
+                                                "error": err_msg,
+                                            }));
+                                        }
+                                    }
+                                }
+                            } else {
+                                let err_msg = format!(
+                                    "storage driver unavailable for immediate deletion: {}",
+                                    cloud.driver_name
+                                );
+                                warn!(
+                                    item_id = %item_id,
+                                    driver_name = %cloud.driver_name,
+                                    local_path = %hexgate_path,
+                                    "{err_msg}; keeping local STRM"
+                                );
+                                state.emit_system_log(
+                                    "warn",
+                                    "emby",
+                                    format!(
+                                        "Emby 立即删片失败：存储驱动不可用（{}），已保留本地 STRM: {hexgate_path}",
+                                        cloud.driver_name
+                                    ),
+                                    Some(json!({
+                                        "item_id": item_id,
+                                        "driver_name": cloud.driver_name,
+                                        "remote_file_id": cloud.remote_file_id,
+                                        "remote_path": remote_path_val,
+                                        "error": err_msg,
+                                    })),
+                                );
+                                delete_action = Some(json!({
+                                    "mode": "delete_remote_failed",
+                                    "remote_deleted": false,
+                                    "local_path": hexgate_path,
+                                    "local_removed": false,
+                                    "driver_name": cloud.driver_name,
+                                    "remote_file_id": cloud.remote_file_id,
+                                    "remote_path": remote_path_val,
+                                    "error": err_msg,
+                                }));
+                            }
                         }
                     } else {
                         warn!(
                             item_id = %item_id,
                             local_path = %hexgate_path,
-                            "Emby delete webhook skipped remote enqueue: failed to resolve cloud file from STRM"
+                            "Emby delete webhook skipped remote deletion: failed to resolve cloud file from STRM"
                         );
+                        if !emby_cfg.delayed_delete_enabled {
+                            delete_action = Some(json!({
+                                "mode": "delete_remote_failed",
+                                "remote_deleted": false,
+                                "local_path": hexgate_path,
+                                "local_removed": false,
+                                "error": "failed to resolve cloud file from STRM",
+                            }));
+                        }
                     }
                 }
-            } else if !emby_cfg.delayed_delete_enabled
-                && within_strm
-                && is_strm_file
-                && local_path.is_file()
-            {
-                // Remote cloud deletion is disabled: clean up ONLY the local `.strm` file when
-                // immediate local delete sync is enabled, NEVER touching `pending_deletions`.
+            } else if within_strm && is_strm_file && local_path.is_file() {
+                // Remote cloud deletion is disabled: clean up ONLY the local `.strm` file
+                // regardless of `delayed_delete_enabled`, NEVER touching `pending_deletions`.
                 let removed = tokio::fs::remove_file(&local_path).await.is_ok();
                 delete_action = Some(json!({
                     "mode": "immediate_strm",
                     "local_path": hexgate_path,
                     "removed": removed,
+                    "local_removed": removed,
                 }));
                 state.emit_system_log(
                     "info",
@@ -2455,7 +3005,7 @@ async fn emby_webhook_event(
     // -------------------------------------------------------------------------
     // Linkage 1: Playback Start / Progress / Stop + <5s Early-Stop Cache Self-Heal
     // -------------------------------------------------------------------------
-    if event_name.contains("stop") || event_name.contains("end") {
+    if is_playback_stop_event(&event_name) {
         // Compute elapsed session duration before removing active session
         let prev_started_at = state
             .store
@@ -2501,14 +3051,13 @@ async fn emby_webhook_event(
             && !heal_key.is_empty()
             && (early_stop_by_ticks || early_stop_by_elapsed)
         {
-            let now = Instant::now();
-            let allow_heal = match self_heal_dedupe().get(&heal_key) {
-                Some(ts) if *ts.value() > now => false,
-                _ => {
-                    self_heal_dedupe().insert(heal_key.clone(), now + Duration::from_secs(30));
-                    true
-                }
-            };
+            let allow_heal = claim_ttl_dedupe_slot(
+                self_heal_dedupe(),
+                &heal_key,
+                SELF_HEAL_DEDUPE_TTL,
+                MAX_PLAYBACK_DEDUPE_ENTRIES,
+                Instant::now(),
+            );
             if allow_heal {
                 let mut cached_sources: Vec<String> = Vec::new();
                 if !item_id.is_empty() {
@@ -2643,6 +3192,19 @@ async fn emby_webhook_event(
             "event": event_name,
             "self_healed": self_healed,
             "next_preheated": next_preheated,
+            "notified": notified,
+        }))
+        .into_response();
+    }
+
+    // Guard native non-playback events (e.g. `system.webhooktest`, `user.authenticated`,
+    // `item.markplayed`, `item.rate`, `session.start`) so they return 200 OK without fabricating
+    // playback sessions or triggering risk alerts.
+    if has_native_shape && !is_playback_event(&event_name) {
+        return Json(json!({
+            "ok": true,
+            "recorded": false,
+            "event": event_name,
             "notified": notified,
         }))
         .into_response();
@@ -7395,7 +7957,6 @@ async fn delete_season_mark(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     use axum::body::Body;
     use axum::http::{header, Request};
@@ -9181,5 +9742,753 @@ mod tests {
         );
         // Active sessions must still have been recorded in monitor state
         assert_eq!(state.services.monitor.status().active_sessions, 2);
+    }
+
+    #[tokio::test]
+    async fn d1_p1_1_non_playback_native_events_return_200_without_recording_or_risk_alert() {
+        // Verify `is_playback_event` covers dot/case/separator variants and rejects non-playback events
+        for ev in [
+            "playback.start",
+            "Playback.Start",
+            "PlaybackStart",
+            "playbackstart",
+            "playback.progress",
+            "PlaybackProgress",
+            "playbackprogress",
+            "playback.pause",
+            "playbackpause",
+            "playback.resume",
+            "playback.unpause",
+            "playbackunpause",
+            "playback.stop",
+        ] {
+            assert!(is_playback_event(ev), "{ev} must be treated as playback event");
+        }
+        for ev in [
+            "system.webhooktest",
+            "user.authenticated",
+            "item.markplayed",
+            "item.rate",
+            "session.start",
+            "",
+        ] {
+            assert!(
+                !is_playback_event(ev),
+                "{ev} must NOT be treated as playback event"
+            );
+        }
+
+        let (_dir, state, app, _tok) = setup_test_app().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-d1-p1-1".into();
+            cfg.emby_monitor.enabled = true;
+            cfg.emby_monitor.max_concurrent_ips = 2;
+            cfg.emby_monitor.action = "audit".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // 1. Official Emby Test Notification MUST return 200 OK with recorded=false and 0 active sessions
+        let (st_test, res_test) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-d1-p1-1",
+            None,
+            Some(json!({
+                "Title": "Test Notification",
+                "Event": "system.webhooktest"
+            })),
+        )
+        .await;
+        assert_eq!(st_test, StatusCode::OK, "webhooktest failed: {res_test}");
+        assert_eq!(res_test["ok"], true);
+        assert_eq!(res_test["recorded"], false);
+        assert_eq!(res_test["event"], "system.webhooktest");
+        assert_eq!(state.services.monitor.status().active_sessions, 0);
+
+        // 2. Seed a real active playback session for user `u-guard` at IP1
+        let (st_play, res_play) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-d1-p1-1",
+            None,
+            Some(json!({
+                "Event": "playback.start",
+                "User": { "Id": "u-guard", "Name": "GuardUser" },
+                "Session": {
+                    "Id": "sess-ip1",
+                    "RemoteEndPoint": "10.0.0.1",
+                    "Client": "Infuse",
+                    "DeviceName": "Apple TV"
+                },
+                "Item": { "Id": "mov-1", "Name": "Arrival", "Type": "Movie" }
+            })),
+        )
+        .await;
+        assert_eq!(st_play, StatusCode::OK);
+        assert_eq!(res_play["recorded"], true);
+        assert_eq!(state.services.monitor.status().active_sessions, 1);
+
+        // 3. Send non-playback native events from IP2 for the same user -> MUST return 200 OK,
+        //    NOT add an active session, and NOT trigger any risk_alert!
+        for (ev_name, sess_id) in [
+            ("user.authenticated", "sess-auth-ip2"),
+            ("item.markplayed", "sess-mark-ip2"),
+            ("item.rate", "sess-rate-ip2"),
+            ("session.start", "sess-start-ip2"),
+        ] {
+            let (st, res) = send_json(
+                &app,
+                "POST",
+                "/api/emby/event?api_key=wk-d1-p1-1",
+                None,
+                Some(json!({
+                    "Event": ev_name,
+                    "User": { "Id": "u-guard", "Name": "GuardUser" },
+                    "Session": {
+                        "Id": sess_id,
+                        "RemoteEndPoint": "10.0.0.2",
+                        "Client": "Emby Web",
+                        "DeviceName": "Chrome"
+                    },
+                    "Item": { "Id": "mov-1", "Name": "Arrival", "Type": "Movie" }
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{ev_name} must return 200: {res}");
+            assert_eq!(res["ok"], true);
+            assert_eq!(res["recorded"], false);
+            assert!(
+                res.get("risk_alert").is_none() || res["risk_alert"].is_null(),
+                "{ev_name} must not emit risk_alert: {res}"
+            );
+        }
+
+        assert_eq!(
+            state.services.monitor.status().active_sessions,
+            1,
+            "non-playback events must not fabricate active playback sessions"
+        );
+        let (risk_rows, _) = state
+            .store
+            .query_risk_events(&EmbyRiskEventQuery {
+                user: Some("u-guard".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            risk_rows.is_empty(),
+            "non-playback events must not persist risk alerts: {risk_rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p1_2_delete_sync_immediate_remote_and_local_strm_combinations() {
+        struct MockDeleteDriver {
+            deleted_ids: Arc<Mutex<Vec<String>>>,
+            should_fail: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageDriver for MockDeleteDriver {
+            fn kind(&self) -> hexgate_core::VfsKind {
+                hexgate_core::VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<hexgate_core::VfsFile> {
+                Ok(hexgate_core::VfsFile {
+                    id: "dir-1".into(),
+                    name: path.to_owned(),
+                    path: path.to_owned(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_download(
+                &self,
+                _pick_code: &str,
+                _user_agent: &str,
+            ) -> hexgate_core::Result<hexgate_core::DownloadInfo> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn move_files(
+                &self,
+                _dst_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> hexgate_core::Result<()> {
+                if self.should_fail.load(Ordering::SeqCst) {
+                    return Err(HexError::Upstream {
+                        code: 500,
+                        message: "mock remote delete error".into(),
+                    });
+                }
+                self.deleted_ids.lock().extend(file_ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &Path,
+                _target_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+            async fn space_info(&self) -> hexgate_core::Result<hexgate_core::SpaceInfo> {
+                Ok(hexgate_core::SpaceInfo::default())
+            }
+        }
+
+        let (dir, state, app, _tok) = setup_test_app().await;
+        let strm_root = dir.path().join("strm");
+        std::fs::create_dir_all(&strm_root).unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-d1-p1-2".into();
+            cfg.strm.output_dir = strm_root.to_string_lossy().into_owned();
+            cfg.emby.emby_strm_path = "/media/strm".into();
+            cfg.emby.hexgate_strm_path = strm_root.to_string_lossy().into_owned();
+            cfg.emby.delete_sync_enabled = true;
+            cfg.emby.delete_remote_115_enabled = true;
+            cfg.emby.delayed_delete_enabled = false;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let should_fail = Arc::new(AtomicBool::new(false));
+        state.drivers.register(
+            "115",
+            Arc::new(MockDeleteDriver {
+                deleted_ids: deleted_ids.clone(),
+                should_fail: should_fail.clone(),
+            }),
+        );
+
+        // Seed remote_file_cache so STRM -> remote_file_id resolves to "fid-115-a"
+        state
+            .store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                id: 0,
+                driver_name: "115".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/ImmediateDel.mkv".into(),
+                file_id: "fid-115-a".into(),
+                parent_id: "dir-movies".into(),
+                name: "ImmediateDel.mkv".into(),
+                is_dir: false,
+                size: 1024,
+                modified_at: 0,
+                pick_code: "pc-imm-a".into(),
+                sha1: String::new(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+        // Combo A (success): delete_sync=true, delete_remote_115=true, delayed_delete=false
+        let strm_a = strm_root.join("ImmediateDel.strm");
+        std::fs::write(
+            &strm_a,
+            "http://127.0.0.1:2083/strm/api/302?storage=115&path=/Movies/ImmediateDel.mkv",
+        )
+        .unwrap();
+
+        let (st_a, res_a) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-d1-p1-2",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "emby-del-a",
+                    "Name": "ImmediateDel",
+                    "Path": "/media/strm/ImmediateDel.strm"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "combo A failed: {res_a}");
+        assert_eq!(
+            res_a["delete_action"]["mode"],
+            "deleted_remote_immediately",
+            "unexpected combo A delete_action: {res_a}"
+        );
+        assert_eq!(res_a["delete_action"]["remote_deleted"], true);
+        assert_eq!(res_a["delete_action"]["local_removed"], true);
+        assert_eq!(*deleted_ids.lock(), vec!["fid-115-a".to_owned()]);
+        assert!(!strm_a.exists(), "local STRM must be removed after immediate cloud delete");
+        assert!(
+            state.store.list_pending_deletions(50).await.unwrap().is_empty(),
+            "immediate remote delete must NOT leave orphaned pending_deletions rows"
+        );
+
+        // Combo A (failure): if remote delete fails, local `.strm` MUST be preserved!
+        should_fail.store(true, Ordering::SeqCst);
+        let strm_a_fail = strm_root.join("ImmediateFail.strm");
+        std::fs::write(
+            &strm_a_fail,
+            "http://127.0.0.1:2083/strm/api/302?storage=115&path=/Movies/ImmediateFail.mkv",
+        )
+        .unwrap();
+        state
+            .store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                id: 0,
+                driver_name: "115".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/ImmediateFail.mkv".into(),
+                file_id: "fid-115-fail".into(),
+                parent_id: "dir-movies".into(),
+                name: "ImmediateFail.mkv".into(),
+                is_dir: false,
+                size: 1024,
+                modified_at: 0,
+                pick_code: "pc-imm-fail".into(),
+                sha1: String::new(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+        let (st_fail, res_fail) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-d1-p1-2",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "emby-del-fail",
+                    "Name": "ImmediateFail",
+                    "Path": "/media/strm/ImmediateFail.strm"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_fail, StatusCode::OK);
+        assert_eq!(res_fail["delete_action"]["mode"], "delete_remote_failed");
+        assert_eq!(res_fail["delete_action"]["remote_deleted"], false);
+        assert_eq!(res_fail["delete_action"]["local_removed"], false);
+        assert!(
+            strm_a_fail.exists(),
+            "local STRM MUST be preserved when remote cloud deletion fails"
+        );
+        should_fail.store(false, Ordering::SeqCst);
+
+        // Combo B: delete_sync=true, delete_remote_115=false, delayed_delete=true ->
+        // local `.strm` MUST still be deleted directly without enqueuing pending_deletions!
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.delete_remote_115_enabled = false;
+            cfg.emby.delayed_delete_enabled = true;
+        }
+        state.sync_runtime_from_config().unwrap();
+        state.drivers.register(
+            "115",
+            Arc::new(MockDeleteDriver {
+                deleted_ids: deleted_ids.clone(),
+                should_fail: should_fail.clone(),
+            }),
+        );
+
+        let strm_b = strm_root.join("LocalOnly.strm");
+        std::fs::write(
+            &strm_b,
+            "http://127.0.0.1:2083/strm/api/302?storage=115&path=/Movies/LocalOnly.mkv",
+        )
+        .unwrap();
+
+        let (st_b, res_b) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-d1-p1-2",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "emby-del-b",
+                    "Name": "LocalOnly",
+                    "Path": "/media/strm/LocalOnly.strm"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK, "combo B failed: {res_b}");
+        assert_eq!(res_b["delete_action"]["mode"], "immediate_strm");
+        assert_eq!(res_b["delete_action"]["removed"], true);
+        assert!(!strm_b.exists(), "Combo B must delete local STRM even when delayed_delete_enabled=true");
+        assert_eq!(
+            deleted_ids.lock().len(),
+            1,
+            "Combo B must NOT invoke remote cloud delete"
+        );
+        assert!(
+            state.store.list_pending_deletions(50).await.unwrap().is_empty(),
+            "Combo B must NOT enqueue pending_deletions"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p2_2_prewarm_next_episode_jellyfin_no_userid_picks_s01e03_not_s01e01() {
+        // Pure unit checks for `select_next_episode_from_items`
+        let unsorted = vec![
+            json!({ "Id": "ep-1", "ParentIndexNumber": 1, "IndexNumber": 1 }),
+            json!({ "Id": "ep-s2-1", "ParentIndexNumber": 2, "IndexNumber": 1 }),
+            json!({ "Id": "ep-3", "ParentIndexNumber": 1, "IndexNumber": 3 }),
+            json!({ "Id": "ep-2", "ParentIndexNumber": 1, "IndexNumber": 2 }),
+        ];
+        assert_eq!(
+            select_next_episode_from_items(&unsorted, "ep-2", Some((1, 2)))
+                .and_then(|v| v["Id"].as_str()),
+            Some("ep-3"),
+            "S01E02 must select S01E03 even in unsorted list"
+        );
+        assert_eq!(
+            select_next_episode_from_items(&unsorted, "ep-3", Some((1, 3)))
+                .and_then(|v| v["Id"].as_str()),
+            Some("ep-s2-1"),
+            "season finale S01E03 must select S02E01"
+        );
+        assert_eq!(
+            select_next_episode_from_items(&unsorted, "ep-s2-1", Some((2, 1))),
+            None,
+            "series finale must return None and NEVER wrap back to S01E01"
+        );
+
+        struct MockNon115PreheatDriver {
+            resolved_keys: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageDriver for MockNon115PreheatDriver {
+            fn kind(&self) -> hexgate_core::VfsKind {
+                hexgate_core::VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "alist-jf"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<hexgate_core::VfsFile> {
+                Ok(hexgate_core::VfsFile {
+                    id: format!("dir:{path}"),
+                    name: path.to_owned(),
+                    path: path.to_owned(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                Ok(vec![
+                    hexgate_core::VfsFile {
+                        id: "f-e1".into(),
+                        name: "S01E01.mkv".into(),
+                        path: "/TV/Show/S01E01.mkv".into(),
+                        pick_code: "/TV/Show/S01E01.mkv".into(),
+                        size: 100,
+                        ..Default::default()
+                    },
+                    hexgate_core::VfsFile {
+                        id: "f-e3".into(),
+                        name: "S01E03.mkv".into(),
+                        path: "/TV/Show/S01E03.mkv".into(),
+                        pick_code: "/TV/Show/S01E03.mkv".into(),
+                        size: 300,
+                        ..Default::default()
+                    },
+                ])
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_download(
+                &self,
+                pick_code: &str,
+                _user_agent: &str,
+            ) -> hexgate_core::Result<hexgate_core::DownloadInfo> {
+                self.resolved_keys.lock().push(pick_code.to_owned());
+                Ok(hexgate_core::DownloadInfo {
+                    url: format!("https://cdn.example.com{pick_code}"),
+                    file_name: "ep.mkv".into(),
+                    file_size: 300,
+                    pick_code: pick_code.to_owned(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn move_files(
+                &self,
+                _dst_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &Path,
+                _target_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+            async fn space_info(&self) -> hexgate_core::Result<hexgate_core::SpaceInfo> {
+                Ok(hexgate_core::SpaceInfo::default())
+            }
+        }
+
+        let (dir, state, _app, _tok) = setup_test_app().await;
+        let strm_root = dir.path().join("strm_jf");
+        std::fs::create_dir_all(&strm_root).unwrap();
+        let e1_strm = strm_root.join("S01E01.strm");
+        let e2_strm = strm_root.join("S01E02.strm");
+        let e3_strm = strm_root.join("S01E03.strm");
+        std::fs::write(
+            &e1_strm,
+            "http://127.0.0.1:2083/strm/api/302?storage=alist-jf&path=/TV/Show/S01E01.mkv",
+        )
+        .unwrap();
+        std::fs::write(
+            &e2_strm,
+            "http://127.0.0.1:2083/strm/api/302?storage=alist-jf&path=/TV/Show/S01E02.mkv",
+        )
+        .unwrap();
+        std::fs::write(
+            &e3_strm,
+            "http://127.0.0.1:2083/strm/api/302?storage=alist-jf&path=/TV/Show/S01E03.mkv",
+        )
+        .unwrap();
+
+        let resolved_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+        state.drivers.register(
+            "alist-jf",
+            Arc::new(MockNon115PreheatDriver {
+                resolved_keys: resolved_keys.clone(),
+            }),
+        );
+
+        let e1_str = e1_strm.to_string_lossy().into_owned();
+        let e2_str = e2_strm.to_string_lossy().into_owned();
+        let e3_str = e3_strm.to_string_lossy().into_owned();
+
+        // Mock Jellyfin server (root paths WITHOUT `/emby` prefix!)
+        let mock_jellyfin = Router::new()
+            .route(
+                "/Items",
+                get(move || {
+                    let e2p = e2_str.clone();
+                    async move {
+                        Json(json!({
+                            "Items": [{
+                                "Id": "jf-ep-2",
+                                "Type": "Episode",
+                                "Name": "Episode 2",
+                                "SeriesId": "jf-ser-1",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 2,
+                                "Path": e2p
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/Shows/jf-ser-1/Episodes",
+                get(move || {
+                    let e1p = e1_str.clone();
+                    let e3p = e3_str.clone();
+                    async move {
+                        Json(json!({
+                            "Items": [
+                                {
+                                    "Id": "jf-ep-1",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 1,
+                                    "Path": e1p
+                                },
+                                {
+                                    "Id": "jf-ep-2",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 2
+                                },
+                                {
+                                    "Id": "jf-ep-3",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 3,
+                                    "Path": e3p
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_jellyfin).await;
+        });
+
+        let emby_cfg = EmbyConfig {
+            url: format!("http://{addr}"),
+            api_key: "jf-preheat-key".into(),
+            ..Default::default()
+        };
+
+        // Invoke with empty user_id AND empty series_id so it must:
+        // 1) auto-resolve Jellyfin root `/Items?Ids=jf-ep-2` without `/emby`,
+        // 2) query `/Shows/jf-ser-1/Episodes` without `/emby`,
+        // 3) pick S01E03 (NOT S01E01),
+        // 4) preheat non-115 driver `alist-jf`!
+        prewarm_next_episode_task(
+            state.clone(),
+            emby_cfg,
+            String::new(),
+            String::new(),
+            "jf-ep-2".into(),
+            None,
+            "127.0.0.1".into(),
+        )
+        .await;
+
+        assert_eq!(
+            *resolved_keys.lock(),
+            vec!["/TV/Show/S01E03.mkv".to_owned()],
+            "Jellyfin no-user_id preheat playing S01E02 must preheat S01E03 and NOT S01E01"
+        );
+        assert!(
+            state
+                .non115_url_cache
+                .contains_key("alist-jf|/TV/Show/S01E03.mkv|Mozilla/5.0"),
+            "non-115 preheat must populate non115_url_cache for S01E03"
+        );
+        assert!(
+            !state
+                .non115_url_cache
+                .contains_key("alist-jf|/TV/Show/S01E01.mkv|Mozilla/5.0"),
+            "S01E01 must NOT be preheated"
+        );
+    }
+
+    #[test]
+    fn d6_p2_3_preheat_and_self_heal_dedupe_prunes_expired_and_caps_4096() {
+        let map: DashMap<String, Instant> = DashMap::new();
+        let t0 = Instant::now();
+
+        // 1. Duplicate suppression within TTL and re-claim after expiration
+        assert!(claim_ttl_dedupe_slot(
+            &map,
+            "k1",
+            Duration::from_secs(30),
+            MAX_PLAYBACK_DEDUPE_ENTRIES,
+            t0
+        ));
+        assert!(!claim_ttl_dedupe_slot(
+            &map,
+            "k1",
+            Duration::from_secs(30),
+            MAX_PLAYBACK_DEDUPE_ENTRIES,
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(claim_ttl_dedupe_slot(
+            &map,
+            "k1",
+            Duration::from_secs(30),
+            MAX_PLAYBACK_DEDUPE_ENTRIES,
+            t0 + Duration::from_secs(31)
+        ));
+
+        // 2. Expired entries are pruned on subsequent claim
+        let t_base = t0 + Duration::from_secs(100);
+        for i in 0..50 {
+            map.insert(format!("expired-{i}"), t_base - Duration::from_secs(1));
+        }
+        assert!(claim_ttl_dedupe_slot(
+            &map,
+            "fresh",
+            Duration::from_secs(600),
+            MAX_PLAYBACK_DEDUPE_ENTRIES,
+            t_base
+        ));
+        assert_eq!(map.len(), 1, "all expired entries must be pruned via retain");
+        assert!(map.contains_key("fresh"));
+
+        // 3. Capacity cap of 4096 enforced when inserting more than 4096 live entries
+        map.clear();
+        for i in 0..(MAX_PLAYBACK_DEDUPE_ENTRIES + 25) {
+            let now = t_base + Duration::from_millis(i as u64);
+            assert!(claim_ttl_dedupe_slot(
+                &map,
+                &format!("live-{i}"),
+                Duration::from_secs(600),
+                MAX_PLAYBACK_DEDUPE_ENTRIES,
+                now
+            ));
+            assert!(
+                map.len() <= MAX_PLAYBACK_DEDUPE_ENTRIES,
+                "dedupe map must never exceed {MAX_PLAYBACK_DEDUPE_ENTRIES} entries (got {})",
+                map.len()
+            );
+        }
+        assert_eq!(map.len(), MAX_PLAYBACK_DEDUPE_ENTRIES);
+        assert!(
+            !map.contains_key("live-0"),
+            "oldest entries must be evicted once cap is reached"
+        );
+        assert!(map.contains_key(&format!("live-{}", MAX_PLAYBACK_DEDUPE_ENTRIES + 24)));
     }
 }

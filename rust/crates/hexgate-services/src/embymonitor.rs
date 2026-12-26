@@ -820,9 +820,9 @@ impl EmbyMonitorService {
                         media: session.item_name.clone(),
                         source: "emby_monitor".into(),
                         driver: session.driver.clone(),
-                        ip: clean_ip.clone(),
-                        network: network.clone(),
-                        location: location.clone(),
+                        ip: clean_ip,
+                        network,
+                        location,
                         client: session.client_name.clone(),
                         device: session.device_name.clone(),
                         active_count: 1,
@@ -947,13 +947,31 @@ impl EmbyMonitorService {
         if distinct_networks.len() >= threshold {
             let cooldown_hit = self.check_and_mark_user_handled(&session.user_id);
             if !cooldown_hit {
+                // D1-P1-3: Preserve the earliest legitimate session(s) and kick the newest session
+                // joined by this user (sorted by started_at DESC, tie-broken by session_id DESC).
+                let victim = snapshot_sessions
+                    .iter()
+                    .filter(|s| s.user_id == session.user_id)
+                    .max_by(|a, b| {
+                        a.started_at
+                            .cmp(&b.started_at)
+                            .then_with(|| a.session_id.cmp(&b.session_id))
+                    })
+                    .unwrap_or(session);
+                let victim_ip = extract_ip(&victim.client_ip);
+                let victim_net = if victim.network.is_empty() {
+                    network_key(&victim_ip, ipv6_prefix)
+                } else {
+                    victim.network.clone()
+                };
+                let victim_location = victim.location.clone();
                 let alert = RiskAlert {
-                    user_id: session.user_id.clone(),
-                    user_name: session.user_name.clone(),
+                    user_id: victim.user_id.clone(),
+                    user_name: victim.user_name.clone(),
                     risk_type: "multi_ip".into(),
                     detail: format!(
                         "user {} active on {} distinct networks (threshold {}): {:?}",
-                        session.user_name,
+                        victim.user_name,
                         distinct_networks.len(),
                         threshold,
                         distinct_networks
@@ -965,9 +983,9 @@ impl EmbyMonitorService {
                     .execute_risk_action(
                         cfg.normalized_risk_action(),
                         "multi_ip",
-                        &session.user_id,
-                        &session.user_name,
-                        &session.session_id,
+                        &victim.user_id,
+                        &victim.user_name,
+                        &victim.session_id,
                         &alert.detail,
                     )
                     .await;
@@ -979,16 +997,16 @@ impl EmbyMonitorService {
                         result: result_str,
                         emby_user_id: alert.user_id.clone(),
                         emby_user_name: alert.user_name.clone(),
-                        session_id: session.session_id.clone(),
-                        item_id: session.item_id.clone(),
-                        media: session.item_name.clone(),
+                        session_id: victim.session_id.clone(),
+                        item_id: victim.item_id.clone(),
+                        media: victim.item_name.clone(),
                         source: "emby_monitor".into(),
-                        driver: session.driver.clone(),
-                        ip: clean_ip,
-                        network,
-                        location,
-                        client: session.client_name.clone(),
-                        device: session.device_name.clone(),
+                        driver: victim.driver.clone(),
+                        ip: victim_ip,
+                        network: victim_net,
+                        location: victim_location,
+                        client: victim.client_name.clone(),
+                        device: victim.device_name.clone(),
                         active_count: alert.distinct_ips as i64,
                         threshold: alert.threshold as i64,
                         message: alert.detail.clone(),
@@ -2515,5 +2533,75 @@ mod tests {
         assert!(events.iter().any(|e| e.rule_type == "multi_ip"));
         assert!(events.iter().any(|e| e.rule_type == "concurrent_stream"));
         assert!(events.iter().any(|e| e.rule_type == "client_control"));
+    }
+
+    #[tokio::test]
+    async fn d1_p1_3_multi_ip_preserves_older_session_and_kicks_newest_session() {
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let monitor = EmbyMonitorService::new(db.store());
+        let cfg = EmbyMonitorConfig {
+            enabled: true,
+            max_concurrent_ips: 2,
+            action: "stop_session".into(),
+            ..Default::default()
+        };
+        monitor.update_monitor_config(cfg.clone());
+
+        let raw_s1 = EmbyRawSession {
+            id: "S1".into(),
+            user_id: "u-keep-old".into(),
+            user_name: "alice".into(),
+            client: "Infuse".into(),
+            device_name: "Old TV".into(),
+            remote_end_point: "203.0.113.10".into(),
+            has_now_playing: true,
+            now_playing_item_id: "item-1".into(),
+            now_playing_item_name: "Movie Old".into(),
+            ..Default::default()
+        };
+        let raw_s2 = EmbyRawSession {
+            id: "S2".into(),
+            user_id: "u-keep-old".into(),
+            user_name: "alice".into(),
+            client: "VidHub".into(),
+            device_name: "New Phone".into(),
+            remote_end_point: "198.51.100.20".into(),
+            has_now_playing: true,
+            now_playing_item_id: "item-2".into(),
+            now_playing_item_name: "Movie New".into(),
+            ..Default::default()
+        };
+
+        // Poll 1: establish S1 as the older legitimate session
+        let poll1 = monitor
+            .process_polled_sessions(std::slice::from_ref(&raw_s1), &cfg)
+            .await
+            .unwrap();
+        assert!(poll1.alerts.is_empty());
+        // Deterministically ensure S1 has a strictly older started_at than S2
+        if let Some(mut entry) = monitor.sessions.get_mut("S1") {
+            entry.started_at = "2026-01-01T00:00:00+00:00".into();
+        }
+
+        // Poll 2: S1 comes FIRST in the Emby `/Sessions` batch, S2 joins from a second IP.
+        // Multi-IP enforcement must kick S2 (newest) and preserve S1 (oldest).
+        let poll2 = monitor
+            .process_polled_sessions(&[raw_s1, raw_s2], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(poll2.alerts.len(), 1);
+        assert_eq!(poll2.alerts[0].risk_type, "multi_ip");
+        assert_eq!(
+            monitor.active_session_ids(),
+            vec!["S1".to_owned()],
+            "older session S1 must be preserved while newer session S2 is kicked"
+        );
+        let events = monitor.recent_risk_events(10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].rule_type, "multi_ip");
+        assert_eq!(events[0].session_id, "S2");
+        assert_eq!(events[0].ip, "198.51.100.20");
     }
 }

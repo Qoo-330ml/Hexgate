@@ -6027,4 +6027,67 @@ mod tests {
             "in-place overwrite must delete existing target before calling batch_rename"
         );
     }
+
+    #[tokio::test]
+    async fn default_tv_template_organize_variety_upper_lower_produces_distinct_part_names() {
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+
+        let mut p1 = parse_media_filename("再见爱人.第4季.20241107.第03期上.1080p.mp4");
+        p1.season = Some(4);
+        p1.episode = Some(3);
+        p1.keep_episode_part = true;
+        p1.episode_part_num = 1;
+
+        let mut p2 = parse_media_filename("再见爱人.第4季.20241107.第03期下.1080p.mp4");
+        p2.season = Some(4);
+        p2.episode = Some(3);
+        p2.keep_episode_part = true;
+        p2.episode_part_num = 2;
+
+        let tm = TmdbMatch {
+            tmdb_id: 2,
+            title: "再见爱人".into(),
+            original_title: "再见爱人".into(),
+            year: Some(2021),
+            media_type: "tv".into(),
+            ..Default::default()
+        };
+
+        let (path1, _, name1) = engine.compute_default_target_path(
+            "tv",
+            &p1,
+            Some(&tm),
+            "再见爱人.第4季.20241107.第03期上.1080p.mp4",
+            &CategoryPolicyConfig::default(),
+            &CategoryPolicyConfig::default(),
+            false,
+        );
+        let (path2, _, name2) = engine.compute_default_target_path(
+            "tv",
+            &p2,
+            Some(&tm),
+            "再见爱人.第4季.20241107.第03期下.1080p.mp4",
+            &CategoryPolicyConfig::default(),
+            &CategoryPolicyConfig::default(),
+            false,
+        );
+
+        assert_eq!(name1, "再见爱人 S04E03 - part1.mp4");
+        assert_eq!(name2, "再见爱人 S04E03 - part2.mp4");
+        assert_ne!(path1, path2);
+        assert_eq!(
+            path1,
+            "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03 - part1.mp4"
+        );
+        assert_eq!(
+            path2,
+            "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03 - part2.mp4"
+        );
+    }
 }

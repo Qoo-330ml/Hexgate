@@ -5753,6 +5753,7 @@ fn normalize_active_source_kind(raw: &SourceItem, plugin_type: &str) -> String {
     }
     if extract_115_share_code(&raw.download_url).is_some()
         || is_locked_dian115_reference(&raw.download_url)
+        || is_locked_dian115_reference(&raw.external_id)
     {
         return "cloud_share".into();
     }
@@ -5769,7 +5770,7 @@ fn is_115_share_source(kind: &str, provider: &str, download_url: &str, external_
         || p == "dian115"
         || extract_115_share_code(download_url).is_some()
         || is_locked_dian115_reference(download_url)
-        || external_id.trim().starts_with("dian115:")
+        || is_locked_dian115_reference(external_id)
 }
 
 fn normalize_url_for_dedup(raw: &str) -> String {
@@ -7404,6 +7405,7 @@ async fn dispatch_source_item(
                             (!ih.is_empty()).then(|| ih.to_ascii_lowercase())
                         })
                         .or_else(|| extract_magnet_info_hash(&effective_offline_url))
+                        .or_else(|| extract_ed2k_info_hash(&effective_offline_url))
                         .unwrap_or_else(|| effective_offline_url.clone());
                     let title = if !hint.title.trim().is_empty() {
                         hint.title.clone()
@@ -12161,6 +12163,36 @@ fn is_pt_protected_candidate(scored: &hexgate_subscription::ScoredCandidate, url
         || (lower.ends_with(".torrent") && !lower.contains("mikanani.me"))
 }
 
+fn extract_ed2k_info_hash(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("ed2k://") {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    if parts.len() >= 5 && parts[1].eq_ignore_ascii_case("file") {
+        let hash = parts[4].trim();
+        if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn yaml_extra_bool(
+    extra: &std::collections::BTreeMap<String, serde_yaml_ng::Value>,
+    key: &str,
+) -> bool {
+    match extra.get(key) {
+        Some(serde_yaml_ng::Value::Bool(b)) => *b,
+        Some(serde_yaml_ng::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(serde_yaml_ng::Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
 fn is_transient_rate_or_quota_error(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
     low.contains("rate limit")
@@ -12172,14 +12204,27 @@ fn is_transient_rate_or_quota_error(err: &str) -> bool {
         || low.contains("daily budget")
         || low.contains("daily_limit")
         || low.contains("hourly")
+        || low.contains("risk control")
+        || low.contains("risk_blocked")
+        || low.contains("risk blocked")
+        || low.contains("points_insufficient")
         || err.contains("限流")
         || err.contains("频控")
         || err.contains("频繁")
         || err.contains("风控")
         || err.contains("配额")
+        || err.contains("日配额")
         || err.contains("冷却")
         || err.contains("次数已达上限")
         || err.contains("上限")
+        || err.contains("单次上限")
+        || err.contains("自动积分解锁")
+        || err.contains("每日预算")
+        || err.contains("超出每日预算")
+        || err.contains("积分不足")
+        || err.contains("保底保留")
+        || err.contains("大包")
+        || err.contains("额度已耗尽")
 }
 
 fn is_share_expired_error(err: &str) -> bool {
@@ -12366,11 +12411,33 @@ fn resolve_batch_active_part_nums(
     candidate_title: &str,
     selected_file_names: &[String],
     files_hint: &[String],
+    units: &[(i64, i64, i64)],
     opts: &PartFollowupOptions,
-) -> Vec<i32> {
-    let collect_from_names = |names: &[String]| -> Option<Vec<i32>> {
-        let mut parts = Vec::new();
-        let mut saw_full = false;
+) -> HashMap<i64, Vec<i32>> {
+    if units.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut by_key: HashMap<(i32, i32), i64> = HashMap::with_capacity(units.len());
+    let mut seasons_seen: HashSet<i32> = HashSet::new();
+    for &(wid, season, episode) in units {
+        let s = season as i32;
+        let e = episode as i32;
+        by_key.insert((s, e), wid);
+        seasons_seen.insert(s);
+    }
+    let single_season = (seasons_seen.len() == 1)
+        .then(|| seasons_seen.iter().next().copied())
+        .flatten();
+
+    let parsed_cand = parse_candidate(&CandidateIdentityInput {
+        title: candidate_title.to_owned(),
+        ..Default::default()
+    });
+
+    let collect_from_names = |names: &[String]| -> Option<HashMap<i64, Vec<i32>>> {
+        let mut saw_full: HashSet<i64> = HashSet::new();
+        let mut parts_by_unit: HashMap<i64, Vec<i32>> = HashMap::new();
         for name in names {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -12383,16 +12450,57 @@ fn resolve_batch_active_part_nums(
             if parsed.is_variety_extra {
                 continue;
             }
-            if let Some(p) = detect_episode_part_from_title(trimmed, opts) {
-                parts.push(p);
+            let sn = if !parsed.season_explicit && parsed.season <= 0 {
+                if parsed_cand.season > 0 {
+                    parsed_cand.season
+                } else {
+                    single_season.unwrap_or(1)
+                }
             } else {
-                saw_full = true;
+                parsed.season
+            };
+
+            let mut matched_wids: Vec<i64> = Vec::new();
+            if !parsed.episodes.is_empty() {
+                for &ep in &parsed.episodes {
+                    if let Some(&wid) = by_key.get(&(sn, ep))
+                        && !matched_wids.contains(&wid)
+                    {
+                        matched_wids.push(wid);
+                    }
+                }
+            } else if units.len() == 1 {
+                matched_wids.push(units[0].0);
+            }
+
+            if matched_wids.is_empty() {
+                continue;
+            }
+
+            let part_opt = detect_episode_part_from_title(trimmed, opts);
+            for wid in matched_wids {
+                if let Some(p) = part_opt {
+                    parts_by_unit.entry(wid).or_default().push(p);
+                } else {
+                    saw_full.insert(wid);
+                }
             }
         }
-        if saw_full {
-            Some(Vec::new())
-        } else if !parts.is_empty() {
-            Some(merge_unique_parts(&[], &parts))
+
+        let mut out: HashMap<i64, Vec<i32>> = HashMap::new();
+        for &(wid, _, _) in units {
+            if saw_full.contains(&wid) {
+                continue;
+            }
+            if let Some(pts) = parts_by_unit.get(&wid) {
+                let merged = merge_unique_parts(&[], pts);
+                if !merged.is_empty() {
+                    out.insert(wid, merged);
+                }
+            }
+        }
+        if !out.is_empty() || !saw_full.is_empty() {
+            Some(out)
         } else {
             None
         }
@@ -12408,17 +12516,17 @@ fn resolve_batch_active_part_nums(
     {
         return resolved;
     }
-    let parsed = parse_candidate(&CandidateIdentityInput {
-        title: candidate_title.to_owned(),
-        ..Default::default()
-    });
-    if !parsed.is_season_pack
-        && !parsed.is_variety_extra
+    if !parsed_cand.is_season_pack
+        && !parsed_cand.is_variety_extra
         && let Some(p) = detect_episode_part_from_title(candidate_title, opts)
     {
-        return vec![p];
+        let mut out = HashMap::with_capacity(units.len());
+        for &(wid, _, _) in units {
+            out.insert(wid, vec![p]);
+        }
+        return out;
     }
-    Vec::new()
+    HashMap::new()
 }
 
 pub(crate) async fn execute_subscription_dispatch(
@@ -12543,11 +12651,29 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         && !cfg.hexpool.node_token.trim().is_empty();
     let has_downloader = explicit_dl.is_some() || fallback_dl.is_some();
 
+    let enabled_dian115_instances: Vec<_> = cfg
+        .plugins
+        .instances
+        .iter()
+        .filter(|i| {
+            i.enabled
+                && matches!(
+                    i.plugin_type.trim().to_ascii_lowercase().as_str(),
+                    "dian115" | "nullbr"
+                )
+        })
+        .collect();
+    let allow_paid_lazy_unlock = enabled_dian115_instances.is_empty()
+        || enabled_dian115_instances
+            .iter()
+            .any(|i| yaml_extra_bool(&i.extra, "auto_unlock_paid"));
+
     let delivery_caps = DeliveryCapabilities::for_storage(target_storage, explicit_provider)
         .with_share_transfer(supports_share)
         .with_offline_download(supports_offline)
         .with_hexpool_rapid(supports_hexpool)
-        .with_downloader(has_downloader);
+        .with_downloader(has_downloader)
+        .with_paid_lazy_unlock(allow_paid_lazy_unlock);
     let sub_delivery_order = load_sub_delivery_order_override(state, sub_id).await;
     let delivery_order =
         effective_delivery_order(&sub_delivery_order, &cfg.subscription.delivery_order);
@@ -12788,6 +12914,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         title: String,
         units: Vec<(i64, i64)>,
         wanted_ids: Vec<i64>,
+        wanted_units: Vec<(i64, i64, i64)>,
         target_quality: Option<QualitySnapshot>,
         locked_series_key: String,
         is_upgrade: bool,
@@ -12802,6 +12929,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         downloader_id: String,
         download_hash: String,
         offline_task_id: String,
+        offline_url: String,
         snapshot_id: i64,
         selected_files: Vec<i64>,
         selected_file_names: Vec<String>,
@@ -13172,6 +13300,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     downloader_id: String::new(),
                                     download_hash: out.detail,
                                     offline_task_id: String::new(),
+                                    offline_url: String::new(),
                                     snapshot_id: out.snapshot_id,
                                     selected_files: Vec::new(),
                                     selected_file_names: Vec::new(),
@@ -13589,6 +13718,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                             downloader_id: String::new(),
                                             download_hash: detail,
                                             offline_task_id: String::new(),
+                                            offline_url: String::new(),
                                             snapshot_id,
                                             selected_files: Vec::new(),
                                             selected_file_names,
@@ -13643,6 +13773,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                         })
                                         .map(str::to_owned)
                                         .or_else(|| extract_magnet_info_hash(&url))
+                                        .or_else(|| extract_ed2k_info_hash(&url))
                                         .unwrap_or_else(|| "queued".to_owned())),
                                     Err(e) => Err(e.to_string()),
                                 },
@@ -13666,6 +13797,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                         downloader_id: String::new(),
                                         download_hash: magnet_hash,
                                         offline_task_id: tid,
+                                        offline_url: url.clone(),
                                         snapshot_id: 0,
                                         selected_files: Vec::new(),
                                         selected_file_names: Vec::new(),
@@ -13911,6 +14043,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     downloader_id: dl_id,
                                     download_hash: out.info_hash,
                                     offline_task_id: String::new(),
+                                    offline_url: String::new(),
                                     snapshot_id: 0,
                                     selected_files: out.selected_files,
                                     selected_file_names: out.selected_file_names,
@@ -13943,6 +14076,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     downloader_id: dl_id,
                     download_hash: dl_hash,
                     offline_task_id: off_tid,
+                    offline_url,
                     snapshot_id: snap_id,
                     selected_files,
                     selected_file_names,
@@ -13994,6 +14128,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         files_hint: scored.input.files_hint.clone(),
                         remote_path: if channel == "pt_upload" {
                             String::new()
+                        } else if channel == "cloud_offline" {
+                            offline_url.trim().to_owned()
                         } else {
                             effective_inbox_path.clone()
                         },
@@ -14006,6 +14142,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         title: scored.input.title.clone(),
                         units: Vec::new(),
                         wanted_ids: Vec::new(),
+                        wanted_units: Vec::new(),
                         target_quality: eff_target_quality,
                         locked_series_key: eff_locked_series_key,
                         is_upgrade,
@@ -14018,8 +14155,11 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         upgrade_from_quality: wash.and_then(|w| w.old_quality.clone()),
                     });
                     entry.units.push((season, episode));
-                    if decision.wanted_id > 0 {
+                    if decision.wanted_id > 0 && !entry.wanted_ids.contains(&decision.wanted_id) {
                         entry.wanted_ids.push(decision.wanted_id);
+                        entry
+                            .wanted_units
+                            .push((decision.wanted_id, season, episode));
                     }
 
                     delivered_count += 1;
@@ -14065,7 +14205,9 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     let err_low = err_msg.to_ascii_lowercase();
                     let is_infra_err = err_msg.contains("target save dir unresolved")
                         || err_msg.contains("storage driver not configured")
-                        || err_low.contains("offline")
+                        || err_msg.contains("未配置并启用颠影")
+                        || err_low.contains("downloader offline")
+                        || err_low.contains("client offline")
                         || err_low.contains("timeout")
                         || err_low.contains("timed out")
                         || err_low.contains("connection refused")
@@ -14073,14 +14215,18 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         || err_low.contains("service unavailable")
                         || err_low.contains("bad gateway")
                         || (attempt_channel == "pt_upload"
-                            && !err_low.contains("invalid")
-                            && !err_low.contains("bencode")
-                            && !err_low.contains("not found")
-                            && !err_low.contains("404")
-                            && !err_low.contains("403")
-                            && !err_low.contains("unauthorized")
-                            && !err_msg.contains("无效"));
-                    let should_blacklist = (force_blacklist || (!is_transient && !is_infra_err))
+                            && (err_low.contains("offline")
+                                || (!err_low.contains("invalid")
+                                    && !err_low.contains("bencode")
+                                    && !err_low.contains("not found")
+                                    && !err_low.contains("404")
+                                    && !err_low.contains("403")
+                                    && !err_low.contains("unauthorized")
+                                    && !err_msg.contains("无效"))));
+                    let is_unlock_policy_block =
+                        attempt_channel == "dian115_unlock" && is_transient;
+                    let should_blacklist = !is_unlock_policy_block
+                        && (force_blacklist || (!is_transient && !is_infra_err))
                         && !scored.input.fingerprint.trim().is_empty();
 
                     if !scored.input.fingerprint.trim().is_empty()
@@ -14154,43 +14300,59 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     let part_opts = PartFollowupOptions::default();
     for (_, batch) in record_batches {
         let is_instant_cloud = matches!(batch.channel.as_str(), "cloud_share" | "hexpool_rapid");
-        // D3-P2-1: Populate `active_part_nums` & `part_followup_pending` for variety multi-part
-        // deliveries (Part1/2/3/上/中/下) matching Go `stampActivePartsOnWanted`!
-        let mut active_part_nums = resolve_batch_active_part_nums(
+        let is_cloud_offline = batch.channel == "cloud_offline";
+        // D3-P1-3 / D3-P2-1: Populate `active_part_nums` & `part_followup_pending` per wanted_id
+        // for variety multi-part deliveries (Part1/2/3/上/中/下) matching Go `resolveActivePartsByUnit`!
+        let per_wanted_parts = resolve_batch_active_part_nums(
             &batch.title,
             &batch.selected_file_names,
             &batch.files_hint,
+            &batch.wanted_units,
             &part_opts,
         );
-        let mut part_followup_pending = false;
-        if !active_part_nums.is_empty() {
-            let mut existing_untracked_parts: Vec<i32> = Vec::new();
-            for &wid in &batch.wanted_ids {
-                let prev_sel = load_wanted_selection_state(&state.store, wid)
-                    .await
-                    .ok()
-                    .flatten();
+        let mut per_wanted_part_state: HashMap<i64, (Vec<i32>, bool, bool)> = HashMap::new();
+        let mut any_followup_pending = false;
+        for &wid in &batch.wanted_ids {
+            let prev_sel = load_wanted_selection_state(&state.store, wid)
+                .await
+                .ok()
+                .flatten();
+            let prev_followup_pending = prev_sel
+                .as_ref()
+                .is_some_and(|s| s.part_followup_pending);
+            let mut parts = per_wanted_parts.get(&wid).cloned().unwrap_or_default();
+            let mut followup_pending = false;
+            if !parts.is_empty() {
                 let has_fulfilled_parts = prev_sel
                     .as_ref()
                     .is_some_and(|s| !s.fulfilled_parts.is_empty());
                 if has_fulfilled_parts {
-                    part_followup_pending = true;
+                    followup_pending = true;
                 } else if let Some(w) = wanted_by_id.get(&wid)
                     && !w.current_file_path.trim().is_empty()
                     && let Some(existing_p) =
                         detect_episode_part_from_title(&w.current_file_path, &part_opts)
                 {
-                    if !active_part_nums.contains(&existing_p) {
-                        part_followup_pending = true;
+                    if !parts.contains(&existing_p) {
+                        followup_pending = true;
                     }
-                    existing_untracked_parts.push(existing_p);
+                    parts = merge_unique_parts(&[existing_p], &parts);
                 }
             }
-            if !existing_untracked_parts.is_empty() {
-                active_part_nums =
-                    merge_unique_parts(&existing_untracked_parts, &active_part_nums);
+            if followup_pending {
+                any_followup_pending = true;
             }
+            per_wanted_part_state.insert(wid, (parts, followup_pending, prev_followup_pending));
         }
+
+        // D3-P1-1: For `cloud_offline`, keep raw submitted offline URL on `SubscriptionAttemptRow.remote_path`
+        // without passing it as `input.remote_path` to `record_delivery_dispatch` so `wanted.current_file_path`
+        // is never polluted with `magnet:` / `ed2k://`.
+        let dispatch_remote_path = if is_cloud_offline {
+            String::new()
+        } else {
+            batch.remote_path.clone()
+        };
 
         let input = DeliveryDispatchRecordInput {
             subscription_id: sub_id,
@@ -14204,7 +14366,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             downloader_id: batch.downloader_id,
             download_hash: batch.download_hash,
             offline_task_id: batch.offline_task_id,
-            remote_path: batch.remote_path,
+            remote_path: dispatch_remote_path,
             save_path: batch.save_path,
             snapshot_id: batch.snapshot_id,
             selected_files: batch.selected_files,
@@ -14214,8 +14376,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             upgrade_from_storage_id: batch.upgrade_from_storage_id,
             upgrade_from_file_path: batch.upgrade_from_file_path,
             upgrade_from_quality: batch.upgrade_from_quality,
-            active_part_nums,
-            part_followup_pending,
+            active_part_nums: Vec::new(),
+            part_followup_pending: any_followup_pending,
             create_pipeline_job_for_cloud: is_instant_cloud && batch.snapshot_id > 0,
         };
         match orchestrator
@@ -14223,6 +14385,36 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             .await
         {
             Ok(rec) => {
+                if is_cloud_offline
+                    && !batch.remote_path.trim().is_empty()
+                    && let Ok(Some(mut att)) =
+                        state.store.get_subscription_attempt(rec.attempt_id).await
+                {
+                    att.remote_path = batch.remote_path.trim().to_owned();
+                    let _ = state.store.save_subscription_attempt(&att).await;
+                }
+                for &wid in &rec.updated_wanted_ids {
+                    let Some((parts, followup_pending, prev_followup_pending)) =
+                        per_wanted_part_state.get(&wid)
+                    else {
+                        continue;
+                    };
+                    if !parts.is_empty() || any_followup_pending {
+                        let mut sel = load_wanted_selection_state(&state.store, wid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        if !parts.is_empty() {
+                            sel.part_followup_pending = *followup_pending;
+                            sel.active_part_nums =
+                                merge_unique_parts(&sel.active_part_nums, parts);
+                        } else {
+                            sel.part_followup_pending = *prev_followup_pending;
+                        }
+                        let _ = save_wanted_selection_state(&state.store, wid, Some(&sel)).await;
+                    }
+                }
                 if batch.snapshot_id > 0
                     && let Some(jid) = rec.pipeline_job_id
                 {
@@ -18997,5 +19189,876 @@ mod tests {
             sel_e5.prediction.is_some(),
             "eval_opts.release_history must activate predict_release window: {sel_e5:?}"
         );
+    }
+
+    struct Wave20MockDriver {
+        offline_result: StdMutex<HexResult<String>>,
+        share_listings: StdMutex<HashMap<String, Vec<VfsFile>>>,
+        dirs: StdMutex<BTreeMap<String, String>>,
+        files: StdMutex<Vec<VfsFile>>,
+        received: StdMutex<Vec<(String, String)>>,
+    }
+
+    impl Wave20MockDriver {
+        fn new(offline_result: HexResult<String>) -> Self {
+            let mut dirs = BTreeMap::new();
+            dirs.insert("/".into(), "0".into());
+            Self {
+                offline_result: StdMutex::new(offline_result),
+                share_listings: StdMutex::new(HashMap::new()),
+                dirs: StdMutex::new(dirs),
+                files: StdMutex::new(Vec::new()),
+                received: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageDriver for Wave20MockDriver {
+        fn kind(&self) -> VfsKind {
+            VfsKind::P115
+        }
+        fn account_name(&self) -> &str {
+            "115"
+        }
+        async fn list_dir(&self, _dir_id: &str) -> HexResult<Vec<VfsFile>> {
+            Ok(self.files.lock().unwrap().clone())
+        }
+        async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+            let norm = normalize_cloud_path(path);
+            let guard = self.dirs.lock().unwrap();
+            if let Some(id) = guard.get(&norm) {
+                return Ok(VfsFile {
+                    id: id.clone(),
+                    name: norm.rsplit('/').next().unwrap_or("").to_owned(),
+                    path: norm,
+                    is_dir: true,
+                    ..Default::default()
+                });
+            }
+            Err(HexError::NotFound(norm))
+        }
+        async fn mkdir(&self, _parent_id: &str, name: &str) -> HexResult<String> {
+            let mut guard = self.dirs.lock().unwrap();
+            let id = format!("dir_{name}");
+            guard.insert(format!("/{name}"), id.clone());
+            Ok(id)
+        }
+        async fn list_flat_tree(
+            &self,
+            _dir_id: &str,
+            _root_path: &str,
+            _max_depth: Option<u8>,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(self.files.lock().unwrap().clone())
+        }
+        async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> HexResult<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn batch_rename(&self, _renames: &HashMap<String, String>) -> HexResult<()> {
+            Ok(())
+        }
+        async fn move_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn copy_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+            Ok(Vec::new())
+        }
+        async fn upload_file(
+            &self,
+            _local_path: &std::path::Path,
+            _remote_dir_id: &str,
+            _remote_name: &str,
+        ) -> HexResult<UploadOutcome> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn space_info(&self) -> HexResult<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+        async fn add_offline_download(
+            &self,
+            _url: &str,
+            _target_dir_id: &str,
+        ) -> HexResult<String> {
+            match self.offline_result.lock().unwrap().as_ref() {
+                Ok(s) => Ok(s.clone()),
+                Err(e) => Err(HexError::upstream(e.to_string())),
+            }
+        }
+        async fn list_share_files(
+            &self,
+            share_code: &str,
+            _receive_code: &str,
+            _cid: &str,
+        ) -> HexResult<Vec<VfsFile>> {
+            self.share_listings
+                .lock()
+                .unwrap()
+                .get(share_code)
+                .cloned()
+                .ok_or_else(|| HexError::Unsupported("unconfigured share".into()))
+        }
+        async fn receive_share(
+            &self,
+            share_code: &str,
+            receive_code: &str,
+            _target_dir_id: &str,
+        ) -> HexResult<()> {
+            self.received
+                .lock()
+                .unwrap()
+                .push((share_code.to_owned(), receive_code.to_owned()));
+            self.files.lock().unwrap().push(VfsFile {
+                id: format!("f_{share_code}"),
+                name: format!("received_{share_code}.mkv"),
+                path: format!("{DEFAULT_TRANSFER_INBOX_DIR}/received_{share_code}.mkv"),
+                is_dir: false,
+                ..Default::default()
+            });
+            Ok(())
+        }
+        async fn receive_share_selective(
+            &self,
+            share_code: &str,
+            receive_code: &str,
+            _target_dir_id: &str,
+            _file_ids: Option<&[String]>,
+        ) -> HexResult<()> {
+            self.received
+                .lock()
+                .unwrap()
+                .push((share_code.to_owned(), receive_code.to_owned()));
+            self.files.lock().unwrap().push(VfsFile {
+                id: format!("f_{share_code}"),
+                name: format!("received_{share_code}.mkv"),
+                path: format!("{DEFAULT_TRANSFER_INBOX_DIR}/received_{share_code}.mkv"),
+                is_dir: false,
+                ..Default::default()
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wave20_d3_p1_1_cloud_offline_ed2k_hash_fallback_and_raw_url_persistence() {
+        // Verify pure ED2K hash extractor
+        let ed2k_url = "ed2k://|file|Dune.2021.2160p.WEB-DL.mkv|1234567890|ABCDEF0123456789ABCDEF0123456789|/";
+        assert_eq!(
+            extract_ed2k_info_hash(ed2k_url).as_deref(),
+            Some("abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(extract_ed2k_info_hash("ed2k://|file|bad|123|nothex|/"), None);
+        assert_eq!(extract_ed2k_info_hash("https://example.com/file.mkv"), None);
+
+        let (_dir, state, _app, _tok) = setup().await;
+        state
+            .drivers
+            .register("115", Arc::new(Wave20MockDriver::new(Ok("queued".into()))));
+
+        let movie = test_media_row("movie", 438631, "Dune", 2021, "2021-10-22");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&movie, &[], "115")
+            .await
+            .unwrap();
+
+        let ed2k_cand = CandidateInput {
+            fingerprint: "fp-w20-ed2k-1".into(),
+            source_kind: "ed2k".into(),
+            provider: "ed2k".into(),
+            title: "Dune.2021.2160p.WEB-DL.H265.CHS.mkv".into(),
+            tmdb_id: 438631,
+            download_url: ed2k_url.into(),
+            ed2k: ed2k_url.into(),
+            size_bytes: 12_000_000_000,
+            ..Default::default()
+        };
+
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            438631,
+            &[ed2k_cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.delivered_count, 1, "deliveries={:?}", out.deliveries);
+        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        let att = &attempts[0];
+        assert_eq!(att.delivery_method, "cloud_offline");
+        assert_eq!(
+            att.offline_task_id, "abcdef0123456789abcdef0123456789",
+            "ED2K 32-hex hash must be extracted when 115 does not return info_hash"
+        );
+        assert_eq!(
+            att.remote_path, ed2k_url,
+            "cloud_offline attempt.remote_path must persist raw submitted ED2K URL"
+        );
+        assert!(
+            att.save_path.is_empty(),
+            "cloud_offline attempt.save_path must not contain raw offline URL: {}",
+            att.save_path
+        );
+
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        assert_eq!(wanted.len(), 1);
+        assert!(
+            !wanted[0].current_file_path.starts_with("ed2k://")
+                && !wanted[0].current_file_path.starts_with("magnet:"),
+            "wanted.current_file_path must not be polluted with offline URL: {}",
+            wanted[0].current_file_path
+        );
+    }
+
+    #[tokio::test]
+    async fn wave20_d3_p1_2_dian115_unlock_budget_no_blacklist_and_offline_infra_narrowing() {
+        // 1. Verify transient/policy keywords in is_transient_rate_or_quota_error
+        for msg in [
+            "该颠影资源需消耗 5 积分，自动积分解锁已关闭",
+            "今日已消耗 20 积分，本次需 5 积分，超出每日预算 20",
+            "每日预算已用尽",
+            "积分不足以支付",
+            "剩余约 10 积分，解锁 5 积分后低于保底保留 10",
+            "该资源属于颠影大包专区，自动订阅不会自动解锁大包",
+            "超出单次上限 10",
+            "upstream risk control triggered",
+            "触发风控冷却",
+        ] {
+            assert!(
+                is_transient_rate_or_quota_error(msg),
+                "expected transient/policy match for: {msg}"
+            );
+        }
+
+        // 2. dian115_unlock hitting budget / auto_unlock_paid disabled MUST NOT write blacklisted = true;
+        //    and auto_unlock_paid=false in config blocks paid unlock_cost>0 while allowing free unlock_cost=0.
+        let mock_dian = axum::Router::new()
+            .route(
+                "/api/portal/auth/browser-challenge",
+                get(|| async { Json(json!({ "code": "ok", "proof": "pf-w20", "ttl": 600 })) }),
+            )
+            .route(
+                "/api/portal/auth/browser-session",
+                post(|| async {
+                    (
+                        [(
+                            axum::http::header::SET_COOKIE,
+                            "__Host-portal_browser=bsid-w20; Path=/",
+                        )],
+                        Json(json!({
+                            "code": "ok",
+                            "server_time_ms": Utc::now().timestamp_millis(),
+                            "ttl": 600
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/portal/auth/policy",
+                get(|| async { Json(json!({ "code": "ok" })) }),
+            )
+            .route(
+                "/api/portal/me/entitlements",
+                get(|| async { Json(json!({ "code": "ok" })) }),
+            )
+            .route(
+                "/api/portal/unlock",
+                post(|| async {
+                    Json(json!({
+                        "code": "points_insufficient",
+                        "message": "账号剩余 0 积分不足，超出每日预算"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_base = format!("http://{}", listener.local_addr().unwrap());
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_dian).await;
+        });
+
+        let (_dir, state, _app, _tok) = setup().await;
+        state
+            .drivers
+            .register("115", Arc::new(MockShareDriver::new(false)));
+        {
+            let mut cfg = state.config.write();
+            let mut extra = std::collections::BTreeMap::new();
+            extra.insert("auto_unlock_paid".into(), serde_yaml_ng::Value::Bool(false));
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "dian115-w20-budget".into(),
+                plugin_type: "dian115".into(),
+                name: "Dian115Budget".into(),
+                base_url: mock_base,
+                token: "tok-w20-budget".into(),
+                enabled: true,
+                extra,
+                ..Default::default()
+            });
+        }
+
+        let movie = test_media_row("movie", 157336, "Interstellar", 2014, "2014-11-07");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&movie, &[], "115")
+            .await
+            .unwrap();
+
+        let paid_cand = CandidateInput {
+            fingerprint: "fp-w20-paid-blocked".into(),
+            source_instance_id: "dian115-w20-budget".into(),
+            source_kind: "cloud_share".into(),
+            provider: "dian115".into(),
+            external_id: "dian115:share:9100".into(),
+            title: "Interstellar.2014.2160p.WEB-DL.H265.CHS.mkv".into(),
+            tmdb_id: 157336,
+            download_url: String::new(),
+            size_bytes: 15_000_000_000,
+            requires_unlock: true,
+            unlock_cost: 10,
+            unlocked: false,
+            ..Default::default()
+        };
+        let free_unknown_cand = CandidateInput {
+            fingerprint: "fp-w20-unlock-budget".into(),
+            source_instance_id: "dian115-w20-budget".into(),
+            source_kind: "cloud_share".into(),
+            provider: "dian115".into(),
+            external_id: "dian115:share:9101".into(),
+            title: "Interstellar.2014.1080p.WEB-DL.H265.CHS.mkv".into(),
+            tmdb_id: 157336,
+            download_url: String::new(),
+            size_bytes: 8_000_000_000,
+            requires_unlock: true,
+            unlock_cost: 0,
+            unlocked: false,
+            ..Default::default()
+        };
+
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            157336,
+            &[paid_cand, free_unknown_cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.delivered_count, 0);
+        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        let unlock_att = attempts
+            .iter()
+            .find(|a| a.candidate_fingerprint == "fp-w20-unlock-budget")
+            .expect("dian115_unlock attempt must be recorded");
+        assert_eq!(unlock_att.delivery_method, "dian115_unlock");
+        assert!(
+            unlock_att.failure_reason.contains("自动积分解锁")
+                || unlock_att.failure_reason.contains("积分不足")
+                || unlock_att.failure_reason.contains("每日预算"),
+            "unexpected dian115_unlock failure_reason: {}",
+            unlock_att.failure_reason
+        );
+        assert!(
+            !unlock_att.blacklisted,
+            "dian115_unlock budget/policy block must NOT blacklist candidate: {unlock_att:?}"
+        );
+        assert!(
+            !attempts
+                .iter()
+                .any(|a| a.candidate_fingerprint == "fp-w20-paid-blocked"),
+            "paid candidate with unlock_cost>0 should be filtered by allow_paid_lazy_unlock=false"
+        );
+        srv_handle.abort();
+
+        // 3. cloud_offline returning "offline item rejected" MUST blacklist = true
+        let (_dir2, state2, _app2, _tok2) = setup().await;
+        state2.drivers.register(
+            "115",
+            Arc::new(Wave20MockDriver::new(Err(HexError::upstream(
+                "offline item rejected",
+            )))),
+        );
+        let movie2 = test_media_row("movie", 603, "The Matrix", 1999, "1999-03-31");
+        let sub2 = state2
+            .subscription
+            .subscribe_media(&movie2, &[], "115")
+            .await
+            .unwrap();
+        let bad_mag = CandidateInput {
+            fingerprint: "fp-w20-offline-rejected".into(),
+            source_kind: "magnet".into(),
+            provider: "public_bt".into(),
+            title: "The.Matrix.1999.2160p.WEB-DL.H265.CHS.mkv".into(),
+            tmdb_id: 603,
+            download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            size_bytes: 9_000_000_000,
+            ..Default::default()
+        };
+        let out2 = execute_subscription_dispatch_with_options(
+            &state2,
+            sub2,
+            603,
+            &[bad_mag],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.delivered_count, 0);
+        let atts2 = state2.store.list_subscription_attempts(sub2, 10).await.unwrap();
+        let off_att = atts2
+            .iter()
+            .find(|a| a.candidate_fingerprint == "fp-w20-offline-rejected")
+            .expect("cloud_offline rejected attempt must be recorded");
+        assert_eq!(off_att.delivery_method, "cloud_offline");
+        assert!(
+            off_att.blacklisted,
+            "cloud_offline returning 'offline item rejected' must be blacklisted: {off_att:?}"
+        );
+
+        // 4. pt_upload downloader offline / connection refused MUST NOT blacklist
+        struct MockOfflineDownloader;
+        #[async_trait]
+        impl hexgate_sources::DownloaderClient for MockOfflineDownloader {
+            fn id(&self) -> &str {
+                "qb-offline"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> HexResult<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(Vec::new())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> HexResult<()> {
+                Err(HexError::upstream("downloader offline: connection refused"))
+            }
+            async fn add_url_with_options(
+                &self,
+                _url: &str,
+                _opts: &AddTorrentOptions,
+            ) -> HexResult<hexgate_sources::downloaders::SubmitTorrentResult> {
+                Err(HexError::upstream("downloader offline: connection refused"))
+            }
+            async fn pause(&self, _hashes: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn delete(&self, _hashes: &[String], _delete_files: bool) -> HexResult<()> {
+                Ok(())
+            }
+        }
+
+        let (_dir3, state3, _app3, _tok3) = setup().await;
+        state3.downloaders.insert(
+            "qb-offline".into(),
+            Arc::new(MockOfflineDownloader) as Arc<dyn hexgate_sources::DownloaderClient>,
+        );
+        let movie3 = test_media_row("movie", 550, "Fight Club", 1999, "1999-10-15");
+        let sub3 = state3
+            .subscription
+            .subscribe_media(&movie3, &[], "115")
+            .await
+            .unwrap();
+        let pt_cand = CandidateInput {
+            fingerprint: "fp-w20-pt-dl-offline".into(),
+            source_kind: "pt".into(),
+            provider: "pt".into(),
+            title: "Fight.Club.1999.2160p.WEB-DL.H265.CHS.mkv".into(),
+            tmdb_id: 550,
+            download_url: "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98".into(),
+            size_bytes: 9_000_000_000,
+            ..Default::default()
+        };
+        let out3 = execute_subscription_dispatch_with_options(
+            &state3,
+            sub3,
+            550,
+            &[pt_cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out3.delivered_count, 0);
+        let atts3 = state3.store.list_subscription_attempts(sub3, 10).await.unwrap();
+        let pt_att = atts3
+            .iter()
+            .find(|a| a.candidate_fingerprint == "fp-w20-pt-dl-offline")
+            .expect("pt_upload failed attempt must be recorded");
+        assert_eq!(pt_att.delivery_method, "pt_upload");
+        assert!(
+            !pt_att.blacklisted,
+            "pt_upload downloader offline/connection refused must NOT blacklist: {pt_att:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave20_d3_p1_3_resolve_batch_active_part_nums_isolated_per_wanted_id() {
+        let opts = PartFollowupOptions::default();
+
+        // Case 1: S09E01(上).mkv + S09E02.mkv => E01 keeps [1], E02 has no parts (empty)
+        let units_a = vec![(101_i64, 9_i64, 1_i64), (102_i64, 9_i64, 2_i64)];
+        let files_a = vec![
+            "Variety.Show.S09E01(上).1080p.mkv".to_owned(),
+            "Variety.Show.S09E02.1080p.mkv".to_owned(),
+        ];
+        let map_a = resolve_batch_active_part_nums("Variety Show S09", &files_a, &[], &units_a, &opts);
+        assert_eq!(map_a.get(&101).cloned().unwrap_or_default(), vec![1]);
+        assert!(
+            map_a.get(&102).cloned().unwrap_or_default().is_empty(),
+            "full episode E02 must not inherit part from E01: {map_a:?}"
+        );
+
+        // Case 2: S09E01(上).mkv + S09E02(下).mkv => E01 is [1], E02 is [3], zero cross-contamination
+        let files_b = vec![
+            "Variety.Show.S09E01(上).1080p.mkv".to_owned(),
+            "Variety.Show.S09E02(下).1080p.mkv".to_owned(),
+        ];
+        let map_b = resolve_batch_active_part_nums("Variety Show S09", &files_b, &[], &units_a, &opts);
+        assert_eq!(map_b.get(&101).cloned().unwrap_or_default(), vec![1]);
+        assert_eq!(map_b.get(&102).cloned().unwrap_or_default(), vec![3]);
+
+        // Case 3: Single-unit batch where filename has no episode number falls back safely to that sole wanted_id
+        let single_unit = vec![(201_i64, 9_i64, 1_i64)];
+        let map_single = resolve_batch_active_part_nums(
+            "Variety Show S09E01",
+            &["Part2.1080p.mkv".to_owned()],
+            &[],
+            &single_unit,
+            &opts,
+        );
+        assert_eq!(map_single.get(&201).cloned().unwrap_or_default(), vec![2]);
+
+        // End-to-end verification through execute_subscription_dispatch_with_options with multi-episode selective shares
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(Wave20MockDriver::new(Ok("queued".into())));
+        {
+            let mut listings = drv.share_listings.lock().unwrap();
+            listings.insert(
+                "sw_part_mix_a".to_owned(),
+                vec![
+                    VfsFile {
+                        id: "fid_e1".into(),
+                        name: "Hello.Saturday.S09E01(上).1080p.WEB-DL.mkv".into(),
+                        size: 1_500_000_000,
+                        is_dir: false,
+                        ..Default::default()
+                    },
+                    VfsFile {
+                        id: "fid_e2".into(),
+                        name: "Hello.Saturday.S09E02.1080p.WEB-DL.mkv".into(),
+                        size: 2_500_000_000,
+                        is_dir: false,
+                        ..Default::default()
+                    },
+                ],
+            );
+            listings.insert(
+                "sw_part_mix_b".to_owned(),
+                vec![
+                    VfsFile {
+                        id: "fid_e3".into(),
+                        name: "Hello.Saturday.S09E03(上).1080p.WEB-DL.mkv".into(),
+                        size: 1_500_000_000,
+                        is_dir: false,
+                        ..Default::default()
+                    },
+                    VfsFile {
+                        id: "fid_e4".into(),
+                        name: "Hello.Saturday.S09E04(下).1080p.WEB-DL.mkv".into(),
+                        size: 1_500_000_000,
+                        is_dir: false,
+                        ..Default::default()
+                    },
+                ],
+            );
+        }
+        state.drivers.register("115", drv);
+
+        let variety = test_media_row("tv", 88909, "Hello Saturday", 2024, "2024-01-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&variety, &[(9, 4)], "115")
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        let wid_of = |ep: i64| {
+            wanted
+                .iter()
+                .find(|w| w.season_number == 9 && w.episode_number == ep)
+                .unwrap()
+                .id
+        };
+
+        let pack_a = CandidateInput {
+            fingerprint: "fp-w20-part-pack-a".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            title: "Hello.Saturday.S09E01-E02.1080p.WEB-DL.CHS".into(),
+            tmdb_id: 88909,
+            download_url: "https://115cdn.com/s/sw_part_mix_a?password=1111".into(),
+            receive_code: "1111".into(),
+            size_bytes: 4_000_000_000,
+            ..Default::default()
+        };
+        let pack_b = CandidateInput {
+            fingerprint: "fp-w20-part-pack-b".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            title: "Hello.Saturday.S09E03-E04.1080p.WEB-DL.CHS".into(),
+            tmdb_id: 88909,
+            download_url: "https://115cdn.com/s/sw_part_mix_b?password=2222".into(),
+            receive_code: "2222".into(),
+            size_bytes: 3_000_000_000,
+            ..Default::default()
+        };
+
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            88909,
+            &[pack_a, pack_b],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.delivered_count, 4, "deliveries={:?}", out.deliveries);
+
+        let sel1 = load_wanted_selection_state(&state.store, wid_of(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let sel2 = load_wanted_selection_state(&state.store, wid_of(2))
+            .await
+            .unwrap()
+            .unwrap();
+        let sel3 = load_wanted_selection_state(&state.store, wid_of(3))
+            .await
+            .unwrap()
+            .unwrap();
+        let sel4 = load_wanted_selection_state(&state.store, wid_of(4))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(sel1.active_part_nums, vec![1], "E01(上) must keep [1]");
+        assert!(sel2.active_part_nums.is_empty(), "E02 full must have []");
+        assert_eq!(sel3.active_part_nums, vec![1], "E03(上) must keep [1]");
+        assert_eq!(sel4.active_part_nums, vec![3], "E04(下) must keep [3]");
+    }
+
+    #[tokio::test]
+    async fn wave20_d4_p1_2_resource_and_dian115_res_preview_and_transfer_recognition() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Pre-recognition helpers must accept both `resource:<rid>` and legacy `dian115-res:<rid>`
+        assert!(is_115_share_source("cloud_share", "", "", "resource:500"));
+        assert!(is_115_share_source("cloud_share", "nullbr", "", "resource:500"));
+        assert!(is_115_share_source("cloud_share", "", "", "dian115-res:500"));
+        assert!(is_115_share_source("cloud_share", "nullbr", "", "DIAN115-RES:500"));
+        assert!(!is_115_share_source("cloud_share", "quark", "https://pan.quark.cn/s/abc", "quark:500"));
+
+        let raw_res = SourceItem {
+            external_id: "resource:500".into(),
+            ..Default::default()
+        };
+        let raw_legacy = SourceItem {
+            external_id: "dian115-res:500".into(),
+            ..Default::default()
+        };
+        assert_eq!(normalize_active_source_kind(&raw_res, "dian115"), "cloud_share");
+        assert_eq!(normalize_active_source_kind(&raw_legacy, "dian115"), "cloud_share");
+
+        // 2. End-to-end preview (/api/sources/share-preview) & transfer (/api/sources/dispatch)
+        //    with empty download_url and external_id = "resource:500" / "dian115-res:500"
+        let unlock_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = unlock_hits.clone();
+        let mock_dian = axum::Router::new()
+            .route(
+                "/api/portal/auth/browser-challenge",
+                get(|| async { Json(json!({ "code": "ok", "proof": "pf-res500", "ttl": 600 })) }),
+            )
+            .route(
+                "/api/portal/auth/browser-session",
+                post(|| async {
+                    (
+                        [(
+                            axum::http::header::SET_COOKIE,
+                            "__Host-portal_browser=bsid-res500; Path=/",
+                        )],
+                        Json(json!({
+                            "code": "ok",
+                            "server_time_ms": Utc::now().timestamp_millis(),
+                            "ttl": 600
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/portal/auth/policy",
+                get(|| async { Json(json!({ "code": "ok" })) }),
+            )
+            .route(
+                "/api/portal/me/entitlements",
+                get(|| async { Json(json!({ "code": "ok" })) }),
+            )
+            .route(
+                "/api/portal/resource-detail",
+                get(|| async {
+                    Json(json!({
+                        "code": "ok",
+                        "resource": { "id": 500, "media_type": "movie", "tmdb_id": 27205, "title": "Inception" },
+                        "shares": [{
+                            "id": 5001,
+                            "resource_id": 500,
+                            "status": "active",
+                            "share_kind": "115",
+                            "unlock_cost": 0,
+                            "is_unlocked": false
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/portal/unlock",
+                post(move || {
+                    let hits = hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "code": "ok",
+                            "owner": true,
+                            "already": false,
+                            "unlock": { "cost_points": 0, "owner": true },
+                            "payload": {
+                                "url_115": "https://115cdn.com/s/sw_res500_ok",
+                                "receive_code": "abcd",
+                                "share_kind": "115",
+                                "offline_type": ""
+                            }
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_base = format!("http://{}", listener.local_addr().unwrap());
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_dian).await;
+        });
+
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(Wave20MockDriver::new(Ok("queued".into())));
+        drv.share_listings.lock().unwrap().insert(
+            "sw_res500_ok".to_owned(),
+            vec![VfsFile {
+                id: "fid_res500".into(),
+                name: "Inception.2010.2160p.mkv".into(),
+                size: 10_000_000_000,
+                is_dir: false,
+                ..Default::default()
+            }],
+        );
+        state.drivers.register("115", drv.clone());
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "dian115-res500".into(),
+                plugin_type: "dian115".into(),
+                name: "Dian115Res500".into(),
+                base_url: mock_base,
+                token: "tok-res500".into(),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+
+        for ext_id in ["resource:500", "dian115-res:500"] {
+            let (st_prev, body_prev) = call_api(
+                &app,
+                "POST",
+                "/api/sources/share-preview",
+                &tok,
+                Some(json!({
+                    "storage_id": "115",
+                    "share_url": "",
+                    "source_instance_id": "dian115-res500",
+                    "external_id": ext_id
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_prev,
+                StatusCode::OK,
+                "share-preview must succeed for external_id={ext_id}: {body_prev}"
+            );
+            assert!(
+                body_prev["share_url"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("https://115cdn.com/s/sw_res500_ok"),
+                "unexpected share_url: {body_prev}"
+            );
+            assert_eq!(body_prev["receive_code"], "abcd");
+            assert_eq!(body_prev["files"].as_array().unwrap().len(), 1);
+
+            let (st_tx, body_tx) = call_api(
+                &app,
+                "POST",
+                "/api/sources/dispatch",
+                &tok,
+                Some(json!({
+                    "action": "share_transfer",
+                    "storage_id": "115",
+                    "save_path": "/HexGate收件箱",
+                    "item": {
+                        "source_instance_id": "dian115-res500",
+                        "external_id": ext_id,
+                        "source_kind": "cloud_share",
+                        "provider": "dian115",
+                        "title": "Inception.2010.2160p.mkv",
+                        "download_url": ""
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_tx,
+                StatusCode::OK,
+                "share_transfer dispatch must succeed for external_id={ext_id}: {body_tx}"
+            );
+        }
+
+        assert!(
+            unlock_hits.load(Ordering::SeqCst) >= 1,
+            "lazy unlock endpoint must have been invoked"
+        );
+        let rx = drv.received.lock().unwrap().clone();
+        assert_eq!(rx.len(), 2, "both resource:500 and dian115-res:500 must transfer");
+        assert!(rx.iter().all(|(sc, rc)| sc == "sw_res500_ok" && rc == "abcd"));
+
+        srv_handle.abort();
     }
 }

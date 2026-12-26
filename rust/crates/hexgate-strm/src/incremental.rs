@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -249,21 +249,180 @@ fn matches_ext_set(name: &str, exts: &std::collections::HashSet<String>) -> bool
         .is_some_and(|ext| exts.contains(&ext))
 }
 
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Iteratively strip known 115 storage/account prefixes (`storage:`, `plugin:`, `115:`, `p115:`,
+/// `dual115:`, `115open:`, `cookie:`) so task `storage_name` values normalize consistently.
+fn strip_115_account_prefixes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = strip_ascii_prefix_ci(s, "storage:")
+            .or_else(|| strip_ascii_prefix_ci(s, "plugin:"))
+            .or_else(|| strip_ascii_prefix_ci(s, "115:"))
+            .or_else(|| strip_ascii_prefix_ci(s, "p115:"))
+            .or_else(|| strip_ascii_prefix_ci(s, "dual115:"))
+            .or_else(|| strip_ascii_prefix_ci(s, "115open:"))
+            .or_else(|| strip_ascii_prefix_ci(s, "cookie:"))
+        {
+            s = rest.trim();
+        } else {
+            return s;
+        }
+    }
+}
+
+fn is_generic_115_alias(raw: &str) -> bool {
+    let s = raw.trim();
+    s.is_empty()
+        || s.eq_ignore_ascii_case("115")
+        || s.eq_ignore_ascii_case("p115")
+        || s.eq_ignore_ascii_case("dual115")
+        || s.eq_ignore_ascii_case("115open")
+}
+
+fn extract_explicit_uid(raw: &str) -> Option<&str> {
+    let s = strip_115_account_prefixes(raw);
+    if let Some(rest) = strip_ascii_prefix_ci(s, "uid:") {
+        let trimmed = rest.trim();
+        let head = trimmed.split('_').next().unwrap_or(trimmed).trim();
+        if !head.is_empty() {
+            return Some(head);
+        }
+    }
+    let without_close = s.strip_suffix(')')?;
+    let open_idx = without_close.rfind('(')?;
+    let inner = without_close[open_idx + 1..].trim();
+    let uid_rest = strip_ascii_prefix_ci(inner, "uid")?;
+    if !uid_rest.starts_with(char::is_whitespace) && !uid_rest.starts_with(':') {
+        return None;
+    }
+    let uid = uid_rest.trim_start_matches([':', ' ', '\t']).trim();
+    let head = uid.split('_').next().unwrap_or(uid).trim();
+    if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+/// Build an isolated life-event deduplication scope key for single-task incremental sync so
+/// per-task event consumption never writes into the shared account-level `account_key` scope.
+pub fn scoped_task_life_event_key(account_key: &str, task_key: &str) -> String {
+    format!("{}::task::{}", account_key.trim(), task_key.trim())
+}
+
 fn task_belongs_to_account(task: &StrmTaskConfig, target: &AccountSyncTarget) -> bool {
     let stype = task.storage_type.trim();
-    if !stype.is_empty()
-        && !stype.eq_ignore_ascii_case("115")
-        && !stype.eq_ignore_ascii_case("115open")
-    {
+    if !stype.is_empty() && !is_generic_115_alias(stype) {
         return false;
     }
-    let sname = task.storage_name.trim();
-    if sname.is_empty() || sname.eq_ignore_ascii_case("115") {
+    let raw_sname = task.storage_name.trim();
+    let clean_sname = strip_115_account_prefixes(raw_sname);
+    if is_generic_115_alias(clean_sname) {
         return target.is_default;
     }
-    sname.eq_ignore_ascii_case(target.account_name.trim())
-        || sname.eq_ignore_ascii_case(target.account_key.trim())
-        || sname.eq_ignore_ascii_case(target.driver.account_name().trim())
+
+    let target_candidates = [
+        target.account_name.trim(),
+        strip_115_account_prefixes(&target.account_name),
+        target.account_key.trim(),
+        strip_115_account_prefixes(&target.account_key),
+        target.driver.account_name().trim(),
+        strip_115_account_prefixes(target.driver.account_name()),
+    ];
+    if target_candidates
+        .iter()
+        .any(|cand| !cand.is_empty() && clean_sname.eq_ignore_ascii_case(cand))
+    {
+        return true;
+    }
+
+    if let Some(task_uid) = extract_explicit_uid(raw_sname) {
+        for cand in [
+            target.account_key.as_str(),
+            target.account_name.as_str(),
+            target.driver.account_name(),
+        ] {
+            if let Some(cand_uid) = extract_explicit_uid(cand)
+                && task_uid.eq_ignore_ascii_case(cand_uid)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn event_touches_snapshot(
+    snap: &crate::baseline::BaselineSnapshot,
+    ev: &BehaviorEvent,
+) -> bool {
+    match ev.event_type {
+        // Directory creation
+        17 => {
+            snap.dir_map.contains_key(&ev.parent_id)
+                && !ev.file_id.is_empty()
+                && !ev.file_name.is_empty()
+        }
+        // Directory copy
+        18 => snap.dir_map.contains_key(&ev.parent_id) || snap.dir_map.contains_key(&ev.file_id),
+        // File additions (offline done, upload, share receive, copy)
+        1 | 2 | 14 | 23 => {
+            if matches!(ev.event_type, 14 | 23) && ev.sha1.trim().is_empty() {
+                snap.dir_map.contains_key(&ev.parent_id) || snap.dir_map.contains_key(&ev.file_id)
+            } else {
+                snap.dir_map.contains_key(&ev.parent_id) && !ev.file_name.is_empty()
+            }
+        }
+        // Move
+        5 | 6 => {
+            snap.dir_map.contains_key(&ev.file_id)
+                || snap.file_map.contains_key(&ev.file_id)
+                || (snap.dir_map.contains_key(&ev.parent_id)
+                    && (ev.sha1.trim().is_empty() || !ev.file_name.is_empty()))
+        }
+        // Rename
+        24 => snap.dir_map.contains_key(&ev.file_id) || snap.file_map.contains_key(&ev.file_id),
+        // Delete
+        22 => {
+            snap.dir_map.contains_key(&ev.file_id)
+                || snap.file_map.contains_key(&ev.file_id)
+                || (snap.dir_map.contains_key(&ev.parent_id) && !ev.file_name.is_empty())
+        }
+        // Extract / Recycle restore / Directory rename
+        7 | 19 | 20 => {
+            snap.dir_map.contains_key(&ev.parent_id) || snap.dir_map.contains_key(&ev.file_id)
+        }
+        _ => false,
+    }
+}
+
+struct TaskApplyOutcome {
+    needs_full_rescan: bool,
+    snap_dirty: bool,
+    matched_event_ids: Vec<String>,
+    claimed_event_ids: Vec<String>,
+}
+
+fn task_identity_tuple(
+    task: &StrmTaskConfig,
+    global_cfg: &StrmConfig,
+) -> (String, String, String) {
+    (
+        task.name.trim().to_owned(),
+        normalize_cloud_path(&task.path),
+        normalize_baseline_output_dir(&effective_output_dir(task, global_cfg)),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +478,7 @@ impl IncrementalSyncer {
                     global_cfg,
                     &scoped_tasks,
                     true,
+                    Some(acct),
                 )
                 .await?;
             reports.push(rep);
@@ -345,8 +505,382 @@ impl IncrementalSyncer {
             global_cfg,
             &scoped_tasks,
             true,
+            Some(account),
         )
         .await
+    }
+
+    /// Poll and incrementally synchronize a single STRM task in complete isolation from the
+    /// account-level shared `strm_life_event_state` cursor and dedup scope.
+    ///
+    /// - Uses the task's own baseline cursor (`snap.cursor`) rather than reading or advancing
+    ///   `strm_life_event_state(account_key)`.
+    /// - Deduplicates processed events under a task-scoped key (`"{account_key}::task::{task_key}"`)
+    ///   and only for events that actually match this task's subtree, never marking sibling tasks'
+    ///   events as processed under the shared `account_key`.
+    /// - Persists the advanced cursor back onto the task's own baseline snapshot upon completion.
+    pub async fn poll_and_sync_single_task(
+        &self,
+        account: &AccountSyncTarget,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+    ) -> Result<IncrementalReport> {
+        let account_key = resolve_account_key(&account.account_key, account.driver.as_ref());
+        let effective_gen = self
+            .generator
+            .resolve_binding_generation(account.binding_generation)
+            .await;
+
+        let mut report = IncrementalReport {
+            account_key: account_key.clone(),
+            ..Default::default()
+        };
+
+        if !task.enabled {
+            return Ok(report);
+        }
+
+        let effective_task = resolve_effective_task_for_driver(task, account.driver.as_ref());
+        let task = &effective_task;
+        let eff_output_dir = effective_output_dir(task, global_cfg);
+
+        let trimmed_name = task.name.trim();
+        let name_dup_in_cfg = !trimmed_name.is_empty()
+            && global_cfg
+                .tasks
+                .iter()
+                .filter(|other| other.name.trim() == trimmed_name)
+                .count()
+                > 1;
+        let key_scope = if trimmed_name.is_empty() || name_dup_in_cfg {
+            BaselineKeyScope::PathIsolated
+        } else {
+            BaselineKeyScope::Scoped
+        };
+
+        let (baseline_key, loaded_meta) = self
+            .load_task_baseline(
+                &account_key,
+                account.driver.account_name(),
+                task,
+                &eff_output_dir,
+                key_scope,
+            )
+            .await?;
+
+        let generation_matches = loaded_meta.as_ref().is_some_and(|m| {
+            m.binding_generation <= 0 || m.binding_generation == effective_gen
+        });
+        let loaded_snap = if generation_matches {
+            loaded_meta.map(|m| m.snapshot)
+        } else {
+            if let Some(stale) = loaded_meta {
+                warn!(
+                    task = %task.name,
+                    account = %account_key,
+                    old_gen = stale.binding_generation,
+                    new_gen = effective_gen,
+                    "binding_generation changed; invalidating stale STRM baseline"
+                );
+                let _ = self.store.delete_strm_baseline(&baseline_key).await;
+            }
+            None
+        };
+
+        let now_unix = chrono::Utc::now().timestamp();
+        let all_output_dirs: Vec<String> = global_cfg
+            .tasks
+            .iter()
+            .map(|t| effective_output_dir(t, global_cfg))
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let Some(mut snap) = loaded_snap.filter(|s| s.is_valid_for_incremental(now_unix)) else {
+            // No valid baseline yet: capture pre-scan cursor if possible, then build baseline via full scan.
+            let pre_scan_cursor = match account.driver.list_changes(0, 1).await {
+                Ok(seed) => seed.first().and_then(|first| {
+                    if first.id > 0 {
+                        Some(format!("id:{}", first.id))
+                    } else if first.update_time > 0 {
+                        Some(first.update_time.to_string())
+                    } else {
+                        None
+                    }
+                }),
+                Err(_) => None,
+            };
+            report.triggered_full_fallback = true;
+            let run_opts = StrmRunOptions {
+                all_output_dirs,
+                cancel: None,
+                account_key: Some(account_key.clone()),
+                baseline_task_key: Some(baseline_key.clone()),
+                system_host: self.generator.system_host(),
+                redirect_port: 0,
+            };
+            let r = self
+                .generator
+                .run_task_with_options(
+                    account.driver.clone(),
+                    global_cfg,
+                    task,
+                    effective_gen,
+                    run_opts,
+                )
+                .await?;
+            if let Some(ref cur) = pre_scan_cursor {
+                self.update_baseline_cursor_after_full_scan(
+                    &account_key,
+                    &baseline_key,
+                    &eff_output_dir,
+                    effective_gen,
+                    cur,
+                )
+                .await;
+            }
+            report.added_entries.extend(r.added_entries.iter().cloned());
+            report.removed_paths.extend(r.removed_paths.iter().cloned());
+            report.strm_reports.push(r);
+            return Ok(report);
+        };
+
+        let prev_cursor_raw = if !snap.cursor.trim().is_empty() {
+            snap.cursor.trim().to_owned()
+        } else if snap.captured_at > 0 {
+            snap.captured_at.to_string()
+        } else {
+            String::new()
+        };
+        let prev_cursor = parse_cursor(&prev_cursor_raw);
+
+        // If the task baseline has no cursor yet, seed ONLY this task's baseline cursor (no full scan,
+        // no mutation of account-level shared `strm_life_event_state`).
+        if matches!(prev_cursor, CursorKind::Empty) {
+            let seed_events = account.driver.list_changes(0, 1).await?;
+            report.polled_events = seed_events.len();
+            let seed_cursor = if let Some(first) = seed_events.first() {
+                if first.id > 0 {
+                    format!("id:{}", first.id)
+                } else if first.update_time > 0 {
+                    first.update_time.to_string()
+                } else {
+                    chrono::Utc::now().timestamp().to_string()
+                }
+            } else {
+                chrono::Utc::now().timestamp().to_string()
+            };
+            snap.task_key = baseline_key.clone();
+            snap.cursor = seed_cursor.clone();
+            save_baseline_snapshot(
+                &self.store,
+                &account_key,
+                &eff_output_dir,
+                effective_gen,
+                &snap.root_dir_id,
+                &snap,
+            )
+            .await?;
+            info!(
+                account = %account_key,
+                task = %task.name,
+                cursor = %seed_cursor,
+                generation = effective_gen,
+                "seeded isolated task-level STRM cursor on first run (no full scan)"
+            );
+            return Ok(report);
+        }
+
+        let (all_events, polled_events, truncated) = self
+            .paginate_life_events(&account_key, account.driver.as_ref(), prev_cursor)
+            .await?;
+        report.polled_events = polled_events;
+
+        let mut newest_id: i64 = match prev_cursor {
+            CursorKind::EventId(id) => id,
+            _ => 0,
+        };
+        let mut newest_ts: i64 = match prev_cursor {
+            CursorKind::LegacyTimestamp(ts) => ts,
+            _ => 0,
+        };
+        let mut ignored_count = 0_usize;
+        let mut pending_relevant: Vec<(String, BehaviorEvent)> = Vec::new();
+
+        for ev in all_events {
+            if ev.id > newest_id {
+                newest_id = ev.id;
+            }
+            if ev.update_time > newest_ts {
+                newest_ts = ev.update_time;
+            }
+            let ev_id = if ev.id > 0 {
+                ev.id.to_string()
+            } else {
+                format!("{}:{}:{}", ev.update_time, ev.event_type, ev.file_id)
+            };
+            if is_strm_relevant_event_type(ev.event_type) {
+                pending_relevant.push((ev_id, ev));
+            } else {
+                ignored_count += 1;
+            }
+        }
+
+        let newest_cursor = if newest_id > 0 {
+            format!("id:{newest_id}")
+        } else if newest_ts > 0 {
+            newest_ts.to_string()
+        } else {
+            prev_cursor_raw.clone()
+        };
+        report.ignored_events = ignored_count;
+
+        if pending_relevant.is_empty() && !truncated {
+            if !newest_cursor.is_empty() && snap.cursor != newest_cursor {
+                snap.task_key = baseline_key.clone();
+                snap.cursor = newest_cursor;
+                if let Err(e) = save_baseline_snapshot(
+                    &self.store,
+                    &account_key,
+                    &eff_output_dir,
+                    effective_gen,
+                    &snap.root_dir_id,
+                    &snap,
+                )
+                .await
+                {
+                    warn!(task = %task.name, error = %e, "failed to advance isolated task STRM baseline cursor");
+                }
+            }
+            return Ok(report);
+        }
+
+        pending_relevant.sort_by_key(|(_, ev)| (ev.update_time, ev.id));
+
+        let strm_exts = build_ext_set(&global_cfg.strm_exts);
+        let meta_exts = build_ext_set(&global_cfg.metadata_exts);
+        let dedup_scope = scoped_task_life_event_key(&account_key, &baseline_key);
+
+        let mut needs_full_rescan = truncated;
+        let mut claimed_for_rollback: Vec<String> = Vec::new();
+
+        if !truncated {
+            let mut task_report = StrmRunReport {
+                task_name: task.name.clone(),
+                ..Default::default()
+            };
+            let outcome = self
+                .apply_events_to_task_snapshot(
+                    &account.driver,
+                    global_cfg,
+                    task,
+                    effective_gen,
+                    &strm_exts,
+                    &meta_exts,
+                    &mut snap,
+                    &pending_relevant,
+                    Some(&dedup_scope),
+                    &mut task_report,
+                    &mut report.incremental_applied,
+                )
+                .await?;
+            needs_full_rescan = outcome.needs_full_rescan;
+            report.new_events = outcome.claimed_event_ids.len();
+            claimed_for_rollback = outcome.claimed_event_ids;
+
+            if !needs_full_rescan {
+                if outcome.snap_dirty || (!newest_cursor.is_empty() && snap.cursor != newest_cursor)
+                {
+                    snap.task_key = baseline_key.clone();
+                    if !newest_cursor.is_empty() {
+                        snap.cursor = newest_cursor.clone();
+                    }
+                    if let Err(e) = save_baseline_snapshot(
+                        &self.store,
+                        &account_key,
+                        &eff_output_dir,
+                        effective_gen,
+                        &snap.root_dir_id,
+                        &snap,
+                    )
+                    .await
+                    {
+                        warn!(task = %task.name, error = %e, "failed to save isolated incremental STRM baseline");
+                    }
+                }
+                if task_report.strm_written > 0
+                    || task_report.orphans_deleted > 0
+                    || task_report.metadata_downloaded > 0
+                {
+                    report
+                        .added_entries
+                        .extend(task_report.added_entries.iter().cloned());
+                    report
+                        .removed_paths
+                        .extend(task_report.removed_paths.iter().cloned());
+                    report.strm_reports.push(task_report);
+                }
+            }
+        }
+
+        if needs_full_rescan {
+            report.triggered_full_fallback = true;
+            let run_opts = StrmRunOptions {
+                all_output_dirs,
+                cancel: None,
+                account_key: Some(account_key.clone()),
+                baseline_task_key: Some(baseline_key.clone()),
+                system_host: self.generator.system_host(),
+                redirect_port: 0,
+            };
+            match self
+                .generator
+                .run_task_with_options(
+                    account.driver.clone(),
+                    global_cfg,
+                    task,
+                    effective_gen,
+                    run_opts,
+                )
+                .await
+            {
+                Ok(r) => {
+                    if !newest_cursor.is_empty() {
+                        self.update_baseline_cursor_after_full_scan(
+                            &account_key,
+                            &baseline_key,
+                            &eff_output_dir,
+                            effective_gen,
+                            &newest_cursor,
+                        )
+                        .await;
+                    }
+                    report.added_entries.extend(r.added_entries.iter().cloned());
+                    report.removed_paths.extend(r.removed_paths.iter().cloned());
+                    report.strm_reports.push(r);
+                }
+                Err(e) => {
+                    if !claimed_for_rollback.is_empty() {
+                        let _ = self
+                            .store
+                            .unmark_life_events_processed(&dedup_scope, &claimed_for_rollback)
+                            .await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        info!(
+            account = %account_key,
+            task = %task.name,
+            generation = effective_gen,
+            new_events = report.new_events,
+            ignored_events = report.ignored_events,
+            incremental_applied = report.incremental_applied,
+            full_fallback = report.triggered_full_fallback,
+            "isolated single-task incremental STRM sync cycle complete"
+        );
+        Ok(report)
     }
 
     pub async fn poll_and_sync(
@@ -365,8 +899,85 @@ impl IncrementalSyncer {
             global_cfg,
             tasks,
             false,
+            None,
         )
         .await
+    }
+
+    async fn paginate_life_events(
+        &self,
+        account_key: &str,
+        driver: &dyn StorageDriver,
+        prev_cursor: CursorKind,
+    ) -> Result<(Vec<BehaviorEvent>, usize, bool)> {
+        let mut all_events: Vec<BehaviorEvent> = Vec::new();
+        let mut polled_events = 0_usize;
+        let mut reached_prev_cursor = false;
+        let mut truncated = false;
+
+        for page in 0..INCREMENTAL_MAX_PAGES {
+            let offset = page * INCREMENTAL_PAGE_LIMIT;
+            let batch = driver.list_changes(offset, INCREMENTAL_PAGE_LIMIT).await?;
+            let batch_len = batch.len();
+            polled_events += batch_len;
+            if batch_len == 0 {
+                reached_prev_cursor = true;
+                break;
+            }
+            for ev in batch {
+                let is_old = match prev_cursor {
+                    CursorKind::EventId(last_id) => ev.id > 0 && ev.id <= last_id,
+                    CursorKind::LegacyTimestamp(last_ts) => ev.update_time < last_ts,
+                    CursorKind::Empty => false,
+                };
+                if is_old {
+                    reached_prev_cursor = true;
+                    break;
+                }
+                all_events.push(ev);
+            }
+            if reached_prev_cursor || batch_len < INCREMENTAL_PAGE_LIMIT {
+                reached_prev_cursor = true;
+                break;
+            }
+        }
+        if !reached_prev_cursor {
+            truncated = true;
+            warn!(
+                account = account_key,
+                polled = polled_events,
+                "115 life-event pagination reached max pages; scheduling baseline rebuild"
+            );
+        }
+        Ok((all_events, polled_events, truncated))
+    }
+
+    async fn update_baseline_cursor_after_full_scan(
+        &self,
+        account_key: &str,
+        baseline_key: &str,
+        output_dir: &str,
+        effective_gen: i64,
+        cursor: &str,
+    ) {
+        if cursor.trim().is_empty() {
+            return;
+        }
+        if let Ok(Some(mut loaded)) =
+            load_baseline_snapshot_with_meta(&self.store, baseline_key).await
+            && loaded.snapshot.cursor != cursor
+        {
+            loaded.snapshot.cursor = cursor.to_owned();
+            let _ = save_baseline_snapshot(
+                &self.store,
+                account_key,
+                output_dir,
+                effective_gen,
+                &loaded.snapshot.root_dir_id,
+                &loaded.snapshot,
+            )
+            .await;
+        }
     }
 
     async fn load_task_baseline(
@@ -463,6 +1074,719 @@ impl IncrementalSyncer {
         Ok((target_key, None))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_events_to_task_snapshot(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        effective_gen: i64,
+        strm_exts: &HashSet<String>,
+        meta_exts: &HashSet<String>,
+        snap: &mut crate::baseline::BaselineSnapshot,
+        events: &[(String, BehaviorEvent)],
+        dedup_scope: Option<&str>,
+        task_report: &mut StrmRunReport,
+        report_incremental_applied: &mut usize,
+    ) -> Result<TaskApplyOutcome> {
+        struct AppliedAcc {
+            incremental_applied: usize,
+        }
+        let mut report = AppliedAcc {
+            incremental_applied: 0,
+        };
+        let mut snap_dirty = false;
+        let mut needs_full_rescan = false;
+        let mut matched_event_ids: Vec<String> = Vec::new();
+        let mut claimed_event_ids: Vec<String> = Vec::new();
+        let cache_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
+        let task_snap_cursor = parse_cursor(&snap.cursor);
+
+        for (ev_id, ev) in events {
+            if let CursorKind::EventId(last_id) = task_snap_cursor
+                && ev.id > 0
+                && ev.id <= last_id
+            {
+                continue;
+            }
+            if !event_touches_snapshot(snap, ev) {
+                continue;
+            }
+            if let Some(scope) = dedup_scope {
+                let is_new = self
+                    .store
+                    .mark_life_event_processed(
+                        scope,
+                        ev_id,
+                        &ev.event_type.to_string(),
+                        &ev.file_id,
+                        &ev.file_name,
+                    )
+                    .await?;
+                if !is_new {
+                    continue;
+                }
+                claimed_event_ids.push(ev_id.clone());
+            }
+            matched_event_ids.push(ev_id.clone());
+
+            match ev.event_type {
+                // Directory creation (empty new dir)
+                17 => {
+                    if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
+                        && !ev.file_id.is_empty()
+                        && !ev.file_name.is_empty()
+                    {
+                                let dir_path = join_cloud_path(&parent_path, &ev.file_name);
+                                let vf = VfsFile {
+                                    id: ev.file_id.clone(),
+                                    parent_id: ev.parent_id.clone(),
+                                    name: ev.file_name.clone(),
+                                    path: dir_path.clone(),
+                                    is_dir: true,
+                                    ..Default::default()
+                                };
+                                if let Some(row) =
+                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                {
+                                    let _ = self.store.upsert_remote_file(&row).await;
+                                }
+                                snap.dir_map.insert(ev.file_id.clone(), dir_path);
+                                snap_dirty = true;
+                            }
+                        }
+                        // Directory copy (18): copied folder may already contain nested media files.
+                        // Match Go `behavior.go:128` (`sha1 == ""` -> dir) and trigger supplement rescan.
+                        18 => {
+                            if snap.dir_map.contains_key(&ev.parent_id)
+                                || snap.dir_map.contains_key(&ev.file_id)
+                            {
+                                if ev.sha1.trim().is_empty() {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
+                                    && !ev.file_id.is_empty()
+                                    && !ev.file_name.is_empty()
+                                {
+                                    let dir_path = join_cloud_path(&parent_path, &ev.file_name);
+                                    snap.dir_map.insert(ev.file_id.clone(), dir_path);
+                                    snap_dirty = true;
+                                }
+                            }
+                        }
+                        // File additions (offline done, upload, share receive, copy)
+                        1 | 2 | 14 | 23 => {
+                            // For share transfer (14) and copy (23), empty `sha1` indicates a
+                            // transferred/copied directory (Go `behavior.go:128`); trigger full
+                            // supplement scan so all media files inside the folder generate `.strm`.
+                            if matches!(ev.event_type, 14 | 23)
+                                && ev.sha1.trim().is_empty()
+                                && (snap.dir_map.contains_key(&ev.parent_id)
+                                    || snap.dir_map.contains_key(&ev.file_id))
+                            {
+                                needs_full_rescan = true;
+                                break;
+                            }
+                            if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
+                                && !ev.file_name.is_empty()
+                            {
+                                let full_path = join_cloud_path(&parent_path, &ev.file_name);
+                                let is_media = matches_ext_set(&ev.file_name, strm_exts);
+                                let is_meta =
+                                    !is_media && matches_ext_set(&ev.file_name, meta_exts);
+                                let mut pick_code = ev.pick_code.clone();
+                                let mut size = 0_i64;
+                                if (is_media || (task.download_metadata && is_meta))
+                                    && pick_code.is_empty()
+                                    && (task.effective_strm_format() == "pickcode" || is_meta)
+                                    && let Ok(Some(found)) = driver
+                                        .search_file_in_dir(&ev.parent_id, &ev.file_name)
+                                        .await
+                                {
+                                    pick_code = found.pick_code;
+                                    size = found.size;
+                                }
+                                let vf = VfsFile {
+                                    id: ev.file_id.clone(),
+                                    parent_id: ev.parent_id.clone(),
+                                    name: ev.file_name.clone(),
+                                    path: full_path.clone(),
+                                    size,
+                                    sha1: ev.sha1.clone(),
+                                    pick_code: pick_code.clone(),
+                                    is_dir: false,
+                                    ..Default::default()
+                                };
+                                if let Some(row) =
+                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                    && self.store.upsert_remote_file(&row).await.is_ok()
+                                {
+                                    task_report.remote_files_cached += 1;
+                                }
+                                if is_media {
+                                    let sys_host = self.generator.system_host();
+                                    match self
+                                        .generator
+                                        .apply_single_file_with_path(
+                                            global_cfg,
+                                            task,
+                                            &vf,
+                                            effective_gen,
+                                            &sys_host,
+                                            0,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some(out_path)) => {
+                                            task_report.strm_written += 1;
+                                            report.incremental_applied += 1;
+                                            record_incremental_added_entry(
+                                                task_report,
+                                                build_generated_entry(
+                                                    out_path.to_string_lossy().into_owned(),
+                                                    &vf,
+                                                    &cache_driver_name,
+                                                    task,
+                                                ),
+                                            );
+                                        }
+                                        Ok(None) => task_report.strm_unchanged += 1,
+                                        Err(e) => {
+                                            task_report
+                                                .errors
+                                                .push(format!("apply {full_path}: {e}"));
+                                        }
+                                    }
+                                    if !pick_code.is_empty() {
+                                        task_report.pickcodes_cached += 1;
+                                    }
+                                    let obs = ObservedFile {
+                                        file_id: ev.file_id.clone(),
+                                        path: full_path.clone(),
+                                        name: ev.file_name.clone(),
+                                        size,
+                                        sha1: ev.sha1.clone(),
+                                        pick_code: pick_code.clone(),
+                                    };
+                                    snap.files.retain(|x| x.path != obs.path);
+                                    snap.files.push(obs.clone());
+                                    task_report.observed_files.push(obs);
+                                } else if task.download_metadata && is_meta {
+                                    match self
+                                        .generator
+                                        .download_single_sidecar(driver, global_cfg, task, &vf)
+                                        .await
+                                    {
+                                        Ok(true) => {
+                                            task_report.metadata_downloaded += 1;
+                                            report.incremental_applied += 1;
+                                        }
+                                        Ok(false) => task_report.metadata_skipped += 1,
+                                        Err(e) => {
+                                            task_report
+                                                .errors
+                                                .push(format!("sidecar {full_path}: {e}"));
+                                        }
+                                    }
+                                }
+                                if !ev.file_id.is_empty() {
+                                    snap.file_map.insert(
+                                        ev.file_id.clone(),
+                                        BaselineFileEntry {
+                                            path: full_path,
+                                            pick_code,
+                                            name: ev.file_name.clone(),
+                                            size,
+                                            sha1: ev.sha1.clone(),
+                                            is_media,
+                                        },
+                                    );
+                                }
+                                snap_dirty = true;
+                            }
+                        }
+                        // Move
+                        5 | 6 => {
+                            if snap.dir_map.contains_key(&ev.file_id) {
+                                needs_full_rescan = true;
+                                break;
+                            }
+                            let old_entry = snap.file_map.remove(&ev.file_id);
+                            let new_parent = snap.dir_map.get(&ev.parent_id).cloned();
+                            if let Some(old) = old_entry {
+                                snap_dirty = true;
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
+                                    .await;
+                                if old.is_media {
+                                    if let Ok(Some(removed_path)) = self
+                                        .generator
+                                        .remove_single_file_with_path(global_cfg, task, &old.path)
+                                        .await
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
+                                    }
+                                } else if task.download_metadata
+                                    && matches_ext_set(&old.name, meta_exts)
+                                {
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &old.path)
+                                        .await;
+                                }
+                                snap.files.retain(|x| x.path != old.path);
+                                if let Some(parent_path) = new_parent {
+                                    let file_name = if ev.file_name.is_empty() {
+                                        old.name.clone()
+                                    } else {
+                                        ev.file_name.clone()
+                                    };
+                                    let full_path = join_cloud_path(&parent_path, &file_name);
+                                    let pick_code = if ev.pick_code.is_empty() {
+                                        old.pick_code.clone()
+                                    } else {
+                                        ev.pick_code.clone()
+                                    };
+                                    let is_media = matches_ext_set(&file_name, strm_exts);
+                                    let is_meta =
+                                        !is_media && matches_ext_set(&file_name, meta_exts);
+                                    let vf = VfsFile {
+                                        id: ev.file_id.clone(),
+                                        parent_id: ev.parent_id.clone(),
+                                        name: file_name.clone(),
+                                        path: full_path.clone(),
+                                        size: old.size,
+                                        sha1: old.sha1.clone(),
+                                        pick_code: pick_code.clone(),
+                                        is_dir: false,
+                                        ..Default::default()
+                                    };
+                                    if let Some(row) =
+                                        vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                        && self.store.upsert_remote_file(&row).await.is_ok()
+                                    {
+                                        task_report.remote_files_cached += 1;
+                                    }
+                                    if is_media {
+                                        let sys_host = self.generator.system_host();
+                                        if let Ok(Some(out_path)) = self
+                                            .generator
+                                            .apply_single_file_with_path(
+                                                global_cfg,
+                                                task,
+                                                &vf,
+                                                effective_gen,
+                                                &sys_host,
+                                                0,
+                                            )
+                                            .await
+                                        {
+                                            task_report.strm_written += 1;
+                                            report.incremental_applied += 1;
+                                            record_incremental_added_entry(
+                                                task_report,
+                                                build_generated_entry(
+                                                    out_path.to_string_lossy().into_owned(),
+                                                    &vf,
+                                                    &cache_driver_name,
+                                                    task,
+                                                ),
+                                            );
+                                        }
+                                        let obs = ObservedFile {
+                                            file_id: ev.file_id.clone(),
+                                            path: full_path.clone(),
+                                            name: file_name.clone(),
+                                            size: old.size,
+                                            sha1: old.sha1.clone(),
+                                            pick_code: pick_code.clone(),
+                                        };
+                                        snap.files.push(obs.clone());
+                                        task_report.observed_files.push(obs);
+                                    } else if task.download_metadata && is_meta {
+                                        match self
+                                            .generator
+                                            .download_single_sidecar(driver, global_cfg, task, &vf)
+                                            .await
+                                        {
+                                            Ok(true) => {
+                                                task_report.metadata_downloaded += 1;
+                                                report.incremental_applied += 1;
+                                            }
+                                            Ok(false) => task_report.metadata_skipped += 1,
+                                            Err(e) => {
+                                                task_report
+                                                    .errors
+                                                    .push(format!("sidecar {full_path}: {e}"));
+                                            }
+                                        }
+                                    }
+                                    snap.file_map.insert(
+                                        ev.file_id.clone(),
+                                        BaselineFileEntry {
+                                            path: full_path,
+                                            pick_code,
+                                            name: file_name,
+                                            size: old.size,
+                                            sha1: old.sha1,
+                                            is_media,
+                                        },
+                                    );
+                                }
+                            } else if let Some(parent_path) = new_parent {
+                                // Empty `sha1` on external move-in indicates a moved directory
+                                // (Go `behavior.go:128`); trigger supplement scan so nested files
+                                // generate `.strm` instead of being ignored as a single file.
+                                if ev.sha1.trim().is_empty() {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                if ev.file_name.is_empty() {
+                                    continue;
+                                }
+                                // File moved into scope from outside this task tree
+                                let full_path = join_cloud_path(&parent_path, &ev.file_name);
+                                let is_media = matches_ext_set(&ev.file_name, strm_exts);
+                                let is_meta =
+                                    !is_media && matches_ext_set(&ev.file_name, meta_exts);
+                                let mut pick_code = ev.pick_code.clone();
+                                let mut size = 0_i64;
+                                if (is_media || (task.download_metadata && is_meta))
+                                    && pick_code.is_empty()
+                                    && (task.effective_strm_format() == "pickcode" || is_meta)
+                                    && let Ok(Some(found)) = driver
+                                        .search_file_in_dir(&ev.parent_id, &ev.file_name)
+                                        .await
+                                {
+                                    pick_code = found.pick_code;
+                                    size = found.size;
+                                }
+                                let vf = VfsFile {
+                                    id: ev.file_id.clone(),
+                                    parent_id: ev.parent_id.clone(),
+                                    name: ev.file_name.clone(),
+                                    path: full_path.clone(),
+                                    size,
+                                    sha1: ev.sha1.clone(),
+                                    pick_code: pick_code.clone(),
+                                    is_dir: false,
+                                    ..Default::default()
+                                };
+                                if let Some(row) =
+                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                    && self.store.upsert_remote_file(&row).await.is_ok()
+                                {
+                                    task_report.remote_files_cached += 1;
+                                }
+                                if is_media {
+                                    let sys_host = self.generator.system_host();
+                                    if let Ok(Some(out_path)) = self
+                                        .generator
+                                        .apply_single_file_with_path(
+                                            global_cfg,
+                                            task,
+                                            &vf,
+                                            effective_gen,
+                                            &sys_host,
+                                            0,
+                                        )
+                                        .await
+                                    {
+                                        task_report.strm_written += 1;
+                                        report.incremental_applied += 1;
+                                        record_incremental_added_entry(
+                                            task_report,
+                                            build_generated_entry(
+                                                out_path.to_string_lossy().into_owned(),
+                                                &vf,
+                                                &cache_driver_name,
+                                                task,
+                                            ),
+                                        );
+                                    }
+                                    let obs = ObservedFile {
+                                        file_id: ev.file_id.clone(),
+                                        path: full_path.clone(),
+                                        name: ev.file_name.clone(),
+                                        size,
+                                        sha1: ev.sha1.clone(),
+                                        pick_code: pick_code.clone(),
+                                    };
+                                    snap.files.retain(|x| x.path != obs.path);
+                                    snap.files.push(obs.clone());
+                                    task_report.observed_files.push(obs);
+                                } else if task.download_metadata && is_meta {
+                                    match self
+                                        .generator
+                                        .download_single_sidecar(driver, global_cfg, task, &vf)
+                                        .await
+                                    {
+                                        Ok(true) => {
+                                            task_report.metadata_downloaded += 1;
+                                            report.incremental_applied += 1;
+                                        }
+                                        Ok(false) => task_report.metadata_skipped += 1,
+                                        Err(e) => {
+                                            task_report
+                                                .errors
+                                                .push(format!("sidecar {full_path}: {e}"));
+                                        }
+                                    }
+                                }
+                                if !ev.file_id.is_empty() {
+                                    snap.file_map.insert(
+                                        ev.file_id.clone(),
+                                        BaselineFileEntry {
+                                            path: full_path,
+                                            pick_code,
+                                            name: ev.file_name.clone(),
+                                            size,
+                                            sha1: ev.sha1.clone(),
+                                            is_media,
+                                        },
+                                    );
+                                }
+                                snap_dirty = true;
+                            }
+                        }
+                        // Rename
+                        24 => {
+                            if snap.dir_map.contains_key(&ev.file_id) {
+                                needs_full_rescan = true;
+                                break;
+                            }
+                            if let Some(old) = snap.file_map.remove(&ev.file_id) {
+                                snap_dirty = true;
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
+                                    .await;
+                                if old.is_media {
+                                    if let Ok(Some(removed_path)) = self
+                                        .generator
+                                        .remove_single_file_with_path(global_cfg, task, &old.path)
+                                        .await
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
+                                    }
+                                } else if task.download_metadata
+                                    && matches_ext_set(&old.name, meta_exts)
+                                {
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &old.path)
+                                        .await;
+                                }
+                                snap.files.retain(|x| x.path != old.path);
+                                let parent_path = snap
+                                    .dir_map
+                                    .get(&ev.parent_id)
+                                    .cloned()
+                                    .or_else(|| parent_cloud_path(&old.path));
+                                if let Some(parent_path) = parent_path
+                                    && !ev.file_name.is_empty()
+                                {
+                                    let full_path = join_cloud_path(&parent_path, &ev.file_name);
+                                    let pick_code = if ev.pick_code.is_empty() {
+                                        old.pick_code.clone()
+                                    } else {
+                                        ev.pick_code.clone()
+                                    };
+                                    let is_media = matches_ext_set(&ev.file_name, strm_exts);
+                                    let is_meta =
+                                        !is_media && matches_ext_set(&ev.file_name, meta_exts);
+                                    let vf = VfsFile {
+                                        id: ev.file_id.clone(),
+                                        parent_id: ev.parent_id.clone(),
+                                        name: ev.file_name.clone(),
+                                        path: full_path.clone(),
+                                        size: old.size,
+                                        sha1: old.sha1.clone(),
+                                        pick_code: pick_code.clone(),
+                                        is_dir: false,
+                                        ..Default::default()
+                                    };
+                                    if let Some(row) =
+                                        vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                        && self.store.upsert_remote_file(&row).await.is_ok()
+                                    {
+                                        task_report.remote_files_cached += 1;
+                                    }
+                                    if is_media {
+                                        let sys_host = self.generator.system_host();
+                                        if let Ok(Some(out_path)) = self
+                                            .generator
+                                            .apply_single_file_with_path(
+                                                global_cfg,
+                                                task,
+                                                &vf,
+                                                effective_gen,
+                                                &sys_host,
+                                                0,
+                                            )
+                                            .await
+                                        {
+                                            task_report.strm_written += 1;
+                                            report.incremental_applied += 1;
+                                            record_incremental_added_entry(
+                                                task_report,
+                                                build_generated_entry(
+                                                    out_path.to_string_lossy().into_owned(),
+                                                    &vf,
+                                                    &cache_driver_name,
+                                                    task,
+                                                ),
+                                            );
+                                        }
+                                        let obs = ObservedFile {
+                                            file_id: ev.file_id.clone(),
+                                            path: full_path.clone(),
+                                            name: ev.file_name.clone(),
+                                            size: old.size,
+                                            sha1: old.sha1.clone(),
+                                            pick_code: pick_code.clone(),
+                                        };
+                                        snap.files.push(obs.clone());
+                                        task_report.observed_files.push(obs);
+                                    } else if task.download_metadata && is_meta {
+                                        match self
+                                            .generator
+                                            .download_single_sidecar(driver, global_cfg, task, &vf)
+                                            .await
+                                        {
+                                            Ok(true) => {
+                                                task_report.metadata_downloaded += 1;
+                                                report.incremental_applied += 1;
+                                            }
+                                            Ok(false) => task_report.metadata_skipped += 1,
+                                            Err(e) => {
+                                                task_report
+                                                    .errors
+                                                    .push(format!("sidecar {full_path}: {e}"));
+                                            }
+                                        }
+                                    }
+                                    snap.file_map.insert(
+                                        ev.file_id.clone(),
+                                        BaselineFileEntry {
+                                            path: full_path,
+                                            pick_code,
+                                            name: ev.file_name.clone(),
+                                            size: old.size,
+                                            sha1: old.sha1,
+                                            is_media,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        // Delete
+                        22 => {
+                            if snap.dir_map.contains_key(&ev.file_id) {
+                                needs_full_rescan = true;
+                                break;
+                            }
+                            if let Some(old) = snap.file_map.remove(&ev.file_id) {
+                                snap_dirty = true;
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
+                                    .await;
+                                if old.is_media {
+                                    if let Ok(Some(removed_path)) = self
+                                        .generator
+                                        .remove_single_file_with_path(global_cfg, task, &old.path)
+                                        .await
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
+                                    }
+                                } else if task.download_metadata
+                                    && matches_ext_set(&old.name, meta_exts)
+                                {
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &old.path)
+                                        .await;
+                                }
+                                snap.files.retain(|x| x.path != old.path);
+                            } else if let Some(parent_path) = snap.dir_map.get(&ev.parent_id)
+                                && !ev.file_name.is_empty()
+                            {
+                                let full_path = join_cloud_path(parent_path, &ev.file_name);
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &full_path)
+                                    .await;
+                                if matches_ext_set(&ev.file_name, strm_exts) {
+                                    if let Ok(Some(removed_path)) = self
+                                        .generator
+                                        .remove_single_file_with_path(
+                                            global_cfg,
+                                            task,
+                                            &full_path,
+                                        )
+                                        .await
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
+                                    }
+                                    snap.files.retain(|x| x.path != full_path);
+                                    snap_dirty = true;
+                                } else if task.download_metadata
+                                    && matches_ext_set(&ev.file_name, meta_exts)
+                                {
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &full_path)
+                                        .await;
+                                    snap_dirty = true;
+                                }
+                            }
+                        }
+                        // Extract / Recycle restore / Directory rename (including root self-rename)
+                        // affecting monitored dir -> targeted full rescan
+                        7 | 19 | 20
+                            if snap.dir_map.contains_key(&ev.parent_id)
+                                || snap.dir_map.contains_key(&ev.file_id) =>
+                        {
+                            needs_full_rescan = true;
+                            break;
+                        }
+                        _ => {}
+            }
+        }
+
+        *report_incremental_applied += report.incremental_applied;
+        Ok(TaskApplyOutcome {
+            needs_full_rescan,
+            snap_dirty,
+            matched_event_ids,
+            claimed_event_ids,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn poll_and_sync_inner(
         &self,
         account_key: &str,
@@ -471,6 +1795,7 @@ impl IncrementalSyncer {
         global_cfg: &StrmConfig,
         tasks: &[StrmTaskConfig],
         use_scoped_baseline_key: bool,
+        target_opt: Option<&AccountSyncTarget>,
     ) -> Result<IncrementalReport> {
         let effective_gen = self
             .generator
@@ -486,6 +1811,38 @@ impl IncrementalSyncer {
         if enabled_tasks.is_empty() {
             return Ok(report);
         }
+
+        // Verify whether all enabled tasks belonging to this account in `global_cfg.tasks` are
+        // participating in this poll. When `global_cfg.tasks` is empty (direct callers/tests),
+        // treat the provided `tasks` slice as the full account task set.
+        let covers_all_account_tasks = if global_cfg.tasks.is_empty() {
+            true
+        } else {
+            let covered_ids: HashSet<(String, String, String)> = enabled_tasks
+                .iter()
+                .map(|t| task_identity_tuple(t, global_cfg))
+                .collect();
+            global_cfg.tasks.iter().all(|gt| {
+                if !gt.enabled {
+                    return true;
+                }
+                let belongs = match target_opt {
+                    Some(target) => task_belongs_to_account(gt, target),
+                    None => {
+                        let stype = gt.storage_type.trim();
+                        if !stype.is_empty() && !is_generic_115_alias(stype) {
+                            false
+                        } else {
+                            let clean = strip_115_account_prefixes(&gt.storage_name);
+                            is_generic_115_alias(clean)
+                                || clean.eq_ignore_ascii_case(account_key)
+                                || clean.eq_ignore_ascii_case(driver.account_name().trim())
+                        }
+                    }
+                };
+                !belongs || covered_ids.contains(&task_identity_tuple(gt, global_cfg))
+            })
+        };
 
         let prev_cursor_raw = self
             .store
@@ -538,59 +1895,26 @@ impl IncrementalSyncer {
         }
 
         // Paginate up to INCREMENTAL_MAX_PAGES x INCREMENTAL_PAGE_LIMIT until reaching prev_cursor.
-        let mut all_events: Vec<BehaviorEvent> = Vec::new();
-        let mut reached_prev_cursor = false;
-        let mut truncated = false;
-
-        for page in 0..INCREMENTAL_MAX_PAGES {
-            let offset = page * INCREMENTAL_PAGE_LIMIT;
-            let batch = match driver.list_changes(offset, INCREMENTAL_PAGE_LIMIT).await {
-                Ok(ev) => ev,
-                Err(e) => {
-                    let _ = self
-                        .store
-                        .upsert_life_event_state(
-                            account_key,
-                            effective_gen,
-                            &prev_cursor_raw,
-                            0,
-                            &e.to_string(),
-                        )
-                        .await;
-                    return Err(e);
-                }
-            };
-            let batch_len = batch.len();
-            report.polled_events += batch_len;
-            if batch_len == 0 {
-                reached_prev_cursor = true;
-                break;
+        let (all_events, polled_events, truncated) = match self
+            .paginate_life_events(account_key, driver.as_ref(), prev_cursor)
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = self
+                    .store
+                    .upsert_life_event_state(
+                        account_key,
+                        effective_gen,
+                        &prev_cursor_raw,
+                        0,
+                        &e.to_string(),
+                    )
+                    .await;
+                return Err(e);
             }
-            for ev in batch {
-                let is_old = match prev_cursor {
-                    CursorKind::EventId(last_id) => ev.id > 0 && ev.id <= last_id,
-                    CursorKind::LegacyTimestamp(last_ts) => ev.update_time < last_ts,
-                    CursorKind::Empty => false,
-                };
-                if is_old {
-                    reached_prev_cursor = true;
-                    break;
-                }
-                all_events.push(ev);
-            }
-            if reached_prev_cursor || batch_len < INCREMENTAL_PAGE_LIMIT {
-                reached_prev_cursor = true;
-                break;
-            }
-        }
-        if !reached_prev_cursor {
-            truncated = true;
-            warn!(
-                account = account_key,
-                polled = report.polled_events,
-                "115 life-event pagination reached max pages; scheduling baseline rebuild"
-            );
-        }
+        };
+        report.polled_events = polled_events;
 
         let mut newest_id: i64 = match prev_cursor {
             CursorKind::EventId(id) => id,
@@ -600,7 +1924,7 @@ impl IncrementalSyncer {
             CursorKind::LegacyTimestamp(ts) => ts,
             _ => 0,
         };
-        let mut ignored_count = 0_usize;
+        let mut pending_ignored: Vec<(String, BehaviorEvent)> = Vec::new();
         let mut pending_relevant: Vec<(String, BehaviorEvent)> = Vec::new();
 
         for ev in all_events {
@@ -618,36 +1942,7 @@ impl IncrementalSyncer {
             if is_strm_relevant_event_type(ev.event_type) {
                 pending_relevant.push((ev_id, ev));
             } else {
-                let is_new = self
-                    .store
-                    .mark_life_event_processed(
-                        account_key,
-                        &ev_id,
-                        &ev.event_type.to_string(),
-                        &ev.file_id,
-                        &ev.file_name,
-                    )
-                    .await?;
-                if is_new {
-                    ignored_count += 1;
-                }
-            }
-        }
-
-        let mut unprocessed_relevant: Vec<(String, BehaviorEvent)> = Vec::new();
-        for (ev_id, ev) in pending_relevant {
-            let is_new = self
-                .store
-                .mark_life_event_processed(
-                    account_key,
-                    &ev_id,
-                    &ev.event_type.to_string(),
-                    &ev.file_id,
-                    &ev.file_name,
-                )
-                .await?;
-            if is_new {
-                unprocessed_relevant.push((ev_id, ev));
+                pending_ignored.push((ev_id, ev));
             }
         }
 
@@ -659,18 +1954,38 @@ impl IncrementalSyncer {
             prev_cursor_raw.clone()
         };
 
-        report.new_events = unprocessed_relevant.len();
-        report.ignored_events = ignored_count;
-
-        if unprocessed_relevant.is_empty() && !truncated {
-            self.store
-                .upsert_life_event_state(account_key, effective_gen, &newest_cursor, 0, "")
-                .await?;
+        if pending_relevant.is_empty() && !truncated {
+            let mut ignored_count = 0_usize;
+            for (ev_id, ev) in &pending_ignored {
+                if covers_all_account_tasks {
+                    if self
+                        .store
+                        .mark_life_event_processed(
+                            account_key,
+                            ev_id,
+                            &ev.event_type.to_string(),
+                            &ev.file_id,
+                            &ev.file_name,
+                        )
+                        .await?
+                    {
+                        ignored_count += 1;
+                    }
+                } else {
+                    ignored_count += 1;
+                }
+            }
+            report.ignored_events = ignored_count;
+            if covers_all_account_tasks {
+                self.store
+                    .upsert_life_event_state(account_key, effective_gen, &newest_cursor, 0, "")
+                    .await?;
+            }
             return Ok(report);
         }
 
         // Apply events chronologically (oldest -> newest) so mkdir -> upload -> rename -> delete compose.
-        unprocessed_relevant.sort_by_key(|(_, ev)| (ev.update_time, ev.id));
+        pending_relevant.sort_by_key(|(_, ev)| (ev.update_time, ev.id));
 
         let strm_exts = build_ext_set(&global_cfg.strm_exts);
         let meta_exts = build_ext_set(&global_cfg.metadata_exts);
@@ -703,6 +2018,8 @@ impl IncrementalSyncer {
                 }
             }
         }
+
+        let mut matched_event_ids: HashSet<String> = HashSet::new();
 
         for task in enabled_tasks {
             let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
@@ -761,670 +2078,40 @@ impl IncrementalSyncer {
             if let Some(mut snap) = loaded_snap
                 && can_apply_incrementally
             {
-                let mut snap_dirty = false;
-                let cache_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
                 let mut task_report = StrmRunReport {
                     task_name: task.name.clone(),
                     ..Default::default()
                 };
-
-                for (_, ev) in &unprocessed_relevant {
-                    match ev.event_type {
-                        // Directory creation (empty new dir)
-                        17 => {
-                            if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
-                                && !ev.file_id.is_empty()
-                                && !ev.file_name.is_empty()
-                            {
-                                let dir_path = join_cloud_path(&parent_path, &ev.file_name);
-                                let vf = VfsFile {
-                                    id: ev.file_id.clone(),
-                                    parent_id: ev.parent_id.clone(),
-                                    name: ev.file_name.clone(),
-                                    path: dir_path.clone(),
-                                    is_dir: true,
-                                    ..Default::default()
-                                };
-                                if let Some(row) =
-                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
-                                {
-                                    let _ = self.store.upsert_remote_file(&row).await;
-                                }
-                                snap.dir_map.insert(ev.file_id.clone(), dir_path);
-                                snap_dirty = true;
-                            }
-                        }
-                        // Directory copy (18): copied folder may already contain nested media files.
-                        // Match Go `behavior.go:128` (`sha1 == ""` -> dir) and trigger supplement rescan.
-                        18 => {
-                            if snap.dir_map.contains_key(&ev.parent_id)
-                                || snap.dir_map.contains_key(&ev.file_id)
-                            {
-                                if ev.sha1.trim().is_empty() {
-                                    needs_full_rescan = true;
-                                    break;
-                                }
-                                if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
-                                    && !ev.file_id.is_empty()
-                                    && !ev.file_name.is_empty()
-                                {
-                                    let dir_path = join_cloud_path(&parent_path, &ev.file_name);
-                                    snap.dir_map.insert(ev.file_id.clone(), dir_path);
-                                    snap_dirty = true;
-                                }
-                            }
-                        }
-                        // File additions (offline done, upload, share receive, copy)
-                        1 | 2 | 14 | 23 => {
-                            // For share transfer (14) and copy (23), empty `sha1` indicates a
-                            // transferred/copied directory (Go `behavior.go:128`); trigger full
-                            // supplement scan so all media files inside the folder generate `.strm`.
-                            if matches!(ev.event_type, 14 | 23)
-                                && ev.sha1.trim().is_empty()
-                                && (snap.dir_map.contains_key(&ev.parent_id)
-                                    || snap.dir_map.contains_key(&ev.file_id))
-                            {
-                                needs_full_rescan = true;
-                                break;
-                            }
-                            if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
-                                && !ev.file_name.is_empty()
-                            {
-                                let full_path = join_cloud_path(&parent_path, &ev.file_name);
-                                let is_media = matches_ext_set(&ev.file_name, &strm_exts);
-                                let is_meta =
-                                    !is_media && matches_ext_set(&ev.file_name, &meta_exts);
-                                let mut pick_code = ev.pick_code.clone();
-                                let mut size = 0_i64;
-                                if (is_media || (task.download_metadata && is_meta))
-                                    && pick_code.is_empty()
-                                    && (task.effective_strm_format() == "pickcode" || is_meta)
-                                    && let Ok(Some(found)) = driver
-                                        .search_file_in_dir(&ev.parent_id, &ev.file_name)
-                                        .await
-                                {
-                                    pick_code = found.pick_code;
-                                    size = found.size;
-                                }
-                                let vf = VfsFile {
-                                    id: ev.file_id.clone(),
-                                    parent_id: ev.parent_id.clone(),
-                                    name: ev.file_name.clone(),
-                                    path: full_path.clone(),
-                                    size,
-                                    sha1: ev.sha1.clone(),
-                                    pick_code: pick_code.clone(),
-                                    is_dir: false,
-                                    ..Default::default()
-                                };
-                                if let Some(row) =
-                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
-                                    && self.store.upsert_remote_file(&row).await.is_ok()
-                                {
-                                    task_report.remote_files_cached += 1;
-                                }
-                                if is_media {
-                                    let sys_host = self.generator.system_host();
-                                    match self
-                                        .generator
-                                        .apply_single_file_with_path(
-                                            global_cfg,
-                                            task,
-                                            &vf,
-                                            effective_gen,
-                                            &sys_host,
-                                            0,
-                                        )
-                                        .await
-                                    {
-                                        Ok(Some(out_path)) => {
-                                            task_report.strm_written += 1;
-                                            report.incremental_applied += 1;
-                                            record_incremental_added_entry(
-                                                &mut task_report,
-                                                build_generated_entry(
-                                                    out_path.to_string_lossy().into_owned(),
-                                                    &vf,
-                                                    &cache_driver_name,
-                                                    task,
-                                                ),
-                                            );
-                                        }
-                                        Ok(None) => task_report.strm_unchanged += 1,
-                                        Err(e) => {
-                                            task_report
-                                                .errors
-                                                .push(format!("apply {full_path}: {e}"));
-                                        }
-                                    }
-                                    if !pick_code.is_empty() {
-                                        task_report.pickcodes_cached += 1;
-                                    }
-                                    let obs = ObservedFile {
-                                        file_id: ev.file_id.clone(),
-                                        path: full_path.clone(),
-                                        name: ev.file_name.clone(),
-                                        size,
-                                        sha1: ev.sha1.clone(),
-                                        pick_code: pick_code.clone(),
-                                    };
-                                    snap.files.retain(|x| x.path != obs.path);
-                                    snap.files.push(obs.clone());
-                                    task_report.observed_files.push(obs);
-                                } else if task.download_metadata && is_meta {
-                                    match self
-                                        .generator
-                                        .download_single_sidecar(&driver, global_cfg, task, &vf)
-                                        .await
-                                    {
-                                        Ok(true) => {
-                                            task_report.metadata_downloaded += 1;
-                                            report.incremental_applied += 1;
-                                        }
-                                        Ok(false) => task_report.metadata_skipped += 1,
-                                        Err(e) => {
-                                            task_report
-                                                .errors
-                                                .push(format!("sidecar {full_path}: {e}"));
-                                        }
-                                    }
-                                }
-                                if !ev.file_id.is_empty() {
-                                    snap.file_map.insert(
-                                        ev.file_id.clone(),
-                                        BaselineFileEntry {
-                                            path: full_path,
-                                            pick_code,
-                                            name: ev.file_name.clone(),
-                                            size,
-                                            sha1: ev.sha1.clone(),
-                                            is_media,
-                                        },
-                                    );
-                                }
-                                snap_dirty = true;
-                            }
-                        }
-                        // Move
-                        5 | 6 => {
-                            if snap.dir_map.contains_key(&ev.file_id) {
-                                needs_full_rescan = true;
-                                break;
-                            }
-                            let old_entry = snap.file_map.remove(&ev.file_id);
-                            let new_parent = snap.dir_map.get(&ev.parent_id).cloned();
-                            if let Some(old) = old_entry {
-                                snap_dirty = true;
-                                let _ = self
-                                    .store
-                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
-                                    .await;
-                                if old.is_media {
-                                    if let Ok(Some(removed_path)) = self
-                                        .generator
-                                        .remove_single_file_with_path(global_cfg, task, &old.path)
-                                        .await
-                                    {
-                                        task_report.orphans_deleted += 1;
-                                        report.incremental_applied += 1;
-                                        record_incremental_removed_path(
-                                            &mut task_report,
-                                            removed_path.to_string_lossy().into_owned(),
-                                        );
-                                    }
-                                } else if task.download_metadata
-                                    && matches_ext_set(&old.name, &meta_exts)
-                                {
-                                    let _ = self
-                                        .generator
-                                        .remove_single_sidecar(global_cfg, task, &old.path)
-                                        .await;
-                                }
-                                snap.files.retain(|x| x.path != old.path);
-                                if let Some(parent_path) = new_parent {
-                                    let file_name = if ev.file_name.is_empty() {
-                                        old.name.clone()
-                                    } else {
-                                        ev.file_name.clone()
-                                    };
-                                    let full_path = join_cloud_path(&parent_path, &file_name);
-                                    let pick_code = if ev.pick_code.is_empty() {
-                                        old.pick_code.clone()
-                                    } else {
-                                        ev.pick_code.clone()
-                                    };
-                                    let is_media = matches_ext_set(&file_name, &strm_exts);
-                                    let is_meta =
-                                        !is_media && matches_ext_set(&file_name, &meta_exts);
-                                    let vf = VfsFile {
-                                        id: ev.file_id.clone(),
-                                        parent_id: ev.parent_id.clone(),
-                                        name: file_name.clone(),
-                                        path: full_path.clone(),
-                                        size: old.size,
-                                        sha1: old.sha1.clone(),
-                                        pick_code: pick_code.clone(),
-                                        is_dir: false,
-                                        ..Default::default()
-                                    };
-                                    if let Some(row) =
-                                        vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
-                                        && self.store.upsert_remote_file(&row).await.is_ok()
-                                    {
-                                        task_report.remote_files_cached += 1;
-                                    }
-                                    if is_media {
-                                        let sys_host = self.generator.system_host();
-                                        if let Ok(Some(out_path)) = self
-                                            .generator
-                                            .apply_single_file_with_path(
-                                                global_cfg,
-                                                task,
-                                                &vf,
-                                                effective_gen,
-                                                &sys_host,
-                                                0,
-                                            )
-                                            .await
-                                        {
-                                            task_report.strm_written += 1;
-                                            report.incremental_applied += 1;
-                                            record_incremental_added_entry(
-                                                &mut task_report,
-                                                build_generated_entry(
-                                                    out_path.to_string_lossy().into_owned(),
-                                                    &vf,
-                                                    &cache_driver_name,
-                                                    task,
-                                                ),
-                                            );
-                                        }
-                                        let obs = ObservedFile {
-                                            file_id: ev.file_id.clone(),
-                                            path: full_path.clone(),
-                                            name: file_name.clone(),
-                                            size: old.size,
-                                            sha1: old.sha1.clone(),
-                                            pick_code: pick_code.clone(),
-                                        };
-                                        snap.files.push(obs.clone());
-                                        task_report.observed_files.push(obs);
-                                    } else if task.download_metadata && is_meta {
-                                        match self
-                                            .generator
-                                            .download_single_sidecar(&driver, global_cfg, task, &vf)
-                                            .await
-                                        {
-                                            Ok(true) => {
-                                                task_report.metadata_downloaded += 1;
-                                                report.incremental_applied += 1;
-                                            }
-                                            Ok(false) => task_report.metadata_skipped += 1,
-                                            Err(e) => {
-                                                task_report
-                                                    .errors
-                                                    .push(format!("sidecar {full_path}: {e}"));
-                                            }
-                                        }
-                                    }
-                                    snap.file_map.insert(
-                                        ev.file_id.clone(),
-                                        BaselineFileEntry {
-                                            path: full_path,
-                                            pick_code,
-                                            name: file_name,
-                                            size: old.size,
-                                            sha1: old.sha1,
-                                            is_media,
-                                        },
-                                    );
-                                }
-                            } else if let Some(parent_path) = new_parent {
-                                // Empty `sha1` on external move-in indicates a moved directory
-                                // (Go `behavior.go:128`); trigger supplement scan so nested files
-                                // generate `.strm` instead of being ignored as a single file.
-                                if ev.sha1.trim().is_empty() {
-                                    needs_full_rescan = true;
-                                    break;
-                                }
-                                if ev.file_name.is_empty() {
-                                    continue;
-                                }
-                                // File moved into scope from outside this task tree
-                                let full_path = join_cloud_path(&parent_path, &ev.file_name);
-                                let is_media = matches_ext_set(&ev.file_name, &strm_exts);
-                                let is_meta =
-                                    !is_media && matches_ext_set(&ev.file_name, &meta_exts);
-                                let mut pick_code = ev.pick_code.clone();
-                                let mut size = 0_i64;
-                                if (is_media || (task.download_metadata && is_meta))
-                                    && pick_code.is_empty()
-                                    && (task.effective_strm_format() == "pickcode" || is_meta)
-                                    && let Ok(Some(found)) = driver
-                                        .search_file_in_dir(&ev.parent_id, &ev.file_name)
-                                        .await
-                                {
-                                    pick_code = found.pick_code;
-                                    size = found.size;
-                                }
-                                let vf = VfsFile {
-                                    id: ev.file_id.clone(),
-                                    parent_id: ev.parent_id.clone(),
-                                    name: ev.file_name.clone(),
-                                    path: full_path.clone(),
-                                    size,
-                                    sha1: ev.sha1.clone(),
-                                    pick_code: pick_code.clone(),
-                                    is_dir: false,
-                                    ..Default::default()
-                                };
-                                if let Some(row) =
-                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
-                                    && self.store.upsert_remote_file(&row).await.is_ok()
-                                {
-                                    task_report.remote_files_cached += 1;
-                                }
-                                if is_media {
-                                    let sys_host = self.generator.system_host();
-                                    if let Ok(Some(out_path)) = self
-                                        .generator
-                                        .apply_single_file_with_path(
-                                            global_cfg,
-                                            task,
-                                            &vf,
-                                            effective_gen,
-                                            &sys_host,
-                                            0,
-                                        )
-                                        .await
-                                    {
-                                        task_report.strm_written += 1;
-                                        report.incremental_applied += 1;
-                                        record_incremental_added_entry(
-                                            &mut task_report,
-                                            build_generated_entry(
-                                                out_path.to_string_lossy().into_owned(),
-                                                &vf,
-                                                &cache_driver_name,
-                                                task,
-                                            ),
-                                        );
-                                    }
-                                    let obs = ObservedFile {
-                                        file_id: ev.file_id.clone(),
-                                        path: full_path.clone(),
-                                        name: ev.file_name.clone(),
-                                        size,
-                                        sha1: ev.sha1.clone(),
-                                        pick_code: pick_code.clone(),
-                                    };
-                                    snap.files.retain(|x| x.path != obs.path);
-                                    snap.files.push(obs.clone());
-                                    task_report.observed_files.push(obs);
-                                } else if task.download_metadata && is_meta {
-                                    match self
-                                        .generator
-                                        .download_single_sidecar(&driver, global_cfg, task, &vf)
-                                        .await
-                                    {
-                                        Ok(true) => {
-                                            task_report.metadata_downloaded += 1;
-                                            report.incremental_applied += 1;
-                                        }
-                                        Ok(false) => task_report.metadata_skipped += 1,
-                                        Err(e) => {
-                                            task_report
-                                                .errors
-                                                .push(format!("sidecar {full_path}: {e}"));
-                                        }
-                                    }
-                                }
-                                if !ev.file_id.is_empty() {
-                                    snap.file_map.insert(
-                                        ev.file_id.clone(),
-                                        BaselineFileEntry {
-                                            path: full_path,
-                                            pick_code,
-                                            name: ev.file_name.clone(),
-                                            size,
-                                            sha1: ev.sha1.clone(),
-                                            is_media,
-                                        },
-                                    );
-                                }
-                                snap_dirty = true;
-                            }
-                        }
-                        // Rename
-                        24 => {
-                            if snap.dir_map.contains_key(&ev.file_id) {
-                                needs_full_rescan = true;
-                                break;
-                            }
-                            if let Some(old) = snap.file_map.remove(&ev.file_id) {
-                                snap_dirty = true;
-                                let _ = self
-                                    .store
-                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
-                                    .await;
-                                if old.is_media {
-                                    if let Ok(Some(removed_path)) = self
-                                        .generator
-                                        .remove_single_file_with_path(global_cfg, task, &old.path)
-                                        .await
-                                    {
-                                        task_report.orphans_deleted += 1;
-                                        report.incremental_applied += 1;
-                                        record_incremental_removed_path(
-                                            &mut task_report,
-                                            removed_path.to_string_lossy().into_owned(),
-                                        );
-                                    }
-                                } else if task.download_metadata
-                                    && matches_ext_set(&old.name, &meta_exts)
-                                {
-                                    let _ = self
-                                        .generator
-                                        .remove_single_sidecar(global_cfg, task, &old.path)
-                                        .await;
-                                }
-                                snap.files.retain(|x| x.path != old.path);
-                                let parent_path = snap
-                                    .dir_map
-                                    .get(&ev.parent_id)
-                                    .cloned()
-                                    .or_else(|| parent_cloud_path(&old.path));
-                                if let Some(parent_path) = parent_path
-                                    && !ev.file_name.is_empty()
-                                {
-                                    let full_path = join_cloud_path(&parent_path, &ev.file_name);
-                                    let pick_code = if ev.pick_code.is_empty() {
-                                        old.pick_code.clone()
-                                    } else {
-                                        ev.pick_code.clone()
-                                    };
-                                    let is_media = matches_ext_set(&ev.file_name, &strm_exts);
-                                    let is_meta =
-                                        !is_media && matches_ext_set(&ev.file_name, &meta_exts);
-                                    let vf = VfsFile {
-                                        id: ev.file_id.clone(),
-                                        parent_id: ev.parent_id.clone(),
-                                        name: ev.file_name.clone(),
-                                        path: full_path.clone(),
-                                        size: old.size,
-                                        sha1: old.sha1.clone(),
-                                        pick_code: pick_code.clone(),
-                                        is_dir: false,
-                                        ..Default::default()
-                                    };
-                                    if let Some(row) =
-                                        vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
-                                        && self.store.upsert_remote_file(&row).await.is_ok()
-                                    {
-                                        task_report.remote_files_cached += 1;
-                                    }
-                                    if is_media {
-                                        let sys_host = self.generator.system_host();
-                                        if let Ok(Some(out_path)) = self
-                                            .generator
-                                            .apply_single_file_with_path(
-                                                global_cfg,
-                                                task,
-                                                &vf,
-                                                effective_gen,
-                                                &sys_host,
-                                                0,
-                                            )
-                                            .await
-                                        {
-                                            task_report.strm_written += 1;
-                                            report.incremental_applied += 1;
-                                            record_incremental_added_entry(
-                                                &mut task_report,
-                                                build_generated_entry(
-                                                    out_path.to_string_lossy().into_owned(),
-                                                    &vf,
-                                                    &cache_driver_name,
-                                                    task,
-                                                ),
-                                            );
-                                        }
-                                        let obs = ObservedFile {
-                                            file_id: ev.file_id.clone(),
-                                            path: full_path.clone(),
-                                            name: ev.file_name.clone(),
-                                            size: old.size,
-                                            sha1: old.sha1.clone(),
-                                            pick_code: pick_code.clone(),
-                                        };
-                                        snap.files.push(obs.clone());
-                                        task_report.observed_files.push(obs);
-                                    } else if task.download_metadata && is_meta {
-                                        match self
-                                            .generator
-                                            .download_single_sidecar(&driver, global_cfg, task, &vf)
-                                            .await
-                                        {
-                                            Ok(true) => {
-                                                task_report.metadata_downloaded += 1;
-                                                report.incremental_applied += 1;
-                                            }
-                                            Ok(false) => task_report.metadata_skipped += 1,
-                                            Err(e) => {
-                                                task_report
-                                                    .errors
-                                                    .push(format!("sidecar {full_path}: {e}"));
-                                            }
-                                        }
-                                    }
-                                    snap.file_map.insert(
-                                        ev.file_id.clone(),
-                                        BaselineFileEntry {
-                                            path: full_path,
-                                            pick_code,
-                                            name: ev.file_name.clone(),
-                                            size: old.size,
-                                            sha1: old.sha1,
-                                            is_media,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        // Delete
-                        22 => {
-                            if snap.dir_map.contains_key(&ev.file_id) {
-                                needs_full_rescan = true;
-                                break;
-                            }
-                            if let Some(old) = snap.file_map.remove(&ev.file_id) {
-                                snap_dirty = true;
-                                let _ = self
-                                    .store
-                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
-                                    .await;
-                                if old.is_media {
-                                    if let Ok(Some(removed_path)) = self
-                                        .generator
-                                        .remove_single_file_with_path(global_cfg, task, &old.path)
-                                        .await
-                                    {
-                                        task_report.orphans_deleted += 1;
-                                        report.incremental_applied += 1;
-                                        record_incremental_removed_path(
-                                            &mut task_report,
-                                            removed_path.to_string_lossy().into_owned(),
-                                        );
-                                    }
-                                } else if task.download_metadata
-                                    && matches_ext_set(&old.name, &meta_exts)
-                                {
-                                    let _ = self
-                                        .generator
-                                        .remove_single_sidecar(global_cfg, task, &old.path)
-                                        .await;
-                                }
-                                snap.files.retain(|x| x.path != old.path);
-                            } else if let Some(parent_path) = snap.dir_map.get(&ev.parent_id)
-                                && !ev.file_name.is_empty()
-                            {
-                                let full_path = join_cloud_path(parent_path, &ev.file_name);
-                                let _ = self
-                                    .store
-                                    .delete_remote_file_by_path(&cache_driver_name, &full_path)
-                                    .await;
-                                if matches_ext_set(&ev.file_name, &strm_exts) {
-                                    if let Ok(Some(removed_path)) = self
-                                        .generator
-                                        .remove_single_file_with_path(
-                                            global_cfg,
-                                            task,
-                                            &full_path,
-                                        )
-                                        .await
-                                    {
-                                        task_report.orphans_deleted += 1;
-                                        report.incremental_applied += 1;
-                                        record_incremental_removed_path(
-                                            &mut task_report,
-                                            removed_path.to_string_lossy().into_owned(),
-                                        );
-                                    }
-                                    snap.files.retain(|x| x.path != full_path);
-                                    snap_dirty = true;
-                                } else if task.download_metadata
-                                    && matches_ext_set(&ev.file_name, &meta_exts)
-                                {
-                                    let _ = self
-                                        .generator
-                                        .remove_single_sidecar(global_cfg, task, &full_path)
-                                        .await;
-                                    snap_dirty = true;
-                                }
-                            }
-                        }
-                        // Extract / Recycle restore / Directory rename (including root self-rename)
-                        // affecting monitored dir -> targeted full rescan
-                        7 | 19 | 20
-                            if snap.dir_map.contains_key(&ev.parent_id)
-                                || snap.dir_map.contains_key(&ev.file_id) =>
-                        {
-                            needs_full_rescan = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
+                let outcome = self
+                    .apply_events_to_task_snapshot(
+                        &driver,
+                        global_cfg,
+                        task,
+                        effective_gen,
+                        &strm_exts,
+                        &meta_exts,
+                        &mut snap,
+                        &pending_relevant,
+                        None,
+                        &mut task_report,
+                        &mut report.incremental_applied,
+                    )
+                    .await?;
+                needs_full_rescan = outcome.needs_full_rescan;
+                matched_event_ids.extend(outcome.matched_event_ids);
 
                 if !needs_full_rescan {
-                    if snap_dirty {
+                    if outcome.snap_dirty
+                        || (!newest_cursor.is_empty() && snap.cursor != newest_cursor)
+                    {
                         snap.task_key = baseline_key.clone();
-                        snap.cursor = newest_cursor.clone();
-                        let baseline_output_dir = effective_output_dir(task, global_cfg);
+                        if !newest_cursor.is_empty() {
+                            snap.cursor = newest_cursor.clone();
+                        }
                         if let Err(e) = save_baseline_snapshot(
                             &self.store,
                             account_key,
-                            &baseline_output_dir,
+                            &eff_output_dir,
                             effective_gen,
                             &snap.root_dir_id,
                             &snap,
@@ -1471,19 +2158,21 @@ impl IncrementalSyncer {
                     .await
                 {
                     Ok(r) => {
+                        if newest_cursor.starts_with("id:") {
+                            self.update_baseline_cursor_after_full_scan(
+                                account_key,
+                                &baseline_key,
+                                &eff_output_dir,
+                                effective_gen,
+                                &newest_cursor,
+                            )
+                            .await;
+                        }
                         report.added_entries.extend(r.added_entries.iter().cloned());
                         report.removed_paths.extend(r.removed_paths.iter().cloned());
                         report.strm_reports.push(r);
                     }
                     Err(e) => {
-                        let rollback_ids: Vec<String> = unprocessed_relevant
-                            .iter()
-                            .map(|(ev_id, _)| ev_id.clone())
-                            .collect();
-                        let _ = self
-                            .store
-                            .unmark_life_events_processed(account_key, &rollback_ids)
-                            .await;
                         let _ = self
                             .store
                             .upsert_life_event_state(
@@ -1500,15 +2189,60 @@ impl IncrementalSyncer {
             }
         }
 
-        self.store
-            .upsert_life_event_state(
-                account_key,
-                effective_gen,
-                &newest_cursor,
-                report.new_events as i64,
-                "",
-            )
-            .await?;
+        // Commit processed markers ONLY after all task processing succeeds, and never mark
+        // unmatched sibling-task events when only a subset of the account's tasks participated.
+        let mut ignored_count = 0_usize;
+        for (ev_id, ev) in &pending_ignored {
+            if covers_all_account_tasks {
+                if self
+                    .store
+                    .mark_life_event_processed(
+                        account_key,
+                        ev_id,
+                        &ev.event_type.to_string(),
+                        &ev.file_id,
+                        &ev.file_name,
+                    )
+                    .await?
+                {
+                    ignored_count += 1;
+                }
+            } else {
+                ignored_count += 1;
+            }
+        }
+        report.ignored_events = ignored_count;
+
+        let mut committed_relevant = 0_usize;
+        for (ev_id, ev) in &pending_relevant {
+            if (matched_event_ids.contains(ev_id) || covers_all_account_tasks)
+                && self
+                    .store
+                    .mark_life_event_processed(
+                        account_key,
+                        ev_id,
+                        &ev.event_type.to_string(),
+                        &ev.file_id,
+                        &ev.file_name,
+                    )
+                    .await?
+            {
+                committed_relevant += 1;
+            }
+        }
+        report.new_events = committed_relevant;
+
+        if covers_all_account_tasks {
+            self.store
+                .upsert_life_event_state(
+                    account_key,
+                    effective_gen,
+                    &newest_cursor,
+                    report.new_events as i64,
+                    "",
+                )
+                .await?;
+        }
 
         info!(
             account = account_key,
@@ -2557,5 +3291,385 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn single_task_isolated_sync_preserves_account_cursor_and_sibling_events() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+        let out_movies = tempfile::tempdir().unwrap();
+        let out_tv = tempfile::tempdir().unwrap();
+        let task_movies = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: out_movies.path().to_string_lossy().into_owned(),
+            storage_name: "115:主账号".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let task_tv = StrmTaskConfig {
+            name: "tv".into(),
+            path: "/TV".into(),
+            output_dir: out_tv.path().to_string_lossy().into_owned(),
+            storage_name: "115:主账号".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let cfg = StrmConfig {
+            tasks: vec![task_movies.clone(), task_tv.clone()],
+            ..Default::default()
+        };
+
+        let driver = Arc::new(MockIncrementalDriver::new("主账号"));
+        let target = AccountSyncTarget {
+            account_key: "uid:12345".into(),
+            account_name: "主账号".into(),
+            driver: driver.clone(),
+            binding_generation: 1,
+            is_default: true,
+        };
+
+        // Build initial baselines for both sibling tasks and pin their cursors at id:100
+        for t in [&task_movies, &task_tv] {
+            let scoped_key = scoped_baseline_task_key("uid:12345", &t.name);
+            generator
+                .run_task_with_options(
+                    driver.clone(),
+                    &cfg,
+                    t,
+                    1,
+                    StrmRunOptions {
+                        account_key: Some("uid:12345".into()),
+                        baseline_task_key: Some(scoped_key.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let mut loaded = load_baseline_snapshot_with_meta(&store, &scoped_key)
+                .await
+                .unwrap()
+                .unwrap();
+            loaded.snapshot.cursor = "id:100".into();
+            save_baseline_snapshot(
+                &store,
+                "uid:12345",
+                &loaded.output_dir,
+                1,
+                &loaded.snapshot.root_dir_id,
+                &loaded.snapshot,
+            )
+            .await
+            .unwrap();
+        }
+        driver.scan_calls.store(0, Ordering::SeqCst);
+
+        // Seed shared account-level cursor at id:100
+        store
+            .upsert_life_event_state("uid:12345", 1, "id:100", 0, "")
+            .await
+            .unwrap();
+
+        // Emit events for BOTH /Movies (cid-1) and /TV (cid-tv)
+        *driver.events.lock().unwrap() = vec![
+            BehaviorEvent {
+                id: 101,
+                event_type: 2,
+                file_id: "f_mov_101".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Dune.mkv".into(),
+                pick_code: "pc_dune".into(),
+                sha1: "AAA111".into(),
+                update_time: 1_700_000_101,
+            },
+            BehaviorEvent {
+                id: 102,
+                event_type: 2,
+                file_id: "f_tv_102".into(),
+                parent_id: "cid-tv".into(),
+                file_name: "S01E01.mkv".into(),
+                pick_code: "pc_s01e01".into(),
+                sha1: "BBB222".into(),
+                update_time: 1_700_000_102,
+            },
+        ];
+
+        // 1. Run isolated single-task sync for /Movies ONLY
+        let rep_movies = syncer
+            .poll_and_sync_single_task(&target, &cfg, &task_movies)
+            .await
+            .unwrap();
+        assert!(!rep_movies.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rep_movies.incremental_applied, 1);
+        assert!(out_movies.path().join("Dune.strm").exists());
+        assert!(
+            !out_tv.path().join("S01E01.strm").exists(),
+            "single-task sync for /Movies must not touch /TV"
+        );
+
+        // Shared account cursor MUST remain untouched at id:100
+        let shared_state = store.get_life_event_state("uid:12345").await.unwrap().unwrap();
+        assert_eq!(
+            shared_state.cursor, "id:100",
+            "single-task sync must never advance shared account life-event cursor"
+        );
+
+        // /Movies baseline cursor advanced to id:102, while /TV baseline cursor is still id:100
+        let movies_key = scoped_baseline_task_key("uid:12345", "movies");
+        let tv_key = scoped_baseline_task_key("uid:12345", "tv");
+        assert_eq!(
+            load_baseline_snapshot_with_meta(&store, &movies_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .cursor,
+            "id:102"
+        );
+        assert_eq!(
+            load_baseline_snapshot_with_meta(&store, &tv_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .cursor,
+            "id:100"
+        );
+
+        // /TV event (102) MUST NOT have been marked processed in shared account scope
+        // (verify via subsequent single-task sync for /TV AND via full-account poll below)
+        let rep_tv = syncer
+            .poll_and_sync_single_task(&target, &cfg, &task_tv)
+            .await
+            .unwrap();
+        assert!(!rep_tv.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rep_tv.incremental_applied, 1);
+        assert!(
+            out_tv.path().join("S01E01.strm").exists(),
+            "sibling /TV single-task sync must consume /TV event 102 completely"
+        );
+        // Shared account cursor is STILL id:100 after both single-task runs
+        assert_eq!(
+            store
+                .get_life_event_state("uid:12345")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor,
+            "id:100"
+        );
+
+        // 2. Emit another pair of events (103 for /Movies, 104 for /TV); sync /Movies alone,
+        //    then run full-account `poll_and_sync_account` -> must consume /TV event 104 cleanly
+        //    and advance shared account cursor to id:104 without losing /TV!
+        *driver.events.lock().unwrap() = vec![
+            BehaviorEvent {
+                id: 103,
+                event_type: 2,
+                file_id: "f_mov_103".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Dune2.mkv".into(),
+                pick_code: "pc_dune2".into(),
+                sha1: "CCC333".into(),
+                update_time: 1_700_000_103,
+            },
+            BehaviorEvent {
+                id: 104,
+                event_type: 2,
+                file_id: "f_tv_104".into(),
+                parent_id: "cid-tv".into(),
+                file_name: "S01E02.mkv".into(),
+                pick_code: "pc_s01e02".into(),
+                sha1: "DDD444".into(),
+                update_time: 1_700_000_104,
+            },
+        ];
+
+        let rep_mov2 = syncer
+            .poll_and_sync_single_task(&target, &cfg, &task_movies)
+            .await
+            .unwrap();
+        assert_eq!(rep_mov2.incremental_applied, 1);
+        assert!(out_movies.path().join("Dune2.strm").exists());
+        assert!(!out_tv.path().join("S01E02.strm").exists());
+        assert_eq!(
+            store
+                .get_life_event_state("uid:12345")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor,
+            "id:100"
+        );
+
+        let rep_acct = syncer
+            .poll_and_sync_account(&target, &cfg, &[task_movies.clone(), task_tv.clone()])
+            .await
+            .unwrap();
+        assert!(!rep_acct.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            out_tv.path().join("S01E02.strm").exists(),
+            "full-account sync after single-task /Movies run must still generate /TV S01E02.strm"
+        );
+        assert_eq!(
+            store
+                .get_life_event_state("uid:12345")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor,
+            "id:104"
+        );
+
+        // 3. Even if a legacy caller invokes `poll_and_sync_account` with only a subset of
+        //    `global_cfg.tasks` ([/Movies] only), shared cursor must NOT advance past /TV's event.
+        *driver.events.lock().unwrap() = vec![
+            BehaviorEvent {
+                id: 105,
+                event_type: 2,
+                file_id: "f_mov_105".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Dune3.mkv".into(),
+                pick_code: "pc_dune3".into(),
+                sha1: "EEE555".into(),
+                update_time: 1_700_000_105,
+            },
+            BehaviorEvent {
+                id: 106,
+                event_type: 2,
+                file_id: "f_tv_106".into(),
+                parent_id: "cid-tv".into(),
+                file_name: "S01E03.mkv".into(),
+                pick_code: "pc_s01e03".into(),
+                sha1: "FFF666".into(),
+                update_time: 1_700_000_106,
+            },
+        ];
+        let _ = syncer
+            .poll_and_sync_account(&target, &cfg, std::slice::from_ref(&task_movies))
+            .await
+            .unwrap();
+        assert!(out_movies.path().join("Dune3.strm").exists());
+        assert!(!out_tv.path().join("S01E03.strm").exists());
+        assert_eq!(
+            store
+                .get_life_event_state("uid:12345")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor,
+            "id:104",
+            "partial-task poll_and_sync_account must not advance shared account cursor"
+        );
+        // Full-account poll afterwards still processes /TV event 106!
+        let _ = syncer
+            .poll_and_sync_account(&target, &cfg, &[task_movies, task_tv])
+            .await
+            .unwrap();
+        assert!(out_tv.path().join("S01E03.strm").exists());
+        assert_eq!(
+            store
+                .get_life_event_state("uid:12345")
+                .await
+                .unwrap()
+                .unwrap()
+                .cursor,
+            "id:106"
+        );
+    }
+
+    #[test]
+    fn task_belongs_to_account_normalizes_prefixes_generic_aliases_and_rejects_other_accounts() {
+        let drv_main = Arc::new(MockIncrementalDriver::new("主账号"));
+        let drv_sub = Arc::new(MockIncrementalDriver::new("副账号"));
+
+        let default_target = AccountSyncTarget {
+            account_key: "uid:12345".into(),
+            account_name: "主账号".into(),
+            driver: drv_main,
+            binding_generation: 1,
+            is_default: true,
+        };
+        let secondary_target = AccountSyncTarget {
+            account_key: "uid:67890".into(),
+            account_name: "副账号".into(),
+            driver: drv_sub,
+            binding_generation: 1,
+            is_default: false,
+        };
+
+        let make_task = |storage_type: &str, storage_name: &str| StrmTaskConfig {
+            name: "t".into(),
+            path: "/Movies".into(),
+            storage_type: storage_type.into(),
+            storage_name: storage_name.into(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Prefixed account names & UIDs match the exact target account
+        for positive in [
+            "主账号",
+            "115:主账号",
+            "storage:主账号",
+            "p115:主账号",
+            "cookie:主账号",
+            "storage:115:主账号",
+            "uid:12345",
+            "cookie:uid:12345",
+            "storage:cookie:uid:12345",
+            "主账号 (UID 12345)",
+        ] {
+            let t = make_task("115", positive);
+            assert!(
+                task_belongs_to_account(&t, &default_target),
+                "expected `{positive}` to match default_target"
+            );
+            assert!(
+                !task_belongs_to_account(&t, &secondary_target),
+                "expected `{positive}` NOT to match secondary_target"
+            );
+        }
+
+        // Generic 115 aliases route ONLY to `is_default == true`
+        for alias in ["", "115", "p115", "dual115", "115open", "storage:115", "115:"] {
+            let t = make_task("", alias);
+            assert!(
+                task_belongs_to_account(&t, &default_target),
+                "generic alias `{alias}` should match default account"
+            );
+            assert!(
+                !task_belongs_to_account(&t, &secondary_target),
+                "generic alias `{alias}` must NOT match non-default account"
+            );
+        }
+
+        // Generic 115 storage_type aliases (`p115`, `dual115`, `115open`) are accepted
+        for stype in ["", "115", "p115", "dual115", "115open"] {
+            let t = make_task(stype, "115:副账号");
+            assert!(task_belongs_to_account(&t, &secondary_target));
+            assert!(!task_belongs_to_account(&t, &default_target));
+        }
+
+        // Cross-account negative cases must never fall back to default account
+        for other in ["副账号", "115:副账号", "storage:副账号", "cookie:uid:67890", "cookie:uid:99999"] {
+            let t = make_task("115", other);
+            assert!(
+                !task_belongs_to_account(&t, &default_target),
+                "named account `{other}` must NOT match default_target"
+            );
+        }
+
+        // Non-115 storage types never match 115 AccountSyncTarget
+        for non_115 in ["webdav", "alist", "local", "openlist"] {
+            let t = make_task(non_115, "115:主账号");
+            assert!(!task_belongs_to_account(&t, &default_target));
+        }
     }
 }

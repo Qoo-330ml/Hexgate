@@ -65,6 +65,8 @@ const MAX_PROGRESS_BODY_BYTES: usize = 1 << 20;
 const MAX_ASYNC_PROGRESS_WORKERS: usize = 64;
 const SOURCE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const ITEM_USER_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const ITEM_USER_CACHE_PRUNE_THRESHOLD: usize = 4096;
+const MAX_ITEM_USER_CACHE_ENTRIES: usize = 8192;
 const INLINE_SEGMENT_FETCH_BUDGET: Duration = Duration::from_millis(2500);
 const SERIES_META_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_SERIES_META_CACHE_ENTRIES: usize = 4096;
@@ -1072,6 +1074,53 @@ fn scoped_emby_item_user_key(upstream_base_url: &str, client_ip: &str, item_id: 
     }
 }
 
+/// Insert an `emby_item_user_cache` entry with lazy TTL pruning and hard capacity cap (D6-P2-3).
+fn cache_emby_item_user(state: &AppState, key: String, user_id: String) {
+    cache_emby_item_user_with_limits(
+        &state.emby_item_user_cache,
+        key,
+        user_id,
+        Instant::now(),
+        ITEM_USER_CACHE_TTL,
+        ITEM_USER_CACHE_PRUNE_THRESHOLD,
+        MAX_ITEM_USER_CACHE_ENTRIES,
+    );
+}
+
+fn cache_emby_item_user_with_limits(
+    cache: &DashMap<String, (String, Instant)>,
+    key: String,
+    user_id: String,
+    now: Instant,
+    ttl: Duration,
+    prune_threshold: usize,
+    max_entries: usize,
+) {
+    if cache.len() >= prune_threshold {
+        cache.retain(|_, (_, expires_at)| *expires_at > now);
+    }
+    if max_entries > 0 {
+        let target_len = if cache.contains_key(&key) {
+            max_entries
+        } else {
+            max_entries.saturating_sub(1)
+        };
+        if cache.len() > target_len {
+            let mut entries: Vec<(String, Instant)> = cache
+                .iter()
+                .filter(|e| e.key() != &key)
+                .map(|e| (e.key().clone(), e.value().1))
+                .collect();
+            entries.sort_by_key(|(_, expires_at)| *expires_at);
+            let to_evict = cache.len().saturating_sub(target_len);
+            for (old_key, _) in entries.into_iter().take(to_evict) {
+                cache.remove(&old_key);
+            }
+        }
+    }
+    cache.insert(key, (user_id, now + ttl));
+}
+
 fn cache_emby_source_memory_opts(
     state: &AppState,
     upstream_base_url: &str,
@@ -1636,9 +1685,10 @@ async fn handle_emby_proxy(
                 .await
             {
                 if !verified_uid.is_empty() {
-                    state.emby_item_user_cache.insert(
+                    cache_emby_item_user(
+                        &state,
                         scoped_emby_item_user_key(&upstream.base_url, &client_ip, &item_id),
-                        (verified_uid.clone(), Instant::now() + ITEM_USER_CACHE_TTL),
+                        verified_uid.clone(),
                     );
                 }
                 if playback_preheat && detail_preheat {
@@ -2281,10 +2331,7 @@ async fn handle_playback_info_intercept(
     };
 
     if !emby_uid.is_empty() {
-        state.emby_item_user_cache.insert(
-            item_user_key,
-            (emby_uid.clone(), Instant::now() + ITEM_USER_CACHE_TTL),
-        );
+        cache_emby_item_user(&state, item_user_key, emby_uid.clone());
     }
 
     let preheat_enabled = state.config.read().emby.playback_preheat_enabled;
@@ -6939,5 +6986,76 @@ mod tests {
             0,
             "segment backfill for additional Emby server must NOT query the primary Emby server"
         );
+    }
+
+    #[test]
+    fn d6_p2_3_emby_item_user_cache_prunes_expired_and_caps_capacity() {
+        let cache: DashMap<String, (String, Instant)> = DashMap::new();
+        let now = Instant::now();
+
+        // 1. Seed 3 expired entries and 2 fresh entries (total 5 >= prune_threshold 4).
+        for i in 0..3 {
+            cache.insert(
+                format!("expired-{i}"),
+                (format!("u-exp-{i}"), now - Duration::from_secs(10)),
+            );
+        }
+        cache.insert(
+            "fresh-soon".into(),
+            ("u-soon".into(), now + Duration::from_secs(60)),
+        );
+        cache.insert(
+            "fresh-later".into(),
+            ("u-later".into(), now + Duration::from_secs(600)),
+        );
+
+        // Inserting triggers prune_threshold (4): expired entries must be removed, fresh kept.
+        cache_emby_item_user_with_limits(
+            &cache,
+            "fresh-new".into(),
+            "u-new".into(),
+            now,
+            Duration::from_secs(300),
+            4,
+            4,
+        );
+        assert_eq!(cache.len(), 3);
+        for i in 0..3 {
+            assert!(!cache.contains_key(&format!("expired-{i}")));
+        }
+        assert!(cache.contains_key("fresh-soon"));
+        assert!(cache.contains_key("fresh-later"));
+        assert!(cache.contains_key("fresh-new"));
+
+        // 2. Exceeding max_entries (4) trims soonest-expiring entries while keeping newer ones.
+        cache_emby_item_user_with_limits(
+            &cache,
+            "fresh-4".into(),
+            "u-4".into(),
+            now,
+            Duration::from_secs(400),
+            4,
+            4,
+        );
+        assert_eq!(cache.len(), 4);
+
+        cache_emby_item_user_with_limits(
+            &cache,
+            "fresh-5".into(),
+            "u-5".into(),
+            now,
+            Duration::from_secs(500),
+            4,
+            4,
+        );
+        assert_eq!(cache.len(), 4);
+        assert!(
+            !cache.contains_key("fresh-soon"),
+            "soonest-expiring entry must be evicted when cap is exceeded"
+        );
+        assert!(cache.contains_key("fresh-later"));
+        assert!(cache.contains_key("fresh-new"));
+        assert!(cache.contains_key("fresh-4"));
+        assert!(cache.contains_key("fresh-5"));
     }
 }

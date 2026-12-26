@@ -214,6 +214,7 @@ fn is_locked_dian115_reference_url(raw: &str) -> bool {
     }
     let low = trimmed.to_ascii_lowercase();
     if low.starts_with("dian115:")
+        || low.starts_with("dian115-res:")
         || low.starts_with("madreel:")
         || low.starts_with("share:")
         || low.starts_with("resource:")
@@ -6269,5 +6270,43 @@ mod tests {
             .find(|a| a.info_hash == "trial_selective_hash")
             .expect("trial attempt must be persisted");
         assert_eq!(trial_att.selected_files_json, "[1,3]");
+    }
+
+    #[test]
+    fn locked_dian115_reference_recognizes_legacy_dian115_res_and_resource_tokens() {
+        assert!(is_locked_dian115_reference("dian115-res:500"));
+        assert!(is_locked_dian115_reference("DIAN115-RES:500"));
+        assert!(is_locked_dian115_reference("resource:500"));
+        assert!(is_locked_dian115_reference("dian115:100:500"));
+        assert!(is_locked_dian115_reference("share:100"));
+        assert!(!is_locked_dian115_reference("https://115cdn.com/s/sw123"));
+        assert!(!is_locked_dian115_reference(""));
+
+        let caps = DeliveryCapabilities {
+            storage_provider: "115".into(),
+            supports_share_transfer: true,
+            allow_paid_lazy_unlock: true,
+            ..Default::default()
+        };
+        let order = effective_delivery_order(&[], &[]);
+        for ext_id in ["dian115-res:500", "resource:500"] {
+            let cand = CandidateInput {
+                source_kind: "cloud_share".into(),
+                provider: "115".into(),
+                external_id: ext_id.into(),
+                title: "Severance Complete".into(),
+                requires_unlock: true,
+                unlock_cost: 0,
+                ..Default::default()
+            };
+            let (route, _) = route_candidate_input(&cand, &order, &caps, "dian115");
+            assert_eq!(
+                route,
+                DeliveryRoute::CloudShare {
+                    provider: "115".into(),
+                },
+                "expected CloudShare route for locked external_id={ext_id}"
+            );
+        }
     }
 }

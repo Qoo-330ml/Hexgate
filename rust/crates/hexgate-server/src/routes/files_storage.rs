@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -105,9 +106,14 @@ struct BridgeCopyStatus {
     ended_at: Option<String>,
 }
 
+const BRIDGE_COPY_FINISHED_TTL: Duration = Duration::from_secs(60 * 60);
+const MAX_BRIDGE_COPY_FINISHED_TASKS: usize = 100;
+
 struct BridgeCopyEntry {
     status: BridgeCopyStatus,
     cancel: TransferCancelToken,
+    created_at: Instant,
+    finished_at: Option<Instant>,
 }
 
 static RAPID_TRANSFER_STATE: OnceLock<Mutex<RapidTransferRuntime>> = OnceLock::new();
@@ -120,6 +126,39 @@ fn rapid_state() -> &'static Mutex<RapidTransferRuntime> {
 
 fn bridge_tasks() -> &'static DashMap<String, BridgeCopyEntry> {
     BRIDGE_COPY_TASKS.get_or_init(DashMap::new)
+}
+
+/// Evict finished bridge-copy tasks past `finished_ttl` and trim oldest finished tasks beyond
+/// `max_finished` (aligned with `state.hexpool_receive_tasks`, never evicting running tasks).
+fn prune_bridge_tasks_in(
+    tasks: &DashMap<String, BridgeCopyEntry>,
+    now: Instant,
+    finished_ttl: Duration,
+    max_finished: usize,
+) {
+    tasks.retain(|_, entry| {
+        if entry.status.running {
+            return true;
+        }
+        let completed_at = entry.finished_at.unwrap_or(entry.created_at);
+        now.saturating_duration_since(completed_at) <= finished_ttl
+    });
+
+    let mut finished: Vec<(String, Instant)> = tasks
+        .iter()
+        .filter(|e| !e.value().status.running)
+        .map(|e| {
+            let ts = e.value().finished_at.unwrap_or(e.value().created_at);
+            (e.key().clone(), ts)
+        })
+        .collect();
+    if finished.len() > max_finished {
+        finished.sort_by_key(|(_, ts)| *ts);
+        let to_evict = finished.len() - max_finished;
+        for (old_key, _) in finished.into_iter().take(to_evict) {
+            tasks.remove(&old_key);
+        }
+    }
 }
 
 fn latest_bridge_id() -> &'static Mutex<Option<String>> {
@@ -2962,6 +3001,7 @@ async fn execute_bridge_copy_batch(
 
     let final_status = if let Some(mut entry) = bridge_tasks().get_mut(&task_id) {
         entry.status.running = false;
+        entry.finished_at = Some(Instant::now());
         entry.status.phase = if cancelled {
             "cancelled".into()
         } else if failed > 0 && !any_success {
@@ -3046,7 +3086,14 @@ async fn run_bridge_transfer(state: AppState, req: BridgeCopyReq) -> Response {
         Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
     };
     let cancel_tok = TransferCancelToken::new();
+    let now_inst = Instant::now();
     let now_iso = Utc::now().to_rfc3339();
+    prune_bridge_tasks_in(
+        bridge_tasks(),
+        now_inst,
+        BRIDGE_COPY_FINISHED_TTL,
+        MAX_BRIDGE_COPY_FINISHED_TASKS,
+    );
     bridge_tasks().insert(
         task_id.clone(),
         BridgeCopyEntry {
@@ -3059,6 +3106,8 @@ async fn run_bridge_transfer(state: AppState, req: BridgeCopyReq) -> Response {
                 ..Default::default()
             },
             cancel: cancel_tok.clone(),
+            created_at: now_inst,
+            finished_at: None,
         },
     );
     if let Ok(mut g) = latest_bridge_id().lock() {
@@ -8233,5 +8282,94 @@ mod tests {
         );
         assert!(state.emby_source_cache.get("item-del-1").is_none());
         assert!(state.emby_source_cache.get("item-keep-1").is_some());
+    }
+
+    #[test]
+    fn d6_p2_3_bridge_copy_tasks_prunes_expired_and_caps_finished_preserving_running() {
+        let tasks: DashMap<String, BridgeCopyEntry> = DashMap::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(3600);
+
+        // 1. Insert 3 long-running active tasks (even with very old created_at) — must NEVER be evicted.
+        for i in 0..3 {
+            let id = format!("active-{i}");
+            tasks.insert(
+                id.clone(),
+                BridgeCopyEntry {
+                    status: BridgeCopyStatus {
+                        task_id: id,
+                        running: true,
+                        ..Default::default()
+                    },
+                    cancel: TransferCancelToken::new(),
+                    created_at: now - Duration::from_secs(7200),
+                    finished_at: None,
+                },
+            );
+        }
+
+        // 2. Insert 5 finished tasks that have exceeded TTL — must be evicted.
+        for i in 0..5 {
+            let id = format!("expired-{i}");
+            tasks.insert(
+                id.clone(),
+                BridgeCopyEntry {
+                    status: BridgeCopyStatus {
+                        task_id: id,
+                        running: false,
+                        ..Default::default()
+                    },
+                    cancel: TransferCancelToken::new(),
+                    created_at: now - Duration::from_secs(7200),
+                    finished_at: Some(now - Duration::from_secs(3700)),
+                },
+            );
+        }
+
+        // 3. Insert 105 fresh finished tasks (older indices finished earlier).
+        for i in 0..105u64 {
+            let id = format!("done-{i:03}");
+            tasks.insert(
+                id.clone(),
+                BridgeCopyEntry {
+                    status: BridgeCopyStatus {
+                        task_id: id,
+                        running: false,
+                        ..Default::default()
+                    },
+                    cancel: TransferCancelToken::new(),
+                    created_at: now - Duration::from_secs(200 - i),
+                    finished_at: Some(now - Duration::from_secs(150 - i)),
+                },
+            );
+        }
+
+        prune_bridge_tasks_in(&tasks, now, ttl, MAX_BRIDGE_COPY_FINISHED_TASKS);
+
+        // All 3 active tasks preserved
+        for i in 0..3 {
+            assert!(
+                tasks.contains_key(&format!("active-{i}")),
+                "active running task active-{i} must never be evicted"
+            );
+        }
+        // All 5 expired finished tasks removed
+        for i in 0..5 {
+            assert!(!tasks.contains_key(&format!("expired-{i}")));
+        }
+        // Oldest 5 fresh finished tasks (done-000..done-004) evicted, newest 100 retained
+        for i in 0..5u64 {
+            assert!(
+                !tasks.contains_key(&format!("done-{i:03}")),
+                "oldest finished task done-{i:03} should be trimmed"
+            );
+        }
+        for i in 5..105u64 {
+            assert!(
+                tasks.contains_key(&format!("done-{i:03}")),
+                "recent finished task done-{i:03} should be retained"
+            );
+        }
+        assert_eq!(tasks.len(), 3 + MAX_BRIDGE_COPY_FINISHED_TASKS);
     }
 }

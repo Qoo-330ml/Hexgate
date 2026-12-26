@@ -72,7 +72,7 @@ use hexgate_services::{
 };
 use hexgate_sources::{
     dian115_scheduled_actions, fetch_pt_rss_feed, ptcatalog::DRIVER_CUSTOM_SCRIPT,
-    AddTorrentOptions, Dian115Source, DownloaderClient, PtSource, PtSourceConfig, ResourceSource,
+    AddTorrentOptions, DownloaderClient, PtSource, PtSourceConfig, ResourceSource,
     SearchQuery, SourceActionResponse, SourceItem,
 };
 use hexgate_strm::{
@@ -106,6 +106,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::pluginhost::ExternalPluginSnapshot;
 use crate::routes::organizer_sub::{
     execute_subscription_dispatch, execute_subscription_dispatch_with_options,
 };
@@ -481,7 +482,7 @@ impl SchedulerBridge for ServerSchedulerBridge {
             ),
         ];
 
-        for spec in collect_plugin_scheduled_jobs(&cfg) {
+        for spec in collect_plugin_scheduled_jobs_for_state(&self.state, &cfg) {
             let targets = collect_plugin_scheduled_instances(&cfg, &spec);
             let label = format!("{} {}", spec.display_name, spec.name);
             jobs.push(self.build_job_descriptor(
@@ -705,7 +706,7 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 }
                 "plugin_scheduler" => {
                     let cfg = state.config_snapshot();
-                    let specs = collect_plugin_scheduled_jobs(&cfg);
+                    let specs = collect_plugin_scheduled_jobs_for_state(&state, &cfg);
                     let mut results = Vec::new();
                     for spec in specs {
                         let _guard = registry.begin(&spec.job_id);
@@ -753,7 +754,7 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 other => {
                     if other.starts_with("plugin:") {
                         let cfg = state.config_snapshot();
-                        let specs = collect_plugin_scheduled_jobs(&cfg);
+                        let specs = collect_plugin_scheduled_jobs_for_state(&state, &cfg);
                         let spec = specs
                             .into_iter()
                             .find(|s| s.job_id.eq_ignore_ascii_case(other))
@@ -1587,8 +1588,8 @@ async fn run_cron_scheduler_loop(
                     }
                 }
 
-                // 2b. Plugin scheduled actions (e.g. dian115 daily_signin at "5 8 * * *" + custom extra["scheduled_actions"])
-                for spec in collect_plugin_scheduled_jobs(&cfg) {
+                // 2b. Plugin scheduled actions (e.g. dian115 daily_signin at "5 8 * * *", external UDS manifests, + custom extra["scheduled_actions"])
+                for spec in collect_plugin_scheduled_jobs_for_state(&state, &cfg) {
                     if collect_plugin_scheduled_instances(&cfg, &spec).is_empty() {
                         continue;
                     }
@@ -1909,28 +1910,6 @@ pub(crate) async fn execute_scheduled_strm_task(
             let gen_ok =
                 loaded.binding_generation <= 0 || loaded.binding_generation == effective_gen;
             if gen_ok && loaded.snapshot.is_valid_for_incremental(now_unix) {
-                // Ensure life-event cursor is initialized from baseline so incremental poll runs immediately.
-                let has_cursor = state
-                    .store
-                    .get_life_event_state(&account_key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| !s.cursor.trim().is_empty());
-                if !has_cursor {
-                    let seed_cursor = if !loaded.snapshot.cursor.trim().is_empty() {
-                        loaded.snapshot.cursor.trim().to_owned()
-                    } else if loaded.snapshot.captured_at > 0 {
-                        loaded.snapshot.captured_at.to_string()
-                    } else {
-                        now_unix.to_string()
-                    };
-                    let _ = state
-                        .store
-                        .upsert_life_event_state(&account_key, effective_gen, &seed_cursor, 0, "")
-                        .await;
-                }
-
                 let target_account_name = if !effective_task.storage_name.trim().is_empty() {
                     effective_task.storage_name.trim().to_owned()
                 } else {
@@ -1943,13 +1922,12 @@ pub(crate) async fn execute_scheduled_strm_task(
                     binding_generation: effective_gen,
                     is_default: true,
                 };
+                // Wave 20 D2-P1-1: Use isolated single-task incremental sync so a scheduled
+                // single-task run never advances the shared account life-event cursor or skips
+                // events belonging to sibling STRM tasks on the same 115 account.
                 match state
                     .incremental
-                    .poll_and_sync_account(
-                        &target,
-                        strm_cfg,
-                        std::slice::from_ref(&effective_task),
-                    )
+                    .poll_and_sync_single_task(&target, strm_cfg, &effective_task)
                     .await
                 {
                     Ok(inc_report) => {
@@ -2967,12 +2945,63 @@ fn yaml_map_u8(map: &serde_yaml_ng::Mapping, keys: &[&str]) -> Option<u8> {
     None
 }
 
-/// Collect declarative scheduled actions across enabled plugin instances:
+fn json_obj_str(map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = map.get(*k)
+            && let Some(s) = v.as_str()
+        {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn json_obj_u8(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u8> {
+    for k in keys {
+        if let Some(v) = map.get(*k) {
+            if let Some(n) = v.as_u64() {
+                return u8::try_from(n).ok();
+            }
+            if let Some(n) = v.as_i64() {
+                return u8::try_from(n).ok();
+            }
+            if let Some(s) = v.as_str()
+                && let Ok(n) = s.trim().parse::<u8>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Collect declarative scheduled actions across enabled plugin instances and running external UDS plugins:
 /// - Built-in defaults (e.g. `dian115` `daily_signin` at `"5 8 * * *"` via `dian115_scheduled_actions()`)
+/// - Running external UDS plugins declaring `manifest["scheduled_actions"]`
 /// - Any plugin instance `extra["scheduled_actions"]` custom specs.
+#[cfg(test)]
 pub(crate) fn collect_plugin_scheduled_jobs(cfg: &HexgateConfig) -> Vec<PluginScheduledJobSpec> {
+    collect_plugin_scheduled_jobs_with_external(cfg, &[])
+}
+
+pub(crate) fn collect_plugin_scheduled_jobs_for_state(
+    state: &AppState,
+    cfg: &HexgateConfig,
+) -> Vec<PluginScheduledJobSpec> {
+    let running_ext = state.plugin_host.list_running_plugins();
+    collect_plugin_scheduled_jobs_with_external(cfg, &running_ext)
+}
+
+pub(crate) fn collect_plugin_scheduled_jobs_with_external(
+    cfg: &HexgateConfig,
+    running_plugins: &[ExternalPluginSnapshot],
+) -> Vec<PluginScheduledJobSpec> {
     let mut specs = Vec::new();
     let mut seen_ids = HashSet::new();
+    let mut seen_plugin_actions: HashSet<(String, String)> = HashSet::new();
 
     let has_dian115 = cfg
         .plugins
@@ -2982,7 +3011,8 @@ pub(crate) fn collect_plugin_scheduled_jobs(cfg: &HexgateConfig) -> Vec<PluginSc
     if has_dian115 {
         for sa in dian115_scheduled_actions() {
             let job_id = format!("plugin:dian115:{}", sa.id.trim().to_ascii_lowercase());
-            if seen_ids.insert(job_id.clone()) {
+            let dedup_key = ("dian115".to_owned(), sa.action_id.trim().to_ascii_lowercase());
+            if seen_ids.insert(job_id.clone()) && seen_plugin_actions.insert(dedup_key) {
                 specs.push(PluginScheduledJobSpec {
                     job_id,
                     plugin_id: "dian115".into(),
@@ -2998,6 +3028,82 @@ pub(crate) fn collect_plugin_scheduled_jobs(cfg: &HexgateConfig) -> Vec<PluginSc
                     enabled_by_default: sa.enabled_by_default,
                 });
             }
+        }
+    }
+
+    // Wave 20 D4-P1-3: Scan running external UDS plugin manifests for `scheduled_actions`,
+    // deduplicating by `(plugin_id, action_id)` so built-in specs are never duplicated.
+    for ext in running_plugins {
+        let pid = normalize_plugin_type_id(&ext.id);
+        if pid.is_empty() {
+            continue;
+        }
+        let Some(actions_arr) = ext
+            .manifest
+            .get("scheduled_actions")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let display_name = ext
+            .manifest
+            .get("display_name")
+            .or_else(|| ext.manifest.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| pid.clone());
+
+        for item in actions_arr {
+            let Some(map) = item.as_object() else {
+                continue;
+            };
+            let action_id = json_obj_str(map, &["action_id", "action"]);
+            let cron = json_obj_str(map, &["cron", "default_cron", "cron_expr"]);
+            if action_id.is_empty() || cron.is_empty() {
+                continue;
+            }
+            let spec_id = {
+                let raw_id = json_obj_str(map, &["id", "spec_id"]);
+                if raw_id.is_empty() {
+                    action_id.clone()
+                } else {
+                    raw_id
+                }
+            };
+            let job_id = format!("plugin:{pid}:{}", spec_id.to_ascii_lowercase());
+            let dedup_key = (pid.clone(), action_id.to_ascii_lowercase());
+            if !seen_plugin_actions.insert(dedup_key) || !seen_ids.insert(job_id.clone()) {
+                continue;
+            }
+            let name = {
+                let t = json_obj_str(map, &["name", "title"]);
+                if t.is_empty() {
+                    "定时任务".to_owned()
+                } else {
+                    t
+                }
+            };
+            let description = json_obj_str(map, &["description"]);
+            let enable_extra_key = json_obj_str(map, &["enable_extra_key"]);
+            let mode_extra_key = json_obj_str(map, &["mode_extra_key"]);
+            let catchup_after_hour = json_obj_u8(map, &["catchup_after_hour"]);
+            let enabled_by_default = enable_extra_key.trim().is_empty();
+            specs.push(PluginScheduledJobSpec {
+                job_id,
+                plugin_id: pid.clone(),
+                display_name: display_name.clone(),
+                spec_id,
+                action_id,
+                name,
+                description,
+                cron,
+                enable_extra_key,
+                mode_extra_key,
+                catchup_after_hour,
+                enabled_by_default,
+            });
         }
     }
 
@@ -3035,7 +3141,8 @@ pub(crate) fn collect_plugin_scheduled_jobs(cfg: &HexgateConfig) -> Vec<PluginSc
                 }
             };
             let job_id = format!("plugin:{pid}:{}", spec_id.to_ascii_lowercase());
-            if !seen_ids.insert(job_id.clone()) {
+            let dedup_key = (pid.clone(), action_id.to_ascii_lowercase());
+            if !seen_plugin_actions.insert(dedup_key) || !seen_ids.insert(job_id.clone()) {
                 continue;
             }
             let name = {
@@ -3050,7 +3157,11 @@ pub(crate) fn collect_plugin_scheduled_jobs(cfg: &HexgateConfig) -> Vec<PluginSc
             let enable_extra_key = yaml_map_str(map, &["enable_extra_key"]);
             let mode_extra_key = yaml_map_str(map, &["mode_extra_key"]);
             let catchup_after_hour = yaml_map_u8(map, &["catchup_after_hour"]);
-            let enabled_by_default = yaml_map_bool(map, &["enabled_by_default"], true);
+            let enabled_by_default = yaml_map_bool(
+                map,
+                &["enabled_by_default"],
+                enable_extra_key.trim().is_empty(),
+            );
             specs.push(PluginScheduledJobSpec {
                 job_id,
                 plugin_id: pid.clone(),
@@ -3083,7 +3194,9 @@ pub(crate) fn collect_plugin_scheduled_instances(
                 return false;
             }
             if !spec.enable_extra_key.trim().is_empty() {
-                return plugin_extra_bool(inst, &spec.enable_extra_key, spec.enabled_by_default);
+                // Wave 20 D4-P1-1: Any scheduled action declaring a non-empty `enable_extra_key`
+                // defaults strictly to `false` (aligning with Go `isPluginScheduledActionEnabled`).
+                return plugin_extra_bool(inst, &spec.enable_extra_key, false);
             }
             true
         })
@@ -3164,16 +3277,42 @@ async fn execute_plugin_scheduled_action_live(
     action_id: &str,
     params: &Value,
 ) -> Result<SourceActionResponse> {
+    let norm_pid = normalize_plugin_type_id(plugin_id);
+
+    // Wave 20 D4-P1-3: Prefer external UDS plugin if running/respawnable for `norm_pid`
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&norm_pid).await {
+        let effective_id = if !inst.id.trim().is_empty() {
+            inst.id.trim()
+        } else {
+            inst.name.trim()
+        };
+        let cfg_json =
+            state.build_remote_plugin_instance_config_json(inst, effective_id, &norm_pid);
+        client.upsert_instance(effective_id, &cfg_json).await?;
+        let val = client
+            .execute_instance_action_long(effective_id, action_id, params.clone())
+            .await?;
+        let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
+        let message = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let data = val.get("data").cloned().unwrap_or(val);
+        return Ok(SourceActionResponse { ok, message, data });
+    }
+
     let proxy = {
         let cfg = state.config.read();
         (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
     };
     let state_dir = state.data_dir().join("plugins").join("state");
 
-    match normalize_plugin_type_id(plugin_id).as_str() {
+    match norm_pid.as_str() {
         "dian115" => {
-            let src =
-                Dian115Source::from_plugin_instance(inst, proxy.as_deref(), Some(state_dir))?;
+            // Wave 20 D4-P1-3: Reuse long-lived cached `Dian115Source` in `state.dian115_sources`
+            // so `risk_until` cooldowns, `browser_session`, and points/entitlements state persist.
+            let src = state.get_or_build_dian115_source(inst)?;
             src.execute_action(action_id, params).await
         }
         "pt" | "torznab" => {
@@ -3462,7 +3601,7 @@ where
     Fut: Future<Output = Result<SourceActionResponse>>,
 {
     let cfg = state.config_snapshot();
-    let specs = collect_plugin_scheduled_jobs(&cfg);
+    let specs = collect_plugin_scheduled_jobs_for_state(state, &cfg);
     if specs.is_empty() {
         return 0;
     }
@@ -6389,6 +6528,30 @@ fn start_emby_strm_watcher(
     }
 }
 
+fn apply_config_reload_side_effects(
+    state: &AppState,
+    upload_watcher: &Arc<Mutex<Option<UploadWatcherController>>>,
+    emby_watcher: &Arc<Mutex<Option<EmbyStrmWatcher>>>,
+) {
+    let cfg = state.config_snapshot();
+    state
+        .services
+        .monitor
+        .set_running(emby_monitor_should_run(&cfg));
+    if let Ok(guard) = upload_watcher.lock()
+        && let Some(ref ctrl) = *guard
+        && let Err(e) = ctrl.reload_tasks(cfg.upload.tasks.clone())
+    {
+        warn!(error = %e, "failed to hot-reload UploadWatcherController tasks");
+    }
+    if let Ok(guard) = emby_watcher.lock()
+        && let Some(ref w) = *guard
+        && let Err(e) = w.update_dirs(&collect_strm_watch_dirs(&cfg))
+    {
+        warn!(error = %e, "failed to hot-reload EmbyStrmWatcher dirs");
+    }
+}
+
 async fn run_config_reload_loop(
     state: AppState,
     mut cancel_rx: watch::Receiver<bool>,
@@ -6406,23 +6569,14 @@ async fn run_config_reload_loop(
             ev = rx.recv() => {
                 match ev {
                     Ok(server_ev) if server_ev.topic.eq_ignore_ascii_case("config") => {
-                        let cfg = state.config_snapshot();
-                        state
-                            .services
-                            .monitor
-                            .set_running(emby_monitor_should_run(&cfg));
-                        if let Ok(guard) = upload_watcher.lock()
-                            && let Some(ref ctrl) = *guard
-                            && let Err(e) = ctrl.reload_tasks(cfg.upload.tasks.clone())
-                        {
-                            warn!(error = %e, "failed to hot-reload UploadWatcherController tasks");
-                        }
-                        if let Ok(guard) = emby_watcher.lock()
-                            && let Some(ref w) = *guard
-                            && let Err(e) = w.update_dirs(&collect_strm_watch_dirs(&cfg))
-                        {
-                            warn!(error = %e, "failed to hot-reload EmbyStrmWatcher dirs");
-                        }
+                        apply_config_reload_side_effects(&state, &upload_watcher, &emby_watcher);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(
+                            skipped,
+                            "config hot-reload listener lagged behind broadcast channel; re-applying latest config snapshot"
+                        );
+                        apply_config_reload_side_effects(&state, &upload_watcher, &emby_watcher);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     _ => {}
@@ -7493,7 +7647,7 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         };
                         match state
                             .upload
-                            .run_task_for_paths(driver.clone(), &upload_task, &group.paths, 0)
+                            .run_ephemeral_task_for_paths(driver.clone(), &upload_task, &group.paths, 0)
                             .await
                         {
                             Ok(summary) => {
@@ -7714,7 +7868,7 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
 
             let summary = state
                 .upload
-                .run_task_for_paths(driver, &upload_task, &staged_paths, 0)
+                .run_ephemeral_task_for_paths(driver, &upload_task, &staged_paths, 0)
                 .await?;
             if summary.failed > 0 {
                 return Err(HexError::Other(format!(
@@ -8916,9 +9070,21 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
         }
     }
 
-    let missing_any_fp = plans
-        .iter()
-        .any(|p| !cand_by_fp.contains_key(p.candidate_fingerprint.trim()));
+    let missing_any_fp = plans.iter().any(|p| {
+        if !p.candidates.is_empty() {
+            return false;
+        }
+        if !p.candidate_fingerprints.is_empty() {
+            p.candidate_fingerprints
+                .iter()
+                .map(|fp| fp.trim())
+                .filter(|fp| !fp.is_empty())
+                .any(|fp| !cand_by_fp.contains_key(fp))
+        } else {
+            let fp = p.candidate_fingerprint.trim();
+            !fp.is_empty() && !cand_by_fp.contains_key(fp)
+        }
+    });
     if missing_any_fp
         && let Ok(rows) = state
             .store
@@ -8943,20 +9109,86 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
         }
     }
 
-    let mut total_dispatched = 0usize;
-    let mut active_wanted_ids = HashSet::new();
+    // Wave 20 D3-P1-3: Preserve the complete candidate set per `(wanted_id, missing_part_num)`
+    // (using `plan.candidates`, falling back to `plan.candidate_fingerprints` / `candidate_fingerprint`
+    // for legacy callers) and deduplicate so `execute_subscription_dispatch_with_options` performs
+    // unified rule evaluation and automatic failover across all candidates for the missing part.
+    struct MergedPartFollowupGroup {
+        wanted_id: i64,
+        missing_part_num: i32,
+        fulfilled_parts: Vec<i32>,
+        candidate_title: String,
+        candidates: Vec<CandidateInput>,
+        seen_fps: HashSet<String>,
+    }
+
+    let mut groups: Vec<MergedPartFollowupGroup> = Vec::new();
+    let mut group_idx_by_key: HashMap<(i64, i32), usize> = HashMap::new();
 
     for plan in plans {
-        if !active_wanted_ids.insert(plan.wanted_id) {
+        let mut plan_cands: Vec<CandidateInput> = Vec::new();
+        if !plan.candidates.is_empty() {
+            plan_cands.extend(plan.candidates.iter().cloned());
+        } else {
+            let mut fps: Vec<&str> = plan
+                .candidate_fingerprints
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let primary_fp = plan.candidate_fingerprint.trim();
+            if !primary_fp.is_empty() && !fps.contains(&primary_fp) {
+                fps.push(primary_fp);
+            }
+            for fp in fps {
+                if let Some(c) = cand_by_fp.get(fp) {
+                    plan_cands.push(c.clone());
+                }
+            }
+        }
+        if plan_cands.is_empty() {
             continue;
         }
-        let Some(cand) = cand_by_fp.get(plan.candidate_fingerprint.trim()) else {
-            continue;
+
+        let key = (plan.wanted_id, plan.missing_part_num);
+        let grp = if let Some(&idx) = group_idx_by_key.get(&key) {
+            let g = &mut groups[idx];
+            g.fulfilled_parts = merge_unique_parts(&g.fulfilled_parts, &plan.fulfilled_parts);
+            g
+        } else {
+            let idx = groups.len();
+            group_idx_by_key.insert(key, idx);
+            groups.push(MergedPartFollowupGroup {
+                wanted_id: plan.wanted_id,
+                missing_part_num: plan.missing_part_num,
+                fulfilled_parts: plan.fulfilled_parts.clone(),
+                candidate_title: plan.candidate_title.clone(),
+                candidates: Vec::new(),
+                seen_fps: HashSet::new(),
+            });
+            &mut groups[idx]
         };
+
+        for cand in plan_cands {
+            let fp = cand.fingerprint.trim().to_owned();
+            if !fp.is_empty() && !grp.seen_fps.insert(fp) {
+                continue;
+            }
+            grp.candidates.push(cand);
+        }
+    }
+
+    let mut total_dispatched = 0usize;
+    let mut dispatched_wanted_ids = HashSet::new();
+
+    for group in groups {
+        if dispatched_wanted_ids.contains(&group.wanted_id) || group.candidates.is_empty() {
+            continue;
+        }
         let Ok(wanted_rows) = state.store.list_wanted_items(sub_id).await else {
             continue;
         };
-        let Some(mut w) = wanted_rows.into_iter().find(|r| r.id == plan.wanted_id) else {
+        let Some(mut w) = wanted_rows.into_iter().find(|r| r.id == group.wanted_id) else {
             continue;
         };
         if !w.in_scope || w.status != "fulfilled" {
@@ -8971,21 +9203,21 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
         }
         if prev_sel
             .as_ref()
-            .is_some_and(|s| has_part_num(&s.fulfilled_parts, plan.missing_part_num))
+            .is_some_and(|s| has_part_num(&s.fulfilled_parts, group.missing_part_num))
         {
             continue;
         }
 
         let mut staged_sel = prev_sel.clone().unwrap_or_default();
-        let existing_parts = merge_unique_parts(&staged_sel.fulfilled_parts, &plan.fulfilled_parts);
+        let existing_parts = merge_unique_parts(&staged_sel.fulfilled_parts, &group.fulfilled_parts);
         staged_sel.phase = "part_followup".into();
         staged_sel.reason = format!(
             "同集分片追更：补抓 Part{}（已有 {}）",
-            plan.missing_part_num,
+            group.missing_part_num,
             format_part_list_label(&existing_parts)
         );
         staged_sel.fulfilled_parts = existing_parts;
-        staged_sel.active_part_nums = vec![plan.missing_part_num];
+        staged_sel.active_part_nums = vec![group.missing_part_num];
         staged_sel.part_followup_pending = true;
 
         if save_wanted_selection_state(&state.store, w.id, Some(&staged_sel))
@@ -9012,7 +9244,7 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
             state,
             sub_id,
             media.tmdb_id,
-            std::slice::from_ref(cand),
+            &group.candidates,
             pref,
             Some(w.id),
             true,
@@ -9020,10 +9252,22 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
         .await
         {
             Ok(outcome) if outcome.delivered_count > 0 => {
+                dispatched_wanted_ids.insert(group.wanted_id);
                 total_dispatched += outcome.delivered_count;
+                let delivered_title = outcome
+                    .deliveries
+                    .iter()
+                    .find(|d| {
+                        !d.status.eq_ignore_ascii_case("failed")
+                            && !d.status.eq_ignore_ascii_case("skipped")
+                            && !d.title.trim().is_empty()
+                    })
+                    .map(|d| d.title.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| group.candidate_title.clone());
                 let summary = format!(
                     "发现同集缺失分片（Part{}），已自动启动分片追更（{} 单元）: {}",
-                    plan.missing_part_num, outcome.delivered_count, plan.candidate_title
+                    group.missing_part_num, outcome.delivered_count, delivered_title
                 );
                 let _ = state
                     .store
@@ -9040,7 +9284,7 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
                     json!({
                         "subscription_id": sub_id,
                         "part_followup_dispatched": outcome.delivered_count,
-                        "missing_part_num": plan.missing_part_num,
+                        "missing_part_num": group.missing_part_num,
                     }),
                 );
             }
@@ -9049,7 +9293,7 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
                     warn!(
                         subscription_id = sub_id,
                         wanted_id = w.id,
-                        missing_part = plan.missing_part_num,
+                        missing_part = group.missing_part_num,
                         error = %e,
                         "multi-part follow-up dispatch failed; rolling back fulfilled unit"
                     );
@@ -12104,6 +12348,13 @@ async fn run_hexpool_tunnel_supervisor(
                 ev = cfg_events.recv() => {
                     match ev {
                         Ok(e) if e.topic.eq_ignore_ascii_case("config") => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            debug!(
+                                skipped,
+                                "HexPool tunnel supervisor lagged while parked; re-checking config snapshot"
+                            );
+                            continue;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         _ => continue,
                     }
@@ -12153,10 +12404,24 @@ async fn run_hexpool_tunnel_supervisor(
                     break *cancel_rx.borrow();
                 }
                 ev = cfg_events.recv() => {
-                    if let Ok(e) = ev
-                        && e.topic.eq_ignore_ascii_case("config")
-                    {
-                        let next_hp = state.config.read().hexpool.clone();
+                    let should_recheck = match ev {
+                        Ok(e) if e.topic.eq_ignore_ascii_case("config") => true,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(
+                                skipped,
+                                "HexPool tunnel supervisor lagged behind broadcast channel; re-checking config snapshot"
+                            );
+                            true
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            let _ = child_tx.send(true);
+                            let _ = tokio::time::timeout(Duration::from_secs(5), &mut tunnel_task).await;
+                            break true;
+                        }
+                        _ => false,
+                    };
+                    if should_recheck {
+                        let next_hp = state.config_snapshot().hexpool;
                         let changed = !next_hp.enabled
                             || next_hp.pool_url.trim() != pool_url
                             || next_hp.node_token.trim() != node_token;
@@ -17969,5 +18234,1101 @@ mod tests {
         let mut pay = hexgate_core::config::PaymentConfig::default();
         pay.xorpay.query_interval_seconds = 90;
         assert_eq!(pay.effective_query_interval_seconds(), 90);
+    }
+
+    #[tokio::test]
+    async fn wave20_d2_p1_1_scheduled_single_task_strm_isolates_sibling_task_and_shared_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_movies = dir.path().join("strm_movies");
+        let out_tv = dir.path().join("strm_tv");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let mock_driver = Arc::new(
+            InMemoryCloudDriver::new(vec![
+                VfsFile {
+                    id: "f_m1".into(),
+                    parent_id: "d_movies".into(),
+                    name: "Dune.2021.mkv".into(),
+                    path: "/Movies/Dune.2021.mkv".into(),
+                    size: 1000,
+                    is_dir: false,
+                    pick_code: "pc_dune".into(),
+                    sha1: "SHA1DUNE".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_t1".into(),
+                    parent_id: "d_tv".into(),
+                    name: "Andor.S01E01.mkv".into(),
+                    path: "/TV/Andor.S01E01.mkv".into(),
+                    size: 1000,
+                    is_dir: false,
+                    pick_code: "pc_andor1".into(),
+                    sha1: "SHA1ANDOR1".into(),
+                    ..Default::default()
+                },
+            ])
+            .with_dir("/Movies", "d_movies")
+            .with_dir("/TV", "d_tv"),
+        );
+        state.drivers.register("115", mock_driver.clone());
+
+        let task_movies = StrmTaskConfig {
+            name: "MoviesTask".into(),
+            path: "/Movies".into(),
+            output_dir: out_movies.to_string_lossy().into_owned(),
+            storage_name: "115".into(),
+            storage_type: "115".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let task_tv = StrmTaskConfig {
+            name: "TvTask".into(),
+            path: "/TV".into(),
+            output_dir: out_tv.to_string_lossy().into_owned(),
+            storage_name: "115".into(),
+            storage_type: "115".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let strm_cfg = StrmConfig {
+            tasks: vec![task_movies.clone(), task_tv.clone()],
+            ..Default::default()
+        };
+        let (_tx, rx) = watch::channel(false);
+
+        // 1. Initial full scans build independent baselines for both sibling tasks.
+        let (rep_m1, used_inc_m1) = execute_scheduled_strm_task(
+            &state,
+            0,
+            &task_movies,
+            &strm_cfg,
+            "127.0.0.1",
+            false,
+            rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!used_inc_m1);
+        assert_eq!(rep_m1.strm_written, 1);
+
+        let (rep_t1, used_inc_t1) = execute_scheduled_strm_task(
+            &state,
+            1,
+            &task_tv,
+            &strm_cfg,
+            "127.0.0.1",
+            false,
+            rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!used_inc_t1);
+        assert_eq!(rep_t1.strm_written, 1);
+
+        let account_key = resolve_strm_account_key(&state, &task_movies, mock_driver.as_ref());
+        let shared_before = state
+            .store
+            .get_life_event_state(&account_key)
+            .await
+            .unwrap()
+            .map(|s| s.cursor);
+
+        // 2. Push events for BOTH /Movies and /TV onto the shared 115 account.
+        let now_ts = Utc::now().timestamp() + 10;
+        {
+            let mut evs = mock_driver.changes.lock().unwrap();
+            evs.push(BehaviorEvent {
+                id: 7001,
+                event_type: 1,
+                file_id: "f_m2".into(),
+                parent_id: "d_movies".into(),
+                file_name: "Arrival.2016.mkv".into(),
+                pick_code: "pc_arrival".into(),
+                sha1: "SHA1ARRIVAL".into(),
+                update_time: now_ts,
+            });
+            evs.push(BehaviorEvent {
+                id: 7002,
+                event_type: 1,
+                file_id: "f_t2".into(),
+                parent_id: "d_tv".into(),
+                file_name: "Andor.S01E02.mkv".into(),
+                pick_code: "pc_andor2".into(),
+                sha1: "SHA1ANDOR2".into(),
+                update_time: now_ts + 1,
+            });
+        }
+
+        // 3. Scheduled incremental run for ONLY task 0 (Movies) MUST NOT advance the shared
+        //    account life-event cursor or consume sibling task 1's event!
+        let (rep_m2, used_inc_m2) = execute_scheduled_strm_task(
+            &state,
+            0,
+            &task_movies,
+            &strm_cfg,
+            "127.0.0.1",
+            false,
+            rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(used_inc_m2);
+        assert_eq!(rep_m2.strm_written, 1);
+        assert!(out_movies.join("Arrival.2016.strm").exists());
+        assert!(!out_tv.join("Andor.S01E02.strm").exists());
+
+        let shared_after_movies = state
+            .store
+            .get_life_event_state(&account_key)
+            .await
+            .unwrap()
+            .map(|s| s.cursor);
+        assert_eq!(
+            shared_after_movies, shared_before,
+            "single-task scheduled incremental STRM must not advance shared account cursor"
+        );
+
+        // 4. Sibling task 1 (TV) still receives its event 7002 cleanly via incremental sync!
+        let (rep_t2, used_inc_t2) = execute_scheduled_strm_task(
+            &state,
+            1,
+            &task_tv,
+            &strm_cfg,
+            "127.0.0.1",
+            false,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert!(used_inc_t2);
+        assert_eq!(rep_t2.strm_written, 1);
+        assert!(
+            out_tv.join("Andor.S01E02.strm").exists(),
+            "sibling STRM task must not lose events after task 0 ran single-task incremental sync"
+        );
+        assert_eq!(
+            mock_driver.full_tree_scans.load(Ordering::SeqCst),
+            2,
+            "both incremental runs must perform 0 additional full scans"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave20_d2_p1_2_pt_scheme_a_and_b_uploads_run_ephemeral_without_conflicting_slot_zero() {
+        struct GateableUploadDriver {
+            inner: InMemoryCloudDriver,
+            gate_prefix: String,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl StorageDriver for GateableUploadDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, ua).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                if remote_name.starts_with(&self.gate_prefix) {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(since_ts, limit).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let slot0_dir = dir.path().join("slot0_local");
+        let pt_save_a = dir.path().join("pt_save_a");
+        let pt_save_b = dir.path().join("pt_save_b");
+        let stage_dir = dir.path().join("pt_stage_root");
+        std::fs::create_dir_all(&slot0_dir).unwrap();
+        std::fs::create_dir_all(&pt_save_a).unwrap();
+        std::fs::create_dir_all(&pt_save_b).unwrap();
+
+        let slot0_file = slot0_dir.join("slot0_hold.mkv");
+        let pt_file_a = pt_save_a.join("SchemeA.Clip.2025.mkv");
+        let pt_file_b = pt_save_b.join("Dune.2021.1080p.WEB-DL.mkv");
+        std::fs::write(&slot0_file, b"slot0-payload").unwrap();
+        std::fs::write(&pt_file_a, b"scheme-a-payload").unwrap();
+        std::fs::write(&pt_file_b, b"scheme-b-payload").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let drv = Arc::new(GateableUploadDriver {
+            inner: InMemoryCloudDriver::new(vec![])
+                .with_account_name("115")
+                .with_dir("/HexGate收件箱", "d_hg_inbox")
+                .with_dir("/Uploads", "d_uploads")
+                .with_dir("/Movies", "d_movies")
+                .with_dir("/TV", "d_tv"),
+            gate_prefix: "slot0_hold".into(),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        state.drivers.register("115", drv.clone());
+
+        // Configure organizer task for Scheme B direct upload (local save -> /Movies)
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.share_transfer.auto_organize = true;
+            cfg.organizer.share_transfer.save_path = "/HexGate收件箱".into();
+            cfg.movie.0.clear();
+            cfg.organizer.tasks = vec![OrganizerTaskConfig {
+                name: "Cloud Org".into(),
+                task_type: "cloud".into(),
+                source_path: "/HexGate收件箱".into(),
+                movie_dest_path: "/Movies".into(),
+                tv_dest_path: "/TV".into(),
+                driver_name: "115".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+        }
+
+        // 1. Occupy configured upload slot #0 with an active upload task.
+        let slot0_task = UploadTaskConfig {
+            name: "UserSlotZero".into(),
+            local_dir: slot0_dir.to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            account_name: "115".into(),
+            enabled: true,
+            generate_strm: false,
+            ..Default::default()
+        };
+        let state_slot0 = state.clone();
+        let drv_slot0 = drv.clone();
+        let slot0_path = slot0_file.clone();
+        let slot0_handle = tokio::spawn(async move {
+            state_slot0
+                .upload
+                .run_task_for_paths_with_options(
+                    drv_slot0,
+                    &slot0_task,
+                    &[slot0_path],
+                    0,
+                    UploadRunOptions::default().with_task_index(0),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("slot #0 upload must enter driver");
+        assert!(state.upload.is_task_running(0));
+
+        // 2. While slot #0 is actively occupied, BOTH PT Scheme A and PT Scheme B uploads MUST
+        //    succeed concurrently via `run_ephemeral_task_for_paths` and never pollute slot #0!
+        let backend = ServerPtDeliveryBackend {
+            state: state.clone(),
+        };
+
+        // Scheme A (no locked context -> falls through to pt_stage_*)
+        let outcome_a = backend
+            .stage_and_upload(&PtStageUploadRequest {
+                attempt_id: 501,
+                downloader_id: "qb".into(),
+                storage_id: "115".into(),
+                save_path: pt_save_a.to_string_lossy().into_owned(),
+                stage_dir: stage_dir.to_string_lossy().into_owned(),
+                cleanup_staging: true,
+                files: vec![PtTorrentFile {
+                    index: 0,
+                    name: "SchemeA.Clip.2025.mkv".into(),
+                    size: 16,
+                    selected: true,
+                    progress: 1.0,
+                }],
+                selected_file_indexes: vec![0],
+                locked_context: LockedMediaContext::default(),
+            })
+            .await
+            .expect("PT Scheme A ephemeral upload must succeed while slot #0 is busy");
+        assert_eq!(outcome_a.staged_file_count, 1);
+
+        // Scheme B (with locked movie context -> pt_direct_*)
+        let outcome_b = backend
+            .stage_and_upload(&PtStageUploadRequest {
+                attempt_id: 502,
+                downloader_id: "qb".into(),
+                storage_id: "115".into(),
+                save_path: pt_save_b.to_string_lossy().into_owned(),
+                stage_dir: stage_dir.to_string_lossy().into_owned(),
+                cleanup_staging: true,
+                files: vec![PtTorrentFile {
+                    index: 0,
+                    name: "Dune.2021.1080p.WEB-DL.mkv".into(),
+                    size: 16,
+                    selected: true,
+                    progress: 1.0,
+                }],
+                selected_file_indexes: vec![0],
+                locked_context: LockedMediaContext::locked("movie", 438631, "Dune").with_year(2021),
+            })
+            .await
+            .expect("PT Scheme B ephemeral upload must succeed while slot #0 is busy");
+        assert_eq!(outcome_b.staged_file_count, 1);
+        assert!(
+            outcome_b.remote_path.starts_with("/Movies/"),
+            "Scheme B must upload directly to /Movies, got {}",
+            outcome_b.remote_path
+        );
+
+        // Slot #0 progress snapshot must still belong exclusively to `UserSlotZero`!
+        let p0 = state
+            .upload
+            .task_progress_map()
+            .get(&0)
+            .cloned()
+            .expect("slot #0 progress must still exist");
+        assert_eq!(p0.task_name, "UserSlotZero");
+
+        // Release slot #0 and ensure clean completion.
+        release.notify_one();
+        let sum0 = slot0_handle.await.unwrap().unwrap();
+        assert_eq!(sum0.uploaded_oss + sum0.uploaded_rapid, 1);
+    }
+
+    #[tokio::test]
+    async fn wave20_d2_p1_3_watched_upload_registers_matching_runtime_task_id_while_running() {
+        struct BarrierUploadDriver {
+            inner: InMemoryCloudDriver,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl StorageDriver for BarrierUploadDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, ua).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(since_ts, limit).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let watch_dir = dir.path().join("watched_idx2");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+        let local_file = watch_dir.join("Watched.RuntimeId.2025.mkv");
+        std::fs::write(&local_file, b"watched-payload").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let drv = Arc::new(BarrierUploadDriver {
+            inner: InMemoryCloudDriver::new(vec![]).with_dir("/Uploads", "d_uploads"),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        state.drivers.register("115", drv);
+
+        {
+            let mut cfg = state.config.write();
+            cfg.upload.tasks = vec![
+                UploadTaskConfig {
+                    name: "UploadZero".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                UploadTaskConfig {
+                    name: "UploadOne".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                UploadTaskConfig {
+                    name: "WatchedTwo".into(),
+                    local_dir: watch_dir.to_string_lossy().into_owned(),
+                    remote_dir: "/Uploads".into(),
+                    account_name: "115".into(),
+                    enabled: true,
+                    watch: true,
+                    generate_strm: false,
+                    ..Default::default()
+                },
+            ];
+        }
+
+        let batch = WatchTriggerBatch {
+            task_index: 2,
+            task_name: "WatchedTwo".into(),
+            generate_strm: false,
+            strm_task_index: -1,
+            paths: vec![local_file],
+        };
+        let state_bg = state.clone();
+        let upload_fut = tokio::spawn(async move {
+            handle_watched_upload_batch(&state_bg, &batch, None).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("watched upload must start uploading");
+
+        // While running, runtime_tasks MUST expose `"upload:2"` matching ServerSchedulerBridge::list_jobs!
+        assert!(
+            state.runtime_tasks.is_running("upload:2"),
+            "watched upload task #2 must register runtime task ID `upload:2` while running"
+        );
+        assert!(!state.runtime_tasks.is_running("upload:0"));
+
+        let (_tx, rx) = watch::channel(false);
+        let bridge = ServerSchedulerBridge {
+            state: state.clone(),
+            registry: SchedulerJobRegistry::new(),
+            cancel_rx: rx,
+            arrival_coalescer: ArrivalCoalescer::new(
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                |_| {},
+            ),
+        };
+        let jobs = bridge.list_jobs();
+        let upload2 = jobs
+            .iter()
+            .find(|j| j["id"] == "upload:2")
+            .expect("scheduler job list must include upload:2");
+        assert_eq!(
+            upload2["running"], true,
+            "scheduler job view must observe running=true for active watched upload:2"
+        );
+
+        release.notify_one();
+        assert!(upload_fut.await.unwrap());
+        assert!(!state.runtime_tasks.is_running("upload:2"));
+    }
+
+    #[tokio::test]
+    async fn wave20_d3_p1_3_part_followup_passes_full_candidate_set_and_fails_over_to_valid_115() {
+        struct FailoverShareDriver {
+            inner: InMemoryCloudDriver,
+            received_shares: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl StorageDriver for FailoverShareDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, ua).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn receive_share(
+                &self,
+                share_code: &str,
+                _receive_code: &str,
+                target_dir_id: &str,
+            ) -> Result<()> {
+                self.received_shares
+                    .lock()
+                    .unwrap()
+                    .push(share_code.to_owned());
+                let mut files = self.inner.files.lock().unwrap();
+                files.insert(
+                    format!("f_share_{share_code}"),
+                    VfsFile {
+                        id: format!("f_share_{share_code}"),
+                        parent_id: target_dir_id.to_owned(),
+                        name: "Star.Variety.2025.S01E03.Part2.1080p.WEB-DL.mkv".into(),
+                        is_dir: false,
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(since_ts, limit).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.subscription.default_save_dir = "/Inbox".into();
+        }
+        let drv = Arc::new(FailoverShareDriver {
+            inner: InMemoryCloudDriver::new(vec![]).with_dir("/Inbox", "d_inbox"),
+            received_shares: Mutex::new(Vec::new()),
+        });
+        state.drivers.register("115", drv.clone());
+
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let media = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 240222,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: "Star Variety Failover".into(),
+            original_title: "Star Variety Failover".into(),
+            year: 2025,
+            status: "Returning Series".into(),
+            release_date: "2025-01-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        let media_id = state.store.upsert_media_item(&media).await.unwrap();
+        state
+            .store
+            .upsert_media_seasons(
+                media_id,
+                &[MediaSeasonRow {
+                    id: 0,
+                    media_item_id: media_id,
+                    season_number: 1,
+                    name: "Season 1".into(),
+                    air_date: "2025-01-01".into(),
+                    episode_count: 10,
+                    episodes_json: "[]".into(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        let sub_id = state
+            .store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "auto".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 3,
+                in_scope: true,
+                air_date: "2025-01-15".into(),
+                status: "fulfilled".into(),
+                search_attempts: 1,
+                current_file_path: "/TV/Star Variety Failover/S01E03.Part1.mkv".into(),
+                current_storage_id: "115".into(),
+                active_info_hash: String::new(),
+                emby_synced: true,
+                grabbed_at: Some(now_iso.clone()),
+                fulfilled_at: Some(now_iso.clone()),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        let wid = state.store.list_wanted_items(sub_id).await.unwrap()[0].id;
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                fulfilled_parts: vec![1],
+                part_window_until: Some(now + ChronoDuration::days(3)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Persist TWO candidates for the same missing Part2:
+        // 1st: Quark link (unroutable to 115 target storage, listed first with newer timestamp)
+        // 2nd: Valid 115 share link (routable & succeeds on failover)
+        let cand_quark = CandidateInput {
+            fingerprint: "fp-part2-quark-unroutable".into(),
+            source_instance_id: "tg-demo".into(),
+            source_kind: "cloud_share".into(),
+            title: "Star.Variety.Failover.2025.S01E03.Part2.2160p.WEB-DL.mkv".into(),
+            tmdb_id: 240222,
+            download_url: "https://pan.quark.cn/s/unroutable999".into(),
+            size_bytes: 4_000_000_000,
+            ..Default::default()
+        };
+        let cand_115 = CandidateInput {
+            fingerprint: "fp-part2-115-valid".into(),
+            source_instance_id: "tg-demo".into(),
+            source_kind: "cloud_share".into(),
+            title: "Star.Variety.Failover.2025.S01E03.Part2.1080p.WEB-DL.mkv".into(),
+            tmdb_id: 240222,
+            download_url: "https://115cdn.com/s/sw_part2valid?password=abcd".into(),
+            receive_code: "abcd".into(),
+            size_bytes: 2_000_000_000,
+            ..Default::default()
+        };
+        let row1 = candidate_input_to_persisted_row(
+            "tg-demo",
+            "cloud_share",
+            &media,
+            &cand_quark,
+            now + ChronoDuration::seconds(5),
+        );
+        let row2 = candidate_input_to_persisted_row(
+            "tg-demo",
+            "cloud_share",
+            &media,
+            &cand_115,
+            now,
+        );
+        state
+            .store
+            .upsert_resource_candidates_batch(&[row1, row2])
+            .await
+            .unwrap();
+
+        let watcher = PinnedShareWatcher::new(state.store.clone());
+        let plans = watcher
+            .scan_part_followup_for_subscription(
+                sub_id,
+                &[],
+                &PartFollowupOptions::default(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].candidates.len(),
+            2,
+            "PartFollowupPlan must preserve both candidates for the same missing part"
+        );
+        assert_eq!(plans[0].candidate_fingerprint, "fp-part2-quark-unroutable");
+
+        // Dispatch passes the full candidate set (NOT truncated to cand_quark), so delivery
+        // automatically fails over past the unroutable Quark candidate to the valid 115 share!
+        let dispatched = dispatch_part_followup_plans_for_subscription(
+            &state,
+            sub_id,
+            &media,
+            &plans,
+            &[],
+            &QualityPreference::default(),
+            now,
+        )
+        .await;
+        assert_eq!(
+            dispatched, 1,
+            "part follow-up must automatically fail over from unroutable Quark to valid 115 link"
+        );
+        assert_eq!(
+            *drv.received_shares.lock().unwrap(),
+            vec!["sw_part2valid".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave20_d4_p1_1_and_p1_3_plugin_scheduled_default_off_external_dedup_and_dian115_cache_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. D4-P1-1: dian115 instance WITHOUT explicit `extra.auto_signin = true` MUST NOT be scheduled!
+        let dian_default = PluginInstanceConfig {
+            id: "dian-default-off".into(),
+            name: "DianDefaultOff".into(),
+            plugin_type: "dian115".into(),
+            enabled: true,
+            base_url: "http://127.0.0.1:1".into(),
+            token: "tok-1".into(),
+            ..Default::default()
+        };
+        let mut dian_enabled = PluginInstanceConfig {
+            id: "dian-explicit-on".into(),
+            name: "DianExplicitOn".into(),
+            plugin_type: "dian115".into(),
+            enabled: true,
+            base_url: "http://127.0.0.1:1".into(),
+            token: "tok-2".into(),
+            ..Default::default()
+        };
+        dian_enabled.extra.insert(
+            "auto_signin".into(),
+            serde_yaml_ng::Value::Bool(true),
+        );
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances = vec![dian_default.clone(), dian_enabled.clone()];
+        }
+
+        let cfg_snap = state.config_snapshot();
+        let specs = collect_plugin_scheduled_jobs(&cfg_snap);
+        let daily = specs
+            .iter()
+            .find(|s| s.job_id == "plugin:dian115:daily_signin")
+            .expect("dian115 daily_signin spec collected");
+        let targets = collect_plugin_scheduled_instances(&cfg_snap, daily);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].id, "dian-explicit-on",
+            "only instances with explicit auto_signin=true may be scheduled"
+        );
+
+        // Even if a custom spec sets `enabled_by_default = true`, non-empty `enable_extra_key`
+        // MUST strictly default to `false` (aligning with Go `isPluginScheduledActionEnabled`).
+        let custom_spec_with_key = PluginScheduledJobSpec {
+            job_id: "plugin:dian115:custom_key".into(),
+            plugin_id: "dian115".into(),
+            display_name: "颠影".into(),
+            spec_id: "custom_key".into(),
+            action_id: "custom_act".into(),
+            name: "Custom".into(),
+            description: String::new(),
+            cron: "0 9 * * *".into(),
+            enable_extra_key: "custom_flag".into(),
+            mode_extra_key: String::new(),
+            catchup_after_hour: None,
+            enabled_by_default: true,
+        };
+        assert!(
+            collect_plugin_scheduled_instances(&cfg_snap, &custom_spec_with_key).is_empty(),
+            "non-empty enable_extra_key must strictly default to false"
+        );
+        let custom_spec_no_key = PluginScheduledJobSpec {
+            enable_extra_key: String::new(),
+            ..custom_spec_with_key
+        };
+        assert_eq!(
+            collect_plugin_scheduled_instances(&cfg_snap, &custom_spec_no_key).len(),
+            2,
+            "empty enable_extra_key defaults to true for enabled instances"
+        );
+
+        // 2. D4-P1-3: External UDS plugin `manifest["scheduled_actions"]` scanning + (plugin_id, action_id) dedup!
+        let running_ext = vec![
+            ExternalPluginSnapshot {
+                id: "dian115".into(),
+                category: "source".into(),
+                binary_path: String::new(),
+                socket_path: String::new(),
+                boot_id: "b1".into(),
+                source: "override".into(),
+                removable: false,
+                has_builtin_fallback: true,
+                running: true,
+                manifest: json!({
+                    "display_name": "颠影外置",
+                    "scheduled_actions": [
+                        {
+                            "id": "auto_signin",
+                            "action_id": "checkin",
+                            "title": "自动签到（重复）",
+                            "default_cron": "5 8 * * *",
+                            "enable_extra_key": "auto_signin"
+                        },
+                        {
+                            "id": "ext_refresh",
+                            "action_id": "refresh_quota",
+                            "title": "刷新额度",
+                            "cron": "0 12 * * *",
+                            "enable_extra_key": "auto_refresh"
+                        }
+                    ]
+                }),
+            },
+            ExternalPluginSnapshot {
+                id: "ext_rss".into(),
+                category: "source".into(),
+                binary_path: String::new(),
+                socket_path: String::new(),
+                boot_id: "b2".into(),
+                source: "external".into(),
+                removable: true,
+                has_builtin_fallback: false,
+                running: true,
+                manifest: json!({
+                    "display_name": "外置订阅源",
+                    "scheduled_actions": [
+                        {
+                            "id": "sync_feed",
+                            "action_id": "sync_feed",
+                            "title": "同步外置源",
+                            "cron": "*/30 * * * *"
+                        }
+                    ]
+                }),
+            },
+        ];
+        let merged_specs = collect_plugin_scheduled_jobs_with_external(&cfg_snap, &running_ext);
+        assert_eq!(
+            merged_specs
+                .iter()
+                .filter(|s| s.plugin_id == "dian115" && s.action_id == "checkin")
+                .count(),
+            1,
+            "duplicate (dian115, checkin) from external manifest must be deduplicated against built-in"
+        );
+        assert!(
+            merged_specs
+                .iter()
+                .any(|s| s.job_id == "plugin:dian115:ext_refresh"),
+            "distinct external action on same plugin_id must be collected"
+        );
+        assert!(
+            merged_specs
+                .iter()
+                .any(|s| s.job_id == "plugin:ext_rss:sync_feed"),
+            "external UDS plugin scheduled action must be collected"
+        );
+
+        // 3. D4-P1-3: Live scheduled execution of `dian115` reuses cached `state.dian115_sources`!
+        assert!(state.dian115_sources.get("dian-explicit-on").is_none());
+        let err1 = execute_plugin_scheduled_action_live(
+            &state,
+            "dian115",
+            &dian_enabled,
+            "unsupported_cache_probe",
+            &json!({}),
+        )
+        .await
+        .expect_err("unknown action returns Unsupported after caching Dian115Source");
+        assert!(matches!(err1, HexError::Unsupported(_)));
+
+        let cached_1 = state
+            .dian115_sources
+            .get("dian-explicit-on")
+            .map(|e| e.value().1.clone())
+            .expect("scheduled execution must populate & reuse state.dian115_sources cache");
+
+        let _ = execute_plugin_scheduled_action_live(
+            &state,
+            "dian115",
+            &dian_enabled,
+            "unsupported_cache_probe",
+            &json!({}),
+        )
+        .await;
+        let cached_2 = state
+            .dian115_sources
+            .get("dian-explicit-on")
+            .map(|e| e.value().1.clone())
+            .expect("cached Dian115Source must persist across scheduled runs");
+        assert!(
+            Arc::ptr_eq(&cached_1, &cached_2),
+            "subsequent scheduled execution must reuse the exact same Arc<Dian115Source> instance"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave20_d6_p2_1_config_reload_loop_recovers_config_change_after_broadcast_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        assert!(
+            !state.services.monitor.is_running(),
+            "monitor starts stopped when emby_monitor is disabled"
+        );
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let uw = Arc::new(Mutex::new(None));
+        let ew = Arc::new(Mutex::new(None));
+        let loop_handle = tokio::spawn(run_config_reload_loop(
+            state.clone(),
+            cancel_rx,
+            uw,
+            ew,
+        ));
+
+        // Let the reload loop subscribe to `state.events`.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Mutate config so `emby_monitor_should_run(&cfg)` becomes `true`, then synchronously
+        // flood >1024 non-config events (overflowing the 1024-slot broadcast channel so the config
+        // event is evicted and `rx.recv()` yields `RecvError::Lagged`).
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = "http://127.0.0.1:8096".into();
+            cfg.emby.api_key = "emby-secret".into();
+            cfg.emby_monitor.enabled = true;
+        }
+        state.emit_topic_event("config", json!({ "changed": true }));
+        for i in 0..1500usize {
+            state.emit_topic_event("logs", json!({ "seq": i }));
+        }
+
+        // The reload loop MUST handle `RecvError::Lagged` by re-reading `config_snapshot()` and
+        // applying `services.monitor.set_running(true)`!
+        let mut applied = false;
+        for _ in 0..40 {
+            if state.services.monitor.is_running() {
+                applied = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            applied,
+            "run_config_reload_loop must recover and apply latest config after broadcast RecvError::Lagged"
+        );
+
+        let _ = cancel_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
     }
 }

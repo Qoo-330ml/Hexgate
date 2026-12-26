@@ -61,6 +61,8 @@ use crate::state::{AppState, PluginOAuthPendingState};
 const PLUGIN_OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 const COOKIE_QR_META_TTL: Duration = Duration::from_secs(15 * 60);
 const OPEN115_AUTH_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+const PLUGIN_AUTH_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_PLUGIN_AUTH_SESSIONS: usize = 256;
 const OAUTH_CALLBACK_RESULT_TTL: Duration = Duration::from_secs(15 * 60);
 const PLUGIN_UI_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_UI_TICKETS: usize = 512;
@@ -75,18 +77,21 @@ const PLUGIN_SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-
 struct GuangyaAuthEntry {
     cfg: GuangyaConfig,
     code: GuangyaDeviceCode,
+    created_at: Instant,
 }
 
 #[derive(Clone)]
 struct Cloud189AuthEntry {
     cfg: Cloud189Config,
     session: Cloud189QrSession,
+    created_at: Instant,
 }
 
 #[derive(Clone)]
 struct AlipanAuthEntry {
     cfg: AlipanConfig,
     session: AlipanQrSession,
+    created_at: Instant,
 }
 
 #[derive(Clone)]
@@ -3310,6 +3315,42 @@ fn prune_expired_open115_auth_sessions() {
     OPEN115_AUTH_SESSIONS.retain(|_, v| v.created_at.elapsed() <= OPEN115_AUTH_SESSION_TTL);
 }
 
+/// Prune expired sessions (> `ttl`) and trim oldest entries to stay within `max_entries` before
+/// inserting a new auth/QR session (D6-P2-3).
+fn prune_and_insert_timed_session<V, F>(
+    map: &DashMap<String, V>,
+    key: String,
+    value: V,
+    now: Instant,
+    ttl: Duration,
+    max_entries: usize,
+    created_at: F,
+) where
+    F: Fn(&V) -> Instant,
+{
+    map.retain(|_, v| now.saturating_duration_since(created_at(v)) <= ttl);
+    if max_entries > 0 {
+        let target_len = if map.contains_key(&key) {
+            max_entries
+        } else {
+            max_entries.saturating_sub(1)
+        };
+        if map.len() > target_len {
+            let mut entries: Vec<(String, Instant)> = map
+                .iter()
+                .filter(|e| e.key() != &key)
+                .map(|e| (e.key().clone(), created_at(e.value())))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let to_evict = map.len().saturating_sub(target_len);
+            for (old_key, _) in entries.into_iter().take(to_evict) {
+                map.remove(&old_key);
+            }
+        }
+    }
+    map.insert(key, value);
+}
+
 fn prune_expired_oauth_callback_results() {
     OAUTH_CALLBACK_RESULTS.retain(|_, v| v.created_at.elapsed() <= OAUTH_CALLBACK_RESULT_TTL);
 }
@@ -3390,14 +3431,19 @@ async fn start_auth_flow_impl(
                             "qrcode": session.qrcode,
                             "code_verifier": session.code_verifier,
                         });
-                        prune_expired_open115_auth_sessions();
-                        OPEN115_AUTH_SESSIONS.insert(
+                        let now = Instant::now();
+                        prune_and_insert_timed_session(
+                            &OPEN115_AUTH_SESSIONS,
                             sid.clone(),
                             Open115AuthEntry {
                                 client_id,
                                 session,
-                                created_at: Instant::now(),
+                                created_at: now,
                             },
+                            now,
+                            OPEN115_AUTH_SESSION_TTL,
+                            MAX_PLUGIN_AUTH_SESSIONS,
+                            |v| v.created_at,
                         );
                         api_ok(json!({
                             "session_id": sid,
@@ -3421,16 +3467,25 @@ async fn start_auth_flow_impl(
                     Ok(session) => {
                         let sid = session.uid.clone();
                         let payload = build_p115_cookie_qr_start_payload(&session);
-                        COOKIE_QR_META.retain(|_, v| v.created_at.elapsed() <= COOKIE_QR_META_TTL);
-                        COOKIE_QR_META.insert(
+                        let now = Instant::now();
+                        prune_and_insert_timed_session(
+                            &COOKIE_QR_META,
                             sid.clone(),
                             CookieQrMeta {
                                 auto_complete,
                                 app,
-                                created_at: Instant::now(),
+                                created_at: now,
                             },
+                            now,
+                            COOKIE_QR_META_TTL,
+                            MAX_PLUGIN_AUTH_SESSIONS,
+                            |v| v.created_at,
                         );
-                        state.qr_sessions.insert(sid, session);
+                        crate::routes::p115_strm::insert_qr_session(
+                            &state.qr_sessions,
+                            sid,
+                            session,
+                        );
                         api_ok(payload)
                     }
                     Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -3461,7 +3516,20 @@ async fn start_auth_flow_impl(
                 Ok(code) => {
                     let sid = format!("gy_{}", Uuid::now_v7().simple());
                     let payload = code.to_auth_start_json(&sid);
-                    GUANGYA_AUTH_SESSIONS.insert(sid, GuangyaAuthEntry { cfg, code });
+                    let now = Instant::now();
+                    prune_and_insert_timed_session(
+                        &GUANGYA_AUTH_SESSIONS,
+                        sid,
+                        GuangyaAuthEntry {
+                            cfg,
+                            code,
+                            created_at: now,
+                        },
+                        now,
+                        PLUGIN_AUTH_SESSION_TTL,
+                        MAX_PLUGIN_AUTH_SESSIONS,
+                        |v| v.created_at,
+                    );
                     api_ok(payload)
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -3484,7 +3552,20 @@ async fn start_auth_flow_impl(
                 Ok(session) => {
                     let sid = format!("c189_{}", Uuid::now_v7().simple());
                     let payload = session.to_auth_start_json(&sid);
-                    CLOUD189_AUTH_SESSIONS.insert(sid, Cloud189AuthEntry { cfg, session });
+                    let now = Instant::now();
+                    prune_and_insert_timed_session(
+                        &CLOUD189_AUTH_SESSIONS,
+                        sid,
+                        Cloud189AuthEntry {
+                            cfg,
+                            session,
+                            created_at: now,
+                        },
+                        now,
+                        PLUGIN_AUTH_SESSION_TTL,
+                        MAX_PLUGIN_AUTH_SESSIONS,
+                        |v| v.created_at,
+                    );
                     api_ok(payload)
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -3504,7 +3585,20 @@ async fn start_auth_flow_impl(
                 Ok(session) => {
                     let sid = format!("ali_{}", Uuid::now_v7().simple());
                     let payload = session.to_auth_start_json(&sid);
-                    ALIPAN_AUTH_SESSIONS.insert(sid, AlipanAuthEntry { cfg, session });
+                    let now = Instant::now();
+                    prune_and_insert_timed_session(
+                        &ALIPAN_AUTH_SESSIONS,
+                        sid,
+                        AlipanAuthEntry {
+                            cfg,
+                            session,
+                            created_at: now,
+                        },
+                        now,
+                        PLUGIN_AUTH_SESSION_TTL,
+                        MAX_PLUGIN_AUTH_SESSIONS,
+                        |v| v.created_at,
+                    );
                     api_ok(payload)
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -3717,7 +3811,7 @@ async fn poll_auth_flow_impl(
                 match client.qrcode_status(&session).await {
                     Ok(st) => {
                         if st.is_expired() || st.is_canceled() {
-                            state.qr_sessions.remove(sid);
+                            crate::routes::p115_strm::remove_qr_session(&state.qr_sessions, sid);
                             COOKIE_QR_META.remove(sid);
                             return api_ok(json!({
                                 "session_id": sid,
@@ -3751,7 +3845,10 @@ async fn poll_auth_flow_impl(
                                 .await
                             {
                                 Ok(cred) => {
-                                    state.qr_sessions.remove(sid);
+                                    crate::routes::p115_strm::remove_qr_session(
+                                        &state.qr_sessions,
+                                        sid,
+                                    );
                                     COOKIE_QR_META.remove(sid);
                                     let account_name = resolve_p115_cookie_account_name(
                                         &state, &client, &cred, "",
@@ -3791,6 +3888,10 @@ async fn poll_auth_flow_impl(
             let Some(entry) = GUANGYA_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
                 return api_err(StatusCode::NOT_FOUND, "guangyapan auth session not found or expired");
             };
+            if entry.created_at.elapsed() > PLUGIN_AUTH_SESSION_TTL {
+                GUANGYA_AUTH_SESSIONS.remove(sid);
+                return api_err(StatusCode::NOT_FOUND, "guangyapan auth session not found or expired");
+            }
             let drv = GuangyaDriver::new_with_config(entry.cfg);
             match drv.poll_device_auth(&entry.code.device_code).await {
                 Ok(poll) => {
@@ -3810,6 +3911,10 @@ async fn poll_auth_flow_impl(
             let Some(entry) = CLOUD189_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
                 return api_err(StatusCode::NOT_FOUND, "cloud189 qr session not found or expired");
             };
+            if entry.created_at.elapsed() > PLUGIN_AUTH_SESSION_TTL {
+                CLOUD189_AUTH_SESSIONS.remove(sid);
+                return api_err(StatusCode::NOT_FOUND, "cloud189 qr session not found or expired");
+            }
             let drv = Cloud189Driver::new_with_config(entry.cfg);
             match drv.poll_qr_login(&entry.session).await {
                 Ok(poll) => {
@@ -3830,6 +3935,10 @@ async fn poll_auth_flow_impl(
             let Some(entry) = ALIPAN_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
                 return api_err(StatusCode::NOT_FOUND, "alipan qr session not found or expired");
             };
+            if entry.created_at.elapsed() > PLUGIN_AUTH_SESSION_TTL {
+                ALIPAN_AUTH_SESSIONS.remove(sid);
+                return api_err(StatusCode::NOT_FOUND, "alipan qr session not found or expired");
+            }
             let drv = AlipanDriver::new_with_config(entry.cfg);
             match drv.poll_qr_login(&entry.session).await {
                 Ok(poll) => {
@@ -5612,7 +5721,7 @@ async fn handle_p115_qrcode_result(state: &AppState, raw: Value) -> Response {
         .await
     {
         Ok(cred) => {
-            state.qr_sessions.remove(sid);
+            crate::routes::p115_strm::remove_qr_session(&state.qr_sessions, sid);
             COOKIE_QR_META.remove(sid);
             let account_name =
                 resolve_p115_cookie_account_name(state, &client, &cred, &display_name).await;
@@ -14415,5 +14524,153 @@ mod tests {
         assert!(body_sub.contains("console.log('custom-sub');"));
 
         state.shutdown_runtime_plugins().await;
+    }
+
+    #[test]
+    fn d6_p2_3_plugin_auth_sessions_prune_expired_and_cap_capacity() {
+        let now = Instant::now();
+        let ttl = PLUGIN_AUTH_SESSION_TTL;
+
+        // 1. GuangyaAuthEntry: TTL pruning + capacity cap (256)
+        let gy_map: DashMap<String, GuangyaAuthEntry> = DashMap::new();
+        let mk_gy = |created_at: Instant| GuangyaAuthEntry {
+            cfg: GuangyaConfig::default(),
+            code: GuangyaDeviceCode {
+                device_code: "dc".into(),
+                user_code: "uc".into(),
+                expires_in: 600,
+                interval: 5,
+                verification_url: "https://example.invalid".into(),
+                verification_uri_complete: "https://example.invalid?c=uc".into(),
+                device_id: "dev1".into(),
+            },
+            created_at,
+        };
+        gy_map.insert(
+            "gy-expired".into(),
+            mk_gy(now - (ttl + Duration::from_secs(10))),
+        );
+        gy_map.insert("gy-active".into(), mk_gy(now - Duration::from_secs(60)));
+        prune_and_insert_timed_session(
+            &gy_map,
+            "gy-fresh".into(),
+            mk_gy(now),
+            now,
+            ttl,
+            MAX_PLUGIN_AUTH_SESSIONS,
+            |v| v.created_at,
+        );
+        assert!(!gy_map.contains_key("gy-expired"));
+        assert!(gy_map.contains_key("gy-active"));
+        assert!(gy_map.contains_key("gy-fresh"));
+
+        for i in 0..260u64 {
+            let t = now + Duration::from_millis(i + 1);
+            prune_and_insert_timed_session(
+                &gy_map,
+                format!("gy-cap-{i:03}"),
+                mk_gy(t),
+                t,
+                ttl,
+                MAX_PLUGIN_AUTH_SESSIONS,
+                |v| v.created_at,
+            );
+        }
+        assert_eq!(gy_map.len(), MAX_PLUGIN_AUTH_SESSIONS);
+        assert!(!gy_map.contains_key("gy-active"));
+        assert!(!gy_map.contains_key("gy-cap-003"));
+        assert!(gy_map.contains_key("gy-cap-004"));
+        assert!(gy_map.contains_key("gy-cap-259"));
+
+        // 2. CookieQrMeta: TTL pruning + capacity cap (shared helper used by CLOUD189/COOKIE_QR_META)
+        let meta_map: DashMap<String, CookieQrMeta> = DashMap::new();
+        let mk_meta = |created_at: Instant| CookieQrMeta {
+            auto_complete: true,
+            app: "web".into(),
+            created_at,
+        };
+        meta_map.insert(
+            "meta-expired".into(),
+            mk_meta(now - (ttl + Duration::from_secs(10))),
+        );
+        meta_map.insert("meta-active".into(), mk_meta(now - Duration::from_secs(30)));
+        prune_and_insert_timed_session(
+            &meta_map,
+            "meta-fresh".into(),
+            mk_meta(now),
+            now,
+            COOKIE_QR_META_TTL,
+            4,
+            |v| v.created_at,
+        );
+        assert!(!meta_map.contains_key("meta-expired"));
+        assert!(meta_map.contains_key("meta-active"));
+        assert!(meta_map.contains_key("meta-fresh"));
+        for i in 0..5u64 {
+            let t = now + Duration::from_millis(i + 1);
+            prune_and_insert_timed_session(
+                &meta_map,
+                format!("meta-cap-{i}"),
+                mk_meta(t),
+                t,
+                COOKIE_QR_META_TTL,
+                4,
+                |v| v.created_at,
+            );
+        }
+        assert_eq!(meta_map.len(), 4);
+        assert!(!meta_map.contains_key("meta-active"));
+        assert!(!meta_map.contains_key("meta-cap-0"));
+        assert!(meta_map.contains_key("meta-cap-1"));
+        assert!(meta_map.contains_key("meta-cap-4"));
+
+        // 3. AlipanAuthEntry: TTL pruning + capacity cap
+        let ali_map: DashMap<String, AlipanAuthEntry> = DashMap::new();
+        let mk_ali = |created_at: Instant| AlipanAuthEntry {
+            cfg: AlipanConfig::default(),
+            session: AlipanQrSession {
+                sid: "sid1".into(),
+                qr_code_url: "https://example.invalid/ali".into(),
+                base_url: "https://openapi.alipan.com".into(),
+                client_id: "cid".into(),
+                client_secret: "csec".into(),
+                expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+            },
+            created_at,
+        };
+        ali_map.insert(
+            "ali-expired".into(),
+            mk_ali(now - (ttl + Duration::from_secs(10))),
+        );
+        ali_map.insert("ali-active".into(), mk_ali(now - Duration::from_secs(30)));
+        prune_and_insert_timed_session(
+            &ali_map,
+            "ali-fresh".into(),
+            mk_ali(now),
+            now,
+            ttl,
+            4,
+            |v| v.created_at,
+        );
+        assert!(!ali_map.contains_key("ali-expired"));
+        assert!(ali_map.contains_key("ali-active"));
+        assert!(ali_map.contains_key("ali-fresh"));
+        for i in 0..5u64 {
+            let t = now + Duration::from_millis(i + 1);
+            prune_and_insert_timed_session(
+                &ali_map,
+                format!("ali-cap-{i}"),
+                mk_ali(t),
+                t,
+                ttl,
+                4,
+                |v| v.created_at,
+            );
+        }
+        assert_eq!(ali_map.len(), 4);
+        assert!(!ali_map.contains_key("ali-active"));
+        assert!(!ali_map.contains_key("ali-cap-0"));
+        assert!(ali_map.contains_key("ali-cap-1"));
+        assert!(ali_map.contains_key("ali-cap-4"));
     }
 }

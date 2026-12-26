@@ -2873,6 +2873,30 @@ impl AppState {
         Ok(src)
     }
 
+    /// Build the remote UDS plugin instance configuration JSON payload with effective proxy
+    /// resolution (`extra.proxy_url` > `extra.proxy` > `cfg.system.proxy`).
+    pub(crate) fn build_remote_plugin_instance_config_json(
+        &self,
+        inst: &PluginInstanceConfig,
+        effective_id: &str,
+        plugin_id: &str,
+    ) -> Value {
+        let effective_proxy = {
+            let p = yaml_extra_str(inst, "proxy_url");
+            if !p.is_empty() {
+                p
+            } else {
+                let p2 = yaml_extra_str(inst, "proxy");
+                if !p2.is_empty() {
+                    p2
+                } else {
+                    self.config.read().system.proxy.trim().to_owned()
+                }
+            }
+        };
+        build_remote_plugin_instance_json(inst, effective_id, plugin_id, &effective_proxy)
+    }
+
     /// Low-level helper to fetch or build a long-lived `Dian115Source` keyed by `(instance_id, fingerprint)`.
     pub fn get_or_build_dian115_source_with<F>(
         &self,
@@ -4274,6 +4298,9 @@ impl AppState {
     }
 
     fn sync_services_from_config(&self, cfg: &HexgateConfig, proxy: Option<&str>) {
+        // Wave 20 D6-P2-2: Hot-reload upload concurrency limit immediately
+        self.upload.set_concurrency(cfg.upload.concurrency.max(1));
+
         // Wave 13 + Wave 17: Sync Go notification config, Rust channels & live proxy on NotificationService
         self.services.notifications.set_proxy(&cfg.system.proxy);
         self.services
@@ -4320,10 +4347,22 @@ impl AppState {
             .monitor
             .update_emby_config(Some(cfg.emby.clone()));
 
-        // IP Location
+        // IP Location (Wave 20 D6-P2-2: honor per-service proxy_url/proxy override, fallback to
+        // system.proxy, and explicitly clear proxy when both are empty so stale proxy never lingers)
+        let ip_proxy = ["proxy_url", "proxy"]
+            .into_iter()
+            .find_map(|k| {
+                cfg.ip_location
+                    .extra
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or(proxy);
         self.services
             .iplocation
-            .update_config(cfg.ip_location.clone());
+            .update_config_with_proxy(cfg.ip_location.clone(), ip_proxy);
 
         // Media Segments (clear Emby config if URL removed, else hot-reload)
         if cfg.emby.url.trim().is_empty() {
@@ -7485,5 +7524,128 @@ mod tests {
             state.store.list_strm_baselines().await.unwrap().is_empty(),
             "stale uid:445566 scoped baseline must be purged on output_dir change"
         );
+    }
+
+    #[tokio::test]
+    async fn wave20_d6_p2_2_hot_reload_updates_upload_concurrency_and_clears_stale_iplocation_proxy()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // Start a local mock iphiofd HTTP server that responds cleanly to direct requests
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"resultCode":0,"ip":"8.8.8.8","country":"中国","province":"广东","city":"深圳","isp":"中国电信"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock_url = format!("http://{addr}/router/rest");
+
+        // 1. Hot-reload upload concurrency to 6 and configure an unreachable system proxy
+        {
+            let mut cfg = state.config.write();
+            cfg.upload.concurrency = 6;
+            cfg.system.proxy = "http://127.0.0.1:1".into();
+            cfg.ip_location.timeout_seconds = 2;
+            cfg.ip_location.iphiofd_url = mock_url.clone();
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert_eq!(
+            state.upload.concurrency(),
+            6,
+            "sync_runtime_from_config must hot-update state.upload.concurrency()"
+        );
+
+        let ip_cfg_with_proxy = state.config.read().ip_location.clone();
+        assert!(
+            state
+                .services
+                .iplocation
+                .fetch_iphiofd(&ip_cfg_with_proxy, "8.8.8.8")
+                .await
+                .is_err(),
+            "while dead proxy is configured, iplocation HTTP client must route through it and fail"
+        );
+
+        // 2. Clear proxy and lower upload concurrency to 0 (clamped to 1) -> hot-reload must clear
+        //    stale proxy immediately so direct lookup succeeds and concurrency updates to 1!
+        {
+            let mut cfg = state.config.write();
+            cfg.upload.concurrency = 0;
+            cfg.system.proxy.clear();
+            cfg.ip_location.extra.clear();
+            cfg.ip_location.iphiofd_url = mock_url.clone();
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert_eq!(
+            state.upload.concurrency(),
+            1,
+            "upload concurrency < 1 must clamp to 1 on hot-reload"
+        );
+
+        let ip_cfg_direct = state.config.read().ip_location.clone();
+        let info = state
+            .services
+            .iplocation
+            .fetch_iphiofd(&ip_cfg_direct, "8.8.8.8")
+            .await
+            .expect("clearing proxy must clear stale proxy on iplocation and connect directly");
+        assert_eq!(info.location, "中国 · 广东 · 深圳");
+        assert_eq!(info.isp, "中国电信");
+
+        // 3. Also verify per-service `ip_location.extra.proxy_url` cleared cleanly
+        {
+            let mut cfg = state.config.write();
+            cfg.upload.concurrency = 4;
+            cfg.ip_location.extra.insert(
+                "proxy_url".into(),
+                serde_yaml_ng::Value::String("http://127.0.0.1:1".into()),
+            );
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert_eq!(state.upload.concurrency(), 4);
+        assert!(
+            state
+                .services
+                .iplocation
+                .fetch_iphiofd(&ip_cfg_direct, "8.8.8.8")
+                .await
+                .is_err()
+        );
+
+        {
+            let mut cfg = state.config.write();
+            cfg.ip_location.extra.insert(
+                "proxy_url".into(),
+                serde_yaml_ng::Value::String("   ".into()),
+            );
+        }
+        state.sync_runtime_from_config().unwrap();
+        let info2 = state
+            .services
+            .iplocation
+            .fetch_iphiofd(&ip_cfg_direct, "8.8.8.8")
+            .await
+            .expect("blank proxy_url in ip_location must clear stale proxy");
+        assert_eq!(info2.location, "中国 · 广东 · 深圳");
+
+        server.abort();
     }
 }

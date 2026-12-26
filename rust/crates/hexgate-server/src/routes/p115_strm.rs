@@ -231,6 +231,103 @@ pub fn routes() -> Router<AppState> {
 // 115 Cookie QR Login
 // =============================================================================
 
+pub(crate) const QR_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const MAX_QR_SESSIONS: usize = 256;
+
+static QR_SESSION_CREATED_AT: OnceLock<DashMap<(usize, String), Instant>> = OnceLock::new();
+
+fn qr_session_created_at() -> &'static DashMap<(usize, String), Instant> {
+    QR_SESSION_CREATED_AT.get_or_init(DashMap::new)
+}
+
+/// Insert a 115 QR login session into `state.qr_sessions` after pruning expired (>15m) sessions
+/// and trimming oldest entries beyond `MAX_QR_SESSIONS` (D6-P2-3).
+pub(crate) fn insert_qr_session(
+    qr_sessions: &DashMap<String, QRCodeSession>,
+    sid: String,
+    session: QRCodeSession,
+) {
+    insert_qr_session_with_limits(
+        qr_sessions,
+        sid,
+        session,
+        Instant::now(),
+        Utc::now().timestamp(),
+        QR_SESSION_TTL,
+        MAX_QR_SESSIONS,
+    );
+}
+
+/// Remove a 115 QR login session and its sidecar creation timestamp.
+pub(crate) fn remove_qr_session(qr_sessions: &DashMap<String, QRCodeSession>, sid: &str) {
+    let map_id = qr_sessions as *const DashMap<String, QRCodeSession> as usize;
+    qr_sessions.remove(sid);
+    qr_session_created_at().remove(&(map_id, sid.to_owned()));
+}
+
+fn insert_qr_session_with_limits(
+    qr_sessions: &DashMap<String, QRCodeSession>,
+    sid: String,
+    session: QRCodeSession,
+    now: Instant,
+    now_unix: i64,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    let map_id = qr_sessions as *const DashMap<String, QRCodeSession> as usize;
+    let timestamps = qr_session_created_at();
+
+    qr_sessions.retain(|k, s| {
+        if let Some(created) = timestamps.get(&(map_id, k.clone())) {
+            now.saturating_duration_since(*created.value()) <= ttl
+        } else {
+            s.time > 0 && now_unix.saturating_sub(s.time) <= ttl.as_secs() as i64
+        }
+    });
+    timestamps.retain(|(id, k), created| {
+        if now.saturating_duration_since(*created) > ttl {
+            return false;
+        }
+        if *id == map_id && !qr_sessions.contains_key(k) {
+            return false;
+        }
+        true
+    });
+
+    if max_entries > 0 {
+        let target_len = if qr_sessions.contains_key(&sid) {
+            max_entries
+        } else {
+            max_entries.saturating_sub(1)
+        };
+        if qr_sessions.len() > target_len {
+            let mut entries: Vec<(String, u8, i128)> = qr_sessions
+                .iter()
+                .filter(|e| e.key() != &sid)
+                .map(|e| {
+                    let k = e.key().clone();
+                    if let Some(created) = timestamps.get(&(map_id, k.clone())) {
+                        let age_nanos =
+                            now.saturating_duration_since(*created.value()).as_nanos() as i128;
+                        (k, 1u8, -age_nanos)
+                    } else {
+                        (k, 0u8, e.value().time as i128)
+                    }
+                })
+                .collect();
+            entries.sort_by_key(|(_, bucket, ord)| (*bucket, *ord));
+            let to_evict = qr_sessions.len().saturating_sub(target_len);
+            for (old_key, _, _) in entries.into_iter().take(to_evict) {
+                qr_sessions.remove(&old_key);
+                timestamps.remove(&(map_id, old_key));
+            }
+        }
+    }
+
+    timestamps.insert((map_id, sid.clone()), now);
+    qr_sessions.insert(sid, session);
+}
+
 #[derive(Deserialize, Default)]
 struct QrStartReq {
     #[serde(default = "default_app")]
@@ -255,9 +352,7 @@ async fn qr_start(
     match state.shared_qr_pan_client() {
         Ok(client) => match client.qrcode_start().await {
             Ok(session) => {
-                state
-                    .qr_sessions
-                    .insert(session.uid.clone(), session.clone());
+                insert_qr_session(&state.qr_sessions, session.uid.clone(), session.clone());
                 Json(json!({
                     "state": true,
                     "session": session,
@@ -276,9 +371,7 @@ async fn qr_token_get(_auth: AdminAuth, State(state): State<AppState>) -> Respon
     match state.shared_qr_pan_client() {
         Ok(client) => match client.qrcode_start().await {
             Ok(session) => {
-                state
-                    .qr_sessions
-                    .insert(session.uid.clone(), session.clone());
+                insert_qr_session(&state.qr_sessions, session.uid.clone(), session.clone());
                 Json(json!({
                     "state": true,
                     "uid": session.uid,
@@ -369,7 +462,7 @@ async fn qr_poll(
                     {
                         Ok(cred) => {
                             let cookie_str = cred.to_cookie_header();
-                            state.qr_sessions.remove(&req.session.uid);
+                            remove_qr_session(&state.qr_sessions, &req.session.uid);
                             Json(json!({
                                 "state": true,
                                 "status": status,
@@ -479,7 +572,7 @@ async fn build_qr_result_response(
     cred: hexgate_p115::Credential,
 ) -> Response {
     let cookie_str = cred.to_cookie_header();
-    state.qr_sessions.remove(session_uid);
+    remove_qr_session(&state.qr_sessions, session_uid);
     // Best-effort account info lookup using a fresh isolated client so the shared
     // anonymous QR Pan115Client is never mutated with a user's credential.
     let proxy = {
@@ -7330,5 +7423,89 @@ mod tests {
         assert!(!remaining_keys.contains(&named_key));
         assert!(remaining_keys.contains(&expected_a));
         assert!(remaining_keys.contains(&expected_b));
+    }
+
+    #[test]
+    fn d6_p2_3_qr_sessions_prunes_expired_and_caps_capacity() {
+        let sessions: DashMap<String, QRCodeSession> = DashMap::new();
+        let now = Instant::now();
+        let now_unix = Utc::now().timestamp();
+        let ttl = QR_SESSION_TTL;
+
+        let mk = |uid: &str, ts: i64| QRCodeSession {
+            uid: uid.into(),
+            time: ts,
+            sign: "sig".into(),
+            qrcode: "qr".into(),
+        };
+
+        // 1. Expired session tracked via sidecar Instant (>15m ago)
+        insert_qr_session_with_limits(
+            &sessions,
+            "qr-expired-instant".into(),
+            mk("qr-expired-instant", now_unix),
+            now - (ttl + Duration::from_secs(30)),
+            now_unix - 930,
+            ttl,
+            MAX_QR_SESSIONS,
+        );
+        // 2. Expired session inserted directly (no sidecar entry, stale unix time)
+        sessions.insert(
+            "qr-expired-unix".into(),
+            mk("qr-expired-unix", now_unix - 1200),
+        );
+        // 3. Fresh active session
+        insert_qr_session_with_limits(
+            &sessions,
+            "qr-active-0".into(),
+            mk("qr-active-0", now_unix),
+            now - Duration::from_secs(300),
+            now_unix - 300,
+            ttl,
+            MAX_QR_SESSIONS,
+        );
+
+        // Inserting a new session at `now` must prune both expired sessions and keep the active one
+        insert_qr_session_with_limits(
+            &sessions,
+            "qr-active-1".into(),
+            mk("qr-active-1", now_unix),
+            now,
+            now_unix,
+            ttl,
+            MAX_QR_SESSIONS,
+        );
+        assert!(!sessions.contains_key("qr-expired-instant"));
+        assert!(!sessions.contains_key("qr-expired-unix"));
+        assert!(sessions.contains_key("qr-active-0"));
+        assert!(sessions.contains_key("qr-active-1"));
+
+        // 4. Capacity cap (256): insert 260 fresh sessions with monotonically increasing timestamps
+        for i in 0..260u64 {
+            let sid = format!("qr-cap-{i:03}");
+            let t = now + Duration::from_millis(i + 1);
+            insert_qr_session_with_limits(
+                &sessions,
+                sid.clone(),
+                mk(&sid, now_unix),
+                t,
+                now_unix,
+                ttl,
+                MAX_QR_SESSIONS,
+            );
+        }
+        assert_eq!(sessions.len(), MAX_QR_SESSIONS);
+        assert!(!sessions.contains_key("qr-active-0"));
+        assert!(!sessions.contains_key("qr-active-1"));
+        assert!(!sessions.contains_key("qr-cap-000"));
+        assert!(!sessions.contains_key("qr-cap-003"));
+        assert!(sessions.contains_key("qr-cap-004"));
+        assert!(sessions.contains_key("qr-cap-259"));
+
+        // Clean up sidecar entries for this test map
+        let keys: Vec<String> = sessions.iter().map(|e| e.key().clone()).collect();
+        for k in keys {
+            remove_qr_session(&sessions, &k);
+        }
     }
 }

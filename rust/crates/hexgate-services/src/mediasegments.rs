@@ -618,7 +618,7 @@ impl MediaSegmentsService {
         let mut by_type: BTreeMap<String, ResolvedSegment> = BTreeMap::new();
         let mut has_manual = false;
         let mut has_local = false;
-        let mut has_local_any_row = false;
+        let mut has_non_missing_row = false;
         let mut has_fresh_missing = false;
 
         // 1. Manual season intro mark (highest priority)
@@ -654,37 +654,37 @@ impl MediaSegmentsService {
         // 2. Local DB segments (served through bounded L1 TTL cache)
         if !meta.item_id.trim().is_empty() {
             let rows = self.load_item_segments_cached(&meta.item_id).await?;
-            if !rows.is_empty() {
-                has_local_any_row = true;
-                for row in rows {
-                    if row.status == STATUS_MISSING
-                        && parse_compat_timestamp(&row.checked_at)
-                            .is_some_and(|ts| (now - ts).num_seconds() < MISSING_RECHECK_TTL_SECS)
+            for row in rows {
+                if row.status == STATUS_MISSING {
+                    if parse_compat_timestamp(&row.checked_at)
+                        .is_some_and(|ts| (now - ts).num_seconds() < MISSING_RECHECK_TTL_SECS)
                     {
                         has_fresh_missing = true;
                     }
-                    if row.status != STATUS_OK || row.end_ms <= row.start_ms {
-                        continue;
-                    }
-                    let norm = normalize_segment_type(&row.segment_type);
-                    if norm.is_empty() || by_type.contains_key(&norm) {
-                        continue;
-                    }
-                    by_type.insert(
-                        norm.clone(),
-                        ResolvedSegment {
-                            item_id: meta.item_id.clone(),
-                            segment_type: norm,
-                            start_ms: row.start_ms,
-                            end_ms: row.end_ms,
-                            source: row.source,
-                            confidence: row.confidence,
-                            status: STATUS_OK.to_owned(),
-                            anomaly_reason: String::new(),
-                        },
-                    );
-                    has_local = true;
+                    continue;
                 }
+                has_non_missing_row = true;
+                if row.status != STATUS_OK || row.end_ms <= row.start_ms {
+                    continue;
+                }
+                let norm = normalize_segment_type(&row.segment_type);
+                if norm.is_empty() || by_type.contains_key(&norm) {
+                    continue;
+                }
+                by_type.insert(
+                    norm.clone(),
+                    ResolvedSegment {
+                        item_id: meta.item_id.clone(),
+                        segment_type: norm,
+                        start_ms: row.start_ms,
+                        end_ms: row.end_ms,
+                        source: row.source,
+                        confidence: row.confidence,
+                        status: STATUS_OK.to_owned(),
+                        anomaly_reason: String::new(),
+                    },
+                );
+                has_local = true;
             }
         }
 
@@ -753,7 +753,7 @@ impl MediaSegmentsService {
         .to_owned();
 
         let needs_backfill =
-            meta.can_fetch_external() && !has_local && !has_fresh_missing && !has_local_any_row;
+            meta.can_fetch_external() && !has_local && !has_fresh_missing && !has_non_missing_row;
 
         Ok(ResolveSegmentsResult {
             segments,
@@ -2465,5 +2465,154 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn d1_p2_1_expired_missing_negative_cache_triggers_recheck_while_fresh_and_anomaly_suppress() {
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let svc = MediaSegmentsService::new(store.clone());
+
+        let now = Utc::now();
+        let expired_ts = (now - ChronoDuration::days(8)).to_rfc3339();
+        let fresh_ts = (now - ChronoDuration::days(1)).to_rfc3339();
+
+        let make_meta = |item_id: &str| SegmentItemMeta {
+            item_id: item_id.into(),
+            item_type: "Episode".into(),
+            series_id: "series-1".into(),
+            series_key: "tmdb:12345".into(),
+            series_name: "Demo Show".into(),
+            episode_name: "Ep".into(),
+            imdb_id: "tt1234567".into(),
+            tmdb_id: 12345,
+            tvdb_id: 0,
+            season_number: 1,
+            episode_number: 1,
+            run_time_ms: 2_400_000,
+        };
+
+        // 1. Expired (>7d) missing row -> needs_backfill MUST become true
+        store
+            .upsert_media_segment(&MediaSegmentRow {
+                id: 0,
+                item_id: "ep-expired-missing".into(),
+                series_id: "series-1".into(),
+                series_key: "tmdb:12345".into(),
+                series_name: "Demo Show".into(),
+                episode_name: "Ep 1".into(),
+                imdb_id: "tt1234567".into(),
+                tmdb_id: 12345,
+                season_number: 1,
+                episode_number: 1,
+                segment_type: TYPE_INTRO.into(),
+                start_ms: 0,
+                end_ms: 0,
+                source: SOURCE_INTRODB.into(),
+                confidence: 0.0,
+                status: STATUS_MISSING.into(),
+                anomaly_reason: String::new(),
+                checked_at: expired_ts.clone(),
+                created_at: expired_ts.clone(),
+                updated_at: expired_ts.clone(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE media_segments SET checked_at = ? WHERE item_id = 'ep-expired-missing'")
+            .bind(&expired_ts)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let res_expired = svc
+            .resolve_for_item(&make_meta("ep-expired-missing"), &[])
+            .await
+            .unwrap();
+        assert!(
+            res_expired.needs_backfill,
+            "expired (>7d) missing row must allow automatic recheck"
+        );
+
+        // 2. Fresh (<7d) missing row -> needs_backfill MUST stay false
+        store
+            .upsert_media_segment(&MediaSegmentRow {
+                id: 0,
+                item_id: "ep-fresh-missing".into(),
+                series_id: "series-1".into(),
+                series_key: "tmdb:12345".into(),
+                series_name: "Demo Show".into(),
+                episode_name: "Ep 2".into(),
+                imdb_id: "tt1234567".into(),
+                tmdb_id: 12345,
+                season_number: 1,
+                episode_number: 2,
+                segment_type: TYPE_INTRO.into(),
+                start_ms: 0,
+                end_ms: 0,
+                source: SOURCE_INTRODB.into(),
+                confidence: 0.0,
+                status: STATUS_MISSING.into(),
+                anomaly_reason: String::new(),
+                checked_at: fresh_ts.clone(),
+                created_at: fresh_ts.clone(),
+                updated_at: fresh_ts.clone(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE media_segments SET checked_at = ? WHERE item_id = 'ep-fresh-missing'")
+            .bind(&fresh_ts)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let res_fresh = svc
+            .resolve_for_item(&make_meta("ep-fresh-missing"), &[])
+            .await
+            .unwrap();
+        assert!(
+            !res_fresh.needs_backfill,
+            "fresh (<7d) missing row must suppress backfill"
+        );
+
+        // 3. Anomaly row (even older than 7d) -> needs_backfill MUST stay false
+        store
+            .upsert_media_segment(&MediaSegmentRow {
+                id: 0,
+                item_id: "ep-anomaly".into(),
+                series_id: "series-1".into(),
+                series_key: "tmdb:12345".into(),
+                series_name: "Demo Show".into(),
+                episode_name: "Ep 3".into(),
+                imdb_id: "tt1234567".into(),
+                tmdb_id: 12345,
+                season_number: 1,
+                episode_number: 3,
+                segment_type: TYPE_INTRO.into(),
+                start_ms: 0,
+                end_ms: 500,
+                source: SOURCE_INTRODB.into(),
+                confidence: 0.5,
+                status: STATUS_ANOMALY.into(),
+                anomaly_reason: "duration too short".into(),
+                checked_at: expired_ts.clone(),
+                created_at: expired_ts.clone(),
+                updated_at: expired_ts.clone(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE media_segments SET checked_at = ? WHERE item_id = 'ep-anomaly'")
+            .bind(&expired_ts)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let res_anomaly = svc
+            .resolve_for_item(&make_meta("ep-anomaly"), &[])
+            .await
+            .unwrap();
+        assert!(
+            !res_anomaly.needs_backfill,
+            "anomaly row must still suppress automatic backfill"
+        );
     }
 }

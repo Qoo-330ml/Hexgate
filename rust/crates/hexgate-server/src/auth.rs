@@ -1020,13 +1020,20 @@ pub async fn verify_emby_token_for_upstream(
     };
 
     let now = Instant::now();
+    // D6-P1-1: Copy out cached scalar fields and immediately release the DashMap shard read lock
+    // BEFORE performing any upstream HTTP `.await` or `insert()` writeback (prevents same-shard
+    // read->write deadlock under concurrent token verification).
+    let cached = state
+        .emby_token_cache
+        .get(&cache_key)
+        .map(|entry| (entry.valid, entry.user_id.clone(), entry.expires_at));
     let mut previous_uid: Option<String> = None;
-    if let Some(entry) = state.emby_token_cache.get(&cache_key) {
-        if now < entry.expires_at {
-            if entry.valid {
+    if let Some((cached_valid, cached_user_id, cached_expires_at)) = cached {
+        if now < cached_expires_at {
+            if cached_valid {
                 // If cached token had no resolved UID yet and caller supplied a safe candidate UID,
                 // verify candidate UID against upstream `/Users/{id}` (never blindly trust claimed UID).
-                if entry.user_id.is_empty()
+                if cached_user_id.is_empty()
                     && let Some(cand) = candidate_uid.filter(|u| is_safe_emby_user_id(u))
                 {
                     let suffix = format!("/Users/{}", urlencoding::encode(cand.trim()));
@@ -1044,26 +1051,26 @@ pub async fn verify_emby_token_for_upstream(
                                 && !id.is_empty()
                             {
                                 let verified = id.to_owned();
-                                drop(entry);
+                                let write_now = Instant::now();
                                 state.emby_token_cache.insert(
                                     cache_key,
                                     EmbyTokenCacheEntry {
                                         valid: true,
                                         user_id: verified.clone(),
-                                        expires_at: now + EMBY_TOKEN_VALID_CACHE_TTL,
+                                        expires_at: write_now + EMBY_TOKEN_VALID_CACHE_TTL,
                                     },
                                 );
                                 return Some(verified);
                             }
                         }
                         Ok(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
-                            drop(entry);
+                            let write_now = Instant::now();
                             state.emby_token_cache.insert(
                                 cache_key,
                                 EmbyTokenCacheEntry {
                                     valid: false,
                                     user_id: String::new(),
-                                    expires_at: now + EMBY_TOKEN_INVALID_CACHE_TTL,
+                                    expires_at: write_now + EMBY_TOKEN_INVALID_CACHE_TTL,
                                 },
                             );
                             return None;
@@ -1071,14 +1078,14 @@ pub async fn verify_emby_token_for_upstream(
                         _ => {}
                     }
                 }
-                return Some(entry.user_id.clone());
+                return Some(cached_user_id);
             }
             return None;
         }
         // D1-P1-1: Preserve previously verified UserId when a cached valid entry expires so
         // re-probing can verify via `/Users/{previous_uid}` even if the request omits UserId.
-        if entry.valid && !entry.user_id.is_empty() {
-            previous_uid = Some(entry.user_id.clone());
+        if cached_valid && !cached_user_id.is_empty() {
+            previous_uid = Some(cached_user_id);
         }
     }
 
@@ -2653,5 +2660,148 @@ mod tests {
             .await
             .expect("non-ASCII emby_url must not panic and should fall back cleanly");
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn d6_p1_1_verify_emby_token_does_not_hold_dashmap_lock_across_await() {
+        use axum::routing::get;
+        use hexgate_db::Database;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let entered_srv = entered.clone();
+        let release_srv = release.clone();
+        let hits_srv = hits.clone();
+        let mock_emby = axum::Router::new().route(
+            "/emby/Users/u-concurrent",
+            get(move |headers: HeaderMap| {
+                let entered = entered_srv.clone();
+                let release = release_srv.clone();
+                let hits = hits_srv.clone();
+                async move {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok())
+                        != Some("tok-shard-race")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                    }
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    (StatusCode::OK, Json(json!({ "Id": "u-concurrent" })))
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        let cache_key = {
+            let mut h = Sha256::new();
+            h.update(base.as_bytes());
+            h.update([0u8]);
+            h.update(b"tok-shard-race");
+            hex::encode(h.finalize())
+        };
+
+        // Seed a valid cached entry WITHOUT user_id so verify_emby_token_for_upstream takes the
+        // candidate UID upstream verification branch.
+        state.emby_token_cache.insert(
+            cache_key.clone(),
+            EmbyTokenCacheEntry {
+                valid: true,
+                user_id: String::new(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        let st_a = state.clone();
+        let base_a = base.clone();
+        let task_a = tokio::spawn(async move {
+            verify_emby_token_for_upstream(
+                &st_a,
+                &base_a,
+                "",
+                "tok-shard-race",
+                Some("u-concurrent"),
+                None,
+            )
+            .await
+        });
+
+        // Wait until task_a is actively suspended across its upstream HTTP `.await`.
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("task_a should reach upstream /Users/u-concurrent");
+
+        // Perform an exclusive write on the EXACT same DashMap key/shard while task_a is awaiting.
+        // If task_a still held the DashMap `Ref` read lock across `.await`, this would deadlock!
+        let st_write = state.clone();
+        let key_write = cache_key.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                st_write.emby_token_cache.insert(
+                    key_write,
+                    EmbyTokenCacheEntry {
+                        valid: true,
+                        user_id: String::new(),
+                        expires_at: Instant::now() + Duration::from_secs(60),
+                    },
+                );
+            }),
+        )
+        .await
+        .expect("same-shard DashMap write must not deadlock while verify_emby_token_for_upstream awaits")
+        .unwrap();
+
+        // Concurrently invoke a second verification for the same key/shard.
+        let st_b = state.clone();
+        let base_b = base.clone();
+        let task_b = tokio::spawn(async move {
+            verify_emby_token_for_upstream(
+                &st_b,
+                &base_b,
+                "",
+                "tok-shard-race",
+                Some("u-concurrent"),
+                None,
+            )
+            .await
+        });
+
+        let res_b = tokio::time::timeout(Duration::from_secs(2), task_b)
+            .await
+            .expect("concurrent verification on same shard must not deadlock")
+            .unwrap();
+        assert_eq!(res_b.as_deref(), Some("u-concurrent"));
+
+        // Release task_a and confirm it also resolves and backfills user_id cleanly.
+        release.notify_waiters();
+        let res_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .expect("task_a must finish cleanly after release")
+            .unwrap();
+        assert_eq!(res_a.as_deref(), Some("u-concurrent"));
+
+        let final_entry = state.emby_token_cache.get(&cache_key).unwrap();
+        assert!(final_entry.valid);
+        assert_eq!(final_entry.user_id, "u-concurrent");
     }
 }

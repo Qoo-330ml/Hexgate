@@ -993,23 +993,11 @@ impl ResourceSource for AnimeRssSource {
         Ok(resp
             .items
             .into_iter()
-            .map(|it| CandidateInput {
-                fingerprint: make_fingerprint("anime", &it.download_url),
-                source_instance_id: self.id.clone(),
-                source_kind: "anime".into(),
-                provider: it.provider,
-                category: it.category,
-                external_id: it.external_id,
-                title: it.title,
-                subtitle: it.subtitle,
-                download_url: it.download_url,
-                receive_code: String::new(),
-                info_hash: it.info_hash,
-                size_bytes: it.size_bytes,
-                seeders: it.seeders,
-                hit_and_run: Some(false),
-                download_factor: Some(0.0),
-                ..Default::default()
+            .map(|it| {
+                let mut cand = it.into_candidate_input_for(&self.id, "torrent");
+                cand.download_factor = Some(0.0);
+                cand.hit_and_run = Some(false);
+                cand
             })
             .collect())
     }
@@ -1291,6 +1279,89 @@ mod tests {
         assert!(
             res_sg.items.is_empty(),
             "subgroups must match strictly against title + author, not nyaa:category"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn anime_search_preserves_torrent_source_kind_published_at_and_routes_without_torrent_ext()
+    {
+        use hexgate_subscription::{
+            classify_resource_link, effective_delivery_order, route_candidate_input,
+            DeliveryCapabilities, DeliveryRoute, ResourceLinkKind,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let custom_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>[LoliHouse] Frieren - 01 [WebRip 1080p]</title>
+            <link>https://custom-anime.example.com/download?id=98765</link>
+            <guid>custom-anime-98765</guid>
+            <pubDate>Sat, 01 Mar 2025 12:00:00 +0000</pubDate>
+          </item>
+        </channel></rss>"#;
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    custom_xml.len(),
+                    custom_xml
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let src = AnimeRssSource::from_config(AnimeRssConfig {
+            id: "custom-anime-1".into(),
+            site: AnimeSite::Mikan,
+            base_url: format!("http://{addr}"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let cands = src
+            .search(&SearchQuery {
+                keyword: "Frieren".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cands.len(), 1);
+        let cand = &cands[0];
+        assert_eq!(cand.source_instance_id, "custom-anime-1");
+        assert_eq!(cand.source_kind, "torrent");
+        assert_eq!(cand.download_factor, Some(0.0));
+        assert_eq!(cand.hit_and_run, Some(false));
+        assert!(
+            cand.published_at.starts_with("2025-03-01T12:00:00"),
+            "expected RFC3339 published_at, got: {}",
+            cand.published_at
+        );
+
+        // Non-.torrent HTTP URL MUST classify as Torrent (not OtherHttps) and route to PtUpload
+        assert_eq!(
+            classify_resource_link(&cand.download_url, &cand.source_kind),
+            ResourceLinkKind::Torrent
+        );
+        let caps = DeliveryCapabilities {
+            has_downloader: true,
+            ..Default::default()
+        };
+        let order = effective_delivery_order(&[], &[]);
+        let (route, _) = route_candidate_input(cand, &order, &caps, "anime");
+        assert_eq!(
+            route,
+            DeliveryRoute::PtUpload {
+                download_url: "https://custom-anime.example.com/download?id=98765".into(),
+            }
         );
 
         srv.abort();

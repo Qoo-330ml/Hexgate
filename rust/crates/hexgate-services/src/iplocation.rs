@@ -132,26 +132,11 @@ impl IpLocationService {
     }
 
     /// Update runtime `IpLocationConfig`, rebuild the underlying HTTP client when timeout/proxy
-    /// changes, and clear in-memory caches so changes take effect immediately.
+    /// changes (clearing any stale proxy when removed from config), and clear in-memory caches so
+    /// changes take effect immediately.
     pub fn update_config(&self, config: IpLocationConfig) {
         let proxy_from_cfg = extract_config_str(&config, &["proxy_url", "proxy"]);
-        let eff_proxy = if proxy_from_cfg.is_some() {
-            if let Ok(mut pg) = self.proxy_url.write() {
-                *pg = proxy_from_cfg.clone();
-            }
-            proxy_from_cfg
-        } else {
-            self.proxy_url.read().ok().and_then(|g| g.clone())
-        };
-        let rebuilt = build_ip_http_client(config.timeout_seconds, eff_proxy.as_deref());
-        if let Ok(mut hg) = self.http.write() {
-            *hg = rebuilt;
-        }
-        if let Ok(mut guard) = self.config.write() {
-            *guard = config;
-        }
-        self.cache.clear();
-        self.report_cooldown.clear();
+        self.update_config_with_proxy(config, proxy_from_cfg.as_deref());
     }
 
     /// Update runtime `IpLocationConfig` together with an explicit proxy override, rebuilding
@@ -1171,5 +1156,63 @@ mod tests {
         assert_eq!(loc, "中国 广东 深圳");
         assert_eq!(isp, "中国电信");
         assert_eq!(format_go_location(&loc, "", "", &isp), "中国广东深圳 | 中国电信");
+    }
+
+    #[tokio::test]
+    async fn d6_p2_2a_update_config_clears_proxy_and_rebuilds_direct_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let cfg_with_proxy: IpLocationConfig = serde_json::from_value(serde_json::json!({
+            "proxy_url": "http://127.0.0.1:1"
+        }))
+        .unwrap();
+        let svc = IpLocationService::new_with_config(db.store(), cfg_with_proxy)
+            .with_retry_delay(Duration::from_millis(1));
+        assert_eq!(
+            svc.proxy_url.read().unwrap().as_deref(),
+            Some("http://127.0.0.1:1")
+        );
+
+        // Hot-reload with proxy removed -> proxy_url MUST clear to None
+        svc.update_config(IpLocationConfig::default());
+        assert_eq!(svc.proxy_url.read().unwrap().as_deref(), None);
+
+        // Also test explicit override followed by blank proxy_url in config -> cleared to None
+        svc.update_config_with_proxy(IpLocationConfig::default(), Some("http://127.0.0.1:1"));
+        assert_eq!(
+            svc.proxy_url.read().unwrap().as_deref(),
+            Some("http://127.0.0.1:1")
+        );
+        let cfg_blank_proxy: IpLocationConfig = serde_json::from_value(serde_json::json!({
+            "proxy_url": "   "
+        }))
+        .unwrap();
+        svc.update_config(cfg_blank_proxy);
+        assert_eq!(svc.proxy_url.read().unwrap().as_deref(), None);
+
+        // Verify the rebuilt client connects directly to a local mock server without using the dead proxy
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let html = "<table><tr><td>归属地</td><td>中国 上海</td></tr><tr><td>运营商</td><td>中国联通</td></tr></table>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        if let Ok(mut tpl) = svc.ip138_url_template.write() {
+            *tpl = format!("http://{addr}/{{ip}}.htm");
+        }
+        let info = svc.fetch_ip138("8.8.8.8").await.unwrap();
+        assert_eq!(info.location, "中国 上海");
+        assert_eq!(info.isp, "中国联通");
+        server.abort();
     }
 }
