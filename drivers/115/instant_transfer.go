@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/httpx"
 	"github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/models"
 	sdkdriver "github.com/Qoo-330ml/Hexgate/drivers/115/internal/p115/sdk"
 )
@@ -270,7 +271,7 @@ func sha1RangeFromDownloadURL(ctx context.Context, client *http.Client, download
 		return "", fmt.Errorf("invalid range spec")
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = httpx.Default()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
