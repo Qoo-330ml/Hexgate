@@ -689,6 +689,10 @@ impl EpisodePlanIndex {
         self.by_path.is_empty() && self.by_base.is_empty()
     }
 
+    pub fn has_selected_entries(&self) -> bool {
+        self.by_path.values().any(|r| r.selected) || self.by_base.values().any(|r| r.selected)
+    }
+
     pub fn match_file(&self, path: &str, name: &str) -> Option<&DownloadEpisodePlanRow> {
         if self.is_empty() {
             return None;

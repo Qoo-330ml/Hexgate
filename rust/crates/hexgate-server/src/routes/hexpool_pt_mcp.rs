@@ -15,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use dashmap::DashMap;
 use hexgate_core::config::{DownloaderPathMapping, HexPoolConfig, PluginInstanceConfig};
 use hexgate_core::{HexError, StorageDriver};
 use hexgate_db::{
@@ -49,10 +48,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, extract_bearer_header, AdminAuth};
+use crate::pluginhost::normalize_plugin_id;
 use crate::routes::{api_err, api_ok};
-use crate::state::AppState;
+use crate::state::{AppState, HexPoolReceiveTaskResult};
 
-static HEXPOOL_RECEIVE_TASKS: LazyLock<DashMap<String, Value>> = LazyLock::new(DashMap::new);
 static LAST_PT_COOKIE_SYNC: LazyLock<parking_lot::RwLock<Option<Value>>> =
     LazyLock::new(|| parking_lot::RwLock::new(None));
 
@@ -395,6 +394,7 @@ async fn hexpool_challenge(
     };
 
     // `handle_challenge_protocol` returns `ChallengeResponse` which omits `pick_code` by design (P0-07).
+    state.record_hexpool_ws_event();
     let resp = state.services.hexpool.handle_challenge_protocol(&req).await;
     Json(resp).into_response()
 }
@@ -585,7 +585,52 @@ fn build_hexpool_share_scopes(cfg: &hexgate_core::HexgateConfig) -> (Vec<Value>,
     (share_scopes, excluded_scopes)
 }
 
-async fn build_hexpool_status_bundle(state: &AppState) -> Result<(Value, Value, Vec<Value>, Value), String> {
+fn normalize_hexpool_exclude_dirs(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = if trimmed.contains('/') {
+            let p = hexgate_core::normalize_cloud_path(&trimmed);
+            if p == "/" {
+                String::new()
+            } else {
+                p
+            }
+        } else {
+            trimmed.trim_matches('/').to_owned()
+        };
+        if norm.is_empty() {
+            continue;
+        }
+        if seen.insert(norm.to_ascii_lowercase()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn spawn_hexpool_async_sync(state: AppState) {
+    state.set_hexpool_sync_running(true);
+    tokio::spawn(async move {
+        match crate::scheduler::run_hexpool_sync_once(&state).await {
+            Ok(summary) => {
+                state.record_hexpool_sync_result(None, Some(summary));
+            }
+            Err(e) => {
+                state.record_hexpool_sync_result(Some(&e.to_string()), None);
+            }
+        }
+    });
+}
+
+async fn build_hexpool_status_bundle(
+    state: &AppState,
+    fetch_pool_counts: bool,
+) -> Result<(Value, Value, Vec<Value>, Value), String> {
     let cfg = state.config.read().clone();
     let mut masked_hp = cfg.masked_for_api().hexpool;
     masked_hp.assist_enabled = true;
@@ -598,11 +643,49 @@ async fn build_hexpool_status_bundle(state: &AppState) -> Result<(Value, Value, 
         .map_err(|e| e.to_string())?;
     let pub_stats = state.store.count_hexpool_published_stats().await.ok();
     let quota = state.services.hexpool.assist_quota_snapshot().await;
-    let ws_connected = state.services.hexpool.ws_connected();
+    let telemetry = state.hexpool_telemetry_snapshot();
+    let ws_connected = state.services.hexpool.ws_connected() || telemetry.ws_connected;
     let has_node_token = !raw_hp.node_token.trim().is_empty();
     let has_callback_secret = !raw_hp.callback_secret.trim().is_empty();
     let has_apply_secret = !raw_hp.apply_secret.trim().is_empty();
     let ws_url = build_ws_url(&raw_hp.pool_url).unwrap_or_default();
+
+    let mut pool_total_resources = telemetry.pool_total_resources;
+    let mut pool_online_resources = telemetry.pool_online_resources;
+    if fetch_pool_counts
+        && raw_hp.enabled
+        && !raw_hp.pool_url.trim().is_empty()
+        && has_node_token
+    {
+        let gateway = HexPoolGatewayClient::from_config(raw_hp);
+        let total_q = HpBrowseQuery {
+            page: 1,
+            page_size: 1,
+            ..Default::default()
+        };
+        let online_q = HpBrowseQuery {
+            online_only: true,
+            page: 1,
+            page_size: 1,
+            ..Default::default()
+        };
+        let total_fut = tokio::time::timeout(
+            Duration::from_millis(2500),
+            gateway.browse_remote(&total_q),
+        );
+        let online_fut = tokio::time::timeout(
+            Duration::from_millis(2500),
+            gateway.browse_remote(&online_q),
+        );
+        let (total_res, online_res) = tokio::join!(total_fut, online_fut);
+        let fetched_total = total_res.ok().and_then(|r| r.ok()).map(|r| r.total);
+        let fetched_online = online_res.ok().and_then(|r| r.ok()).map(|r| r.total);
+        if fetched_total.is_some() || fetched_online.is_some() {
+            pool_total_resources = fetched_total.or(pool_total_resources);
+            pool_online_resources = fetched_online.or(pool_online_resources);
+            state.set_hexpool_pool_counts(pool_total_resources, pool_online_resources);
+        }
+    }
 
     let today_start = Utc::now().format("%Y-%m-%dT00:00:00").to_string();
     let today_assists: i64 = sqlx::query_scalar(
@@ -633,15 +716,23 @@ async fn build_hexpool_status_bundle(state: &AppState) -> Result<(Value, Value, 
         "approval_status": masked_hp.approval_status,
         "ws_connected": ws_connected,
         "connected": ws_connected,
+        "ws_last_error": telemetry.ws_last_error,
+        "ws_connected_at": telemetry.ws_connected_at,
+        "ws_last_event_at": telemetry.ws_last_event_at,
         "published_count": stats.published_enabled,
         "user_disabled_count": user_disabled_count,
+        "pool_total_resources": pool_total_resources,
+        "pool_online_resources": pool_online_resources,
         "today_assists": today_assists,
         "assist_enabled": true,
         "assist_quota": quota,
         "auto_sync_interval_min": auto_sync_interval_min,
         "share_scopes": share_scopes,
         "excluded_scopes": excluded_scopes,
-        "sync_running": false,
+        "sync_running": telemetry.sync_running,
+        "last_sync_at": telemetry.last_sync_at,
+        "last_sync_error": telemetry.last_sync_error,
+        "last_sync_summary": telemetry.last_sync_summary,
         "published_total": stats.published_total,
         "published_enabled": stats.published_enabled,
         "assist_logs": stats.assist_logs,
@@ -650,7 +741,7 @@ async fn build_hexpool_status_bundle(state: &AppState) -> Result<(Value, Value, 
 
     let config_val = serde_json::to_value(&masked_hp).unwrap_or_else(|_| json!({}));
 
-    let legacy_data = json!({
+    let mut legacy_data = json!({
         "enabled": raw_hp.enabled,
         "connected": ws_connected,
         "ws_connected": ws_connected,
@@ -687,6 +778,9 @@ async fn build_hexpool_status_bundle(state: &AppState) -> Result<(Value, Value, 
         "tunnel": {
             "ws_url": ws_url,
             "ws_connected": ws_connected,
+            "ws_last_error": telemetry.ws_last_error,
+            "ws_connected_at": telemetry.ws_connected_at,
+            "ws_last_event_at": telemetry.ws_last_event_at,
             "configured": has_node_token && !raw_hp.pool_url.trim().is_empty() && raw_hp.enabled,
             "assist_enabled": true,
         },
@@ -695,12 +789,23 @@ async fn build_hexpool_status_bundle(state: &AppState) -> Result<(Value, Value, 
         "assist_logs": stats.assist_logs,
         "receive_logs": stats.receive_logs,
     });
+    if let Some(obj) = legacy_data.as_object_mut() {
+        obj.insert("ws_last_error".into(), json!(telemetry.ws_last_error));
+        obj.insert("ws_connected_at".into(), json!(telemetry.ws_connected_at));
+        obj.insert("ws_last_event_at".into(), json!(telemetry.ws_last_event_at));
+        obj.insert("pool_total_resources".into(), json!(pool_total_resources));
+        obj.insert("pool_online_resources".into(), json!(pool_online_resources));
+        obj.insert("sync_running".into(), json!(telemetry.sync_running));
+        obj.insert("last_sync_at".into(), json!(telemetry.last_sync_at));
+        obj.insert("last_sync_error".into(), json!(telemetry.last_sync_error));
+        obj.insert("last_sync_summary".into(), json!(telemetry.last_sync_summary));
+    }
 
     Ok((status_obj, config_val, accounts_115, legacy_data))
 }
 
 async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    match build_hexpool_status_bundle(&state).await {
+    match build_hexpool_status_bundle(&state, true).await {
         Ok((status_obj, config_val, accounts_115, legacy_data)) => {
             let ws_connected = status_obj
                 .get("ws_connected")
@@ -726,6 +831,15 @@ async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Resp
                 .get("receive_logs")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            let pool_total_resources = status_obj.get("pool_total_resources").cloned().unwrap_or(Value::Null);
+            let pool_online_resources = status_obj.get("pool_online_resources").cloned().unwrap_or(Value::Null);
+            let sync_running = status_obj.get("sync_running").cloned().unwrap_or(json!(false));
+            let last_sync_at = status_obj.get("last_sync_at").cloned().unwrap_or(Value::Null);
+            let last_sync_error = status_obj.get("last_sync_error").cloned().unwrap_or(json!(""));
+            let last_sync_summary = status_obj.get("last_sync_summary").cloned().unwrap_or(Value::Null);
+            let ws_last_error = status_obj.get("ws_last_error").cloned().unwrap_or(json!(""));
+            let ws_connected_at = status_obj.get("ws_connected_at").cloned().unwrap_or(Value::Null);
+            let ws_last_event_at = status_obj.get("ws_last_event_at").cloned().unwrap_or(Value::Null);
             api_ok(json!({
                 "status": status_obj,
                 "config": config_val,
@@ -734,6 +848,15 @@ async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Resp
                 "enabled": enabled,
                 "ws_connected": ws_connected,
                 "connected": ws_connected,
+                "ws_last_error": ws_last_error,
+                "ws_connected_at": ws_connected_at,
+                "ws_last_event_at": ws_last_event_at,
+                "pool_total_resources": pool_total_resources,
+                "pool_online_resources": pool_online_resources,
+                "sync_running": sync_running,
+                "last_sync_at": last_sync_at,
+                "last_sync_error": last_sync_error,
+                "last_sync_summary": last_sync_summary,
                 "published_total": published_total,
                 "published_enabled": published_enabled,
                 "assist_logs": assist_logs,
@@ -780,8 +903,13 @@ async fn hexpool_update_config(
         _ => raw,
     };
     let existing = state.config.read().clone();
+    let patch_obj_ref = patch.as_object();
+    let explicit_node_token = patch_obj_ref.and_then(|o| o.get("node_token").and_then(Value::as_str));
+    let explicit_apply_secret = patch_obj_ref.and_then(|o| o.get("apply_secret").and_then(Value::as_str));
+    let explicit_callback_secret = patch_obj_ref.and_then(|o| o.get("callback_secret").and_then(Value::as_str));
+
     let mut base_val = serde_json::to_value(&existing.hexpool).unwrap_or_else(|_| json!({}));
-    if let (Some(base_obj), Some(patch_obj)) = (base_val.as_object_mut(), patch.as_object()) {
+    if let (Some(base_obj), Some(patch_obj)) = (base_val.as_object_mut(), patch_obj_ref) {
         for (k, v) in patch_obj {
             if matches!(
                 k.as_str(),
@@ -793,19 +921,79 @@ async fn hexpool_update_config(
             base_obj.insert(k.clone(), v.clone());
         }
     }
-    let next_hp: HexPoolConfig = match serde_json::from_value(base_val) {
+    let mut next_hp: HexPoolConfig = match serde_json::from_value(base_val) {
         Ok(c) => c,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("invalid hexpool config: {e}")),
     };
+
+    let same_gateway_node = next_hp.pool_url.trim() == existing.hexpool.pool_url.trim()
+        && next_hp.node_id.trim() == existing.hexpool.node_id.trim();
+
+    // Preserve existing node_token only on unchanged pool_url + node_id when omitted/masked/empty;
+    // clear stale node_token when pool_url or node_id changed without providing a new token (Go parity).
+    match explicit_node_token {
+        None => {
+            if same_gateway_node {
+                next_hp.node_token = existing.hexpool.node_token.clone();
+            } else {
+                next_hp.node_token.clear();
+            }
+        }
+        Some("********") | Some("") => {
+            if same_gateway_node {
+                next_hp.node_token = existing.hexpool.node_token.clone();
+            } else {
+                next_hp.node_token.clear();
+            }
+        }
+        Some(v) => {
+            next_hp.node_token = v.trim().to_owned();
+        }
+    }
+
+    match explicit_apply_secret {
+        None | Some("********") | Some("") => {
+            if same_gateway_node {
+                next_hp.apply_secret = existing.hexpool.apply_secret.clone();
+            } else {
+                next_hp.apply_secret.clear();
+            }
+        }
+        Some(v) => {
+            next_hp.apply_secret = v.trim().to_owned();
+        }
+    }
+
+    match explicit_callback_secret {
+        None | Some("********") => {
+            next_hp.callback_secret = existing.hexpool.callback_secret.clone();
+        }
+        Some(v) => {
+            next_hp.callback_secret = v.trim().to_owned();
+        }
+    }
+
+    if !same_gateway_node && next_hp.node_token.is_empty() && explicit_apply_secret.is_none() {
+        next_hp.approval_status.clear();
+    }
+
+    // Sharing scope is strictly locked to configured 115 STRM task paths and cannot be overridden (Go parity).
+    next_hp.publish_driver.clear();
+    next_hp.publish_mode.clear();
+    next_hp.publish_dirs.clear();
+    next_hp.exclude_dirs = normalize_hexpool_exclude_dirs(&next_hp.exclude_dirs);
+    // Joining HexPool requires reciprocating challenge-signing assistance; cannot be disabled (Go parity).
+    next_hp.assist_enabled = true;
+
     let mut next = existing.clone();
     next.hexpool = next_hp;
-    next.merge_secrets_from(&existing);
     let hp_for_svc = next.hexpool.clone();
     let masked = next.masked_for_api().hexpool;
     match state.persist_config(None, next) {
         Ok(rev) => {
             state.services.hexpool.update_config(hp_for_svc).await;
-            let status_obj = build_hexpool_status_bundle(&state)
+            spawn_hexpool_async_sync(state.clone());
+            let status_obj = build_hexpool_status_bundle(&state, false)
                 .await
                 .map(|(st, _, _, _)| st)
                 .unwrap_or_else(|_| json!({}));
@@ -825,22 +1013,30 @@ async fn hexpool_update_config(
 async fn hexpool_disconnect(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let mut next = state.config.read().clone();
     next.hexpool.enabled = false;
+    next.hexpool.pool_url.clear();
     next.hexpool.node_id.clear();
     next.hexpool.node_token.clear();
     next.hexpool.apply_secret.clear();
     next.hexpool.approval_status.clear();
+    next.subscription.source_order.retain(|s| {
+        let norm = s.trim().to_ascii_lowercase();
+        !norm.is_empty() && norm != "hexpool" && norm != "hexpool_rapid"
+    });
     let hp_for_svc = next.hexpool.clone();
     let masked = next.masked_for_api().hexpool;
     match state.persist_config(None, next) {
         Ok(rev) => {
             state.services.hexpool.update_config(hp_for_svc).await;
-            let status_obj = build_hexpool_status_bundle(&state)
+            state.set_hexpool_pool_counts(None, None);
+            state.record_hexpool_ws_status(false, Some(""));
+            let status_obj = build_hexpool_status_bundle(&state, false)
                 .await
                 .map(|(st, _, _, _)| st)
                 .unwrap_or_else(|_| json!({}));
             api_ok(json!({
                 "ok": true,
                 "disconnected": true,
+                "message": "已移除 HexPool 协作源",
                 "revision": rev,
                 "config": masked,
                 "status": status_obj,
@@ -915,6 +1111,8 @@ async fn hexpool_apply(
             next.hexpool.node_id = resp.node_id.clone();
             next.hexpool.apply_secret = resp.apply_secret.clone();
             next.hexpool.approval_status = resp.status.clone();
+            // Clear stale node_token on re-apply (Go postHexPoolApplyHandler parity).
+            next.hexpool.node_token.clear();
             next.hexpool.callback_url = callback_url;
             next.hexpool.callback_secret = callback_secret;
             let hp_for_svc = next.hexpool.clone();
@@ -924,9 +1122,14 @@ async fn hexpool_apply(
             state.services.hexpool.update_config(hp_for_svc).await;
             api_ok(json!({
                 "ok": true,
+                "node_id": resp.node_id,
+                "status": resp.status,
+                "activated": false,
+                "message": resp.message,
                 "data": {
                     "node_id": resp.node_id,
                     "status": resp.status,
+                    "activated": false,
                     "message": resp.message,
                 },
             }))
@@ -1005,18 +1208,30 @@ async fn hexpool_apply_status_impl(
             if resp.status.eq_ignore_ascii_case("approved") && !resp.node_token.trim().is_empty() {
                 next.hexpool.node_token = resp.node_token.trim().to_owned();
                 next.hexpool.enabled = true;
+                next.hexpool.assist_enabled = true;
                 token_saved = true;
             }
+            let activated = !next.hexpool.node_token.trim().is_empty();
+            let should_sync = next.hexpool.enabled && activated;
             let hp_for_svc = next.hexpool.clone();
             if let Err(e) = state.persist_config(None, next) {
                 return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
             state.services.hexpool.update_config(hp_for_svc).await;
+            if should_sync {
+                spawn_hexpool_async_sync(state.clone());
+            }
             api_ok(json!({
                 "ok": true,
+                "node_id": resp.node_id,
+                "status": resp.status,
+                "activated": activated,
+                "message": resp.message,
+                "token_saved": token_saved,
                 "data": {
                     "node_id": resp.node_id,
                     "status": resp.status,
+                    "activated": activated,
                     "message": resp.message,
                     "token_saved": token_saved,
                 },
@@ -1101,16 +1316,23 @@ async fn hexpool_register(
             next.hexpool.callback_url = callback_url;
             next.hexpool.callback_secret = callback_secret;
             next.hexpool.enabled = true;
+            next.hexpool.assist_enabled = true;
             let hp_for_svc = next.hexpool.clone();
             if let Err(e) = state.persist_config(None, next) {
                 return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
             state.services.hexpool.update_config(hp_for_svc).await;
+            spawn_hexpool_async_sync(state.clone());
             api_ok(json!({
                 "ok": true,
+                "node_id": resp.node_id,
+                "status": resp.status,
+                "activated": true,
+                "message": "已通过邀请码注册并启用 HexPool 连接",
                 "data": {
                     "node_id": resp.node_id,
                     "status": resp.status,
+                    "activated": true,
                     "connected": true,
                 },
             }))
@@ -1524,6 +1746,30 @@ async fn run_hexpool_scan_and_sync(
     roots_override: &[String],
     delete_stale: bool,
 ) -> Result<Value, (StatusCode, String)> {
+    state.set_hexpool_sync_running(true);
+    let res =
+        run_hexpool_scan_and_sync_inner(state, driver_override, roots_override, delete_stale).await;
+    match &res {
+        Ok(payload) => {
+            let summary = payload
+                .get("summary")
+                .cloned()
+                .unwrap_or_else(|| payload.clone());
+            state.record_hexpool_sync_result(None, Some(summary));
+        }
+        Err((_, msg)) => {
+            state.record_hexpool_sync_result(Some(msg), None);
+        }
+    }
+    res
+}
+
+async fn run_hexpool_scan_and_sync_inner(
+    state: &AppState,
+    driver_override: Option<&str>,
+    roots_override: &[String],
+    delete_stale: bool,
+) -> Result<Value, (StatusCode, String)> {
     let cfg = state.config.read().clone();
     state.services.hexpool.update_config(cfg.hexpool.clone()).await;
 
@@ -1924,31 +2170,50 @@ async fn hexpool_delete_published(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    match state.store.delete_hexpool_published_file_by_id(id).await {
-        Ok(n) => {
-            if !existing.sha1.trim().is_empty() {
-                let still_held = state
-                    .store
-                    .find_other_enabled_hexpool_sha1s(std::slice::from_ref(&existing.sha1), &[id])
-                    .await
-                    .unwrap_or_default();
-                if !still_held.contains(&existing.sha1.trim().to_ascii_uppercase()) {
-                    let hp_cfg = state.config.read().hexpool.clone();
-                    if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
-                        let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
-                        let _ = gateway.unpublish_batch(&[existing.sha1]).await;
-                    }
-                }
-            }
-            api_ok(json!({
-                "ok": true,
-                "deleted": n,
-                "id": id,
-                "message": "已删除该 HexPool 共享记录",
-            }))
-        }
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    // Soft-disable with `user_disabled = true` instead of hard-deleting so the next scan
+    // never immediately re-publishes this file (Go deleteHexPoolPublishedHandler parity).
+    if let Err(e) = state
+        .store
+        .set_hexpool_published_user_disabled(id, true)
+        .await
+    {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+
+    if !existing.sha1.trim().is_empty() {
+        let still_held = state
+            .store
+            .find_other_enabled_hexpool_sha1s(std::slice::from_ref(&existing.sha1), &[id])
+            .await
+            .unwrap_or_default();
+        if !still_held.contains(&existing.sha1.trim().to_ascii_uppercase()) {
+            let hp_cfg = state.config.read().hexpool.clone();
+            if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
+                let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
+                let _ = gateway
+                    .unpublish_batch(std::slice::from_ref(&existing.sha1))
+                    .await;
+            }
+        }
+    }
+
+    let updated = state
+        .store
+        .get_hexpool_published_file(id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(existing);
+    let safe_item = strip_hexpool_row_wire(&updated);
+    api_ok(json!({
+        "ok": true,
+        "id": id,
+        "deleted": 1,
+        "enabled": updated.enabled,
+        "user_disabled": updated.user_disabled,
+        "item": safe_item,
+        "message": "已下架并屏蔽该文件（后续扫描不会重新入池）",
+    }))
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -2031,7 +2296,15 @@ struct HexPoolReceiveReq {
     #[serde(default)]
     auto_pipeline: Option<bool>,
     #[serde(default, rename = "async")]
-    run_async: bool,
+    run_async: Option<bool>,
+    #[serde(default)]
+    sync: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct HexPoolReceiveQuery {
+    #[serde(default)]
+    sync: String,
 }
 
 fn find_matching_hexpool_organizer_task(
@@ -2249,9 +2522,135 @@ async fn enqueue_hexpool_receive_pipelines(
     job_ids
 }
 
+async fn execute_hexpool_receive_task(
+    state: AppState,
+    gateway: HexPoolGatewayClient,
+    task_id: String,
+    items_meta: Vec<HexPoolReceiveItemMeta>,
+    default_driver: String,
+    default_dir: String,
+    auto_pipeline: Option<bool>,
+) -> (ReceiveBatchResult, Vec<i64>) {
+    let mut aggregate = ReceiveBatchResult {
+        total: items_meta.len(),
+        ..Default::default()
+    };
+    let mut all_pipeline_job_ids = Vec::new();
+
+    for meta in &items_meta {
+        let item_driver = if !meta.receive_driver.trim().is_empty() {
+            meta.receive_driver.trim().to_owned()
+        } else {
+            default_driver.clone()
+        };
+        let item_dir = if !meta.receive_dir.trim().is_empty() {
+            meta.receive_dir.trim().to_owned()
+        } else {
+            default_dir.clone()
+        };
+        let input = ReceiveItemInput {
+            sha1: meta.sha1.trim().to_owned(),
+            file_size: meta.file_size,
+            file_name: meta.file_name.trim().to_owned(),
+        };
+        match state
+            .services
+            .hexpool
+            .receive_batch_instant_transfer(
+                &gateway,
+                std::slice::from_ref(&input),
+                (!item_driver.is_empty()).then_some(item_driver.as_str()),
+                (!item_dir.is_empty()).then_some(item_dir.as_str()),
+            )
+            .await
+        {
+            Ok(batch_res) => {
+                let single_meta = std::slice::from_ref(meta);
+                let pipe_ids = enqueue_hexpool_receive_pipelines(
+                    &state,
+                    single_meta,
+                    &batch_res,
+                    &item_driver,
+                    &item_dir,
+                    auto_pipeline,
+                )
+                .await;
+                all_pipeline_job_ids.extend(pipe_ids);
+                aggregate.succeeded += batch_res.succeeded;
+                aggregate.existed += batch_res.existed;
+                aggregate.failed += batch_res.failed;
+                for outcome in batch_res.outcomes {
+                    let is_existed = outcome.existed || outcome.status == "existed";
+                    let is_ok = outcome.status == "success" || is_existed;
+                    let method = if is_existed {
+                        "existed"
+                    } else if is_ok {
+                        "rapid"
+                    } else {
+                        "failed"
+                    };
+                    let file_name = if !outcome.file_name.trim().is_empty() {
+                        outcome.file_name.clone()
+                    } else {
+                        meta.file_name.clone()
+                    };
+                    state.record_hexpool_receive_task_item(
+                        &task_id,
+                        HexPoolReceiveTaskResult {
+                            ok: is_ok,
+                            existed: is_existed,
+                            method: method.into(),
+                            remote_dir: item_dir.clone(),
+                            file_name,
+                            file_id: outcome.pick_code.clone(),
+                            holder_alias: String::new(),
+                            error_code: String::new(),
+                            error_message: outcome.error_message.clone(),
+                        },
+                    );
+                    aggregate.outcomes.push(outcome);
+                }
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                aggregate.failed += 1;
+                aggregate
+                    .outcomes
+                    .push(hexgate_services::ReceiveItemOutcome {
+                        sha1: meta.sha1.trim().to_owned(),
+                        file_name: meta.file_name.trim().to_owned(),
+                        status: "failed".into(),
+                        existed: false,
+                        pick_code: String::new(),
+                        error_message: err_msg.clone(),
+                        latency_ms: 0,
+                    });
+                state.record_hexpool_receive_task_item(
+                    &task_id,
+                    HexPoolReceiveTaskResult {
+                        ok: false,
+                        existed: false,
+                        method: "failed".into(),
+                        remote_dir: item_dir,
+                        file_name: meta.file_name.trim().to_owned(),
+                        file_id: String::new(),
+                        holder_alias: String::new(),
+                        error_code: String::new(),
+                        error_message: err_msg,
+                    },
+                );
+            }
+        }
+    }
+
+    state.finish_hexpool_receive_task(&task_id);
+    (aggregate, all_pipeline_job_ids)
+}
+
 async fn hexpool_receive(
     _auth: AdminAuth,
     State(state): State<AppState>,
+    Query(query): Query<HexPoolReceiveQuery>,
     Json(mut req): Json<HexPoolReceiveReq>,
 ) -> Response {
     if req.items.is_empty() && !req.sha1.trim().is_empty() {
@@ -2281,7 +2680,6 @@ async fn hexpool_receive(
 
     let hp_cfg = state.config.read().hexpool.clone();
     let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
-    let task_id = format!("hprx_{}", Uuid::now_v7().simple());
     let total = req.items.len();
 
     let effective_driver = req
@@ -2317,130 +2715,82 @@ async fn hexpool_receive(
         })
         .to_owned();
 
-    let transfer_inputs: Vec<ReceiveItemInput> = req
-        .items
-        .iter()
-        .map(|i| ReceiveItemInput {
-            sha1: i.sha1.trim().to_owned(),
-            file_size: i.file_size,
-            file_name: i.file_name.trim().to_owned(),
-        })
-        .collect();
+    let sync_requested = matches!(
+        query.sync.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    ) || req.sync
+        || req.run_async == Some(false);
 
-    if req.run_async {
-        HEXPOOL_RECEIVE_TASKS.insert(
-            task_id.clone(),
-            json!({
-                "task_id": task_id,
-                "status": "running",
-                "total": total,
-                "started_at": Utc::now().to_rfc3339(),
-            }),
-        );
+    let task = state.create_hexpool_receive_task(total);
+    let task_id = task.task_id.clone();
+
+    if !sync_requested {
         let bg_state = state.clone();
         let tid = task_id.clone();
         let items_meta = req.items;
         let auto_pipe = req.auto_pipeline;
         tokio::spawn(async move {
-            let outcome = bg_state
-                .services
-                .hexpool
-                .receive_batch_instant_transfer(
-                    &gateway,
-                    &transfer_inputs,
-                    (!effective_driver.is_empty()).then_some(effective_driver.as_str()),
-                    (!effective_dir.is_empty()).then_some(effective_dir.as_str()),
-                )
-                .await;
-            let snapshot = match outcome {
-                Ok(res) => {
-                    let pipeline_job_ids = enqueue_hexpool_receive_pipelines(
-                        &bg_state,
-                        &items_meta,
-                        &res,
-                        &effective_driver,
-                        &effective_dir,
-                        auto_pipe,
-                    )
-                    .await;
-                    json!({
-                        "task_id": tid,
-                        "status": "done",
-                        "finished_at": Utc::now().to_rfc3339(),
-                        "pipeline_job_ids": pipeline_job_ids,
-                        "result": res,
-                    })
-                }
-                Err(e) => json!({
-                    "task_id": tid,
-                    "status": "failed",
-                    "finished_at": Utc::now().to_rfc3339(),
-                    "error": e.to_string(),
-                }),
-            };
-            HEXPOOL_RECEIVE_TASKS.insert(tid, snapshot);
-        });
-        return api_ok(json!({
-            "ok": true,
-            "task_id": task_id,
-            "status": "running",
-            "total": total,
-            "data": { "task_id": task_id, "status": "running", "total": total },
-        }));
-    }
-
-    match state
-        .services
-        .hexpool
-        .receive_batch_instant_transfer(
-            &gateway,
-            &transfer_inputs,
-            (!effective_driver.is_empty()).then_some(effective_driver.as_str()),
-            (!effective_dir.is_empty()).then_some(effective_dir.as_str()),
-        )
-        .await
-    {
-        Ok(res) => {
-            let pipeline_job_ids = enqueue_hexpool_receive_pipelines(
-                &state,
-                &req.items,
-                &res,
-                &effective_driver,
-                &effective_dir,
-                req.auto_pipeline,
+            let _ = execute_hexpool_receive_task(
+                bg_state,
+                gateway,
+                tid,
+                items_meta,
+                effective_driver,
+                effective_dir,
+                auto_pipe,
             )
             .await;
-            let snapshot = json!({
-                "task_id": task_id,
-                "status": "done",
-                "finished_at": Utc::now().to_rfc3339(),
-                "pipeline_job_ids": pipeline_job_ids,
-                "result": res,
-            });
-            HEXPOOL_RECEIVE_TASKS.insert(task_id.clone(), snapshot);
-            api_ok(json!({
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
                 "ok": true,
                 "task_id": task_id,
-                "status": "done",
-                "total": res.total,
-                "succeeded": res.succeeded,
-                "existed": res.existed,
-                "failed": res.failed,
-                "pipeline_job_ids": pipeline_job_ids,
-                "outcomes": res.outcomes,
-                "data": res,
-            }))
-        }
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                "status": "running",
+                "total": total,
+                "task": task,
+                "data": task,
+            })),
+        )
+            .into_response();
     }
+
+    let (res, pipeline_job_ids) = execute_hexpool_receive_task(
+        state.clone(),
+        gateway,
+        task_id.clone(),
+        req.items,
+        effective_driver,
+        effective_dir,
+        req.auto_pipeline,
+    )
+    .await;
+    let final_task = state.get_hexpool_receive_task(&task_id).unwrap_or(task);
+    api_ok(json!({
+        "ok": true,
+        "task_id": task_id,
+        "status": "done",
+        "total": res.total,
+        "succeeded": res.succeeded,
+        "existed": res.existed,
+        "failed": res.failed,
+        "pipeline_job_ids": pipeline_job_ids,
+        "outcomes": res.outcomes,
+        "task": final_task,
+        "data": res,
+    }))
 }
 
 async fn hexpool_receive_status(
     _auth: AdminAuth,
+    State(state): State<AppState>,
     Path(task_id): Path<String>,
 ) -> Response {
-    match HEXPOOL_RECEIVE_TASKS.get(task_id.trim()) {
-        Some(entry) => api_ok(json!({ "data": entry.value().clone() })),
+    match state.get_hexpool_receive_task(task_id.trim()) {
+        Some(task) => api_ok(json!({
+            "task": task,
+            "data": task,
+        })),
         None => api_err(
             StatusCode::NOT_FOUND,
             format!("hexpool receive task not found: {task_id}"),
@@ -2452,16 +2802,20 @@ async fn hexpool_tunnel_status(_auth: AdminAuth, State(state): State<AppState>) 
     let hp_cfg = state.config.read().hexpool.clone();
     let ws_url = build_ws_url(&hp_cfg.pool_url).unwrap_or_default();
     let has_token = !hp_cfg.node_token.trim().is_empty();
-    let ws_connected = state.services.hexpool.ws_connected();
+    let telemetry = state.hexpool_telemetry_snapshot();
+    let ws_connected = state.services.hexpool.ws_connected() || telemetry.ws_connected;
     let quota = state.services.hexpool.assist_quota_snapshot().await;
     let ready = hp_cfg.enabled && has_token && !ws_url.is_empty();
     let payload = json!({
         "enabled": hp_cfg.enabled,
-        "assist_enabled": hp_cfg.assist_enabled,
+        "assist_enabled": true,
         "pool_url": hp_cfg.pool_url,
         "ws_url": ws_url,
         "ws_connected": ws_connected,
         "connected": ws_connected,
+        "ws_last_error": telemetry.ws_last_error,
+        "ws_connected_at": telemetry.ws_connected_at,
+        "ws_last_event_at": telemetry.ws_last_event_at,
         "node_id": hp_cfg.node_id,
         "has_node_token": has_token,
         "callback_url": hp_cfg.callback_url,
@@ -2474,6 +2828,9 @@ async fn hexpool_tunnel_status(_auth: AdminAuth, State(state): State<AppState>) 
         "ready": ready,
         "ws_connected": ws_connected,
         "connected": ws_connected,
+        "ws_last_error": telemetry.ws_last_error,
+        "ws_connected_at": telemetry.ws_connected_at,
+        "ws_last_event_at": telemetry.ws_last_event_at,
     }))
 }
 
@@ -2586,17 +2943,33 @@ fn build_pt_source_from_instance(
             if !p2.is_empty() { p2 } else { global_proxy }
         }
     };
+    let resolved_custom = match state.resolve_custom_pt_adapter_for_instance(inst) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                id,
+                error = %e,
+                "custom PT adapter resolution failed; refusing to build empty stub PtSource"
+            );
+            return None;
+        }
+    };
     let site_id = {
         let s = extra_str("site_id");
-        if !s.is_empty() { s } else { id.to_owned() }
+        if !s.is_empty() {
+            s
+        } else if let Some((ref adapter_id, _, _)) = resolved_custom {
+            adapter_id.clone()
+        } else {
+            id.to_owned()
+        }
     };
-    let cached_custom = state.load_custom_pt_adapter(&site_id);
-    let driver = {
+    let driver = if resolved_custom.is_some() {
+        ptcatalog::DRIVER_CUSTOM_SCRIPT.to_owned()
+    } else {
         let d = extra_str("driver");
         if !d.is_empty() {
             d
-        } else if cached_custom.is_some() {
-            ptcatalog::DRIVER_CUSTOM_SCRIPT.to_owned()
         } else if kind == "torznab" {
             "torznab".into()
         } else {
@@ -2605,8 +2978,8 @@ fn build_pt_source_from_instance(
     };
     let cfg = PtSourceConfig {
         id: id.to_owned(),
-        site_id: site_id.clone(),
-        driver: driver.clone(),
+        site_id,
+        driver,
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
         token,
@@ -2620,36 +2993,10 @@ fn build_pt_source_from_instance(
         state_dir: Some(state.data_dir().join("plugins").join("state")),
         site_config_yaml: extra_str("site_config_yaml"),
     };
-    if driver.eq_ignore_ascii_case(ptcatalog::DRIVER_CUSTOM_SCRIPT) {
-        let inline_json = extra_str("custom_adapter_json");
-        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
-            match parse_package_json(inline_json.as_bytes()) {
-                Ok(pkg) => {
-                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
-                    (Some(pkg), cached_settings)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        id,
-                        site_id = %site_id,
-                        error = %e,
-                        "failed to parse inline custom_adapter_json; falling back to stored adapter"
-                    );
-                    match cached_custom {
-                        Some((pkg, settings)) => (Some(pkg), settings),
-                        None => (None, BTreeMap::new()),
-                    }
-                }
-            }
-        } else {
-            match cached_custom {
-                Some((pkg, settings)) => (Some(pkg), settings),
-                None => (None, BTreeMap::new()),
-            }
-        };
+    if let Some((_, custom_pkg, custom_settings)) = resolved_custom {
         PtSource::from_config_with_custom_adapter(
             cfg,
-            custom_pkg,
+            Some(custom_pkg),
             custom_settings,
             extra_str("authorization"),
         )
@@ -5222,6 +5569,232 @@ async fn mark_pt_cookies_updated(state: &AppState, before: &[PluginInstanceConfi
     }
 }
 
+fn pt_instance_needs_auto_rss_fill(inst: &PluginInstanceConfig, force: bool) -> bool {
+    if !inst.enabled || !inst.plugin_type.trim().eq_ignore_ascii_case("pt") {
+        return false;
+    }
+    let drv = pt_extra_str(inst, "driver").to_ascii_lowercase();
+    let sid = pt_extra_str(inst, "site_id").to_ascii_lowercase();
+    let is_nexusphp = if drv.is_empty() {
+        sid != "mteam" && sid != "m-team"
+    } else {
+        drv == ptcatalog::DRIVER_NEXUSPHP
+    };
+    if !is_nexusphp {
+        return false;
+    }
+    let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(inst, "cookie").is_empty();
+    let has_passkey = !pt_extra_str(inst, "passkey").is_empty();
+    let has_auto_rss = !pt_extra_str(inst, "auto_rss_url").is_empty();
+    if !has_cookie && !has_passkey {
+        return false;
+    }
+    if force {
+        return true;
+    }
+    !has_passkey || !has_auto_rss
+}
+
+/// Synchronously probe enabled NexusPHP PT instances for passkey + `auto_rss_url` and persist
+/// discovered values into `config.yaml` without overriding custom `rss_url` (Go `autoFillPTRSSForInstances` parity).
+async fn autofill_pt_rss_for_instances(
+    state: &AppState,
+    instance_ids: &[String],
+    force: bool,
+) -> HashMap<String, hexgate_sources::pt::PtRssDiscoverResult> {
+    let mut results = HashMap::new();
+    let want_set: HashSet<String> = instance_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !instance_ids.is_empty() && want_set.is_empty() {
+        return results;
+    }
+
+    let candidates: Vec<PluginInstanceConfig> = state
+        .config
+        .read()
+        .plugins
+        .instances
+        .iter()
+        .filter(|inst| {
+            (want_set.is_empty() || want_set.contains(&inst.id.trim().to_ascii_lowercase()))
+                && pt_instance_needs_auto_rss_fill(inst, force)
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return results;
+    }
+
+    let probe_all = async {
+        let mut set = tokio::task::JoinSet::new();
+        for inst in candidates {
+            let st = state.clone();
+            set.spawn(async move {
+                let src = build_pt_source_from_instance(&st, &inst)?;
+                let disc = tokio::time::timeout(Duration::from_secs(8), src.discover_rss(force))
+                    .await
+                    .ok()?;
+                if disc.supported
+                    && (!disc.passkey.trim().is_empty() || !disc.auto_rss_url.trim().is_empty())
+                {
+                    Some((inst.id, disc))
+                } else {
+                    None
+                }
+            });
+        }
+        let mut out = HashMap::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some((id, disc))) = joined {
+                out.insert(id, disc);
+            }
+        }
+        out
+    };
+
+    if let Ok(found) = tokio::time::timeout(Duration::from_secs(10), probe_all).await {
+        results = found;
+    }
+    if results.is_empty() {
+        return results;
+    }
+
+    let mut next = state.config.read().clone();
+    let mut changed_any = false;
+    let mut updated_names = Vec::new();
+    for inst in &mut next.plugins.instances {
+        let Some(disc) = results.get(&inst.id) else {
+            continue;
+        };
+        let mut changed = false;
+        let cur_pk = pt_extra_str(inst, "passkey");
+        if !disc.passkey.trim().is_empty()
+            && (cur_pk.is_empty() || force)
+            && cur_pk != disc.passkey.trim()
+        {
+            inst.extra.insert(
+                "passkey".into(),
+                serde_yaml_ng::Value::String(disc.passkey.trim().to_owned()),
+            );
+            changed = true;
+        }
+        let cur_auto = pt_extra_str(inst, "auto_rss_url");
+        if !disc.auto_rss_url.trim().is_empty() && cur_auto != disc.auto_rss_url.trim() {
+            inst.extra.insert(
+                "auto_rss_url".into(),
+                serde_yaml_ng::Value::String(disc.auto_rss_url.trim().to_owned()),
+            );
+            changed = true;
+        }
+        if changed {
+            changed_any = true;
+            updated_names.push(if inst.name.trim().is_empty() {
+                inst.id.clone()
+            } else {
+                inst.name.clone()
+            });
+        }
+    }
+    if changed_any {
+        let _ = state.persist_config(None, next);
+        let now_iso = Utc::now().to_rfc3339();
+        let mut persisted = load_pt_rss_persisted_state(state).await;
+        for (inst_id, disc) in &results {
+            let entry = persisted
+                .sites
+                .entry(inst_id.clone())
+                .or_insert_with(|| PtRssSiteStatus {
+                    instance_id: inst_id.clone(),
+                    enabled: true,
+                    ..Default::default()
+                });
+            entry.supported = disc.supported;
+            entry.discovered = disc.discovered;
+            entry.has_passkey = !disc.passkey.trim().is_empty();
+            entry.feed_channel = disc.feed_channel.clone();
+            entry.effective_rss_url_masked = mask_pt_rss_url_credentials(&disc.effective_rss_url);
+            entry.last_discover_at = now_iso.clone();
+            entry.last_status = "discovered".into();
+            entry.last_error.clear();
+        }
+        persisted.last_discover_at = now_iso;
+        save_pt_rss_persisted_state(state, &mut persisted).await;
+        state.emit_system_log(
+            "info",
+            "subscription",
+            format!(
+                "已为 {} 个 PT 站点自动提取 Passkey 并生成 RSS 订阅链接（{}）",
+                updated_names.len(),
+                updated_names.join("、")
+            ),
+            None,
+        );
+    }
+
+    results
+}
+
+fn collect_sync_autofill_instance_ids(summary: &Value) -> Vec<String> {
+    summary
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|it| {
+                    let action = it.get("action").and_then(Value::as_str).unwrap_or("");
+                    if matches!(action, "created" | "updated" | "unchanged") {
+                        it.get("instance_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn annotate_sync_summary_with_rss_autofill(
+    summary: &mut Value,
+    filled: &HashMap<String, hexgate_sources::pt::PtRssDiscoverResult>,
+) {
+    if filled.is_empty() {
+        return;
+    }
+    if let Some(items) = summary.get_mut("items").and_then(Value::as_array_mut) {
+        for it in items {
+            let inst_id = it
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if let Some(res) = filled.get(inst_id)
+                && !res.auto_rss_url.trim().is_empty()
+                && let Some(obj) = it.as_object_mut()
+            {
+                let cur_msg = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let next_msg = if cur_msg.is_empty() {
+                    "已自动生成 RSS".to_owned()
+                } else {
+                    format!("{cur_msg} · 已自动生成 RSS")
+                };
+                obj.insert("message".into(), json!(next_msg));
+            }
+        }
+    }
+}
+
 /// Real PT browser extension cookie sync: writes filtered cookie headers directly into PT
 /// plugin `inst.token` via `sync_cookies_to_pt_instances` and persists/hot-reloads config.
 async fn pt_ext_push_cookies(
@@ -5254,7 +5827,7 @@ async fn pt_ext_push_cookies(
     );
 
     let after_instances = next.plugins.instances.clone();
-    let summary = build_pt_cookie_sync_report_json(
+    let mut summary = build_pt_cookie_sync_report_json(
         "extension",
         false,
         &before_instances,
@@ -5279,6 +5852,15 @@ async fn pt_ext_push_cookies(
         mark_pt_cookies_updated(&state, &before_instances, &after_instances).await;
     }
 
+    // Trigger synchronous PT RSS auto-discovery for synced instances missing passkey/auto_rss_url (Go parity).
+    let auto_fill_ids = collect_sync_autofill_instance_ids(&summary);
+    let filled = if !auto_fill_ids.is_empty() {
+        autofill_pt_rss_for_instances(&state, &auto_fill_ids, false).await
+    } else {
+        HashMap::new()
+    };
+    annotate_sync_summary_with_rss_autofill(&mut summary, &filled);
+
     *LAST_PT_COOKIE_SYNC.write() = Some(summary.clone());
     let _ = state
         .store
@@ -5292,6 +5874,7 @@ async fn pt_ext_push_cookies(
         "synced": true,
         "updated": updated,
         "created": created,
+        "rss_discovered_count": filled.len(),
         "skipped_api_key": report.skipped_api_key,
         "skipped_empty": report.skipped_empty,
         "matched_sites": report.matched_sites,
@@ -5316,35 +5899,66 @@ async fn pt_site_catalog(_auth: AdminAuth, State(state): State<AppState>) -> Res
         .iter()
         .map(|p| {
             let configured_inst = instances.iter().find(|i| {
-                matches!(i.plugin_type.to_ascii_lowercase().as_str(), "pt" | "torznab")
-                    && (i
-                        .extra
-                        .get("site_id")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&p.id))
-                        || i.id.eq_ignore_ascii_case(&p.id)
-                        || ptcatalog::match_preset_by_host(&presets, &i.base_url)
-                            .is_some_and(|m| m.id == p.id))
+                if !matches!(i.plugin_type.to_ascii_lowercase().as_str(), "pt" | "torznab") {
+                    return false;
+                }
+                let sid = pt_extra_str(i, "site_id").to_ascii_lowercase();
+                if !sid.is_empty()
+                    && (sid.eq_ignore_ascii_case(&p.id)
+                        || (p.id.eq_ignore_ascii_case("mteam") && sid == "m-team"))
+                {
+                    return true;
+                }
+                if i.id.eq_ignore_ascii_case(&p.id) {
+                    return true;
+                }
+                ptcatalog::match_preset_by_host(&presets, &i.base_url)
+                    .is_some_and(|m| m.id == p.id)
             });
             let mut val = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("configured".into(), json!(configured_inst.is_some()));
+                obj.insert("enabled".into(), json!(configured_inst.is_some_and(|ci| ci.enabled)));
+                obj.insert(
+                    "has_token".into(),
+                    json!(configured_inst.is_some_and(|ci| !ci.token.trim().is_empty())),
+                );
+                obj.insert(
+                    "has_passkey".into(),
+                    json!(configured_inst.is_some_and(|ci| !pt_extra_str(ci, "passkey").is_empty())),
+                );
+                obj.insert(
+                    "has_auto_rss".into(),
+                    json!(configured_inst.is_some_and(|ci| !pt_extra_str(ci, "auto_rss_url").is_empty())),
+                );
+                obj.insert(
+                    "has_custom_rss".into(),
+                    json!(configured_inst.is_some_and(|ci| !pt_extra_str(ci, "rss_url").is_empty())),
+                );
                 if let Some(ci) = configured_inst {
                     obj.insert("instance_id".into(), json!(ci.id));
-                    obj.insert("enabled".into(), json!(ci.enabled));
+                    obj.insert("instance_name".into(), json!(ci.name));
                 }
             }
             val
         })
         .collect();
 
+    let site_config_dir = state
+        .data_dir()
+        .join("site-configs")
+        .to_string_lossy()
+        .to_string();
+
     api_ok(json!({
         "sites": enriched_sites,
+        "site_config_dir": site_config_dir,
         "total": enriched_sites.len(),
         "builtin_engines": ["nexusphp", "mteam_api", "torznab", "custom_script"],
         "custom_adapters": custom,
         "data": {
             "sites": enriched_sites,
+            "site_config_dir": site_config_dir,
             "total": enriched_sites.len(),
             "custom_adapters": custom,
         }
@@ -5729,16 +6343,48 @@ async fn rollback_custom_pt_adapter(
     if existing.previous_package_json.trim().is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "没有可回滚的历史版本");
     }
+    // Strictly validate PreviousPackageJSON before mutating DB (Go rollbackCustomPTAdapterHandler parity).
+    let prev_pkg = match parse_package_json(existing.previous_package_json.as_bytes()) {
+        Ok(p) => p,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("历史版本校验失败: {e}"),
+            );
+        }
+    };
+    let canonical_prev_json = prev_pkg
+        .marshal_export_json()
+        .unwrap_or_else(|_| existing.previous_package_json.clone());
     match state.store.rollback_custom_pt_adapter(&norm_id).await {
         Ok(false) => return api_err(StatusCode::BAD_REQUEST, "没有可回滚的历史版本"),
         Ok(true) => {}
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
-    // Ensure rolled-back adapter is disabled before syncing runtime
-    let _ = state
-        .store
-        .set_custom_pt_adapter_enabled(&norm_id, false)
-        .await;
+    // Restore ALL metadata fields (`name`, `version`, `description`, canonical `package_json`)
+    // from the validated previous package and keep the adapter disabled until verified.
+    let restored_name = prev_pkg.name.trim();
+    let restored_version = if !prev_pkg.version.trim().is_empty() {
+        prev_pkg.version.trim().to_owned()
+    } else {
+        existing.previous_version.trim().to_owned()
+    };
+    let restored_desc = prev_pkg.description.trim();
+    let now_iso = Utc::now().to_rfc3339();
+    if let Err(e) = sqlx::query(
+        "UPDATE custom_pt_site_adapters SET name = ?, version = ?, description = ?, package_json = ?, enabled = 0, updated_at = ? WHERE id = ?",
+    )
+    .bind(restored_name)
+    .bind(&restored_version)
+    .bind(restored_desc)
+    .bind(&canonical_prev_json)
+    .bind(&now_iso)
+    .bind(&norm_id)
+    .execute(state.store.pool())
+    .await
+    {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
     let _ = state.sync_custom_pt_adapters_runtime().await;
     state.events.publish(
         "subscriptions",
@@ -5751,7 +6397,7 @@ async fn rollback_custom_pt_adapter(
         Ok(Some(updated)) => api_ok(json!({
             "rolled_back": true,
             "id": updated.id,
-            "message": "已回滚至上一版本并自动停用",
+            "message": format!("已回滚至版本 {} 并自动停用", updated.version),
             "adapter": build_custom_pt_adapter_view(&updated, false),
         })),
         Ok(None) => api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
@@ -5903,15 +6549,24 @@ async fn preview_custom_pt_adapter_by_id(
     let mut req = body.map(|b| b.0).unwrap_or_default();
     merge_flat_preview_credentials(&mut req);
 
-    // Auto-fallback to saved PT plugin instance credentials matching `site_id` or `id`
-    // when neither `cookie` nor `api_key` was explicitly provided (Go parity: pt_custom_adapters.go:445-465).
+    // Auto-fallback to saved PT plugin instance credentials matching `custom_adapter_id` FIRST,
+    // then `site_id` or `id`, when neither `cookie` nor `api_key` was explicitly provided.
     if req.credentials.cookie.trim().is_empty() && req.credentials.api_key.trim().is_empty() {
         let instances = state.config.read().plugins.instances.clone();
-        if let Some(inst) = instances.iter().find(|i| {
-            i.plugin_type.trim().eq_ignore_ascii_case("pt")
-                && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(&pkg.id)
-                    || i.id.trim().eq_ignore_ascii_case(&pkg.id))
-        }) {
+        let matched_inst = instances
+            .iter()
+            .find(|i| {
+                i.plugin_type.trim().eq_ignore_ascii_case("pt")
+                    && pt_extra_str(i, "custom_adapter_id").eq_ignore_ascii_case(&pkg.id)
+            })
+            .or_else(|| {
+                instances.iter().find(|i| {
+                    i.plugin_type.trim().eq_ignore_ascii_case("pt")
+                        && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(&pkg.id)
+                            || i.id.trim().eq_ignore_ascii_case(&pkg.id))
+                })
+            });
+        if let Some(inst) = matched_inst {
             if req.base_url.trim().is_empty() && !inst.base_url.trim().is_empty() {
                 req.base_url = inst.base_url.trim().to_owned();
             }
@@ -6308,7 +6963,7 @@ async fn run_pt_cookie_sync(
     );
 
     let after_instances = simulated.plugins.instances.clone();
-    let summary = build_pt_cookie_sync_report_json(
+    let mut summary = build_pt_cookie_sync_report_json(
         "cookiecloud",
         req.dry_run,
         &before_instances,
@@ -6327,6 +6982,7 @@ async fn run_pt_cookie_sync(
         > 0;
 
     // Strictly honor `dry_run: true` as preview: NEVER mutate or persist `config.yaml`!
+    let mut rss_discovered_count = 0usize;
     if !req.dry_run {
         if actual_changed {
             if let Err(e) = state.persist_config(None, simulated) {
@@ -6334,6 +6990,16 @@ async fn run_pt_cookie_sync(
             }
             mark_pt_cookies_updated(&state, &before_instances, &after_instances).await;
         }
+        // Trigger synchronous PT RSS auto-discovery for synced instances missing passkey/auto_rss_url (Go parity).
+        let auto_fill_ids = collect_sync_autofill_instance_ids(&summary);
+        let filled = if !auto_fill_ids.is_empty() {
+            autofill_pt_rss_for_instances(&state, &auto_fill_ids, false).await
+        } else {
+            HashMap::new()
+        };
+        rss_discovered_count = filled.len();
+        annotate_sync_summary_with_rss_autofill(&mut summary, &filled);
+
         *LAST_PT_COOKIE_SYNC.write() = Some(summary.clone());
         let _ = state
             .store
@@ -6351,6 +7017,7 @@ async fn run_pt_cookie_sync(
         "update_time": payload.update_time,
         "updated": updated,
         "created": created,
+        "rss_discovered_count": rss_discovered_count,
         "updated_instances": report.matched_sites,
         "report": report,
         "data": summary,
@@ -6389,44 +7056,210 @@ async fn revoke_pt_ext_token(_auth: AdminAuth, State(state): State<AppState>) ->
 }
 
 // =============================================================================
-// Full Downloader Management Routes (P0-15: qBittorrent & Transmission)
+// Full Downloader Management Routes (P0-15: qBittorrent & Transmission + External UDS)
 // =============================================================================
+
+fn manifest_str_field(manifest: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = manifest
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_owned();
+        }
+    }
+    if let Some(defaults) = manifest.get("defaults").and_then(Value::as_object) {
+        for k in keys {
+            if let Some(s) = defaults
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return s.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn instance_first_extra_str(inst: &PluginInstanceConfig, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = inst
+            .extra
+            .get(*k)
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            return s;
+        }
+    }
+    String::new()
+}
 
 async fn list_downloaders(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let instances = state.config.read().plugins.instances.clone();
+    let running_ext_plugins = state.plugin_host.list_running_plugins();
+    let ext_manifests_by_id: HashMap<String, Value> = running_ext_plugins
+        .iter()
+        .map(|snap| (normalize_plugin_id(&snap.id), snap.manifest.clone()))
+        .collect();
+    let ext_downloader_types: HashSet<String> = running_ext_plugins
+        .iter()
+        .filter(|snap| snap.category.trim().eq_ignore_ascii_case("downloader"))
+        .map(|snap| normalize_plugin_id(&snap.id))
+        .collect();
+    let instances_by_id: HashMap<String, &PluginInstanceConfig> = instances
+        .iter()
+        .map(|i| (i.id.trim().to_ascii_lowercase(), i))
+        .collect();
+
     let mut items = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
 
     for inst in instances.iter().filter(|i| {
-        matches!(
-            i.plugin_type.trim().to_ascii_lowercase().as_str(),
-            "qbittorrent" | "qb" | "transmission" | "tr"
-        )
+        let kind_norm = normalize_plugin_id(&i.plugin_type);
+        matches!(kind_norm.as_str(), "qbittorrent" | "qb" | "transmission" | "tr")
+            || i.category.trim().eq_ignore_ascii_case("downloader")
+            || ext_downloader_types.contains(&kind_norm)
+            || state.downloaders.contains_key(&i.id)
     }) {
         seen.insert(inst.id.clone());
         let registered = state.downloaders.contains_key(&inst.id);
-        items.push(json!({
+        let kind_norm = normalize_plugin_id(&inst.plugin_type);
+        let manifest = ext_manifests_by_id.get(&kind_norm);
+        let name = if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else if let Some(m) = manifest {
+            let mn = manifest_str_field(m, &["display_name", "name"]);
+            if !mn.is_empty() { mn } else { inst.id.clone() }
+        } else {
+            inst.id.clone()
+        };
+        let base_url = if !inst.base_url.trim().is_empty() {
+            inst.base_url.trim().to_owned()
+        } else {
+            let from_extra =
+                instance_first_extra_str(inst, &["base_url", "rpc_url", "url", "endpoint"]);
+            if !from_extra.is_empty() {
+                from_extra
+            } else if let Some(m) = manifest {
+                manifest_str_field(m, &["default_base_url", "base_url", "rpc_url"])
+            } else {
+                String::new()
+            }
+        };
+        let default_save_path = {
+            let from_extra = instance_first_extra_str(
+                inst,
+                &["default_save_path", "save_path", "download_dir", "dir"],
+            );
+            if !from_extra.is_empty() {
+                from_extra
+            } else if let Some(m) = manifest {
+                manifest_str_field(m, &["default_save_path", "save_path", "download_dir"])
+            } else {
+                String::new()
+            }
+        };
+        let default_category =
+            instance_first_extra_str(inst, &["default_category", "category"]);
+        let mut entry_json = json!({
             "id": inst.id,
-            "name": inst.name,
+            "name": name,
             "kind": inst.plugin_type,
             "enabled": inst.enabled,
             "registered": registered,
-            "base_url": inst.base_url,
-            "default_save_path": inst.extra.get("default_save_path").and_then(|v| v.as_str()).unwrap_or(""),
-            "default_category": inst.extra.get("default_category").and_then(|v| v.as_str()).unwrap_or(""),
-        }));
+            "base_url": base_url,
+            "default_save_path": default_save_path,
+            "default_category": default_category,
+        });
+        if let Some(m) = manifest
+            && let Some(caps) = m.get("capabilities").filter(|v| v.is_array())
+            && let Some(obj) = entry_json.as_object_mut()
+        {
+            obj.insert("capabilities".into(), caps.clone());
+        }
+        items.push(entry_json);
     }
 
-    // Include dynamically injected downloaders (e.g., tests or runtime plugins)
+    // Include dynamically injected downloaders (e.g., tests or runtime UDS plugins without config entry)
     for entry in state.downloaders.iter() {
         if seen.insert(entry.key().clone()) {
-            items.push(json!({
-                "id": entry.key(),
-                "name": entry.key(),
-                "kind": entry.value().kind(),
-                "enabled": true,
+            let dl_id = entry.key();
+            let dl_kind = entry.value().kind();
+            let inst_opt = instances_by_id.get(&dl_id.trim().to_ascii_lowercase()).copied();
+            let manifest = ext_manifests_by_id
+                .get(&normalize_plugin_id(dl_kind))
+                .or_else(|| ext_manifests_by_id.get(&normalize_plugin_id(dl_id)));
+            let name = inst_opt
+                .map(|i| i.name.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    manifest
+                        .map(|m| manifest_str_field(m, &["display_name", "name"]))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| dl_id.clone());
+            let base_url = inst_opt
+                .map(|i| {
+                    if !i.base_url.trim().is_empty() {
+                        i.base_url.trim().to_owned()
+                    } else {
+                        instance_first_extra_str(i, &["base_url", "rpc_url", "url", "endpoint"])
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    manifest
+                        .map(|m| manifest_str_field(m, &["default_base_url", "base_url", "rpc_url"]))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let default_save_path = inst_opt
+                .map(|i| {
+                    instance_first_extra_str(
+                        i,
+                        &["default_save_path", "save_path", "download_dir", "dir"],
+                    )
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    manifest
+                        .map(|m| {
+                            manifest_str_field(m, &["default_save_path", "save_path", "download_dir"])
+                        })
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let default_category = inst_opt
+                .map(|i| instance_first_extra_str(i, &["default_category", "category"]))
+                .unwrap_or_default();
+            let mut entry_json = json!({
+                "id": dl_id,
+                "name": name,
+                "kind": dl_kind,
+                "enabled": inst_opt.map(|i| i.enabled).unwrap_or(true),
                 "registered": true,
-            }));
+                "base_url": base_url,
+                "default_save_path": default_save_path,
+                "default_category": default_category,
+            });
+            if let Some(m) = manifest
+                && let Some(caps) = m.get("capabilities").filter(|v| v.is_array())
+                && let Some(obj) = entry_json.as_object_mut()
+            {
+                obj.insert("capabilities".into(), caps.clone());
+            }
+            items.push(entry_json);
         }
     }
 
@@ -12336,7 +13169,7 @@ mod tests {
         assert_eq!(toggled["enabled"], false);
         assert_eq!(toggled["user_disabled"], true);
 
-        // 5. Delete via DELETE /api/hexpool/published/{id}
+        // 5. Soft-disable via DELETE /api/hexpool/published/{id} (P1-34: user_disabled=true tombstone)
         let (st, deleted) = call_json(
             &app,
             "DELETE",
@@ -12347,14 +13180,18 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(deleted["deleted"], 1);
-        assert!(state
+        assert_eq!(deleted["enabled"], false);
+        assert_eq!(deleted["user_disabled"], true);
+        let tombstone = state
             .store
             .get_hexpool_published_file(pub_id)
             .await
             .unwrap()
-            .is_none());
+            .expect("DELETE /api/hexpool/published/{id} must retain user_disabled tombstone row");
+        assert!(tombstone.user_disabled);
+        assert!(!tombstone.enabled);
 
-        // 6. POST /api/hexpool/receive with mock 115 HTTP endpoints -> records transfer log + MediaPipelineJobRow
+        // 6. POST /api/hexpool/receive with mock 115 HTTP endpoints -> returns 202 async task, records transfer log + MediaPipelineJobRow
         let recv_sha1 = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
         let mock_115 = Router::new()
             .route(
@@ -12419,16 +13256,33 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "receive response: {rx}");
-        assert_eq!(rx["succeeded"], 1);
-        let pipe_ids = rx["pipeline_job_ids"].as_array().unwrap();
-        assert_eq!(pipe_ids.len(), 1);
-        let job = state
-            .store
-            .get_media_pipeline_job(pipe_ids[0].as_i64().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+        assert_eq!(st, StatusCode::ACCEPTED, "receive response: {rx}");
+        let task_id = rx["task_id"].as_str().unwrap().to_owned();
+        assert!(task_id.starts_with("hp_rx_"), "task_id={task_id}");
+
+        let mut task_snap = Value::Null;
+        for _ in 0..40 {
+            let (tst, body) = call_json(
+                &app,
+                "GET",
+                &format!("/api/hexpool/receive/{task_id}"),
+                Some(&tok),
+                None,
+            )
+            .await;
+            assert_eq!(tst, StatusCode::OK, "task poll: {body}");
+            if body["task"]["running"] == false {
+                task_snap = body["task"].clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(task_snap["running"], false, "task_snap={task_snap}");
+        assert_eq!(task_snap["succeeded"], 1, "task_snap={task_snap}");
+
+        let jobs = state.store.list_media_pipeline_jobs(20).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
         assert_eq!(job.origin, "hexpool");
         assert_eq!(job.tmdb_id, 27205);
         assert_eq!(job.identity_mode, "locked");
@@ -13428,5 +14282,866 @@ function download(ctx) {
             resp.items[0].title,
             "CustomJS:Interstellar|Bearer custom-wired-tok|wired-pk"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_31_custom_pt_adapter_rollback_validates_previous_json_and_restores_all_metadata() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let pkg_v1 = make_js_custom_adapter_pkg("rb-site", "1.0.0", "v1.example.test");
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters",
+            Some(&tok),
+            Some(json!({ "package": pkg_v1 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let pkg_v2 = make_js_custom_adapter_pkg("rb-site", "2.0.0", "v2.example.test");
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters",
+            Some(&tok),
+            Some(json!({ "package": pkg_v2 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Verify current row has v2 metadata before rollback
+        let before = state
+            .store
+            .get_custom_pt_adapter("rb-site")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.name, "Mock PT 2.0.0");
+        assert_eq!(before.description, "Mock JS adapter v2.0.0");
+        assert_eq!(before.version, "2.0.0");
+
+        // Rollback must restore ALL metadata fields (name, description, version, domains), not just script blob
+        let (st, rb) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/rb-site/rollback",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rb={rb}");
+        assert_eq!(rb["rolled_back"], true);
+        assert_eq!(rb["adapter"]["name"], "Mock PT 1.0.0");
+        assert_eq!(rb["adapter"]["description"], "Mock JS adapter v1.0.0");
+        assert_eq!(rb["adapter"]["version"], "1.0.0");
+        assert_eq!(rb["adapter"]["domains"], json!(["v1.example.test"]));
+        assert_eq!(rb["adapter"]["enabled"], false);
+
+        let after = state
+            .store
+            .get_custom_pt_adapter("rb-site")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.name, "Mock PT 1.0.0");
+        assert_eq!(after.description, "Mock JS adapter v1.0.0");
+        assert_eq!(after.version, "1.0.0");
+
+        // Corrupt previous_package_json with invalid JSON -> rollback must reject with 400 and keep row untouched
+        sqlx::query("UPDATE custom_pt_site_adapters SET previous_package_json = ? WHERE id = ?")
+            .bind("{not-valid-json")
+            .bind("rb-site")
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        let (st, bad_rb) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/rb-site/rollback",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad_rb={bad_rb}");
+        assert!(bad_rb["error"].as_str().unwrap().contains("历史版本校验失败"));
+        let unchanged = state
+            .store
+            .get_custom_pt_adapter("rb-site")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.version, "1.0.0");
+        assert_eq!(unchanged.name, "Mock PT 1.0.0");
+
+        // Schema-invalid previous_package_json (missing required fields) -> must also reject with 400
+        sqlx::query("UPDATE custom_pt_site_adapters SET previous_package_json = ? WHERE id = ?")
+            .bind(r#"{"format_version":1,"id":"rb-site"}"#)
+            .bind("rb-site")
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        let (st, bad_schema) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/rb-site/rollback",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad_schema={bad_schema}");
+    }
+
+    #[tokio::test]
+    async fn p1_31_build_pt_source_checks_custom_adapter_id_first_and_fails_fast_when_missing() {
+        use hexgate_sources::ResourceSource;
+
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let mock_srv = Router::new().route(
+            "/api/search",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let query = q.get("q").cloned().unwrap_or_default();
+                let cat = q.get("cat").cloned().unwrap_or_default();
+                Json(json!({
+                    "items": [{
+                        "torrent_id": "t-custom",
+                        "title": format!("{query}::{cat}"),
+                        "size_bytes": 1024,
+                        "seeders": 3
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_srv).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        // Import & enable two distinct adapters: alpha and beta
+        for (aid, cat_val) in [("adapter-alpha", "from-alpha"), ("adapter-beta", "from-beta")] {
+            let pkg = make_js_custom_adapter_pkg(aid, "1.0.0", "127.0.0.1");
+            let (st, _) = call_json(
+                &app,
+                "POST",
+                "/api/pt/custom-adapters",
+                Some(&tok),
+                Some(json!({ "package": pkg })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, _) = call_json(
+                &app,
+                "PUT",
+                &format!("/api/pt/custom-adapters/{aid}/settings"),
+                Some(&tok),
+                Some(json!({ "settings": { "category_filter": cat_val } })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, _) = call_json(
+                &app,
+                "PUT",
+                &format!("/api/pt/custom-adapters/{aid}/enabled"),
+                Some(&tok),
+                Some(json!({ "enabled": true })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        // Instance sets custom_adapter_id=adapter-alpha AND site_id=adapter-beta -> MUST choose adapter-alpha
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "custom_adapter_id".into(),
+            serde_yaml_ng::Value::String("adapter-alpha".into()),
+        );
+        extra.insert(
+            "site_id".into(),
+            serde_yaml_ng::Value::String("adapter-beta".into()),
+        );
+        extra.insert(
+            "driver".into(),
+            serde_yaml_ng::Value::String(ptcatalog::DRIVER_CUSTOM_SCRIPT.into()),
+        );
+        let inst = PluginInstanceConfig {
+            id: "pt-custom-priority".into(),
+            name: "Priority Custom".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: base_url.clone(),
+            token: "cookie=1".into(),
+            extra,
+            ..Default::default()
+        };
+        let src = build_pt_source_from_instance(&state, &inst)
+            .expect("custom_adapter_id should resolve adapter-alpha");
+        let resp = src
+            .search_rich(&SearchQuery {
+                keyword: "Matrix".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.items[0].title, "Matrix::from-alpha");
+
+        // Missing custom_adapter_id must fast-fail (return None) instead of fabricating an empty stub
+        let mut bad_extra = BTreeMap::new();
+        bad_extra.insert(
+            "custom_adapter_id".into(),
+            serde_yaml_ng::Value::String("does-not-exist".into()),
+        );
+        bad_extra.insert(
+            "site_id".into(),
+            serde_yaml_ng::Value::String("adapter-beta".into()),
+        );
+        bad_extra.insert(
+            "driver".into(),
+            serde_yaml_ng::Value::String(ptcatalog::DRIVER_CUSTOM_SCRIPT.into()),
+        );
+        let missing_inst = PluginInstanceConfig {
+            id: "pt-missing-custom".into(),
+            name: "Missing Custom".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url,
+            token: "cookie=1".into(),
+            extra: bad_extra,
+            ..Default::default()
+        };
+        assert!(
+            build_pt_source_from_instance(&state, &missing_inst).is_none(),
+            "missing custom PT adapter must fail fast rather than build an empty stub"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_32_cookie_sync_discovers_pt_rss_synchronously_and_catalog_exposes_sites() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let passkey_hex = "0123456789abcdef0123456789abcdef";
+        let mock_pt = Router::new().route(
+            "/usercp.php",
+            get(move || async move {
+                format!("<html><body>Passkey: {passkey_hex}</body></html>")
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pt_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_pt).await;
+        });
+        let pt_base_url = format!("http://{pt_addr}");
+
+        // Configure PT instance (hdsky preset) pointing at local mock server + extension token
+        let ext_token = "hgpt_test_ext_token_123456";
+        {
+            let mut next = state.config.read().clone();
+            next.pt_cookie_sync.extension_sync_token = ext_token.into();
+            let mut extra = BTreeMap::new();
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("hdsky".into()));
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-hdsky".into(),
+                name: "HDSky Local".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: pt_base_url.clone(),
+                token: String::new(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 1. Extension cookie push synchronously discovers and persists passkey + auto_rss_url
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/pt/extension/cookies")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-sync-token", ext_token)
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "items": [{
+                        "site_id": "hdsky",
+                        "domain": "hdsky.me",
+                        "cookie": "c_secure_uid=42; c_secure_pass=deadbeef"
+                    }]
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let ext_res: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ext_res["updated"], 1, "ext_res={ext_res}");
+        assert_eq!(ext_res["rss_discovered_count"], 1, "ext_res={ext_res}");
+        let msg = ext_res["data"]["items"][0]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("已自动生成 RSS"), "msg={msg}");
+
+        // Verify persisted passkey + auto_rss_url in config
+        {
+            let cfg = state.config.read();
+            let inst = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "pt-hdsky")
+                .unwrap();
+            assert_eq!(pt_extra_str(inst, "passkey"), passkey_hex);
+            let auto_rss = pt_extra_str(inst, "auto_rss_url");
+            assert!(
+                auto_rss.contains(&pt_base_url) && auto_rss.contains(passkey_hex),
+                "auto_rss={auto_rss}"
+            );
+        }
+
+        // 2. GET /api/pt/sites/catalog returns top-level `sites`, `site_config_dir`, and enriched flags
+        let (st, cat) = call_json(&app, "GET", "/api/pt/sites/catalog", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "cat={cat}");
+        assert!(cat["sites"].is_array(), "top-level sites array required");
+        assert!(cat["site_config_dir"].as_str().is_some_and(|s| !s.is_empty()));
+        let hdsky = cat["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "hdsky")
+            .expect("hdsky preset must exist in catalog sites");
+        assert_eq!(hdsky["configured"], true);
+        assert_eq!(hdsky["instance_id"], "pt-hdsky");
+        assert_eq!(hdsky["instance_name"], "HDSky Local");
+        assert_eq!(hdsky["enabled"], true);
+        assert_eq!(hdsky["has_token"], true);
+        assert_eq!(hdsky["has_passkey"], true);
+        assert_eq!(hdsky["has_auto_rss"], true);
+        assert_eq!(hdsky["has_custom_rss"], false);
+    }
+
+    #[tokio::test]
+    async fn p1_34_hexpool_apply_disconnect_soft_delete_and_config_sync_contracts() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let approve_flag = Arc::new(AtomicUsize::new(0));
+        let approve_flag_srv = approve_flag.clone();
+        let mock_gw = Router::new()
+            .route(
+                "/hexpool/v1/nodes/apply",
+                post(|| async {
+                    Json(json!({
+                        "node_id": "node_abc",
+                        "apply_secret": "sec_apply_1",
+                        "status": "pending",
+                        "message": "申请已提交，等待管理员审批"
+                    }))
+                }),
+            )
+            .route(
+                "/hexpool/v1/nodes/apply-status",
+                post(move || {
+                    let flag = approve_flag_srv.clone();
+                    async move {
+                        if flag.load(Ordering::SeqCst) == 0 {
+                            Json(json!({
+                                "node_id": "node_abc",
+                                "status": "pending",
+                                "message": "审批中"
+                            }))
+                        } else {
+                            Json(json!({
+                                "node_id": "node_abc",
+                                "status": "approved",
+                                "node_token": "tok_approved_999",
+                                "message": "已审批通过"
+                            }))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_gw).await;
+        });
+        let gw_url = format!("http://{gw_addr}");
+
+        // (a) Re-apply clears stale node_token and returns top-level activated/status/message
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.node_token = "stale_old_token".into();
+            next.subscription.source_order = vec!["pt-mteam".into(), "hexpool".into(), "tg-1".into()];
+            state.persist_config(None, next).unwrap();
+        }
+        let (st, apply_res) = call_json(
+            &app,
+            "POST",
+            "/api/hexpool/apply",
+            Some(&tok),
+            Some(json!({ "pool_url": gw_url, "node_name": "MyNAS" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "apply_res={apply_res}");
+        assert_eq!(apply_res["activated"], false);
+        assert_eq!(apply_res["status"], "pending");
+        assert_eq!(apply_res["message"], "申请已提交，等待管理员审批");
+        assert!(
+            state.config.read().hexpool.node_token.is_empty(),
+            "stale node_token must be cleared on re-apply"
+        );
+
+        // GET /api/hexpool/apply/status (pending) -> top-level activated/status/message
+        let (st, pending_st) =
+            call_json(&app, "GET", "/api/hexpool/apply/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "pending_st={pending_st}");
+        assert_eq!(pending_st["activated"], false);
+        assert_eq!(pending_st["status"], "pending");
+        assert_eq!(pending_st["message"], "审批中");
+
+        // POST /api/hexpool/apply/status (approved) -> top-level activated=true, saves token & enables
+        approve_flag.store(1, Ordering::SeqCst);
+        let (st, approved_st) =
+            call_json(&app, "POST", "/api/hexpool/apply/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "approved_st={approved_st}");
+        assert_eq!(approved_st["activated"], true);
+        assert_eq!(approved_st["status"], "approved");
+        assert_eq!(approved_st["message"], "已审批通过");
+        assert_eq!(state.config.read().hexpool.node_token, "tok_approved_999");
+        assert!(state.config.read().hexpool.enabled);
+        assert!(state.config.read().hexpool.assist_enabled);
+
+        // (b) DELETE /api/hexpool/connection clears pool_url AND removes hexpool from source_order
+        let (st, disc_res) =
+            call_json(&app, "DELETE", "/api/hexpool/connection", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "disc_res={disc_res}");
+        {
+            let cfg = state.config.read();
+            assert!(!cfg.hexpool.enabled);
+            assert!(cfg.hexpool.pool_url.is_empty());
+            assert!(cfg.hexpool.node_id.is_empty());
+            assert!(cfg.hexpool.node_token.is_empty());
+            assert_eq!(
+                cfg.subscription.source_order,
+                vec!["pt-mteam".to_owned(), "tg-1".to_owned()]
+            );
+        }
+
+        // (c) DELETE /api/hexpool/published/{id} marks user_disabled=true so next scan does NOT re-publish
+        let pure_sha1 = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+        let mock_drv = Arc::new(Mock115ScanDriver {
+            account: "115".into(),
+            files: vec![VfsFile {
+                id: "f_keep".into(),
+                name: "Oppenheimer.2023.2160p.REMUX.mkv".into(),
+                path: "/Movies/Oppenheimer.2023.2160p.REMUX.mkv".into(),
+                size: 300 * 1024 * 1024,
+                is_dir: false,
+                pick_code: "pc_opp_1".into(),
+                sha1: pure_sha1.into(),
+                ..Default::default()
+            }],
+        });
+        {
+            let mut next = state.config.read().clone();
+            next.strm.tasks.push(StrmTaskConfig {
+                name: "Movies".into(),
+                storage_type: "115".into(),
+                storage_name: "115".into(),
+                path: "/Movies".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+        // Register mock 115 driver after persist_config (which rebuilds state.drivers from config)
+        state.drivers.register("115", mock_drv);
+
+        let (st, _) = call_json(&app, "POST", "/api/hexpool/sync", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let rows = state
+            .store
+            .list_hexpool_published_files(Some("115"), true, 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let pub_id = rows[0].id;
+
+        let (st, del_pub) = call_json(
+            &app,
+            "DELETE",
+            &format!("/api/hexpool/published/{pub_id}"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "del_pub={del_pub}");
+        assert_eq!(del_pub["user_disabled"], true);
+        assert_eq!(del_pub["enabled"], false);
+
+        // Re-scan MUST NOT re-publish the user_disabled file!
+        let (st, rescan) = call_json(&app, "POST", "/api/hexpool/sync", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "rescan={rescan}");
+        let row_after_rescan = state
+            .store
+            .get_hexpool_published_file(pub_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row_after_rescan.user_disabled);
+        assert!(!row_after_rescan.enabled);
+
+        // Re-enable the file and configure a real 115 cookie account so persist_config keeps a
+        // live "115" driver registered during PUT /api/hexpool/config's async sync/prune pass!
+        state
+            .store
+            .set_hexpool_published_user_disabled(pub_id, false)
+            .await
+            .unwrap();
+        {
+            let mut next = state.config.read().clone();
+            next.cookies.main_cookies.push(CookieAccount {
+                name: "115".into(),
+                cookie: "UID=30086_A1_1700000000; CID=c3; SEID=s3".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            next.hexpool.pool_url = "https://old-pool.example".into();
+            next.hexpool.node_id = "old_node".into();
+            next.hexpool.node_token = "old_secret_tok".into();
+            state.persist_config(None, next).unwrap();
+        }
+
+        let (st, put_cfg) = call_json(
+            &app,
+            "PUT",
+            "/api/hexpool/config",
+            Some(&tok),
+            Some(json!({
+                "pool_url": "https://new-pool.example",
+                "node_id": "new_node",
+                "assist_enabled": false,
+                "publish_driver": "115",
+                "publish_mode": "manual",
+                "publish_dirs": ["/Hack"],
+                "exclude_dirs": [" /Movies\\ ", "/Movies", "/"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "put_cfg={put_cfg}");
+        assert_eq!(put_cfg["config"]["assist_enabled"], true);
+        {
+            let cfg = state.config.read();
+            assert!(cfg.hexpool.assist_enabled);
+            assert!(cfg.hexpool.publish_driver.is_empty());
+            assert!(cfg.hexpool.publish_mode.is_empty());
+            assert!(cfg.hexpool.publish_dirs.is_empty());
+            assert!(cfg.hexpool.node_token.is_empty());
+            assert_eq!(cfg.hexpool.exclude_dirs, vec!["/Movies".to_owned()]);
+        }
+
+        // Wait briefly for spawned async sync/prune to disable the excluded /Movies file
+        let mut pruned = false;
+        for _ in 0..40 {
+            let enabled_rows = state
+                .store
+                .list_hexpool_published_files(Some("115"), true, 50, 0)
+                .await
+                .unwrap();
+            if enabled_rows.is_empty() && !state.hexpool_telemetry_snapshot().sync_running {
+                pruned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            pruned,
+            "PUT /api/hexpool/config must asynchronously prune files under newly excluded paths"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_13_hexpool_async_receive_202_and_status_telemetry() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let recv_sha1 = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
+        let mock_srv = Router::new()
+            .route(
+                "/hexpool/v1/resources",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let online_only = q.get("online_only").is_some_and(|v| v == "true");
+                    Json(json!({
+                        "items": [],
+                        "total": if online_only { 85 } else { 120 },
+                        "page": 1,
+                        "page_size": 1
+                    }))
+                }),
+            )
+            .route(
+                "/files/getid",
+                get(|| async { Json(json!({ "state": true, "id": "9002" })) }),
+            )
+            .route(
+                "/files/list",
+                get(move || async move {
+                    Json(json!({
+                        "state": true,
+                        "count": 1,
+                        "data": [{
+                            "fid": "777",
+                            "n": "Arrival.2016.2160p.mkv",
+                            "s": 1073741824_i64,
+                            "pc": "pc_arr_1",
+                            "sha": recv_sha1
+                        }]
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_srv).await;
+        });
+        let base = format!("http://{addr}");
+
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = true;
+            next.hexpool.pool_url = base.clone();
+            next.hexpool.node_token = "tok_live_1".into();
+            state.persist_config(None, next).unwrap();
+        }
+
+        let cookies_cfg = CookiesConfig {
+            main_cookies: vec![CookieAccount {
+                name: "main115".into(),
+                cookie: "UID=20086_A1_1700000000; CID=c2; SEID=s2".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+        let drv115 = state.pool115.primary_driver().unwrap();
+        drv115.client().set_api_endpoints(ApiEndpoints {
+            dir_name_2_cid: format!("{base}/files/getid"),
+            file_list: format!("{base}/files/list"),
+            ..Default::default()
+        });
+
+        // 1. Default POST /api/hexpool/receive returns 202 Accepted with { task_id, task }
+        let (st, rx_async) = call_json(
+            &app,
+            "POST",
+            "/api/hexpool/receive",
+            Some(&tok),
+            Some(json!({
+                "sha1": recv_sha1,
+                "file_name": "Arrival.2016.2160p.mkv",
+                "file_size": 1073741824_i64
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "rx_async={rx_async}");
+        let tid = rx_async["task_id"].as_str().unwrap().to_owned();
+        assert!(tid.starts_with("hp_rx_"));
+        assert_eq!(rx_async["task"]["total"], 1);
+
+        // Poll GET /api/hexpool/receive/{task_id} until completed
+        let mut final_task = Value::Null;
+        for _ in 0..40 {
+            let (pst, poll) = call_json(
+                &app,
+                "GET",
+                &format!("/api/hexpool/receive/{tid}"),
+                Some(&tok),
+                None,
+            )
+            .await;
+            assert_eq!(pst, StatusCode::OK, "poll={poll}");
+            if poll["task"]["running"] == false {
+                final_task = poll["task"].clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(final_task["running"], false, "final_task={final_task}");
+        assert_eq!(final_task["completed"], 1);
+        assert_eq!(final_task["succeeded"], 1);
+        assert_eq!(final_task["failed"], 0);
+        assert_eq!(final_task["results"][0]["existed"], true);
+        assert!(final_task["ended_at"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Explicit ?sync=1 runs synchronously and returns 200 OK
+        let (st, rx_sync) = call_json(
+            &app,
+            "POST",
+            "/api/hexpool/receive?sync=1",
+            Some(&tok),
+            Some(json!({
+                "sha1": recv_sha1,
+                "file_name": "Arrival.2016.2160p.mkv",
+                "file_size": 1073741824_i64
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rx_sync={rx_sync}");
+        assert_eq!(rx_sync["succeeded"], 1);
+        assert_eq!(rx_sync["task"]["running"], false);
+
+        // 2. GET /api/hexpool/status includes live pool counts + full sync & WS telemetry
+        state.record_hexpool_ws_status(true, None);
+        state.record_hexpool_ws_event();
+        state.record_hexpool_sync_result(
+            Some("transient warn"),
+            Some(json!({ "scanned": 10, "upserted": 4 })),
+        );
+
+        let (st, hp_st) = call_json(&app, "GET", "/api/hexpool/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "hp_st={hp_st}");
+        let s = &hp_st["status"];
+        assert_eq!(s["pool_total_resources"], 120);
+        assert_eq!(s["pool_online_resources"], 85);
+        assert_eq!(s["ws_connected"], true);
+        assert_eq!(s["ws_last_error"], "");
+        assert!(s["ws_connected_at"].as_str().is_some_and(|v| !v.is_empty()));
+        assert!(s["ws_last_event_at"].as_str().is_some_and(|v| !v.is_empty()));
+        assert!(s["last_sync_at"].as_str().is_some_and(|v| !v.is_empty()));
+        assert_eq!(s["last_sync_error"], "transient warn");
+        assert_eq!(s["last_sync_summary"]["scanned"], 10);
+    }
+
+    struct MockExternalDownloader {
+        id: String,
+        kind: String,
+    }
+
+    #[async_trait]
+    impl DownloaderClient for MockExternalDownloader {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> &str {
+            &self.kind
+        }
+        async fn list_tasks(&self) -> hexgate_core::Result<Vec<DownloaderTask>> {
+            Ok(Vec::new())
+        }
+        async fn add_url(
+            &self,
+            _url: &str,
+            _save_path: Option<&str>,
+            _category: Option<&str>,
+        ) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+        async fn get_version_and_free_space(&self) -> hexgate_core::Result<DownloaderStatus> {
+            Ok(DownloaderStatus::default())
+        }
+        async fn pause(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+        async fn resume(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _hashes: &[String], _delete_files: bool) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_14_list_downloaders_enriches_external_uds_downloader_metadata() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        {
+            let mut next = state.config.read().clone();
+            let mut aria_extra = BTreeMap::new();
+            aria_extra.insert(
+                "default_save_path".into(),
+                serde_yaml_ng::Value::String("/downloads/aria2".into()),
+            );
+            aria_extra.insert(
+                "default_category".into(),
+                serde_yaml_ng::Value::String("anime".into()),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "dl-aria2-1".into(),
+                name: "Home Aria2".into(),
+                plugin_type: "aria2".into(),
+                category: "downloader".into(),
+                enabled: true,
+                base_url: "http://127.0.0.1:6800/jsonrpc".into(),
+                extra: aria_extra,
+                ..Default::default()
+            });
+
+            let mut deluge_extra = BTreeMap::new();
+            deluge_extra.insert(
+                "rpc_url".into(),
+                serde_yaml_ng::Value::String("http://127.0.0.1:8112/json".into()),
+            );
+            deluge_extra.insert(
+                "save_path".into(),
+                serde_yaml_ng::Value::String("/downloads/deluge".into()),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "dl-deluge-1".into(),
+                name: "Seedbox Deluge".into(),
+                plugin_type: "deluge".into(),
+                category: "downloader".into(),
+                enabled: true,
+                base_url: String::new(),
+                extra: deluge_extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+        state.downloaders.insert(
+            "dl-aria2-1".into(),
+            Arc::new(MockExternalDownloader {
+                id: "dl-aria2-1".into(),
+                kind: "aria2".into(),
+            }),
+        );
+        state.downloaders.insert(
+            "dl-deluge-1".into(),
+            Arc::new(MockExternalDownloader {
+                id: "dl-deluge-1".into(),
+                kind: "deluge".into(),
+            }),
+        );
+
+        let (st, resp) = call_json(&app, "GET", "/api/downloaders", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "resp={resp}");
+        let dls = resp["downloaders"].as_array().unwrap();
+        let aria = dls
+            .iter()
+            .find(|d| d["id"] == "dl-aria2-1")
+            .expect("aria2 downloader must be present");
+        assert_eq!(aria["name"], "Home Aria2");
+        assert_eq!(aria["kind"], "aria2");
+        assert_eq!(aria["base_url"], "http://127.0.0.1:6800/jsonrpc");
+        assert_eq!(aria["default_save_path"], "/downloads/aria2");
+        assert_eq!(aria["default_category"], "anime");
+        assert_eq!(aria["registered"], true);
+
+        let deluge = dls
+            .iter()
+            .find(|d| d["id"] == "dl-deluge-1")
+            .expect("deluge downloader must be present");
+        assert_eq!(deluge["name"], "Seedbox Deluge");
+        assert_eq!(deluge["kind"], "deluge");
+        assert_eq!(deluge["base_url"], "http://127.0.0.1:8112/json");
+        assert_eq!(deluge["default_save_path"], "/downloads/deluge");
+        assert_eq!(deluge["registered"], true);
     }
 }

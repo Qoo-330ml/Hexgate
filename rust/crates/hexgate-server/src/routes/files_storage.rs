@@ -14,8 +14,10 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
-use hexgate_core::config::DEFAULT_TRANSFER_INBOX_DIR;
-use hexgate_core::{normalize_cloud_path, HexgateConfig, StorageDriver, VfsFile};
+use hexgate_core::config::{
+    OpenPlatformAccount, PluginInstanceConfig, DEFAULT_TRANSFER_INBOX_DIR,
+};
+use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver, VfsFile, VfsKind};
 use hexgate_db::{
     binding_scope_for_strm_task, MediaPipelineJobRow, PendingDeletionRow,
     ShareTransferOriginalNameRow, ShareTransferSnapshotRow, TransferLogQuery, TransferLogRow,
@@ -25,7 +27,8 @@ use hexgate_organizer::{
 };
 use hexgate_p115::{sha1_range_from_download_url, Driver115};
 use hexgate_services::{
-    P115RapidTransferRequest, TransferCancelToken, TransferEndpoint, TransferProgress,
+    normalize_storage_id, P115RapidTransferRequest, TransferCancelToken, TransferEndpoint,
+    TransferProgress,
 };
 use hexgate_strm::{resolve_strm_output_path, StrmRunOptions};
 use hexgate_subscription::{extract_115_share_code, inspect_resource_links};
@@ -35,6 +38,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::AdminAuth;
+use crate::pluginhost::RemoteVfsDriver;
 use crate::routes::{api_err, api_ok, verify_webhook_or_admin};
 use crate::state::AppState;
 
@@ -329,12 +333,24 @@ async fn list_storages(_auth: AdminAuth, State(state): State<AppState>) -> Respo
     api_ok(json!({ "storages": items }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct TestStorageReq {
-    #[serde(default, alias = "id", alias = "name", alias = "driver_name")]
+    #[serde(default)]
+    id: String,
+    #[serde(default, alias = "name", alias = "driver_name")]
     storage: String,
-    #[serde(default, rename = "type", alias = "plugin_type")]
+    #[serde(
+        default,
+        rename = "type",
+        alias = "plugin_type",
+        alias = "plugin_id",
+        alias = "kind"
+    )]
     storage_type: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    enabled: bool,
     #[serde(default)]
     base_url: String,
     #[serde(default)]
@@ -346,7 +362,85 @@ struct TestStorageReq {
     #[serde(default)]
     token: String,
     #[serde(default)]
+    cookie: String,
+    #[serde(default)]
+    stream_mode: String,
+    #[serde(default)]
     insecure_tls: bool,
+    #[serde(default)]
+    extra: BTreeMap<String, Value>,
+}
+
+fn json_extra_str(extra: &BTreeMap<String, Value>, key: &str) -> String {
+    extra
+        .get(key)
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn build_plugin_instance_from_test_req(req: &TestStorageReq, canonical_type: &str) -> PluginInstanceConfig {
+    let mut yaml_extra: BTreeMap<String, serde_yaml_ng::Value> = BTreeMap::new();
+    for (k, v) in &req.extra {
+        if let Ok(yv) = serde_yaml_ng::to_value(v) {
+            yaml_extra.insert(k.clone(), yv);
+        }
+    }
+    let name = if !req.storage.trim().is_empty() {
+        req.storage.trim().to_owned()
+    } else if !req.id.trim().is_empty() {
+        req.id.trim().to_owned()
+    } else {
+        canonical_type.to_owned()
+    };
+    let id = if !req.id.trim().is_empty() {
+        req.id.trim().to_owned()
+    } else {
+        name.clone()
+    };
+    PluginInstanceConfig {
+        id,
+        plugin_type: canonical_type.to_owned(),
+        category: if req.category.trim().is_empty() {
+            "storage".to_owned()
+        } else {
+            req.category.trim().to_owned()
+        },
+        name,
+        enabled: req.enabled,
+        base_url: req.base_url.trim().to_owned(),
+        root_path: req.root_path.trim().to_owned(),
+        username: req.username.trim().to_owned(),
+        password: req.password.clone(),
+        token: req.token.trim().to_owned(),
+        stream_mode: req.stream_mode.trim().to_owned(),
+        insecure_tls: req.insecure_tls,
+        extra: yaml_extra,
+        ..Default::default()
+    }
+}
+
+async fn test_ephemeral_driver(
+    drv: Arc<dyn StorageDriver>,
+    display_name: &str,
+    canonical_type: &str,
+) -> Response {
+    match drv.get_dir_by_path("/").await {
+        Ok(root_dir) => match drv.list_dir(&root_dir.id).await {
+            Ok(entries) => api_ok(json!({
+                "ok": true,
+                "name": display_name,
+                "type": canonical_type,
+                "root_entries": entries.len(),
+            })),
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("连接失败: {e}")),
+        },
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("连接失败: {e}")),
+    }
 }
 
 async fn test_storage(
@@ -354,61 +448,258 @@ async fn test_storage(
     State(state): State<AppState>,
     Json(req): Json<TestStorageReq>,
 ) -> Response {
-    // Try ephemeral WebDAV / OpenList test if explicit base_url is supplied
-    let kind = req.storage_type.trim().to_ascii_lowercase();
-    if !req.base_url.trim().is_empty() && matches!(kind.as_str(), "webdav" | "openlist" | "alist") {
-        let root_path = if req.root_path.trim().is_empty() {
-            "/".to_owned()
-        } else {
-            req.root_path.trim().to_owned()
+    let raw_kind = req.storage_type.trim().to_ascii_lowercase();
+    let display_name = if !req.storage.trim().is_empty() {
+        req.storage.trim().to_owned()
+    } else if !req.id.trim().is_empty() {
+        req.id.trim().to_owned()
+    } else {
+        raw_kind.clone()
+    };
+
+    // 1. Ad-hoc ephemeral test when an explicit storage driver type is provided (full Go parity).
+    if !raw_kind.is_empty() {
+        let canonical_type = match raw_kind.as_str() {
+            "webdav" => "webdav",
+            "openlist" | "alist" => "openlist",
+            "123pan" | "pan123" => "123pan",
+            "alipan" | "aliyun" | "aliyunpan" => "alipan",
+            "cloud189" | "189" | "tianyi" => "cloud189",
+            "guangya" | "guangyapan" | "cloud139" | "139" => "guangyapan",
+            "local" | "localfs" => "local",
+            "115" | "p115" => "115",
+            other => other,
         };
-        let drv: Arc<dyn StorageDriver> = if kind == "webdav" {
-            Arc::new(hexgate_drivers::WebDavDriver::new_with_config(
-                hexgate_drivers::WebDavConfig {
-                    name: req.storage.clone(),
-                    base_url: req.base_url.clone(),
-                    root_path: root_path.clone(),
-                    username: req.username.clone(),
-                    password: req.password.clone(),
-                    token: req.token.clone(),
-                    stream_mode: String::new(),
-                    insecure_tls: req.insecure_tls,
-                },
-            ))
-        } else {
-            Arc::new(hexgate_drivers::OpenListDriver::new_with_config(
-                hexgate_drivers::OpenListConfig {
-                    name: req.storage.clone(),
-                    base_url: req.base_url.clone(),
-                    root_path: root_path.clone(),
-                    username: req.username.clone(),
-                    password: req.password.clone(),
-                    token: req.token.clone(),
-                    stream_mode: String::new(),
-                    insecure_tls: req.insecure_tls,
-                },
-            ))
-        };
-        return match drv.get_dir_by_path("/").await {
-            Ok(root_dir) => match drv.list_dir(&root_dir.id).await {
-                Ok(entries) => api_ok(json!({
-                    "ok": true,
-                    "name": req.storage,
-                    "type": kind,
-                    "root_entries": entries.len(),
-                })),
-                Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("连接失败: {e}")),
-            },
-            Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("连接失败: {e}")),
-        };
+        let inst = build_plugin_instance_from_test_req(&req, canonical_type);
+        let state_dir = (!req.id.trim().is_empty())
+            .then(|| state.data_dir().join("plugins").join("state"));
+
+        // External UDS storage plugin override if running for this type
+        if let Some(ext) = state.plugin_host.get_running_plugin(canonical_type)
+            && ext.category == "storage"
+        {
+            let cfg_json = json!({
+                "id": inst.id,
+                "name": inst.name,
+                "type": canonical_type,
+                "enabled": true,
+                "base_url": inst.base_url,
+                "root_path": inst.root_path,
+                "username": inst.username,
+                "password": inst.password,
+                "token": inst.token,
+                "stream_mode": inst.stream_mode,
+                "insecure_tls": inst.insecure_tls,
+                "extra": req.extra,
+            });
+            let drv: Arc<dyn StorageDriver> = Arc::new(RemoteVfsDriver::new(
+                state.plugin_host.clone(),
+                canonical_type,
+                format!("__probe_{}", Uuid::now_v7().simple()),
+                cfg_json,
+                Some(Arc::new(state.services.filemanager.host_policies().clone())),
+            ));
+            return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+        }
+
+        match canonical_type {
+            "webdav" => {
+                if inst.base_url.trim().is_empty() {
+                    return api_err(StatusCode::BAD_GATEWAY, "连接失败: base_url 不能为空");
+                }
+                let drv: Arc<dyn StorageDriver> = Arc::new(
+                    hexgate_drivers::WebDavDriver::new_with_config(
+                        hexgate_drivers::WebDavConfig::from_plugin_instance(&inst),
+                    ),
+                );
+                return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+            }
+            "openlist" => {
+                if inst.base_url.trim().is_empty() {
+                    return api_err(StatusCode::BAD_GATEWAY, "连接失败: base_url 不能为空");
+                }
+                let drv: Arc<dyn StorageDriver> = Arc::new(
+                    hexgate_drivers::OpenListDriver::new_with_config(
+                        hexgate_drivers::OpenListConfig::from_plugin_instance(&inst),
+                    ),
+                );
+                return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+            }
+            "123pan" => {
+                let drv: Arc<dyn StorageDriver> = Arc::new(
+                    hexgate_drivers::Pan123Driver::new_with_config(
+                        hexgate_drivers::Pan123Config::from_plugin_instance(&inst, state_dir),
+                    ),
+                );
+                return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+            }
+            "alipan" => {
+                let drv: Arc<dyn StorageDriver> = Arc::new(
+                    hexgate_drivers::AlipanDriver::new_with_config(
+                        hexgate_drivers::AlipanConfig::from_plugin_instance(&inst, state_dir),
+                    ),
+                );
+                return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+            }
+            "cloud189" => {
+                let drv: Arc<dyn StorageDriver> = Arc::new(
+                    hexgate_drivers::Cloud189Driver::new_with_config(
+                        hexgate_drivers::Cloud189Config::from_plugin_instance(&inst, state_dir),
+                    ),
+                );
+                return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+            }
+            "guangyapan" => {
+                let drv: Arc<dyn StorageDriver> = Arc::new(
+                    hexgate_drivers::GuangyaDriver::new_with_config(
+                        hexgate_drivers::GuangyaConfig::from_plugin_instance(&inst, state_dir),
+                    ),
+                );
+                return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+            }
+            "local" => {
+                let root_dir = if !req.root_path.trim().is_empty() {
+                    req.root_path.trim().to_owned()
+                } else if !req.base_url.trim().is_empty() {
+                    req.base_url.trim().to_owned()
+                } else {
+                    let from_extra = json_extra_str(&req.extra, "root_dir");
+                    if !from_extra.is_empty() {
+                        from_extra
+                    } else {
+                        json_extra_str(&req.extra, "path")
+                    }
+                };
+                if root_dir.is_empty() || !StdPath::new(&root_dir).is_dir() {
+                    return api_err(
+                        StatusCode::BAD_GATEWAY,
+                        format!("连接失败: 本地目录不存在或无效: {root_dir}"),
+                    );
+                }
+                let drv: Arc<dyn StorageDriver> = Arc::new(hexgate_drivers::LocalFsDriver::new(
+                    display_name.clone(),
+                    root_dir,
+                ));
+                return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+            }
+            "115" => {
+                let cookie = if !req.cookie.trim().is_empty() {
+                    req.cookie.trim().to_owned()
+                } else {
+                    let extra_cookie = json_extra_str(&req.extra, "cookie");
+                    if !extra_cookie.is_empty() {
+                        extra_cookie
+                    } else if req.token.contains('=') {
+                        req.token.trim().to_owned()
+                    } else {
+                        String::new()
+                    }
+                };
+                if !cookie.is_empty() {
+                    let cfg = state.config_snapshot();
+                    let proxy = (!cfg.system.proxy.trim().is_empty())
+                        .then_some(cfg.system.proxy.as_str());
+                    let qps = cfg.cookies.qps.max(0.5);
+                    let drv = match Driver115::new(
+                        display_name.clone(),
+                        &cookie,
+                        proxy,
+                        state.budgets.clone(),
+                        qps,
+                        qps,
+                        0,
+                    ) {
+                        Ok(d) => Arc::new(d) as Arc<dyn StorageDriver>,
+                        Err(e) => {
+                            return api_err(StatusCode::BAD_GATEWAY, format!("连接失败: {e}"));
+                        }
+                    };
+                    return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+                }
+
+                let open_access = {
+                    let from_extra = json_extra_str(&req.extra, "access_token");
+                    if !from_extra.is_empty() {
+                        from_extra
+                    } else if !req.token.trim().is_empty() && !req.token.contains('=') {
+                        req.token.trim().to_owned()
+                    } else {
+                        String::new()
+                    }
+                };
+                if !open_access.is_empty() {
+                    let cfg = state.config_snapshot();
+                    let mut acc = OpenPlatformAccount {
+                        name: display_name.clone(),
+                        enabled: true,
+                        access_token: open_access,
+                        refresh_token: json_extra_str(&req.extra, "refresh_token"),
+                        ..Default::default()
+                    };
+                    for (k, v) in &inst.extra {
+                        acc.extra.insert(k.clone(), v.clone());
+                    }
+                    if !req.base_url.trim().is_empty() && !acc.extra.contains_key("api_base") {
+                        acc.extra.insert(
+                            "api_base".into(),
+                            serde_yaml_ng::Value::String(req.base_url.trim().to_owned()),
+                        );
+                    }
+                    let client = match state.build_open115_client(&acc, &cfg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return api_err(StatusCode::BAD_GATEWAY, format!("连接失败: {e}"));
+                        }
+                    };
+                    return match client.user_info().await {
+                        Ok(info) => api_ok(json!({
+                            "ok": true,
+                            "name": display_name,
+                            "type": "115",
+                            "user_id": info.user_id,
+                            "user_name": info.user_name,
+                            "space": info.space,
+                            "root_entries": 0,
+                        })),
+                        Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("连接失败: {e}")),
+                    };
+                }
+
+                // Fallback to an already-registered 115 driver if no ad-hoc credential was passed
+                let target_name = resolve_managed_cloud_storage(&state, "115", &req.storage, &req.id);
+                if let Some(drv) = resolve_cloud_driver(&state, &target_name) {
+                    return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+                }
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    "连接失败: 缺少 115 Cookie/Token 且未找到已注册的 115 驱动",
+                );
+            }
+            _ => {
+                // Unknown explicit type: only allow if an exact registered driver exists by name
+                let lookup = resolve_managed_cloud_storage(&state, "", &req.storage, &req.id);
+                if !lookup.is_empty()
+                    && !lookup.eq_ignore_ascii_case("115")
+                    && let Some(drv) = state.drivers.get(&lookup)
+                {
+                    return test_ephemeral_driver(drv, &display_name, canonical_type).await;
+                }
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("连接失败: 不支持的存储驱动类型: {canonical_type}"),
+                );
+            }
+        }
     }
 
-    match state.services.filemanager.space_info(&req.storage).await {
-        Ok(info) => api_ok(json!({ "ok": true, "name": req.storage, "space": info })),
-        Err(_) => match state.services.filemanager.list(&req.storage, "/").await {
+    // 2. Legacy test by existing registered storage name
+    let target_storage = resolve_managed_cloud_storage(&state, "", &req.storage, &req.id);
+    match state.services.filemanager.space_info(&target_storage).await {
+        Ok(info) => api_ok(json!({ "ok": true, "name": display_name, "space": info })),
+        Err(_) => match state.services.filemanager.list(&target_storage, "/").await {
             Ok(entries) => api_ok(json!({
                 "ok": true,
-                "name": req.storage,
+                "name": display_name,
                 "root_entries": entries.len(),
             })),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -421,7 +712,8 @@ async fn list_storage_folders(
     State(state): State<AppState>,
     Query(q): Query<StoragePathQuery>,
 ) -> Response {
-    let storage = q.effective_storage();
+    let raw_storage = q.effective_storage();
+    let storage = resolve_managed_cloud_storage(&state, "cloud", &raw_storage, "");
     let clean_path = clean_rel_path(&q.path);
     let lookup_path = if clean_path.is_empty() {
         "/".to_owned()
@@ -466,9 +758,7 @@ async fn list_storage_folders(
         na.cmp(&nb)
     });
 
-    let driver_type = state
-        .drivers
-        .get(&storage)
+    let driver_type = resolve_cloud_driver(&state, &storage)
         .map(|d| d.kind().as_str().to_owned())
         .unwrap_or_else(|| "115".to_owned());
 
@@ -530,6 +820,306 @@ fn format_managed_cloud_file(f: VfsFile, parent_rel: &str, parent_id: &str) -> V
     })
 }
 
+/// Known QR-scanned 115 terminal/app labels in longest-first order (1:1 with Go `gcfg.Strip115CookieAppSuffix`).
+const KNOWN_115_APP_SUFFIXES: &[&str] = &[
+    "115 Android",
+    "115 iOS",
+    "115 iPad",
+    "115 客户端",
+    "115 桌面端",
+    "微信小程序",
+    "支付宝小程序",
+    "QAndroid",
+    "Android",
+    "网页版",
+    "iOS",
+    "TV",
+];
+
+fn extract_115_cookie_uid_loose(cookie: &str) -> String {
+    for part in cookie.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim().eq_ignore_ascii_case("uid")
+        {
+            let raw = v.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let head = raw.split('_').next().unwrap_or("").trim();
+            if !head.is_empty() {
+                return head.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn strip_115_cookie_app_suffix(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_lowercase();
+    for suffix in KNOWN_115_APP_SUFFIXES {
+        let lower_suffix = suffix.to_lowercase();
+        if !lower.ends_with(&lower_suffix) {
+            continue;
+        }
+        let prefix_len = trimmed.len().saturating_sub(suffix.len());
+        if prefix_len == 0 || !trimmed.is_char_boundary(prefix_len) {
+            continue;
+        }
+        let before = &trimmed[..prefix_len];
+        if !before.ends_with(' ') && !before.ends_with('\t') {
+            continue;
+        }
+        let cleaned = before.trim();
+        if !cleaned.is_empty() {
+            return cleaned.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+#[derive(Debug, Clone)]
+struct Logical115AccountSummary {
+    id: String,
+    name: String,
+    primary_raw_name: String,
+    role: &'static str,
+    uid: String,
+    cookie_count: usize,
+    raw_names: Vec<String>,
+    aliases: Vec<String>,
+}
+
+/// Deduplicate active main + guest 115 cookies by 115 UID (1:1 with Go `Config.LogicalAll115Accounts`).
+/// If the same UID appears in both main and guest cookies, it is represented once under `"admin"`.
+fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary> {
+    struct Slot<'a> {
+        entry: &'a hexgate_core::config::CookieAccount,
+        role: &'static str,
+        all_idx: usize,
+        main_idx: Option<usize>,
+    }
+
+    let mut slots: Vec<Slot<'_>> =
+        Vec::with_capacity(cfg.cookies.main_cookies.len() + cfg.cookies.guest_cookies.len());
+    let mut active_idx = 0usize;
+    for (i, entry) in cfg.cookies.main_cookies.iter().enumerate() {
+        if !entry.enabled || entry.cookie.trim().is_empty() {
+            continue;
+        }
+        slots.push(Slot {
+            entry,
+            role: "admin",
+            all_idx: active_idx,
+            main_idx: Some(i),
+        });
+        active_idx += 1;
+    }
+    for entry in &cfg.cookies.guest_cookies {
+        if !entry.enabled || entry.cookie.trim().is_empty() {
+            continue;
+        }
+        slots.push(Slot {
+            entry,
+            role: "guest",
+            all_idx: active_idx,
+            main_idx: None,
+        });
+        active_idx += 1;
+    }
+
+    if slots.is_empty() {
+        return Vec::new();
+    }
+
+    struct GroupBuilder {
+        id: String,
+        role: &'static str,
+        uid: String,
+        cookie_count: usize,
+        raw_names: Vec<String>,
+        aliases: Vec<String>,
+        alias_set: HashSet<String>,
+    }
+
+    fn add_alias(gb: &mut GroupBuilder, value: &str) {
+        let v = value.trim();
+        if v.is_empty() {
+            return;
+        }
+        if gb.alias_set.insert(v.to_lowercase()) {
+            gb.aliases.push(v.to_owned());
+        }
+    }
+
+    let mut groups: Vec<GroupBuilder> = Vec::with_capacity(slots.len());
+    let mut by_uid: HashMap<String, usize> = HashMap::new();
+
+    for slot in &slots {
+        let uid = extract_115_cookie_uid_loose(&slot.entry.cookie);
+        if !uid.is_empty()
+            && let Some(&gidx) = by_uid.get(&uid)
+        {
+            let existing = &mut groups[gidx];
+            existing.cookie_count += 1;
+            let raw = slot.entry.name.trim();
+            if !raw.is_empty() {
+                existing.raw_names.push(raw.to_owned());
+                add_alias(existing, raw);
+            }
+            add_alias(existing, &format!("cookie:{}", slot.all_idx));
+            if let Some(midx) = slot.main_idx {
+                add_alias(existing, &format!("cookie:{midx}"));
+                add_alias(existing, &format!("cookie#{}", midx + 1));
+            }
+            continue;
+        }
+
+        let id = if !uid.is_empty() {
+            format!("cookie:uid:{uid}")
+        } else {
+            format!("cookie:{}", slot.all_idx)
+        };
+        let mut gb = GroupBuilder {
+            id: id.clone(),
+            role: slot.role,
+            uid: uid.clone(),
+            cookie_count: 1,
+            raw_names: Vec::new(),
+            aliases: Vec::new(),
+            alias_set: HashSet::new(),
+        };
+        let raw = slot.entry.name.trim();
+        if !raw.is_empty() {
+            gb.raw_names.push(raw.to_owned());
+            add_alias(&mut gb, raw);
+        }
+        add_alias(&mut gb, &id);
+        add_alias(&mut gb, &format!("cookie:{}", slot.all_idx));
+        if let Some(midx) = slot.main_idx {
+            add_alias(&mut gb, &format!("cookie:{midx}"));
+            add_alias(&mut gb, &format!("cookie#{}", midx + 1));
+            add_alias(&mut gb, &format!("admin#{}", slot.all_idx + 1));
+        }
+        if !uid.is_empty() {
+            add_alias(&mut gb, &format!("uid:{uid}"));
+            add_alias(&mut gb, &format!("cookie:uid:{uid}"));
+            by_uid.insert(uid, groups.len());
+        }
+        groups.push(gb);
+    }
+
+    // Include disabled sibling cookie names sharing the same UID as aliases
+    for entry in cfg
+        .cookies
+        .main_cookies
+        .iter()
+        .chain(cfg.cookies.guest_cookies.iter())
+    {
+        if entry.enabled && !entry.cookie.trim().is_empty() {
+            continue;
+        }
+        let uid = extract_115_cookie_uid_loose(&entry.cookie);
+        if uid.is_empty() {
+            continue;
+        }
+        if let Some(&gidx) = by_uid.get(&uid) {
+            let gb = &mut groups[gidx];
+            let raw = entry.name.trim();
+            if !raw.is_empty() {
+                add_alias(gb, raw);
+                let stripped = strip_115_cookie_app_suffix(raw);
+                if !stripped.is_empty() {
+                    add_alias(gb, &stripped);
+                }
+            }
+        }
+    }
+
+    let mut role_counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut name_role_counts: HashMap<String, usize> = HashMap::new();
+    let mut stripped_names: Vec<String> = Vec::with_capacity(groups.len());
+    let mut raw_primary_names: Vec<String> = Vec::with_capacity(groups.len());
+
+    for gb in &groups {
+        let rc = role_counts.entry(gb.role).or_insert(0);
+        *rc += 1;
+        let role_idx = *rc;
+        let raw_primary = gb.raw_names.first().cloned().unwrap_or_default();
+        let candidate = {
+            let s = strip_115_cookie_app_suffix(&raw_primary);
+            if !s.is_empty() {
+                s
+            } else if gb.role == "guest" {
+                format!("访客账号 #{role_idx}")
+            } else {
+                format!("管理员账号 #{role_idx}")
+            }
+        };
+        *name_role_counts
+            .entry(format!("{}:{}", gb.role, candidate.to_lowercase()))
+            .or_insert(0) += 1;
+        stripped_names.push(candidate);
+        raw_primary_names.push(raw_primary);
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (i, mut gb) in groups.into_iter().enumerate() {
+        let mut display_name = stripped_names[i].clone();
+        let collision_key = format!("{}:{}", gb.role, display_name.to_lowercase());
+        if name_role_counts.get(&collision_key).copied().unwrap_or(0) > 1 {
+            if !raw_primary_names[i].is_empty()
+                && !raw_primary_names[i].eq_ignore_ascii_case(&display_name)
+            {
+                display_name = raw_primary_names[i].clone();
+            } else if !gb.uid.is_empty() {
+                display_name = format!("{display_name} (UID {})", gb.uid);
+            }
+        }
+        let primary_raw = if raw_primary_names[i].is_empty() {
+            display_name.clone()
+        } else {
+            raw_primary_names[i].clone()
+        };
+        add_alias(&mut gb, &display_name);
+        add_alias(&mut gb, &primary_raw);
+        out.push(Logical115AccountSummary {
+            id: gb.id,
+            name: display_name,
+            primary_raw_name: primary_raw,
+            role: gb.role,
+            uid: gb.uid,
+            cookie_count: gb.cookie_count,
+            raw_names: gb.raw_names,
+            aliases: gb.aliases,
+        });
+    }
+    out
+}
+
+fn is_115_storage_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "115" | "p115" | "115open" | "p115open" | "dual115"
+    )
+}
+
+fn normalize_storage_plugin_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "alist" | "openlist" => "openlist".to_owned(),
+        "webdav" => "webdav".to_owned(),
+        "115" | "p115" => "115".to_owned(),
+        "aliyun" | "alipan" | "aliyunpan" => "alipan".to_owned(),
+        "pan123" | "123pan" => "123pan".to_owned(),
+        "189" | "cloud189" | "tianyi" => "cloud189".to_owned(),
+        "guangya" | "guangyapan" | "cloud139" | "139" => "guangyapan".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 async fn files_roots(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let cfg = state.config_snapshot();
     let local_roots: Vec<Value> = state
@@ -543,112 +1133,110 @@ async fn files_roots(_auth: AdminAuth, State(state): State<AppState>) -> Respons
 
     let mut accounts_115 = Vec::new();
     let mut cloud_storages = Vec::new();
-    let mut seen_ids = HashSet::new();
+    let mut seen_keys = HashSet::new();
 
-    // 115 Main accounts
-    for (idx, c) in cfg.cookies.main_cookies.iter().enumerate() {
-        if !c.enabled || c.cookie.trim().is_empty() {
-            continue;
+    // 1. Deduplicated logical 115 accounts (main + guest grouped by 115 UID, matching Go)
+    let logical_115 = logical_all_115_accounts(&cfg);
+    for acc in &logical_115 {
+        seen_keys.insert(acc.id.to_lowercase());
+        seen_keys.insert(acc.name.to_lowercase());
+        seen_keys.insert(acc.primary_raw_name.to_lowercase());
+        for raw in &acc.raw_names {
+            seen_keys.insert(raw.to_lowercase());
         }
-        let name = if c.name.trim().is_empty() {
-            format!("主账号 #{}", idx + 1)
-        } else {
-            c.name.trim().to_owned()
-        };
-        let uid = c.uid().map(|u| u.to_string()).unwrap_or_default();
-        if !seen_ids.insert(name.to_ascii_lowercase()) {
-            continue;
+        for alias in &acc.aliases {
+            seen_keys.insert(alias.to_lowercase());
         }
         accounts_115.push(json!({
-            "id": name,
-            "name": name,
-            "role": "admin",
-            "uid": uid,
-            "cookie_count": 1,
-            "aliases": [name],
+            "id": acc.id,
+            "name": acc.name,
+            "role": acc.role,
+            "uid": acc.uid,
+            "cookie_count": acc.cookie_count,
+            "aliases": acc.aliases,
         }));
         cloud_storages.push(json!({
-            "id": name,
-            "name": name,
-            "role": "admin",
+            "id": acc.id,
+            "name": acc.name,
+            "driver_name": acc.name,
+            "role": acc.role,
             "type": "115",
-            "uid": uid,
-            "cookie_count": 1,
+            "uid": acc.uid,
+            "cookie_count": acc.cookie_count,
+            "aliases": acc.aliases,
         }));
     }
 
-    // 115 Guest accounts
-    for (idx, c) in cfg.cookies.guest_cookies.iter().enumerate() {
-        if !c.enabled || c.cookie.trim().is_empty() {
-            continue;
-        }
-        let name = if c.name.trim().is_empty() {
-            format!("访客账号 #{}", idx + 1)
-        } else {
-            c.name.trim().to_owned()
-        };
-        let uid = c.uid().map(|u| u.to_string()).unwrap_or_default();
-        if !seen_ids.insert(name.to_ascii_lowercase()) {
-            continue;
-        }
-        accounts_115.push(json!({
-            "id": name,
-            "name": name,
-            "role": "guest",
-            "uid": uid,
-            "cookie_count": 1,
-            "aliases": [name],
-        }));
-        cloud_storages.push(json!({
-            "id": name,
-            "name": name,
-            "role": "guest",
-            "type": "115",
-            "uid": uid,
-            "cookie_count": 1,
-        }));
-    }
-
-    // Configured storage plugins
+    // 2. Configured non-115 storage plugin instances (NEVER list the "115" plugin twice)
+    let mut has_115_entry = !accounts_115.is_empty();
     for inst in cfg
         .plugins
         .instances
         .iter()
         .filter(|i| i.enabled && i.normalized_category() == "storage")
     {
-        let id = if inst.id.trim().is_empty() {
-            inst.name.trim().to_owned()
-        } else {
-            inst.id.trim().to_owned()
-        };
-        let name = if inst.name.trim().is_empty() {
-            id.clone()
-        } else {
-            inst.name.trim().to_owned()
-        };
-        if id.is_empty() || !seen_ids.insert(id.to_ascii_lowercase()) {
+        if is_115_storage_type(&inst.plugin_type) {
             continue;
         }
+        let raw_id = inst.id.trim();
+        let raw_name = inst.name.trim();
+        let name = if !raw_name.is_empty() {
+            raw_name.to_owned()
+        } else if !raw_id.is_empty() {
+            raw_id.to_owned()
+        } else {
+            continue;
+        };
+        let storage_id = format!("storage:{name}");
+        if !seen_keys.insert(storage_id.to_lowercase()) {
+            continue;
+        }
+        seen_keys.insert(name.to_lowercase());
+        if !raw_id.is_empty() {
+            seen_keys.insert(raw_id.to_lowercase());
+            seen_keys.insert(format!("storage:{raw_id}").to_lowercase());
+        }
+        let norm_type = normalize_storage_plugin_type(&inst.plugin_type);
         cloud_storages.push(json!({
-            "id": id,
+            "id": storage_id,
             "name": name,
-            "type": inst.plugin_type,
+            "driver_name": name,
+            "type": norm_type,
+            "base_url": inst.base_url,
+            "stream_mode": inst.stream_mode,
         }));
     }
 
-    // Any remaining runtime drivers
+    // 3. Any remaining runtime-only drivers (skipping Local, already-seen plugin aliases,
+    //    and duplicate 115 drivers once 115 accounts or a 115 entry already exist).
     let runtime_drivers = state.drivers.list();
     for drv in &runtime_drivers {
-        if drv.kind == hexgate_core::VfsKind::Local {
+        if drv.kind == VfsKind::Local {
             continue;
         }
-        if seen_ids.insert(drv.name.to_ascii_lowercase()) {
-            cloud_storages.push(json!({
-                "id": drv.name,
-                "name": drv.name,
-                "type": drv.kind.as_str(),
-            }));
+        let is_115 = matches!(drv.kind, VfsKind::P115 | VfsKind::P115Open)
+            || is_115_storage_type(&drv.name);
+        if is_115 {
+            if has_115_entry {
+                continue;
+            }
+            has_115_entry = true;
         }
+        let norm_name = normalize_storage_id(&drv.name);
+        if norm_name.is_empty() {
+            continue;
+        }
+        let low = norm_name.to_lowercase();
+        if seen_keys.contains(&low) || seen_keys.contains(&format!("storage:{low}")) {
+            continue;
+        }
+        seen_keys.insert(low);
+        cloud_storages.push(json!({
+            "id": if is_115 { norm_name.to_owned() } else { format!("storage:{norm_name}") },
+            "name": norm_name,
+            "driver_name": norm_name,
+            "type": drv.kind.as_str(),
+        }));
     }
 
     api_ok(json!({
@@ -714,19 +1302,158 @@ fn resolve_local_root_name(state: &AppState, requested: &str) -> String {
         .unwrap_or_default()
 }
 
-fn resolve_cloud_storage_name(source: &str, driver_name: &str, storage: &str) -> String {
-    if !driver_name.trim().is_empty() {
-        return driver_name.trim().to_owned();
+/// Determine whether a single-segment target token is a cloud directory ID rather than a relative
+/// folder name (covering 115/123pan numeric IDs, Cloud189 negative root `-11`, Guangya UUIDs,
+/// Aliyun/Alipan 24–64 char hex `file_id`s, and Alipan/Guangya `"root"`).
+fn looks_like_cloud_dir_id(raw: &str, kind: Option<VfsKind>) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.contains('/') || t.contains('\\') {
+        return false;
     }
-    if !storage.trim().is_empty() {
-        return storage.trim().to_owned();
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
     }
-    let src = source.trim();
-    if src.is_empty() || src.eq_ignore_ascii_case("cloud") {
-        "115".to_owned()
+    if let Some(rest) = t.strip_prefix('-')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if Uuid::parse_str(t).is_ok() {
+        return true;
+    }
+    if t.len() >= 24 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if t.eq_ignore_ascii_case("root") && matches!(kind, Some(VfsKind::Alipan | VfsKind::Guangya)) {
+        return true;
+    }
+    false
+}
+
+/// Resolve cloud storage name consistently: strips `storage:` / `plugin:` prefixes and maps
+/// logical 115 account IDs/aliases (`cookie:uid:...`, stripped display names) or plugin display
+/// names to the active registered driver key.
+fn resolve_managed_cloud_storage(
+    state: &AppState,
+    source: &str,
+    driver_name: &str,
+    storage: &str,
+) -> String {
+    let raw = if !driver_name.trim().is_empty() {
+        driver_name.trim()
+    } else if !storage.trim().is_empty() {
+        storage.trim()
     } else {
-        src.to_owned()
+        let src = source.trim();
+        if src.is_empty() || src.eq_ignore_ascii_case("cloud") {
+            "115"
+        } else {
+            src
+        }
+    };
+
+    let clean = normalize_storage_id(raw).trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("cloud") {
+        return "115".to_owned();
     }
+    if state.drivers.get(clean).is_some() || state.pool115.driver_by_name(clean).is_some() {
+        return clean.to_owned();
+    }
+
+    let cfg = state.config_snapshot();
+    for acc in logical_all_115_accounts(&cfg) {
+        let matched = acc.id.eq_ignore_ascii_case(clean)
+            || acc.name.eq_ignore_ascii_case(clean)
+            || acc.primary_raw_name.eq_ignore_ascii_case(clean)
+            || (!acc.uid.is_empty() && acc.uid.eq_ignore_ascii_case(clean))
+            || acc.aliases.iter().any(|a| a.eq_ignore_ascii_case(clean));
+        if matched {
+            for candidate in std::iter::once(acc.primary_raw_name.as_str())
+                .chain(acc.raw_names.iter().map(String::as_str))
+            {
+                if state.pool115.driver_by_name(candidate).is_some()
+                    || state.drivers.get(candidate).is_some()
+                {
+                    return candidate.to_owned();
+                }
+            }
+            return acc.primary_raw_name;
+        }
+    }
+
+    for inst in &cfg.plugins.instances {
+        if !inst.enabled || inst.normalized_category() != "storage" {
+            continue;
+        }
+        let id = inst.id.trim();
+        let name = inst.name.trim();
+        if (!id.is_empty() && id.eq_ignore_ascii_case(clean))
+            || (!name.is_empty() && name.eq_ignore_ascii_case(clean))
+        {
+            if !name.is_empty() && state.drivers.get(name).is_some() {
+                return name.to_owned();
+            }
+            if !id.is_empty() && state.drivers.get(id).is_some() {
+                return id.to_owned();
+            }
+            return if !name.is_empty() {
+                name.to_owned()
+            } else {
+                id.to_owned()
+            };
+        }
+    }
+
+    clean.to_owned()
+}
+
+/// Unified driver resolution matching `FileManagerService::resolve_driver` (stripping `storage:` /
+/// `plugin:` / `115:` prefixes, consulting `DriverRegistry`, `Pool115`, and logical 115 accounts).
+fn resolve_cloud_driver(state: &AppState, storage_name: &str) -> Option<Arc<dyn StorageDriver>> {
+    let resolved = resolve_managed_cloud_storage(state, "cloud", storage_name, "");
+    let trimmed = resolved.trim();
+    if trimmed.is_empty() {
+        return state.drivers.default_115().or_else(|| {
+            state
+                .pool115
+                .primary_driver()
+                .map(|d| d as Arc<dyn StorageDriver>)
+        });
+    }
+    if let Some(d) = state.drivers.get(trimmed) {
+        return Some(d);
+    }
+    let clean = normalize_storage_id(trimmed);
+    if clean != trimmed
+        && let Some(d) = state.drivers.get(clean)
+    {
+        return Some(d);
+    }
+    let pool_name = clean
+        .strip_prefix("115:")
+        .or_else(|| clean.strip_prefix("115:"))
+        .or_else(|| clean.strip_prefix("p115:"))
+        .or_else(|| clean.strip_prefix("P115:"))
+        .unwrap_or(clean)
+        .trim();
+    if pool_name != clean
+        && let Some(d) = state.drivers.get(pool_name)
+    {
+        return Some(d);
+    }
+    if let Some(d) = state.pool115.driver_by_name(pool_name) {
+        return Some(d as Arc<dyn StorageDriver>);
+    }
+    if clean.eq_ignore_ascii_case("115") {
+        return state.drivers.default_115().or_else(|| {
+            state
+                .pool115
+                .primary_driver()
+                .map(|d| d as Arc<dyn StorageDriver>)
+        });
+    }
+    None
 }
 
 async fn files_list(
@@ -734,8 +1461,8 @@ async fn files_list(
     State(state): State<AppState>,
     Query(q): Query<StoragePathQuery>,
 ) -> Response {
-    let storage = q.effective_storage();
-    if !q.query.trim().is_empty() && storage.is_empty() {
+    let raw_storage = q.effective_storage();
+    if !q.query.trim().is_empty() && raw_storage.is_empty() {
         return match state
             .services
             .filemanager
@@ -747,10 +1474,15 @@ async fn files_list(
         };
     }
 
-    let path = if q.path.trim().is_empty() {
+    let storage = resolve_managed_cloud_storage(&state, "cloud", &raw_storage, "");
+    let driver_kind = resolve_cloud_driver(&state, &storage).map(|d| d.kind());
+    let path_trimmed = q.path.trim();
+    let path = if path_trimmed.is_empty() {
         "/".to_owned()
+    } else if looks_like_cloud_dir_id(path_trimmed, driver_kind) {
+        path_trimmed.to_owned()
     } else {
-        normalize_cloud_path(&q.path)
+        normalize_cloud_path(path_trimmed)
     };
     let listing = match state
         .services
@@ -834,9 +1566,19 @@ async fn files_list_scoped(
     }
 
     // Cloud / 115 / named driver listing (with optional `?query=` filter)
-    let storage = resolve_cloud_storage_name(&source, &q.driver_name, &q.storage);
-    let clean_path = clean_rel_path(&q.path);
-    let lookup_path = if clean_path.is_empty() {
+    let storage = resolve_managed_cloud_storage(&state, &source, &q.driver_name, &q.storage);
+    let driver_opt = resolve_cloud_driver(&state, &storage);
+    let driver_kind = driver_opt.as_ref().map(|d| d.kind());
+    let path_trimmed = q.path.trim();
+    let is_raw_dir_id = looks_like_cloud_dir_id(path_trimmed, driver_kind);
+    let clean_path = if is_raw_dir_id {
+        String::new()
+    } else {
+        clean_rel_path(path_trimmed)
+    };
+    let lookup_path = if is_raw_dir_id {
+        path_trimmed.to_owned()
+    } else if clean_path.is_empty() {
         "/".to_owned()
     } else {
         format!("/{clean_path}")
@@ -875,9 +1617,7 @@ async fn files_list_scoped(
         .into_iter()
         .map(|f| format_managed_cloud_file(f, &clean_path, &listing.dir_id))
         .collect();
-    let storage_type = state
-        .drivers
-        .get(&storage)
+    let storage_type = driver_opt
         .map(|d| d.kind().as_str().to_owned())
         .unwrap_or_else(|| "115".to_owned());
 
@@ -908,7 +1648,7 @@ async fn files_clear_cache(
     body: Bytes,
 ) -> Response {
     let body_q: ClearCacheQuery = serde_json::from_slice(&body).unwrap_or_default();
-    let storage = if !q.driver_name.trim().is_empty() {
+    let raw_storage = if !q.driver_name.trim().is_empty() {
         q.driver_name.trim().to_owned()
     } else if !q.storage.trim().is_empty() {
         q.storage.trim().to_owned()
@@ -919,6 +1659,7 @@ async fn files_clear_cache(
     } else {
         "115".to_owned()
     };
+    let storage = resolve_managed_cloud_storage(&state, "cloud", &raw_storage, "");
 
     match state.services.filemanager.clear_remote_cache(&storage).await {
         Ok(cleared) => api_ok(json!({
@@ -1081,12 +1822,35 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
         };
     }
 
-    let storage = resolve_cloud_storage_name(source, &req.driver_name, &req.storage);
-    if !req.parent_id.trim().is_empty() && !req.name.trim().is_empty() && req.path.trim().is_empty() {
-        let Some(driver) = state.drivers.get(&storage) else {
-            return api_err(StatusCode::NOT_FOUND, format!("storage driver not found: {storage}"));
+    let storage = resolve_managed_cloud_storage(state, source, &req.driver_name, &req.storage);
+    let driver_opt = resolve_cloud_driver(state, &storage);
+    let driver_kind = driver_opt.as_ref().map(|d| d.kind());
+
+    // Direct parent dir-ID mkdir (supports explicit `parent_id`, OR non-slash cloud dir IDs in
+    // `path` such as Aliyun 40-char hex IDs, Guangya UUIDs, or Cloud189 `-11`), routed cleanly
+    // through `resolve_cloud_driver` (never bypassing driver/storage: resolution).
+    let direct_parent_id = if !req.parent_id.trim().is_empty()
+        && !req.name.trim().is_empty()
+        && req.path.trim().is_empty()
+    {
+        Some(req.parent_id.trim().to_owned())
+    } else if req.parent_id.trim().is_empty()
+        && !req.name.trim().is_empty()
+        && looks_like_cloud_dir_id(req.path.trim(), driver_kind)
+    {
+        Some(req.path.trim().to_owned())
+    } else {
+        None
+    };
+
+    if let Some(parent_id) = direct_parent_id {
+        let Some(driver) = driver_opt else {
+            return api_err(
+                StatusCode::NOT_FOUND,
+                format!("storage driver not found: {storage}"),
+            );
         };
-        return match driver.mkdir(req.parent_id.trim(), req.name.trim()).await {
+        return match driver.mkdir(&parent_id, req.name.trim()).await {
             Ok(id) => {
                 let _ = state.services.filemanager.clear_remote_cache(&storage).await;
                 state.emit_system_log(
@@ -1100,6 +1864,7 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
         };
     }
+
     let target_path = if !req.name.trim().is_empty() {
         let base = clean_rel_path(&req.path);
         if base.is_empty() {
@@ -1192,7 +1957,7 @@ async fn files_rename_inner(state: &AppState, source: &str, req: RenameReq) -> R
         };
     }
 
-    let storage = resolve_cloud_storage_name(source, &req.driver_name, &req.storage);
+    let storage = resolve_managed_cloud_storage(state, source, &req.driver_name, &req.storage);
     let target_id = if !req.file_id.trim().is_empty() {
         req.file_id.trim().to_owned()
     } else if let Some(first) = req.ids.iter().find(|s| !s.trim().is_empty()) {
@@ -1352,24 +2117,36 @@ async fn files_transfer_inner(
         };
     }
 
-    let storage = resolve_cloud_storage_name(source, &req.driver_name, &req.storage);
+    let storage = resolve_managed_cloud_storage(state, source, &req.driver_name, &req.storage);
     let refs = req.cloud_refs();
     if refs.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "未选择文件");
     }
-    let target_dir = if req.target_dir_id.trim().is_empty() {
-        "/".to_owned()
-    } else if req.target_dir_id.trim().contains('/') || req.target_dir_id.trim().starts_with('/') {
-        normalize_cloud_path(&req.target_dir_id)
-    } else {
-        // Could be either a 115 folder ID or a single-segment relative directory name;
-        // numeric IDs go straight through, otherwise resolve as cloud path.
-        let t = req.target_dir_id.trim();
-        if t.bytes().all(|b| b.is_ascii_digit()) {
-            t.to_owned()
+    let driver_opt = resolve_cloud_driver(state, &storage);
+    let driver_kind = driver_opt.as_ref().map(|d| d.kind());
+    let raw_target = req.target_dir_id.trim();
+    let target_dir = if raw_target.is_empty() || raw_target == "/" {
+        if let Some(ref drv) = driver_opt
+            && matches!(
+                drv.kind(),
+                VfsKind::Alipan | VfsKind::Cloud189 | VfsKind::Guangya
+            )
+        {
+            match drv.get_dir_by_path("/").await {
+                Ok(root) if !root.id.trim().is_empty() => root.id,
+                _ => "/".to_owned(),
+            }
         } else {
-            format!("/{t}")
+            "/".to_owned()
         }
+    } else if raw_target.contains('/') || raw_target.starts_with('/') {
+        normalize_cloud_path(raw_target)
+    } else if looks_like_cloud_dir_id(raw_target, driver_kind) {
+        // Cloud directory IDs (115/123pan numeric, Cloud189 `-11`, Aliyun hex, Guangya UUID,
+        // Alipan/Guangya `root`) pass straight through without prepending `/`.
+        raw_target.to_owned()
+    } else {
+        format!("/{raw_target}")
     };
 
     let res = if is_move {
@@ -1476,7 +2253,7 @@ async fn files_delete_inner(
         };
     }
 
-    let storage = resolve_cloud_storage_name(source, &req.driver_name, &req.storage);
+    let storage = resolve_managed_cloud_storage(state, source, &req.driver_name, &req.storage);
     let refs: Vec<String> = {
         let primary = if !req.file_ids.is_empty() {
             req.file_ids
@@ -1668,7 +2445,8 @@ fn build_bridge_pairs(
     let mut pairs = Vec::new();
     match (src_local, dst_local) {
         (false, true) => {
-            let src_storage = resolve_cloud_storage_name(
+            let src_storage = resolve_managed_cloud_storage(
+                state,
                 &req.source,
                 &req.source_driver_name,
                 &req.driver_name,
@@ -1743,7 +2521,8 @@ fn build_bridge_pairs(
                     &req.root
                 },
             );
-            let dst_storage = resolve_cloud_storage_name(
+            let dst_storage = resolve_managed_cloud_storage(
+                state,
                 &req.target,
                 &req.target_driver_name,
                 &req.driver_name,
@@ -1777,12 +2556,14 @@ fn build_bridge_pairs(
             }
         }
         (false, false) => {
-            let src_storage = resolve_cloud_storage_name(
+            let src_storage = resolve_managed_cloud_storage(
+                state,
                 &req.source,
                 &req.source_driver_name,
                 &req.driver_name,
             );
-            let dst_storage = resolve_cloud_storage_name(
+            let dst_storage = resolve_managed_cloud_storage(
+                state,
                 &req.target,
                 &req.target_driver_name,
                 &req.driver_name,
@@ -2706,7 +3487,8 @@ async fn files_organize(
         return api_err(StatusCode::BAD_REQUEST, "请选择云端整理任务");
     }
 
-    let storage = resolve_cloud_storage_name(
+    let storage = resolve_managed_cloud_storage(
+        &state,
         effective_source,
         if !req.source_driver_name.trim().is_empty() {
             &req.source_driver_name
@@ -3991,6 +4773,20 @@ async fn ensure_cloud_dir_id_fs(
     Ok(cur_id)
 }
 
+/// Match Go `drivers/115/actions.go::isShareAlreadyReceived` tolerance for already-received shares.
+fn is_share_already_received_error(err: &HexError) -> bool {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("文件已接收")
+        || msg.contains("已接收")
+        || msg.contains("已经转存过")
+        || msg.contains("已转存")
+        || msg.contains("4200045")
+        || msg.contains("4100024")
+        || lower.contains("already received")
+        || lower.contains("already_received")
+}
+
 async fn execute_share_transfer_pipeline(
     state: &AppState,
     req: &ShareTransferReq,
@@ -4093,21 +4889,81 @@ async fn execute_share_transfer_pipeline(
         .collect();
 
     let file_ids_opt = (!req.file_ids.is_empty()).then_some(req.file_ids.as_slice());
+    let mut already_received = false;
     if let Err(e) = driver
         .receive_share_selective(&share_code, &receive_code, &dir_id, file_ids_opt)
         .await
     {
-        return api_err(StatusCode::BAD_GATEWAY, format!("分享转存失败: {e}"));
+        if is_share_already_received_error(&e) {
+            already_received = true;
+            state.emit_system_log(
+                "info",
+                "organizer",
+                format!("分享链接（{share_code}）此前已接收过，将继续推进后续整理与入库流程"),
+                Some(json!({
+                    "action": "share.already_received",
+                    "share_code": share_code,
+                    "save_path": save_path,
+                })),
+            );
+        } else {
+            return api_err(StatusCode::BAD_GATEWAY, format!("分享转存失败: {e}"));
+        }
     }
 
-    let after_entries: Vec<VfsFile> = driver
-        .list_dir(&dir_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
+    let current_entries: Vec<VfsFile> = driver.list_dir(&dir_id).await.unwrap_or_default();
+    let mut after_entries: Vec<VfsFile> = current_entries
+        .iter()
         .filter(|f| !before_names.contains(&f.name))
+        .cloned()
         .collect();
-    let after_names: Vec<String> = after_entries.iter().map(|f| f.name.clone()).collect();
+    let mut after_names: Vec<String> = after_entries.iter().map(|f| f.name.clone()).collect();
+
+    // When 115 reported "already received", target entries already existed in `before_names`.
+    // Recover top-level names from explicit `file_names` or share listing so downstream snapshot
+    // and organizer/STRM pipelines still proceed cleanly (matching Go `resolveShareTransferTopLevel`).
+    if already_received && after_names.is_empty() {
+        let mut expected_names: Vec<String> = req
+            .file_names
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if expected_names.is_empty()
+            && let Ok(share_items) = driver
+                .list_share_files(&share_code, &receive_code, "0")
+                .await
+        {
+            let id_filter: HashSet<&str> = req
+                .file_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            for item in share_items {
+                if !id_filter.is_empty() && !id_filter.contains(item.id.trim()) {
+                    continue;
+                }
+                let name = item.name.trim();
+                if !name.is_empty() && !expected_names.iter().any(|n| n == name) {
+                    expected_names.push(name.to_owned());
+                }
+            }
+        }
+        if !expected_names.is_empty() {
+            let expected_low: HashSet<String> =
+                expected_names.iter().map(|s| s.to_lowercase()).collect();
+            after_entries = current_entries
+                .into_iter()
+                .filter(|f| expected_low.contains(&f.name.to_lowercase()))
+                .collect();
+            after_names = if !after_entries.is_empty() {
+                after_entries.iter().map(|f| f.name.clone()).collect()
+            } else {
+                expected_names
+            };
+        }
+    }
 
     // Record original share-transfer file names (including nested files up to 3 levels deep)
     // into `share_transfer_original_names` so Organizer deduplication works end-to-end.
@@ -4329,17 +5185,25 @@ async fn execute_share_transfer_pipeline(
             "pipeline_job_id": pipeline_job_id,
         }),
     );
+    let log_narrative = if already_received {
+        format!(
+            "分享资源（{share_code}）已存在于「{save_path}」，已跳过重复转存并创建流水线 #{pipeline_job_id}"
+        )
+    } else {
+        format!(
+            "分享转存（{share_code}）已入库至「{save_path}」，已创建流水线 #{pipeline_job_id}"
+        )
+    };
     state.emit_system_log(
         "success",
         "organizer",
-        format!(
-            "分享转存（{share_code}）已入库至「{save_path}」，已创建流水线 #{pipeline_job_id}"
-        ),
+        log_narrative,
         Some(json!({
             "share_code": share_code,
             "save_path": save_path,
             "pipeline_job_id": pipeline_job_id,
             "snapshot_id": snapshot_id,
+            "already_received": already_received,
         })),
     );
 
@@ -4349,13 +5213,14 @@ async fn execute_share_transfer_pipeline(
         "pipeline_job_id": pipeline_job_id,
         "snapshot_id": snapshot_id,
         "save_path": save_path,
+        "already_received": already_received,
         "data": {
             "share_code": share_code,
             "receive_code": receive_code,
             "save_path": save_path,
             "received_file_ids": req.file_ids,
             "top_level": after_names,
-            "already_received": false,
+            "already_received": already_received,
             "organizer_task": org_task_index,
             "strm_tasks": strm_indexes,
             "pipeline_job_id": pipeline_job_id,
@@ -4368,7 +5233,7 @@ async fn files_share_transfer(
     State(state): State<AppState>,
     Json(req): Json<ShareTransferReq>,
 ) -> Response {
-    execute_share_transfer_pipeline(&state, &req, false).await
+    execute_share_transfer_pipeline(&state, &req, true).await
 }
 
 async fn files_share_transfer_get(
@@ -4376,7 +5241,7 @@ async fn files_share_transfer_get(
     State(state): State<AppState>,
     Query(req): Query<ShareTransferReq>,
 ) -> Response {
-    execute_share_transfer_pipeline(&state, &req, false).await
+    execute_share_transfer_pipeline(&state, &req, true).await
 }
 
 fn extract_share_transfer_header_key<'a>(
@@ -5761,5 +6626,706 @@ mod tests {
             "nested share file original name should be recorded for Organizer deduplication"
         );
         assert_eq!(found_nested.unwrap().share_code, "swdedupe1");
+    }
+
+    #[tokio::test]
+    async fn files_roots_groups_115_by_uid_and_never_duplicates_115_plugin() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        // Register runtime 115 + openlist drivers alongside configured plugins & multi-terminal cookies
+        state
+            .drivers
+            .register("115", Arc::new(StatefulTreeDriver::new(VfsKind::P115, "115")));
+        state.drivers.register(
+            "家里NAS",
+            Arc::new(StatefulTreeDriver::new(VfsKind::OpenList, "家里NAS")),
+        );
+        state.drivers.register(
+            "ol-home",
+            Arc::new(StatefulTreeDriver::new(VfsKind::OpenList, "ol-home")),
+        );
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::config::CookieAccount {
+                    name: "Qoo 微信小程序".into(),
+                    enabled: true,
+                    cookie: "UID=89231102_R1_1; CID=1; SEID=2".into(),
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: "Qoo 网页版".into(),
+                    enabled: true,
+                    cookie: "UID=89231102_A1_2; CID=3; SEID=4".into(),
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: "Qoo 115 iOS".into(),
+                    enabled: false,
+                    cookie: "UID=89231102_D1_3; CID=5; SEID=6".into(),
+                    ..Default::default()
+                },
+            ];
+            cfg.cookies.guest_cookies = vec![
+                // Same UID as admin should collapse into the admin logical account
+                hexgate_core::config::CookieAccount {
+                    name: "Qoo TV".into(),
+                    enabled: true,
+                    cookie: "UID=89231102_T1_4; CID=7; SEID=8".into(),
+                    ..Default::default()
+                },
+                // Separate guest UID with 2 terminals -> 1 logical guest account
+                hexgate_core::config::CookieAccount {
+                    name: "小号A QAndroid".into(),
+                    enabled: true,
+                    cookie: "UID=4012988_Q1_1; CID=9; SEID=10".into(),
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: "小号A TV".into(),
+                    enabled: true,
+                    cookie: "UID=4012988_T1_2; CID=11; SEID=12".into(),
+                    ..Default::default()
+                },
+            ];
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "builtin-115".into(),
+                    name: "115".into(),
+                    plugin_type: "115".into(),
+                    category: "storage".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ol-home".into(),
+                    name: "家里NAS".into(),
+                    plugin_type: "openlist".into(),
+                    category: "storage".into(),
+                    enabled: true,
+                    base_url: "http://192.168.1.2:5244".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+
+        let (st, body) = get_json(&app, "/api/files/roots", &tok).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+
+        let accounts = body["accounts_115"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2, "expected 2 UID-grouped 115 accounts: {accounts:?}");
+        assert_eq!(accounts[0]["id"], "cookie:uid:89231102");
+        assert_eq!(accounts[0]["name"], "Qoo");
+        assert_eq!(accounts[0]["role"], "admin");
+        assert_eq!(accounts[0]["cookie_count"], 3);
+        let aliases0: Vec<&str> = accounts[0]["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(aliases0.contains(&"Qoo 115 iOS"), "disabled sibling alias missing: {aliases0:?}");
+
+        assert_eq!(accounts[1]["id"], "cookie:uid:4012988");
+        assert_eq!(accounts[1]["name"], "小号A");
+        assert_eq!(accounts[1]["role"], "guest");
+        assert_eq!(accounts[1]["cookie_count"], 2);
+
+        let storages = body["cloud_storages"].as_array().unwrap();
+        let count_115 = storages
+            .iter()
+            .filter(|s| s["type"].as_str() == Some("115"))
+            .count();
+        assert_eq!(
+            count_115, 2,
+            "115 plugin/runtime driver must NOT be listed again alongside logical 115 accounts: {storages:?}"
+        );
+        let count_ol = storages
+            .iter()
+            .filter(|s| s["type"].as_str() == Some("openlist"))
+            .count();
+        assert_eq!(
+            count_ol, 1,
+            "plugin id/name runtime alias must NOT duplicate openlist storage: {storages:?}"
+        );
+        let ol = storages
+            .iter()
+            .find(|s| s["type"].as_str() == Some("openlist"))
+            .unwrap();
+        assert_eq!(ol["id"], "storage:家里NAS");
+    }
+
+    #[tokio::test]
+    async fn storages_test_supports_all_driver_types_including_local_123pan_alipan_and_guangya() {
+        use tokio::net::TcpListener;
+
+        let (dir, _state, app, tok) = test_app_and_token().await;
+
+        // 1. LocalFS ad-hoc test
+        let local_test_dir = dir.path().join("local_probe");
+        std::fs::create_dir_all(&local_test_dir).unwrap();
+        std::fs::write(local_test_dir.join("a.mkv"), b"123").unwrap();
+        let (st_local, body_local) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "LocalMedia",
+                "type": "local",
+                "root_path": local_test_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(st_local, StatusCode::OK, "body_local={body_local}");
+        assert_eq!(body_local["ok"], true);
+        assert_eq!(body_local["type"], "local");
+        assert_eq!(body_local["root_entries"], 1);
+
+        // 2. Mock HTTP server answering 123pan, Alipan, and Guangya root listing endpoints
+        let mock_router = Router::new()
+            .route(
+                "/api/v2/file/list",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "message": "ok",
+                        "data": {
+                            "fileList": [
+                                { "fileId": 1001, "filename": "Movies", "type": 1, "size": 0 }
+                            ],
+                            "lastFileId": -1
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/adrive/v1.0/openFile/list",
+                post(|| async {
+                    Json(json!({
+                        "items": [
+                            { "file_id": "65a1b2c3d4e5f60718293a4b5c6d7e8f90123456", "name": "Anime", "type": "folder" }
+                        ],
+                        "next_marker": ""
+                    }))
+                }),
+            )
+            .route(
+                "/userres/v1/file/get_file_list",
+                post(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "list": [
+                                {
+                                    "fileId": "550e8400-e29b-41d4-a716-446655440000",
+                                    "parentId": "00000000-0000-0000-0000-000000000000",
+                                    "fileName": "Shows",
+                                    "fileType": 0,
+                                    "fileSize": 0
+                                }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/fs/get",
+                post(|| async {
+                    Json(json!({
+                        "code": 200,
+                        "data": { "name": "/", "is_dir": true }
+                    }))
+                }),
+            )
+            .route(
+                "/api/fs/list",
+                post(|| async {
+                    Json(json!({
+                        "code": 200,
+                        "data": {
+                            "content": [
+                                { "name": "Movies", "is_dir": true },
+                                { "name": "note.txt", "is_dir": false }
+                            ]
+                        }
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        // 2a. 123pan ad-hoc test
+        let (st_123, body_123) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "my-123pan",
+                "type": "123pan",
+                "base_url": base_url,
+                "token": "test-123-token"
+            }),
+        )
+        .await;
+        assert_eq!(st_123, StatusCode::OK, "body_123={body_123}");
+        assert_eq!(body_123["ok"], true);
+        assert_eq!(body_123["type"], "123pan");
+        assert_eq!(body_123["root_entries"], 1);
+
+        // 2b. Alipan ad-hoc test
+        let (st_ali, body_ali) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "my-alipan",
+                "type": "alipan",
+                "base_url": base_url,
+                "extra": {
+                    "access_token": "ali-token",
+                    "drive_id": "drv-1"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_ali, StatusCode::OK, "body_ali={body_ali}");
+        assert_eq!(body_ali["ok"], true);
+        assert_eq!(body_ali["type"], "alipan");
+        assert_eq!(body_ali["root_entries"], 1);
+
+        // 2c. OpenList ad-hoc test
+        let (st_ol, body_ol) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "my-openlist",
+                "type": "openlist",
+                "base_url": base_url,
+                "token": "ol-tok"
+            }),
+        )
+        .await;
+        assert_eq!(st_ol, StatusCode::OK, "body_ol={body_ol}");
+        assert_eq!(body_ol["ok"], true);
+        assert_eq!(body_ol["type"], "openlist");
+        assert_eq!(body_ol["root_entries"], 2);
+
+        // 2d. Guangya (cloud139/guangyapan) ad-hoc test
+        let (st_gy, body_gy) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "my-guangya",
+                "type": "guangyapan",
+                "base_url": base_url,
+                "extra": {
+                    "access_token": "gy-token",
+                    "device_id": "dev-1",
+                    "root_folder_id": "00000000-0000-0000-0000-000000000000"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_gy, StatusCode::OK, "body_gy={body_gy}");
+        assert_eq!(body_gy["ok"], true);
+        assert_eq!(body_gy["type"], "guangyapan");
+        assert_eq!(body_gy["root_entries"], 1);
+
+        // 2e. Unsupported explicit type must fail with 502 (never silently fall back to 115)
+        let (st_bad, _) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "name": "unknown-drv",
+                "type": "nonexistent_cloud_type"
+            }),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_GATEWAY);
+    }
+
+    struct RecordingCloudDriver {
+        kind: VfsKind,
+        name: String,
+        root_id: String,
+        mkdir_calls: StdMutex<Vec<(String, String)>>,
+        move_calls: StdMutex<Vec<(String, Vec<String>)>>,
+        copy_calls: StdMutex<Vec<(String, Vec<String>)>>,
+        list_calls: StdMutex<Vec<String>>,
+    }
+
+    impl RecordingCloudDriver {
+        fn new(kind: VfsKind, name: &str, root_id: &str) -> Self {
+            Self {
+                kind,
+                name: name.to_owned(),
+                root_id: root_id.to_owned(),
+                mkdir_calls: StdMutex::new(Vec::new()),
+                move_calls: StdMutex::new(Vec::new()),
+                copy_calls: StdMutex::new(Vec::new()),
+                list_calls: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageDriver for RecordingCloudDriver {
+        fn kind(&self) -> VfsKind {
+            self.kind
+        }
+        fn account_name(&self) -> &str {
+            &self.name
+        }
+        async fn list_dir(&self, dir_id: &str) -> HexResult<Vec<VfsFile>> {
+            self.list_calls.lock().unwrap().push(dir_id.to_owned());
+            Ok(vec![])
+        }
+        async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+            let norm = normalize_cloud_path(path);
+            if norm == "/" {
+                return Ok(VfsFile {
+                    id: self.root_id.clone(),
+                    name: "/".into(),
+                    path: "/".into(),
+                    is_dir: true,
+                    ..Default::default()
+                });
+            }
+            Err(HexError::NotFound(format!("path not found: {norm}")))
+        }
+        async fn mkdir(&self, parent_id: &str, name: &str) -> HexResult<String> {
+            self.mkdir_calls
+                .lock()
+                .unwrap()
+                .push((parent_id.to_owned(), name.to_owned()));
+            Ok(format!("new_{name}"))
+        }
+        async fn list_flat_tree(
+            &self,
+            _dir_id: &str,
+            _root_path: &str,
+            _max_depth: Option<u8>,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(vec![])
+        }
+        async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> HexResult<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn batch_rename(&self, _renames: &HashMap<String, String>) -> HexResult<()> {
+            Ok(())
+        }
+        async fn move_files(&self, target_dir_id: &str, file_ids: &[String]) -> HexResult<()> {
+            self.move_calls
+                .lock()
+                .unwrap()
+                .push((target_dir_id.to_owned(), file_ids.to_vec()));
+            Ok(())
+        }
+        async fn copy_files(&self, target_dir_id: &str, file_ids: &[String]) -> HexResult<()> {
+            self.copy_calls
+                .lock()
+                .unwrap()
+                .push((target_dir_id.to_owned(), file_ids.to_vec()));
+            Ok(())
+        }
+        async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+            Ok(vec![])
+        }
+        async fn upload_file(
+            &self,
+            _local_path: &StdPath,
+            _remote_dir_id: &str,
+            _remote_name: &str,
+        ) -> HexResult<UploadOutcome> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn space_info(&self) -> HexResult<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn non_numeric_cloud_dir_ids_storage_prefix_and_mkdir_driver_resolution() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let ali_hex_id = "65a1b2c3d4e5f60718293a4b5c6d7e8f90123456";
+        let guangya_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let c189_root = "-11";
+
+        let ali = Arc::new(RecordingCloudDriver::new(VfsKind::Alipan, "alipan-main", "root"));
+        let gy = Arc::new(RecordingCloudDriver::new(
+            VfsKind::Guangya,
+            "guangya-main",
+            guangya_uuid,
+        ));
+        let c189 = Arc::new(RecordingCloudDriver::new(
+            VfsKind::Cloud189,
+            "cloud189-main",
+            c189_root,
+        ));
+        state.drivers.register("alipan-main", ali.clone());
+        state.drivers.register("guangya-main", gy.clone());
+        state.drivers.register("cloud189-main", c189.clone());
+
+        // 1. Aliyun 40-char hex target_dir_id + `storage:` prefix on move & mkdir
+        let (st_ali_mv, body_ali_mv) = post_json(
+            &app,
+            "/api/files/cloud/move",
+            Some(&tok),
+            json!({
+                "driver_name": "storage:alipan-main",
+                "file_ids": ["file_a"],
+                "target_dir_id": ali_hex_id
+            }),
+        )
+        .await;
+        assert_eq!(st_ali_mv, StatusCode::OK, "body={body_ali_mv}");
+        assert_eq!(
+            ali.move_calls.lock().unwrap().as_slice(),
+            &[(ali_hex_id.to_owned(), vec!["file_a".to_owned()])]
+        );
+
+        let (st_ali_mk, body_ali_mk) = post_json(
+            &app,
+            "/api/files/cloud/mkdir",
+            Some(&tok),
+            json!({
+                "driver_name": "storage:alipan-main",
+                "parent_id": ali_hex_id,
+                "name": "SubAli"
+            }),
+        )
+        .await;
+        assert_eq!(st_ali_mk, StatusCode::OK, "body={body_ali_mk}");
+        assert_eq!(
+            ali.mkdir_calls.lock().unwrap().as_slice(),
+            &[(ali_hex_id.to_owned(), "SubAli".to_owned())]
+        );
+
+        // 2. Guangya UUID target_dir_id + `storage:` prefix on copy & mkdir
+        let (st_gy_cp, body_gy_cp) = post_json(
+            &app,
+            "/api/files/storage:guangya-main/copy",
+            Some(&tok),
+            json!({
+                "ids": ["gy_file_1"],
+                "destination": guangya_uuid
+            }),
+        )
+        .await;
+        assert_eq!(st_gy_cp, StatusCode::OK, "body={body_gy_cp}");
+        assert_eq!(
+            gy.copy_calls.lock().unwrap().as_slice(),
+            &[(guangya_uuid.to_owned(), vec!["gy_file_1".to_owned()])]
+        );
+
+        let (st_gy_mk, body_gy_mk) = post_json(
+            &app,
+            "/api/files/storage:guangya-main/mkdir",
+            Some(&tok),
+            json!({
+                "parent_id": guangya_uuid,
+                "name": "SubGY"
+            }),
+        )
+        .await;
+        assert_eq!(st_gy_mk, StatusCode::OK, "body={body_gy_mk}");
+        assert_eq!(
+            gy.mkdir_calls.lock().unwrap().as_slice(),
+            &[(guangya_uuid.to_owned(), "SubGY".to_owned())]
+        );
+
+        // 3. Cloud189 `-11` negative root ID on move, list, and mkdir
+        let (st_189_mv, body_189_mv) = post_json(
+            &app,
+            "/api/files/cloud/move",
+            Some(&tok),
+            json!({
+                "driver_name": "storage:cloud189-main",
+                "file_ids": ["f189"],
+                "target_dir_id": c189_root
+            }),
+        )
+        .await;
+        assert_eq!(st_189_mv, StatusCode::OK, "body={body_189_mv}");
+        assert_eq!(
+            c189.move_calls.lock().unwrap().as_slice(),
+            &[(c189_root.to_owned(), vec!["f189".to_owned()])]
+        );
+
+        let (st_189_ls, body_189_ls) = get_json(
+            &app,
+            "/api/files/cloud/list?driver_name=storage:cloud189-main&path=-11",
+            &tok,
+        )
+        .await;
+        assert_eq!(st_189_ls, StatusCode::OK, "body={body_189_ls}");
+        assert_eq!(
+            c189.list_calls.lock().unwrap().as_slice(),
+            &[c189_root.to_owned()]
+        );
+
+        let (st_189_mk, body_189_mk) = post_json(
+            &app,
+            "/api/files/cloud/mkdir",
+            Some(&tok),
+            json!({
+                "driver_name": "storage:cloud189-main",
+                "parent_id": c189_root,
+                "name": "Sub189"
+            }),
+        )
+        .await;
+        assert_eq!(st_189_mk, StatusCode::OK, "body={body_189_mk}");
+        assert_eq!(
+            c189.mkdir_calls.lock().unwrap().as_slice(),
+            &[(c189_root.to_owned(), "Sub189".to_owned())]
+        );
+    }
+
+    struct AlreadyReceivedShareDriver;
+
+    #[async_trait]
+    impl StorageDriver for AlreadyReceivedShareDriver {
+        fn kind(&self) -> VfsKind {
+            VfsKind::P115
+        }
+        fn account_name(&self) -> &str {
+            "115"
+        }
+        async fn list_dir(&self, _dir_id: &str) -> HexResult<Vec<VfsFile>> {
+            Ok(vec![VfsFile {
+                id: "f_exist_1".into(),
+                name: "Arrival.2016.2160p.mkv".into(),
+                size: 8192,
+                is_dir: false,
+                ..Default::default()
+            }])
+        }
+        async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+            Ok(VfsFile {
+                id: "cid_inbox".into(),
+                name: "HexGate收件箱".into(),
+                path: normalize_cloud_path(path),
+                is_dir: true,
+                ..Default::default()
+            })
+        }
+        async fn mkdir(&self, _parent_id: &str, name: &str) -> HexResult<String> {
+            Ok(format!("cid_{name}"))
+        }
+        async fn list_flat_tree(
+            &self,
+            _dir_id: &str,
+            _root_path: &str,
+            _max_depth: Option<u8>,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(vec![])
+        }
+        async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> HexResult<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn batch_rename(&self, _renames: &HashMap<String, String>) -> HexResult<()> {
+            Ok(())
+        }
+        async fn move_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn copy_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+            Ok(vec![])
+        }
+        async fn upload_file(
+            &self,
+            _local_path: &StdPath,
+            _remote_dir_id: &str,
+            _remote_name: &str,
+        ) -> HexResult<UploadOutcome> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn space_info(&self) -> HexResult<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+        async fn list_share_files(
+            &self,
+            _share_code: &str,
+            _receive_code: &str,
+            _cid: &str,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(vec![VfsFile {
+                id: "sh_1".into(),
+                name: "Arrival.2016.2160p.mkv".into(),
+                is_dir: false,
+                ..Default::default()
+            }])
+        }
+        async fn receive_share(
+            &self,
+            _share_code: &str,
+            _receive_code: &str,
+            _target_dir_id: &str,
+        ) -> HexResult<()> {
+            Err(HexError::Other("115 errno=4100024 文件已接收".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn share_transfer_tolerates_already_received_and_enforces_enabled_switch_on_authed_routes() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        state
+            .drivers
+            .register("115", Arc::new(AlreadyReceivedShareDriver));
+        state.config.write().organizer.share_transfer.enabled = false;
+
+        // 1. Authed /api/organizer/share-transfer and /api/files/share-transfer MUST enforce enabled switch
+        let (st_org_disabled, _) = post_json(
+            &app,
+            "/api/organizer/share-transfer",
+            Some(&tok),
+            json!({ "link": "https://115cdn.com/s/swdup1?password=abcd" }),
+        )
+        .await;
+        assert_eq!(st_org_disabled, StatusCode::FORBIDDEN);
+
+        let (st_files_disabled, _) = post_json(
+            &app,
+            "/api/files/share-transfer",
+            Some(&tok),
+            json!({ "link": "https://115cdn.com/s/swdup1?password=abcd" }),
+        )
+        .await;
+        assert_eq!(st_files_disabled, StatusCode::FORBIDDEN);
+
+        // 2. When enabled, already-received error from 115 succeeds with already_received=true & top_level recovered
+        state.config.write().organizer.share_transfer.enabled = true;
+        let (st_ok, body_ok) = post_json(
+            &app,
+            "/api/organizer/share-transfer",
+            Some(&tok),
+            json!({ "link": "https://115cdn.com/s/swdup1?password=abcd" }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "body_ok={body_ok}");
+        assert_eq!(body_ok["already_received"], true);
+        assert_eq!(body_ok["data"]["already_received"], true);
+        assert_eq!(
+            body_ok["data"]["top_level"],
+            json!(["Arrival.2016.2160p.mkv"])
+        );
+        assert!(body_ok["pipeline_job_id"].as_i64().unwrap_or(0) > 0);
     }
 }

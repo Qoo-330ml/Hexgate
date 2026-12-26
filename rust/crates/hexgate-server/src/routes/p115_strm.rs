@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header as http_header, HeaderMap, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -18,7 +18,9 @@ use hexgate_core::config::{
     extract_cookie_field, normalize_rapid_cooldown_minutes, parse_user_id_from_uid,
     DEFAULT_TRANSFER_INBOX_DIR,
 };
-use hexgate_core::{normalize_cloud_path, HexError, StorageDriver, VfsKind};
+use hexgate_core::{
+    normalize_cloud_path, HexError, StorageDriver, StrmConfig, StrmTaskConfig, VfsKind,
+};
 use hexgate_db::{
     binding_scope_for_account, binding_scope_for_strm_task, UploadRecordQuery,
 };
@@ -31,9 +33,12 @@ use hexgate_p115::{
 use hexgate_services::{normalize_storage_id, HexPoolStmCandidate};
 use hexgate_sources::extract_magnet_info_hash;
 use hexgate_strm::{
-    check_strm_ready, AccountSyncTarget, StrmRunOptions, StrmRunReport,
+    check_strm_ready, resolve_account_key, scoped_baseline_task_key, AccountSyncTarget,
+    StrmRunOptions, StrmRunReport,
 };
-use hexgate_upload::{TaskKind, TaskStatus, UploadRunOptions};
+use hexgate_upload::{
+    is_retryable_upload_record, TaskKind, TaskStatus, UploadRetryOptions, UploadRunOptions,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -2086,17 +2091,81 @@ struct AuthorizeUrlQuery {
     state: String,
 }
 
+fn derive_open115_redirect_uri(headers: &HeaderMap, uri: &Uri, fallback_host: &str) -> String {
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+        .map(str::to_ascii_lowercase);
+
+    let req_host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            headers
+                .get(http_header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| uri.authority().map(|a| a.as_str().to_owned()));
+
+    let (host, fallback_scheme) = if let Some(h) = req_host {
+        (h, None)
+    } else {
+        let fb = fallback_host.trim().trim_end_matches('/');
+        if let Some(rest) = fb.strip_prefix("https://") {
+            (
+                rest.split('/').next().unwrap_or("").trim().to_owned(),
+                Some("https".to_owned()),
+            )
+        } else if let Some(rest) = fb.strip_prefix("http://") {
+            (
+                rest.split('/').next().unwrap_or("").trim().to_owned(),
+                Some("http".to_owned()),
+            )
+        } else {
+            (fb.to_owned(), None)
+        }
+    };
+
+    if host.is_empty() {
+        return String::new();
+    }
+
+    let scheme = forwarded_proto
+        .or_else(|| {
+            uri.scheme_str()
+                .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+                .map(str::to_ascii_lowercase)
+        })
+        .or(fallback_scheme)
+        .unwrap_or_else(|| "http".to_owned());
+
+    format!("{scheme}://{host}/api/115/open/callback")
+}
+
 async fn open115_authorize_url(
     _auth: AdminAuth,
     State(app_state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
     Query(q): Query<AuthorizeUrlQuery>,
 ) -> Response {
-    let (cfg_cid, cfg_secret, cfg_redirect) = {
+    let (cfg_cid, cfg_secret, cfg_redirect, cfg_system_host) = {
         let cfg = app_state.config.read();
         (
             cfg.open_platform.client_id.clone(),
             cfg.open_platform.client_secret.clone(),
             cfg.open_platform.redirect_uri.clone(),
+            cfg.system.host.clone(),
         )
     };
     let client_id = if q.client_id.trim().is_empty() {
@@ -2109,10 +2178,12 @@ async fn open115_authorize_url(
     } else {
         q.client_secret.trim().to_owned()
     };
-    let redirect_uri = if q.redirect_uri.trim().is_empty() {
-        cfg_redirect
-    } else {
+    let redirect_uri = if !q.redirect_uri.trim().is_empty() {
         q.redirect_uri.trim().to_owned()
+    } else if !cfg_redirect.trim().is_empty() {
+        cfg_redirect.trim().to_owned()
+    } else {
+        derive_open115_redirect_uri(&headers, &uri, &cfg_system_host)
     };
     if client_id.trim().is_empty() || redirect_uri.trim().is_empty() {
         return api_err(
@@ -2579,6 +2650,30 @@ async fn enrich_direct_cache_pickcode_labels(
     (display_by_pc, file_by_pc)
 }
 
+fn non115_cache_basename(raw_path: &str, url: &str) -> String {
+    let trimmed = raw_path.trim().replace('\\', "/");
+    if let Some(base) = trimmed
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+    {
+        return base.to_owned();
+    }
+    if let Ok(parsed) = reqwest::Url::parse(url)
+        && let Some(seg) = parsed
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .filter(|s| !s.is_empty())
+    {
+        return urlencoding::decode(seg)
+            .map(|d| d.into_owned())
+            .unwrap_or_else(|_| seg.to_owned());
+    }
+    String::new()
+}
+
 async fn direct_cache_list(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -2594,7 +2689,8 @@ async fn direct_cache_list(
         )
     };
 
-    // Read strictly LIVE direct URL cache entries from Pool115 (NEVER dump historical path_pickcode rows).
+    // Read strictly LIVE direct URL cache entries from Pool115 + state.non115_url_cache
+    // (NEVER dump historical SQLite `path_pickcode` rows).
     let live_entries = state.pool115.list_direct_cache_entries();
     let missing_pcs: Vec<String> = live_entries
         .iter()
@@ -2607,7 +2703,8 @@ async fn direct_cache_list(
         enrich_direct_cache_pickcode_labels(&state, &missing_pcs).await;
 
     let needle = q.q.trim().to_ascii_lowercase();
-    let mut items: Vec<Value> = Vec::with_capacity(live_entries.len());
+    let mut sortable_items: Vec<(chrono::DateTime<Utc>, String, Value)> =
+        Vec::with_capacity(live_entries.len() + state.non115_url_cache.len());
 
     for entry in live_entries {
         let file_name = if !entry.file_name.trim().is_empty() {
@@ -2652,6 +2749,7 @@ async fn direct_cache_list(
             && !entry.pick_code.to_ascii_lowercase().contains(&needle)
             && !entry.account_name.to_ascii_lowercase().contains(&needle)
             && !driver_name.to_ascii_lowercase().contains(&needle)
+            && !driver_type.to_ascii_lowercase().contains(&needle)
             && !entry.cdn_host.to_ascii_lowercase().contains(&needle)
             && !entry.user_agent.to_ascii_lowercase().contains(&needle)
             && !entry.ua_hash.to_ascii_lowercase().contains(&needle)
@@ -2660,28 +2758,170 @@ async fn direct_cache_list(
             continue;
         }
 
-        items.push(json!({
-            "key": entry.key,
-            "display_name": display_name,
-            "file_name": file_name,
-            "source": source,
-            "pick_code": entry.pick_code,
-            "url": entry.url,
-            "user_agent": entry.user_agent,
-            "ua_hash": entry.ua_hash,
-            "driver_name": driver_name,
-            "driver_type": driver_type,
-            "account_name": entry.account_name,
-            "cdn_host": entry.cdn_host,
-            "trace": entry.trace,
-            "created_at": entry.created_at.to_rfc3339(),
-            "expires_at": entry.expires_at.to_rfc3339(),
-            "ttl_seconds": entry.ttl_seconds,
-            "remaining_seconds": entry.remaining_seconds,
-            "ttl_remaining_sec": entry.remaining_seconds,
-            "endpoint": "hexgate-rs",
-        }));
+        let created_at_dt = entry.created_at;
+        let key_sort = entry.key.clone();
+        sortable_items.push((
+            created_at_dt,
+            key_sort,
+            json!({
+                "key": entry.key,
+                "display_name": display_name,
+                "file_name": file_name,
+                "source": source,
+                "pick_code": entry.pick_code,
+                "url": entry.url,
+                "user_agent": entry.user_agent,
+                "ua_hash": entry.ua_hash,
+                "driver_name": driver_name,
+                "driver_type": driver_type,
+                "account_name": entry.account_name,
+                "cdn_host": entry.cdn_host,
+                "trace": entry.trace,
+                "created_at": entry.created_at.to_rfc3339(),
+                "expires_at": entry.expires_at.to_rfc3339(),
+                "ttl_seconds": entry.ttl_seconds,
+                "remaining_seconds": entry.remaining_seconds,
+                "ttl_remaining_sec": entry.remaining_seconds,
+                "endpoint": "hexgate-rs",
+            }),
+        ));
     }
+
+    // Collect LIVE non-115 multi-cloud direct URL cache entries and prune expired ones.
+    let now_inst = Instant::now();
+    let now_utc = Utc::now();
+    let mut expired_non115_keys: Vec<String> = Vec::new();
+    let mut non115_live_count: usize = 0;
+
+    for entry_ref in state.non115_url_cache.iter() {
+        let key = entry_ref.key().clone();
+        let cached = entry_ref.value();
+        if now_inst >= cached.expires_at {
+            expired_non115_keys.push(key);
+            continue;
+        }
+        non115_live_count += 1;
+
+        let mut parts = key.splitn(3, '|');
+        let key_storage = parts.next().unwrap_or("").trim();
+        let key_path = parts.next().unwrap_or("").trim();
+        let key_ua = parts.next().unwrap_or("").trim();
+        let res = &cached.resolution;
+
+        let driver_name = if !key_storage.is_empty() {
+            key_storage.to_owned()
+        } else if !res.account_name.trim().is_empty() {
+            res.account_name.clone()
+        } else if !res.driver_type.trim().is_empty() {
+            res.driver_type.clone()
+        } else {
+            "storage".to_owned()
+        };
+        let account_name = if !res.account_name.trim().is_empty() {
+            res.account_name.clone()
+        } else {
+            driver_name.clone()
+        };
+        let driver_type = if !res.driver_type.trim().is_empty() {
+            res.driver_type.clone()
+        } else {
+            "storage".to_owned()
+        };
+        let source = if !key_path.is_empty() {
+            format!("storage:{driver_name}:{key_path}")
+        } else if !res.pick_code.trim().is_empty() {
+            format!("pickcode:{}", res.pick_code)
+        } else {
+            key.clone()
+        };
+        let file_name = if !res.file_name.trim().is_empty() {
+            res.file_name.clone()
+        } else {
+            non115_cache_basename(key_path, &res.url)
+        };
+        let display_name = if !file_name.is_empty() {
+            file_name.clone()
+        } else if !key_path.is_empty() {
+            key_path.to_owned()
+        } else {
+            key.clone()
+        };
+        let user_agent = if !key_ua.is_empty() {
+            key_ua.to_owned()
+        } else {
+            res.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let cdn_host = reqwest::Url::parse(&res.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let trace = if !res.trace.trim().is_empty() {
+            res.trace.clone()
+        } else {
+            format!("cache:non115:{driver_name}")
+        };
+
+        if !needle.is_empty()
+            && !key.to_ascii_lowercase().contains(&needle)
+            && !display_name.to_ascii_lowercase().contains(&needle)
+            && !file_name.to_ascii_lowercase().contains(&needle)
+            && !res.pick_code.to_ascii_lowercase().contains(&needle)
+            && !account_name.to_ascii_lowercase().contains(&needle)
+            && !driver_name.to_ascii_lowercase().contains(&needle)
+            && !driver_type.to_ascii_lowercase().contains(&needle)
+            && !cdn_host.to_ascii_lowercase().contains(&needle)
+            && !user_agent.to_ascii_lowercase().contains(&needle)
+            && !source.to_ascii_lowercase().contains(&needle)
+        {
+            continue;
+        }
+
+        let elapsed = now_inst.saturating_duration_since(cached.created_at);
+        let remaining = cached.expires_at.saturating_duration_since(now_inst);
+        let total_ttl = cached.expires_at.saturating_duration_since(cached.created_at);
+        let created_at_dt = now_utc - chrono::Duration::from_std(elapsed).unwrap_or_default();
+        let expires_at_dt = now_utc + chrono::Duration::from_std(remaining).unwrap_or_default();
+        let ttl_seconds = total_ttl.as_secs() as i64;
+        let remaining_seconds = remaining.as_secs() as i64;
+
+        let key_sort = key.clone();
+        sortable_items.push((
+            created_at_dt,
+            key_sort,
+            json!({
+                "key": key,
+                "display_name": display_name,
+                "file_name": file_name,
+                "source": source,
+                "pick_code": res.pick_code,
+                "url": res.url,
+                "user_agent": user_agent,
+                "ua_hash": "",
+                "driver_name": driver_name,
+                "driver_type": driver_type,
+                "account_name": account_name,
+                "cdn_host": cdn_host,
+                "trace": trace,
+                "created_at": created_at_dt.to_rfc3339(),
+                "expires_at": expires_at_dt.to_rfc3339(),
+                "ttl_seconds": ttl_seconds,
+                "remaining_seconds": remaining_seconds,
+                "ttl_remaining_sec": remaining_seconds,
+                "endpoint": "hexgate-rs",
+            }),
+        ));
+    }
+    for exp_key in expired_non115_keys {
+        state.non115_url_cache.remove(&exp_key);
+    }
+
+    // Sort newest first, breaking ties by key ascending (matching Go direct_cache.go).
+    sortable_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let items: Vec<Value> = sortable_items.into_iter().map(|(_, _, v)| v).collect();
 
     let pool_stats = state.pool115.stats();
     let count = items.len();
@@ -2690,6 +2930,7 @@ async fn direct_cache_list(
         "reachable_endpoints": 1,
         "total_endpoints": 1,
         "count": count,
+        "non115_count": non115_live_count,
         "items": items,
         "cache_ttl": cache_ttl,
         "playback_preheat": playback_preheat,
@@ -2710,7 +2951,9 @@ async fn direct_cache_delete_query_or_all(
     }
 
     // Clear ONLY in-memory live direct URL caches (NEVER truncate/delete SQLite `path_pickcode`).
-    let removed = state.pool115.clear_direct_cache();
+    let removed_115 = state.pool115.clear_direct_cache();
+    let removed_non115 = state.clear_non115_url_cache();
+    let removed = removed_115 + removed_non115;
     state.emby_source_cache.clear();
     state.emby_item_user_cache.clear();
     state.emit_topic_event(
@@ -2739,7 +2982,7 @@ async fn direct_cache_delete_by_path(
 }
 
 /// Precision single-key direct cache deletion: evicts ONLY the targeted in-memory direct URL entry
-/// (exact key first, then pickcode fallback) and NEVER deletes from SQLite `path_pickcode`.
+/// (exact key first, then pickcode/non-115 source fallback) and NEVER deletes from SQLite `path_pickcode`.
 async fn delete_single_direct_cache_key(state: &AppState, raw_key: &str) -> Json<Value> {
     let key = raw_key.trim();
     let mut removed: usize = 0;
@@ -2748,6 +2991,31 @@ async fn delete_single_direct_cache_key(state: &AppState, raw_key: &str) -> Json
         removed += 1;
     } else {
         removed += state.pool115.evict_direct_cache_by_pickcode(key);
+    }
+
+    // Evict matching live non-115 URL cache entry (exact key, leading-slash-stripped key, or `storage:<name>:<path>`).
+    if state.non115_url_cache.remove(key).is_some() {
+        removed += 1;
+    } else if let Some(stripped) = key.strip_prefix('/')
+        && state.non115_url_cache.remove(stripped).is_some()
+    {
+        removed += 1;
+    } else if let Some(rest) = key.strip_prefix("storage:")
+        && let Some((storage_part, path_part)) = rest.split_once(':')
+    {
+        let exact_no_ua = format!("{storage_part}|{path_part}");
+        let with_ua_prefix = format!("{exact_no_ua}|");
+        let matching_keys: Vec<String> = state
+            .non115_url_cache
+            .iter()
+            .filter(|e| e.key() == &exact_no_ua || e.key().starts_with(&with_ua_prefix))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in matching_keys {
+            if state.non115_url_cache.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
     }
 
     // Also clear matching ephemeral in-memory Emby source resolution entries (never SQLite path_pickcode).
@@ -3219,24 +3487,35 @@ async fn cancel_task_by_type(
     let runtime_cancelled = state.runtime_tasks.cancel_kind(kind);
     let cancelled_count = organizer_token_cancelled.max(runtime_cancelled);
     let cancelled = cancelled_count > 0;
-    if cancelled {
-        state.emit_system_log(
-            "info",
-            kind.as_str(),
-            format!("已请求取消 {} 个 {} 任务", cancelled_count, kind.as_str()),
-            None,
-        );
+    if !cancelled {
+        let err_msg = match kind {
+            TaskKind::Strm => "没有 STRM 生成任务正在运行",
+            TaskKind::Upload => "没有上传任务正在运行",
+            TaskKind::Organize => "没有识别整理任务正在运行",
+        };
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": err_msg,
+                "type": task_type,
+                "cancelled": false,
+                "cancelled_count": 0,
+                "message": err_msg,
+            })),
+        )
+            .into_response();
     }
-    let message = if cancelled {
-        "停止请求已发送"
-    } else {
-        "没有正在运行的任务"
-    };
+    state.emit_system_log(
+        "info",
+        kind.as_str(),
+        format!("已请求取消 {} 个 {} 任务", cancelled_count, kind.as_str()),
+        None,
+    );
     Json(json!({
         "type": task_type,
-        "cancelled": cancelled,
+        "cancelled": true,
         "cancelled_count": cancelled_count,
-        "message": message,
+        "message": "停止请求已发送",
     }))
     .into_response()
 }
@@ -3267,17 +3546,37 @@ async fn cancel_indexed_task(
             }
         }
     }
-    let message = if cancelled {
-        "停止请求已发送"
-    } else {
-        "任务未在运行"
-    };
+    if !cancelled {
+        let err_msg = match kind {
+            TaskKind::Strm => "没有 STRM 生成任务正在运行",
+            TaskKind::Upload => "任务未在运行",
+            TaskKind::Organize => "没有识别整理任务正在运行",
+        };
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": err_msg,
+                "type": task_type,
+                "index": index,
+                "task_id": tid,
+                "cancelled": false,
+                "message": err_msg,
+            })),
+        )
+            .into_response();
+    }
+    state.emit_system_log(
+        "info",
+        kind.as_str(),
+        format!("已发送停止信号，正在中止 {} 任务 #{}", kind.as_str(), index),
+        None,
+    );
     Json(json!({
         "type": task_type,
         "index": index,
         "task_id": tid,
-        "cancelled": cancelled,
-        "message": message,
+        "cancelled": true,
+        "message": "停止请求已发送",
     }))
     .into_response()
 }
@@ -3352,6 +3651,46 @@ async fn run_indexed_task(
     }
 }
 
+fn effective_strm_output_dir(task: &StrmTaskConfig, global_cfg: &StrmConfig) -> String {
+    let task_dir = task.output_dir.trim();
+    if !task_dir.is_empty() {
+        task_dir.to_owned()
+    } else if !global_cfg.output_dir.trim().is_empty() {
+        global_cfg.output_dir.trim().to_owned()
+    } else {
+        "./data/strm".to_owned()
+    }
+}
+
+fn resolve_strm_account_key(
+    state: &AppState,
+    task: &StrmTaskConfig,
+    driver: &dyn StorageDriver,
+) -> String {
+    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+        let cookies_cfg = state.config.read().cookies.clone();
+        let target_name = task.storage_name.trim();
+        let matched = if !target_name.is_empty() && !target_name.eq_ignore_ascii_case("115") {
+            cookies_cfg
+                .main_cookies
+                .iter()
+                .find(|a| a.enabled && a.name.trim().eq_ignore_ascii_case(target_name))
+        } else {
+            cookies_cfg
+                .main_cookies
+                .iter()
+                .find(|a| a.enabled && !a.cookie.trim().is_empty())
+        };
+        if let Some(acct) = matched {
+            let qk = acct.quota_key();
+            if !qk.trim().is_empty() {
+                return qk;
+            }
+        }
+    }
+    resolve_account_key("", driver)
+}
+
 async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
     let (task, strm_cfg, system_host, lux_cfg, emby_cfg) = {
         let cfg = state.config.read();
@@ -3396,52 +3735,81 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
         Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
     };
 
+    let effective_output_dir = effective_strm_output_dir(&task, &strm_cfg);
+    let account_key = resolve_strm_account_key(&state, &task, driver.as_ref());
+    let scoped_key = scoped_baseline_task_key(&account_key, &task.name);
+
     let bg_state = state.clone();
     let bg_task_name = task_name.clone();
     let bg_task_id = task_id.clone();
     tokio::spawn(async move {
         handle.set_current_item(&task.path, "正在扫描目录并生成 STRM...");
+        let all_output_dirs: Vec<String> = strm_cfg
+            .tasks
+            .iter()
+            .map(|t| effective_strm_output_dir(t, &strm_cfg))
+            .collect();
         let opts = StrmRunOptions {
-            all_output_dirs: strm_cfg
-                .tasks
-                .iter()
-                .map(|t| t.output_dir.clone())
-                .filter(|d| !d.trim().is_empty())
-                .collect(),
+            all_output_dirs,
             cancel: Some(handle.cancel_token().subscribe()),
+            account_key: Some(account_key.clone()),
+            baseline_task_key: Some(scoped_key),
             system_host,
-            ..Default::default()
+            redirect_port: 0,
         };
         let scope = binding_scope_for_strm_task(index);
-        let bg_gen = bg_state
+        let scoped_gen = bg_state
             .store
             .get_binding_generation(&scope)
             .await
-            .ok()
-            .filter(|&g| g > 0)
-            .unwrap_or(1);
+            .unwrap_or(0);
+        let bg_gen = bg_state.strm.resolve_binding_generation(scoped_gen).await;
 
         match bg_state
             .strm
-            .run_task_with_options(driver, &strm_cfg, &task, bg_gen, opts)
+            .run_task_with_options(driver.clone(), &strm_cfg, &task, bg_gen, opts)
             .await
         {
             Ok(report) => {
                 if handle.is_cancelled() {
                     handle.mark_cancelled(format!("STRM 任务「{bg_task_name}」已取消"));
                 } else {
+                    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+                        let has_cursor = bg_state
+                            .store
+                            .get_life_event_state(&account_key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| !s.cursor.trim().is_empty());
+                        if !has_cursor {
+                            let seed_cursor = match driver.list_changes(0, 1).await {
+                                Ok(ev) if !ev.is_empty() && ev[0].id > 0 => {
+                                    format!("id:{}", ev[0].id)
+                                }
+                                Ok(ev) if !ev.is_empty() && ev[0].update_time > 0 => {
+                                    ev[0].update_time.to_string()
+                                }
+                                _ => Utc::now().timestamp().to_string(),
+                            };
+                            let _ = bg_state
+                                .store
+                                .upsert_life_event_state(&account_key, bg_gen, &seed_cursor, 0, "")
+                                .await;
+                        }
+                    }
                     handle.set_total(report.total_remote_files, 0);
                     handle.advance(
                         report.strm_written + report.strm_unchanged,
                         0,
-                        &task.output_dir,
+                        &effective_output_dir,
                     );
                     if report.strm_written > 0 || report.orphans_deleted > 0 {
                         if lux_cfg.enabled {
                             let _ = bg_state.notifier.notify_lux(&lux_cfg, None).await;
                         }
                         if !emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty() {
-                            let paths = vec![task.output_dir.clone()];
+                            let paths = vec![effective_output_dir.clone()];
                             let _ = bg_state.notifier.notify_emby_paths(&emby_cfg, &paths).await;
                         }
                     }
@@ -4457,7 +4825,7 @@ struct UploadRecordsQueryParams {
     #[serde(default)]
     status: String,
     #[serde(default)]
-    exclude_status: String,
+    exclude_status: Option<String>,
     #[serde(default = "default_i64_one")]
     page: i64,
     #[serde(default = "default_upload_limit")]
@@ -4478,12 +4846,19 @@ async fn list_upload_records(
 ) -> Response {
     let page = q.page.max(1);
     let limit = q.limit.clamp(1, 200);
+    let status_trimmed = q.status.trim();
+    let exclude_status = match q.exclude_status.as_deref() {
+        Some(explicit) => {
+            let trimmed = explicit.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        None => status_trimmed.is_empty().then(|| "skipped".to_owned()),
+    };
     let db_q = UploadRecordQuery {
         task_name: (!q.task_name.trim().is_empty()).then(|| q.task_name.trim().to_owned()),
         driver_name: (!q.driver_name.trim().is_empty()).then(|| q.driver_name.trim().to_owned()),
-        status: (!q.status.trim().is_empty()).then(|| q.status.trim().to_owned()),
-        exclude_status: (!q.exclude_status.trim().is_empty())
-            .then(|| q.exclude_status.trim().to_owned()),
+        status: (!status_trimmed.is_empty()).then(|| status_trimmed.to_owned()),
+        exclude_status,
         page: Some(page),
         limit: Some(limit),
     };
@@ -4537,7 +4912,9 @@ async fn clear_upload_records(
     Json(json!({ "deleted": deleted })).into_response()
 }
 
-/// Retry a single upload record using its ACTUAL recorded `driver_name` (never hardcoded `"115"`).
+/// Retry a single upload record using its ACTUAL recorded `driver_name` (never hardcoded `"115"`),
+/// enforcing Go-parity retryability guards and full task policy options (`delete_after_upload`,
+/// `local_root`, `generate_strm`, `strm_task_index`, and `PostUploadHook`).
 async fn retry_upload_record(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -4549,19 +4926,41 @@ async fn retry_upload_record(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    if !is_retryable_upload_record(&record.status, &record.message) {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "只有失败记录或远程目录不存在的跳过记录可以重试",
+        );
+    }
+
+    let matched_task = {
+        let cfg = state.config.read();
+        let rec_task = record.task_name.trim();
+        if rec_task.is_empty() {
+            None
+        } else {
+            cfg.upload
+                .tasks
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.name.trim() == rec_task)
+                .or_else(|| {
+                    cfg.upload
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .find(|(_, t)| t.name.trim().eq_ignore_ascii_case(rec_task))
+                })
+                .map(|(idx, t)| (idx, t.clone()))
+        }
+    };
+
     let target_driver_name = if !record.driver_name.trim().is_empty() {
         record.driver_name.trim().to_owned()
+    } else if let Some((_, ref task)) = matched_task {
+        task.effective_driver_name().trim().to_owned()
     } else {
-        // Fallback to the configured upload task's `account_name` if the row omitted driver_name
-        state
-            .config
-            .read()
-            .upload
-            .tasks
-            .iter()
-            .find(|t| t.name == record.task_name)
-            .map(|t| t.account_name.trim().to_owned())
-            .unwrap_or_default()
+        String::new()
     };
 
     let Some(driver) = resolve_storage_driver(&state, &target_driver_name) else {
@@ -4578,12 +4977,58 @@ async fn retry_upload_record(
         );
     };
 
-    match state.upload.retry_record(driver, id).await {
+    let retry_opts = match matched_task {
+        Some((task_idx, task_cfg)) => {
+            let delete_after = task_cfg.delete_after_upload;
+            let local_dir = task_cfg.local_dir.trim().to_owned();
+            let gen_strm = task_cfg.generate_strm;
+            let strm_idx = task_cfg.strm_task_index;
+            let mut opts = UploadRetryOptions::from_task(task_idx, task_cfg)
+                .with_delete_after_upload(delete_after)
+                .with_generate_strm(gen_strm)
+                .with_strm_task_index(strm_idx);
+            if !local_dir.is_empty() {
+                opts = opts.with_local_root(local_dir);
+            }
+            opts
+        }
+        None => UploadRetryOptions::default(),
+    };
+
+    match state
+        .upload
+        .retry_record_with_options(driver, id, retry_opts)
+        .await
+    {
         Ok(res) => {
+            let label = if !record.file_name.trim().is_empty() {
+                record.file_name.as_str()
+            } else {
+                record.file_path.as_str()
+            };
+            state.emit_system_log(
+                "info",
+                "upload",
+                format!("已重新触发上传记录 #{id}：「{label}」"),
+                Some(json!({
+                    "action": "upload.record_retry",
+                    "record_id": id,
+                    "task_name": record.task_name,
+                    "remote_path": record.remote_path,
+                })),
+            );
             state.emit_topic_event("downloads", json!({ "upload_retried": id }));
             Json(res).into_response()
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("正在运行") || msg.contains("正在重试") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(status, msg)
+        }
     }
 }
 
@@ -5069,5 +5514,557 @@ mod tests {
         assert_eq!(reset_json["reset"], true);
         assert_eq!(reset_json["baselines_cleared"], 1);
         assert!(state.store.list_strm_baselines().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_cache_lists_deletes_single_and_clears_all_non115_entries() {
+        use crate::state::CachedNon115Url;
+        use hexgate_core::StreamResolution;
+
+        let (_dir, state, app, tok) = setup().await;
+        let now = Instant::now();
+        let key_alist = "alist1|/Movies/Dune.2024.mkv|Infuse/8.0".to_owned();
+        let key_dav = "dav1|/Series/S01E01.mkv|VLC/3.0".to_owned();
+        state.non115_url_cache.insert(
+            key_alist.clone(),
+            CachedNon115Url {
+                resolution: StreamResolution {
+                    url: "https://cdn.alist.example/dl/Dune.2024.mkv".into(),
+                    file_name: "Dune.2024.mkv".into(),
+                    pick_code: String::new(),
+                    account_name: "alist1".into(),
+                    driver_type: "openlist".into(),
+                    cache_hit: false,
+                    trace: "driver:alist1".into(),
+                    headers: HashMap::new(),
+                },
+                created_at: now,
+                expires_at: now + Duration::from_secs(300),
+            },
+        );
+        state.non115_url_cache.insert(
+            key_dav.clone(),
+            CachedNon115Url {
+                resolution: StreamResolution {
+                    url: "https://dav.example/Series/S01E01.mkv".into(),
+                    file_name: "S01E01.mkv".into(),
+                    pick_code: String::new(),
+                    account_name: "dav1".into(),
+                    driver_type: "webdav".into(),
+                    cache_hit: false,
+                    trace: "driver:dav1".into(),
+                    headers: HashMap::new(),
+                },
+                created_at: now,
+                expires_at: now + Duration::from_secs(300),
+            },
+        );
+        // Expired entry should be skipped and pruned
+        state.non115_url_cache.insert(
+            "dav1|/Expired.mkv|VLC/3.0".into(),
+            CachedNon115Url {
+                resolution: StreamResolution {
+                    url: "https://dav.example/Expired.mkv".into(),
+                    file_name: "Expired.mkv".into(),
+                    driver_type: "webdav".into(),
+                    ..Default::default()
+                },
+                created_at: now - Duration::from_secs(600),
+                expires_at: now - Duration::from_secs(1),
+            },
+        );
+
+        // 1. Listing includes live non115_url_cache entries and accurate counts
+        let (st_list, raw_list) =
+            call_api_raw(&app, "GET", "/api/playback/direct-cache", Some(&tok), None).await;
+        assert_eq!(st_list, StatusCode::OK, "raw_list={raw_list}");
+        let j_list: Value = serde_json::from_str(&raw_list).unwrap();
+        assert_eq!(j_list["count"], 2);
+        assert_eq!(j_list["non115_count"], 2);
+        let items = j_list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let dune = items.iter().find(|it| it["key"] == key_alist).unwrap();
+        assert_eq!(dune["file_name"], "Dune.2024.mkv");
+        assert_eq!(dune["driver_name"], "alist1");
+        assert_eq!(dune["driver_type"], "openlist");
+        assert_eq!(dune["cdn_host"], "cdn.alist.example");
+        assert_eq!(dune["source"], "storage:alist1:/Movies/Dune.2024.mkv");
+
+        // Filter via ?q= matches non-115 entries
+        let (st_q, raw_q) = call_api_raw(
+            &app,
+            "GET",
+            "/api/playback/direct-cache?q=openlist",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_q, StatusCode::OK);
+        let j_q: Value = serde_json::from_str(&raw_q).unwrap();
+        assert_eq!(j_q["count"], 1);
+        assert_eq!(j_q["items"][0]["key"], key_alist);
+
+        // 2. Single-key deletion via DELETE /api/playback/direct-cache/{*key}
+        let encoded_key = urlencoding::encode(&key_alist);
+        let (st_del1, raw_del1) = call_api_raw(
+            &app,
+            "DELETE",
+            &format!("/api/playback/direct-cache/{encoded_key}"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_del1, StatusCode::OK, "raw_del1={raw_del1}");
+        let j_del1: Value = serde_json::from_str(&raw_del1).unwrap();
+        assert_eq!(j_del1["removed"], 1);
+        assert!(!state.non115_url_cache.contains_key(&key_alist));
+        assert!(state.non115_url_cache.contains_key(&key_dav));
+
+        // 3. Clear-all via DELETE /api/playback/direct-cache clears remaining non115_url_cache
+        let (st_clear, raw_clear) = call_api_raw(
+            &app,
+            "DELETE",
+            "/api/playback/direct-cache",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_clear, StatusCode::OK, "raw_clear={raw_clear}");
+        let j_clear: Value = serde_json::from_str(&raw_clear).unwrap();
+        assert_eq!(j_clear["removed"], 1);
+        assert!(state.non115_url_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn open115_authorize_url_auto_derives_redirect_uri_from_headers() {
+        let (_dir, state, app, tok) = setup().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.open_platform.client_id = "cid-auto".into();
+            cfg.open_platform.redirect_uri.clear();
+        }
+
+        // 1. Plain Host header -> http://<Host>/api/115/open/callback
+        let req_host = Request::builder()
+            .method("GET")
+            .uri("/api/115/open/authorize_url")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::HOST, "192.168.1.50:2084")
+            .body(Body::empty())
+            .unwrap();
+        let resp_host = app.clone().oneshot(req_host).await.unwrap();
+        assert_eq!(resp_host.status(), StatusCode::OK);
+        let body_host = axum::body::to_bytes(resp_host.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let j_host: Value = serde_json::from_slice(&body_host).unwrap();
+        assert_eq!(
+            j_host["redirect_uri"],
+            "http://192.168.1.50:2084/api/115/open/callback"
+        );
+
+        // 2. X-Forwarded-Proto + X-Forwarded-Host -> https://<X-Forwarded-Host>/api/115/open/callback
+        let req_fwd = Request::builder()
+            .method("GET")
+            .uri("/api/115/open/authorize_url")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::HOST, "127.0.0.1:2084")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "hexgate.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp_fwd = app.clone().oneshot(req_fwd).await.unwrap();
+        assert_eq!(resp_fwd.status(), StatusCode::OK);
+        let body_fwd = axum::body::to_bytes(resp_fwd.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let j_fwd: Value = serde_json::from_slice(&body_fwd).unwrap();
+        assert_eq!(
+            j_fwd["redirect_uri"],
+            "https://hexgate.example.com/api/115/open/callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_records_excludes_skipped_by_default_unless_explicit() {
+        use hexgate_db::UploadRecordRow;
+
+        let (_dir, state, app, tok) = setup().await;
+        for (name, status, msg) in [
+            ("done.mkv", "uploaded", "ok"),
+            ("fail.mkv", "failed", "network error"),
+            ("skip.mkv", "skipped", "already exists"),
+        ] {
+            state
+                .store
+                .insert_upload_record(&UploadRecordRow {
+                    id: 0,
+                    task_name: "MoviesUpload".into(),
+                    driver_name: "115".into(),
+                    binding_generation: 1,
+                    file_name: name.into(),
+                    file_path: format!("/local/{name}"),
+                    remote_path: format!("/Movies/{name}"),
+                    file_size: 1024,
+                    sha1: String::new(),
+                    ed2k: String::new(),
+                    status: status.into(),
+                    upload_type: String::new(),
+                    message: msg.into(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // Default ("All" tab): omits skipped rows
+        let (st_all, raw_all) =
+            call_api_raw(&app, "GET", "/api/upload/records", Some(&tok), None).await;
+        assert_eq!(st_all, StatusCode::OK, "raw_all={raw_all}");
+        let j_all: Value = serde_json::from_str(&raw_all).unwrap();
+        assert_eq!(j_all["total"], 2);
+        let recs_all = j_all["records"].as_array().unwrap();
+        assert!(recs_all.iter().all(|r| r["status"] != "skipped"));
+
+        // Explicit status=skipped returns skipped rows
+        let (st_skip, raw_skip) = call_api_raw(
+            &app,
+            "GET",
+            "/api/upload/records?status=skipped",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_skip, StatusCode::OK);
+        let j_skip: Value = serde_json::from_str(&raw_skip).unwrap();
+        assert_eq!(j_skip["total"], 1);
+        assert_eq!(j_skip["records"][0]["file_name"], "skip.mkv");
+
+        // Explicit empty exclude_status= returns ALL rows including skipped
+        let (st_inc, raw_inc) = call_api_raw(
+            &app,
+            "GET",
+            "/api/upload/records?exclude_status=",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_inc, StatusCode::OK);
+        let j_inc: Value = serde_json::from_str(&raw_inc).unwrap();
+        assert_eq!(j_inc["total"], 3);
+    }
+
+    struct MockRetryableDriver {
+        name: String,
+    }
+
+    #[async_trait]
+    impl StorageDriver for MockRetryableDriver {
+        fn kind(&self) -> VfsKind {
+            VfsKind::P115
+        }
+        fn account_name(&self) -> &str {
+            &self.name
+        }
+        async fn list_dir(&self, _dir_id: &str) -> HexResult<Vec<VfsFile>> {
+            Ok(vec![])
+        }
+        async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+            Ok(VfsFile {
+                id: "cid_movies".into(),
+                name: "Movies".into(),
+                path: normalize_cloud_path(path),
+                is_dir: true,
+                ..Default::default()
+            })
+        }
+        async fn mkdir(&self, _parent_id: &str, name: &str) -> HexResult<String> {
+            Ok(format!("cid_{name}"))
+        }
+        async fn list_flat_tree(
+            &self,
+            _dir_id: &str,
+            _root_path: &str,
+            _max_depth: Option<u8>,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(vec![VfsFile {
+                id: "f_1".into(),
+                parent_id: "cid_movies".into(),
+                name: "Interstellar.2014.mkv".into(),
+                path: "/Movies/Interstellar.2014.mkv".into(),
+                size: 4096,
+                is_dir: false,
+                pick_code: "pc_interstellar".into(),
+                ..Default::default()
+            }])
+        }
+        async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> HexResult<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn batch_rename(&self, _renames: &HashMap<String, String>) -> HexResult<()> {
+            Ok(())
+        }
+        async fn move_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn copy_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+            Ok(Vec::new())
+        }
+        async fn upload_file(
+            &self,
+            local_path: &std::path::Path,
+            remote_dir_id: &str,
+            remote_name: &str,
+        ) -> HexResult<UploadOutcome> {
+            let size = std::fs::metadata(local_path).map(|m| m.len() as i64).unwrap_or(0);
+            Ok(UploadOutcome {
+                rapid: false,
+                file_name: remote_name.to_owned(),
+                file_size: size,
+                sha1: "AABBCCDD".into(),
+                remote_dir_id: remote_dir_id.to_owned(),
+                pick_code: Some("pc_retried".into()),
+            })
+        }
+        async fn space_info(&self) -> HexResult<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+    }
+
+    struct CapturePostUploadHook {
+        events: StdMutex<Vec<hexgate_upload::PostUploadEvent>>,
+    }
+
+    #[async_trait]
+    impl hexgate_upload::PostUploadHook for CapturePostUploadHook {
+        async fn on_upload_completed(&self, event: hexgate_upload::PostUploadEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_upload_record_checks_retryability_and_honors_task_options_and_post_hook() {
+        use hexgate_core::UploadTaskConfig;
+        use hexgate_db::UploadRecordRow;
+
+        let (dir, state, app, tok) = setup().await;
+        let local_root = dir.path().join("upload_src");
+        let sub_dir = local_root.join("MovieSub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let file_path = sub_dir.join("retry_me.mkv");
+        std::fs::write(&file_path, b"video-data-for-retry").unwrap();
+
+        state
+            .drivers
+            .register("115", Arc::new(MockRetryableDriver { name: "115".into() }));
+        let hook = Arc::new(CapturePostUploadHook {
+            events: StdMutex::new(Vec::new()),
+        });
+        state.upload.add_post_upload_hook(hook.clone());
+
+        {
+            let mut cfg = state.config.write();
+            cfg.upload.tasks = vec![UploadTaskConfig {
+                name: "AutoDelTask".into(),
+                enabled: true,
+                local_dir: local_root.to_string_lossy().into_owned(),
+                remote_dir: "/Movies".into(),
+                account_name: "115".into(),
+                delete_after_upload: true,
+                generate_strm: true,
+                strm_task_index: 2,
+                ..Default::default()
+            }];
+        }
+
+        // 1. Non-retryable "uploaded" record -> 400 Bad Request
+        let uploaded_id = state
+            .store
+            .insert_upload_record(&UploadRecordRow {
+                id: 0,
+                task_name: "AutoDelTask".into(),
+                driver_name: "115".into(),
+                binding_generation: 1,
+                file_name: "done.mkv".into(),
+                file_path: file_path.to_string_lossy().into_owned(),
+                remote_path: "/Movies/done.mkv".into(),
+                file_size: 20,
+                sha1: String::new(),
+                ed2k: String::new(),
+                status: "uploaded".into(),
+                upload_type: "normal".into(),
+                message: "ok".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let (st_bad, _) = call_api_raw(
+            &app,
+            "POST",
+            &format!("/api/upload/records/{uploaded_id}/retry"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+        // 2. Retryable "skipped" record with "远程目录不存在" -> succeeds, deletes local file & prunes dir, fires PostUploadHook
+        let retry_id = state
+            .store
+            .insert_upload_record(&UploadRecordRow {
+                id: 0,
+                task_name: "AutoDelTask".into(),
+                driver_name: "115".into(),
+                binding_generation: 1,
+                file_name: "retry_me.mkv".into(),
+                file_path: file_path.to_string_lossy().into_owned(),
+                remote_path: "/Movies/MovieSub/retry_me.mkv".into(),
+                file_size: 20,
+                sha1: String::new(),
+                ed2k: String::new(),
+                status: "skipped".into(),
+                upload_type: String::new(),
+                message: "远程目录不存在".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let (st_ok, raw_ok) = call_api_raw(
+            &app,
+            "POST",
+            &format!("/api/upload/records/{retry_id}/retry"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "raw_ok={raw_ok}");
+        assert!(
+            !file_path.exists(),
+            "delete_after_upload from UploadTaskConfig must delete local file on retry"
+        );
+        assert!(
+            !sub_dir.exists(),
+            "empty parent subdir under local_root must be pruned after delete_after_upload"
+        );
+        assert!(local_root.exists(), "local_root boundary itself must remain");
+
+        let events = hook.events.lock().unwrap();
+        assert_eq!(events.len(), 1, "PostUploadHook must fire on retry");
+        assert_eq!(events[0].task_index, 0);
+        assert!(events[0].generate_strm);
+        assert_eq!(events[0].strm_task_index, 2);
+    }
+
+    #[tokio::test]
+    async fn manual_strm_run_uses_effective_output_dir_and_scoped_baseline_and_idle_cancel_is_409() {
+        let (dir, state, app, tok) = setup().await;
+
+        // 1. Idle cancel for STRM & Upload returns 409 Conflict matching Go
+        let (st_strm_cancel, raw_strm_cancel) =
+            call_api_raw(&app, "POST", "/api/tasks/strm/cancel", Some(&tok), None).await;
+        assert_eq!(
+            st_strm_cancel,
+            StatusCode::CONFLICT,
+            "raw={raw_strm_cancel}"
+        );
+        let j_sc: Value = serde_json::from_str(&raw_strm_cancel).unwrap();
+        assert!(j_sc["error"].as_str().unwrap_or("").contains("STRM"));
+
+        let (st_up_cancel, raw_up_cancel) = call_api_raw(
+            &app,
+            "POST",
+            "/api/tasks/upload/0/cancel",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_up_cancel, StatusCode::CONFLICT, "raw={raw_up_cancel}");
+        let j_uc: Value = serde_json::from_str(&raw_up_cancel).unwrap();
+        assert_eq!(j_uc["error"], "任务未在运行");
+
+        // 1b. Active running task cancel returns 200 OK with cancelled=true
+        let active_handle = state
+            .runtime_tasks
+            .start("upload:0", TaskKind::Upload, "RunningUpload", Some(0))
+            .unwrap();
+        let (st_up_active, raw_up_active) = call_api_raw(
+            &app,
+            "POST",
+            "/api/tasks/upload/0/cancel",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_up_active, StatusCode::OK, "raw={raw_up_active}");
+        let j_ua: Value = serde_json::from_str(&raw_up_active).unwrap();
+        assert_eq!(j_ua["cancelled"], true);
+        assert!(active_handle.is_cancelled());
+        active_handle.mark_cancelled("cancelled in test");
+
+        // 2. Manual STRM run with empty task.output_dir uses global strm.output_dir & scoped baseline key
+        let global_out = dir.path().join("global_strm_out");
+        std::fs::create_dir_all(&global_out).unwrap();
+        state
+            .drivers
+            .register("115", Arc::new(MockRetryableDriver { name: "115".into() }));
+        {
+            let mut cfg = state.config.write();
+            cfg.system.host = "127.0.0.1".into();
+            cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "main115".into(),
+                cookie: "UID=778899_A1_1700000000; CID=c; SEID=s; KID=k".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+            cfg.strm.output_dir = global_out.to_string_lossy().into_owned();
+            cfg.strm.tasks = vec![StrmTaskConfig {
+                name: "MoviesTask".into(),
+                enabled: true,
+                path: "/Movies".into(),
+                output_dir: String::new(),
+                storage_name: "115".into(),
+                ..Default::default()
+            }];
+        }
+
+        let (st_run, raw_run) =
+            call_api_raw(&app, "POST", "/api/tasks/strm/0/run", Some(&tok), None).await;
+        assert_eq!(st_run, StatusCode::OK, "raw_run={raw_run}");
+
+        // Wait briefly for spawned STRM task to finish
+        for _ in 0..40 {
+            if !state.runtime_tasks.is_kind_running(TaskKind::Strm) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!state.runtime_tasks.is_kind_running(TaskKind::Strm));
+
+        // Verify .strm file written into global fallback output_dir (task_root "/Movies" stripped per strmpath rules)
+        let expected_strm = global_out.join("Interstellar.2014.strm");
+        assert!(
+            expected_strm.exists(),
+            "expected STRM at {} via effective_output_dir fallback",
+            expected_strm.display()
+        );
+        let snap = state.runtime_tasks.get("strm:0").unwrap();
+        assert_eq!(snap.current_item, global_out.to_string_lossy());
+
+        // Verify incremental baseline was persisted under scoped baseline_task_key (`uid:778899::MoviesTask`)
+        let baselines = state.store.list_strm_baselines().await.unwrap();
+        assert_eq!(baselines.len(), 1);
+        assert_eq!(baselines[0].account_key, "uid:778899");
+        assert_eq!(baselines[0].task_key, "uid:778899::MoviesTask");
+        assert_eq!(baselines[0].output_dir, global_out.to_string_lossy());
     }
 }

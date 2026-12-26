@@ -931,9 +931,13 @@ impl FileManagerService {
         self.list_with_cache(storage, path, force_refresh).await
     }
 
-    /// List a remote directory using L1 memory cache -> SQLite persistent `remote_dir_cache` /
-    /// `remote_folder_cache` / `remote_file_cache` -> live cloud driver, returning genuine
-    /// `cached: true/false` metadata and persisting fresh listings into SQLite across restarts.
+    /// List a remote directory using L1 memory cache -> SQLite persistent `remote_file_dir_cache` /
+    /// `remote_file_cache` -> live cloud driver, returning genuine `cached: true/false` metadata
+    /// and persisting fresh listings into SQLite across restarts.
+    ///
+    /// Note: Matches Go `list115ManagedFiles` / `loadManaged115FileCache` — a full directory
+    /// listing MUST NOT fall back to the folders-only `remote_folder_cache`, which would hide
+    /// files. `remote_dir_cache` is only reused for resolving the folder ID before a live fetch.
     pub async fn list_with_cache(
         &self,
         storage: &str,
@@ -969,82 +973,46 @@ impl FileManagerService {
 
         // 2. L2 SQLite persistent cache (survives restarts)
         let store = self.store();
-        if !force_refresh {
-            if let Ok(Some(file_dir)) = store
+        if !force_refresh
+            && let Ok(Some(file_dir)) = store
                 .get_remote_file_dir_cache(&driver_key, &norm_key)
                 .await
-                && let Ok(children) = store
-                    .list_remote_file_children(&driver_key, &norm_key)
-                    .await
-            {
-                let entries: Vec<VfsFile> = children
-                    .into_iter()
-                    .map(|r| VfsFile {
-                        id: r.file_id,
-                        parent_id: r.parent_id,
-                        name: r.name,
-                        path: r.path,
-                        size: r.size,
-                        is_dir: r.is_dir,
-                        pick_code: r.pick_code,
-                        sha1: r.sha1,
-                        thumb_url: String::new(),
-                        modified_at: (r.modified_at > 0)
-                            .then(|| chrono::DateTime::from_timestamp(r.modified_at, 0))
-                            .flatten(),
-                    })
-                    .collect();
-                self.insert_mem_list_cache(
-                    cache_key,
-                    entries.clone(),
-                    file_dir.folder_id.clone(),
-                    file_dir.updated_at.clone(),
-                    mem_ttl,
-                );
-                return Ok(CachedDirListing {
-                    entries,
-                    cached: true,
-                    cache_source: "sqlite".into(),
-                    dir_id: file_dir.folder_id,
-                    path: norm_key,
-                    updated_at: file_dir.updated_at,
-                });
-            }
-
-            if let Ok(Some(dir_row)) = store.get_remote_dir_cache(&driver_key, &norm_key).await
-                && let Ok(folders) = store
-                    .list_remote_folder_cache(&driver_key, &norm_key)
-                    .await
-                && !folders.is_empty()
-            {
-                let entries: Vec<VfsFile> = folders
-                    .into_iter()
-                    .map(|f| VfsFile {
-                        id: f.folder_id,
-                        parent_id: dir_row.folder_id.clone(),
-                        name: f.name,
-                        path: f.path,
-                        size: 0,
-                        is_dir: true,
-                        ..Default::default()
-                    })
-                    .collect();
-                self.insert_mem_list_cache(
-                    cache_key,
-                    entries.clone(),
-                    dir_row.folder_id.clone(),
-                    dir_row.updated_at.clone(),
-                    mem_ttl,
-                );
-                return Ok(CachedDirListing {
-                    entries,
-                    cached: true,
-                    cache_source: "sqlite".into(),
-                    dir_id: dir_row.folder_id,
-                    path: norm_key,
-                    updated_at: dir_row.updated_at,
-                });
-            }
+            && let Ok(children) = store
+                .list_remote_file_children(&driver_key, &norm_key)
+                .await
+        {
+            let entries: Vec<VfsFile> = children
+                .into_iter()
+                .map(|r| VfsFile {
+                    id: r.file_id,
+                    parent_id: r.parent_id,
+                    name: r.name,
+                    path: r.path,
+                    size: r.size,
+                    is_dir: r.is_dir,
+                    pick_code: r.pick_code,
+                    sha1: r.sha1,
+                    thumb_url: String::new(),
+                    modified_at: (r.modified_at > 0)
+                        .then(|| chrono::DateTime::from_timestamp(r.modified_at, 0))
+                        .flatten(),
+                })
+                .collect();
+            self.insert_mem_list_cache(
+                cache_key,
+                entries.clone(),
+                file_dir.folder_id.clone(),
+                file_dir.updated_at.clone(),
+                mem_ttl,
+            );
+            return Ok(CachedDirListing {
+                entries,
+                cached: true,
+                cache_source: "sqlite".into(),
+                dir_id: file_dir.folder_id,
+                path: norm_key,
+                updated_at: file_dir.updated_at,
+            });
         }
 
         // 3. Live driver fetch (reusing cached folder_id from remote_dir_cache when available)
@@ -3585,5 +3553,164 @@ mod tests {
             .await
             .unwrap();
         assert!(fm.purge_due_deletions(50).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn p1_11_full_dir_list_never_falls_back_to_folders_only_cache() {
+        struct MixedEntriesDriver {
+            list_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl StorageDriver for MixedEntriesDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "mock115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: "cid_movies".into(),
+                    name: "Movies".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                assert_eq!(dir_id, "cid_movies");
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![
+                    VfsFile {
+                        id: "cid_scifi".into(),
+                        parent_id: "cid_movies".into(),
+                        name: "SciFi".into(),
+                        path: "/Movies/SciFi".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    },
+                    VfsFile {
+                        id: "f_dune".into(),
+                        parent_id: "cid_movies".into(),
+                        name: "Dune.2021.mkv".into(),
+                        path: "/Movies/Dune.2021.mkv".into(),
+                        size: 4096,
+                        is_dir: false,
+                        pick_code: "pc_dune".into(),
+                        ..Default::default()
+                    },
+                ])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("cid_new".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let now_iso = Utc::now().to_rfc3339();
+
+        // Populate ONLY `remote_dir_cache` + `remote_folder_cache` (folders-only cache, e.g. from
+        // folder picker), leaving `remote_file_dir_cache` empty (miss).
+        store
+            .replace_remote_folder_children(
+                &RemoteDirCacheRow {
+                    id: 0,
+                    driver_name: "115".into(),
+                    driver_type: "115".into(),
+                    path: "/Movies".into(),
+                    folder_id: "cid_movies".into(),
+                    updated_at: now_iso.clone(),
+                },
+                &[RemoteFolderCacheRow {
+                    id: 0,
+                    driver_name: "115".into(),
+                    driver_type: "115".into(),
+                    parent_path: "/Movies".into(),
+                    path: "/Movies/SciFi".into(),
+                    folder_id: "cid_scifi".into(),
+                    name: "SciFi".into(),
+                    updated_at: now_iso,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .get_remote_file_dir_cache("115", "/Movies")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .list_remote_folder_cache("115", "/Movies")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let drv = Arc::new(MixedEntriesDriver {
+            list_calls: AtomicUsize::new(0),
+        });
+        let reg1 = DriverRegistry::new();
+        reg1.register("115", drv.clone());
+        let fm1 = FileManagerService::new(reg1, store.clone());
+
+        // Full directory listing MUST NOT be satisfied by folders-only `remote_folder_cache`:
+        // it must fetch from driver and return BOTH folder and file.
+        let listing = fm1.list_with_cache("115", "/Movies", false).await.unwrap();
+        assert!(!listing.cached);
+        assert_eq!(listing.cache_source, "live");
+        assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(listing.entries.len(), 2);
+        assert!(listing.entries.iter().any(|e| e.is_dir && e.name == "SciFi"));
+        assert!(listing
+            .entries
+            .iter()
+            .any(|e| !e.is_dir && e.name == "Dune.2021.mkv"));
+
+        // Now `remote_file_dir_cache` + `remote_file_cache` are populated; a fresh service instance
+        // (empty L1) serves BOTH folders and files from SQLite L2 without calling driver again.
+        let reg2 = DriverRegistry::new();
+        reg2.register("115", drv.clone());
+        let fm2 = FileManagerService::new(reg2, store.clone());
+        let cached_listing = fm2.list_with_cache("115", "/Movies", false).await.unwrap();
+        assert!(cached_listing.cached);
+        assert_eq!(cached_listing.cache_source, "sqlite");
+        assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cached_listing.entries.len(), 2);
+        assert!(cached_listing
+            .entries
+            .iter()
+            .any(|e| e.is_dir && e.name == "SciFi"));
+        assert!(cached_listing
+            .entries
+            .iter()
+            .any(|e| !e.is_dir && e.name == "Dune.2021.mkv"));
     }
 }

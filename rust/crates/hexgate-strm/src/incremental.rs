@@ -13,8 +13,8 @@ use crate::baseline::{
     ObservedFile,
 };
 use crate::generator::{
-    effective_cache_driver_name, vfs_file_to_remote_cache_row, StrmGeneratedEntry, StrmGenerator,
-    StrmRunOptions, StrmRunReport,
+    effective_cache_driver_name, effective_output_dir, vfs_file_to_remote_cache_row,
+    StrmGeneratedEntry, StrmGenerator, StrmRunOptions, StrmRunReport,
 };
 
 const INCREMENTAL_PAGE_LIMIT: usize = 500;
@@ -538,14 +538,8 @@ impl IncrementalSyncer {
         let all_output_dirs: Vec<String> = global_cfg
             .tasks
             .iter()
-            .map(|t| {
-                if !t.output_dir.trim().is_empty() {
-                    t.output_dir.clone()
-                } else {
-                    global_cfg.output_dir.clone()
-                }
-            })
-            .filter(|s| !s.trim().is_empty())
+            .map(|t| effective_output_dir(t, global_cfg))
+            .filter(|s| !s.is_empty())
             .collect();
 
         for task in enabled_tasks {
@@ -597,8 +591,8 @@ impl IncrementalSyncer {
 
                 for (_, ev) in &unprocessed_relevant {
                     match ev.event_type {
-                        // Directory creation
-                        17 | 18 => {
+                        // Directory creation (empty new dir)
+                        17 => {
                             if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
                                 && !ev.file_id.is_empty()
                                 && !ev.file_name.is_empty()
@@ -621,8 +615,39 @@ impl IncrementalSyncer {
                                 snap_dirty = true;
                             }
                         }
+                        // Directory copy (18): copied folder may already contain nested media files.
+                        // Match Go `behavior.go:128` (`sha1 == ""` -> dir) and trigger supplement rescan.
+                        18 => {
+                            if snap.dir_map.contains_key(&ev.parent_id)
+                                || snap.dir_map.contains_key(&ev.file_id)
+                            {
+                                if ev.sha1.trim().is_empty() {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
+                                    && !ev.file_id.is_empty()
+                                    && !ev.file_name.is_empty()
+                                {
+                                    let dir_path = join_cloud_path(&parent_path, &ev.file_name);
+                                    snap.dir_map.insert(ev.file_id.clone(), dir_path);
+                                    snap_dirty = true;
+                                }
+                            }
+                        }
                         // File additions (offline done, upload, share receive, copy)
                         1 | 2 | 14 | 23 => {
+                            // For share transfer (14) and copy (23), empty `sha1` indicates a
+                            // transferred/copied directory (Go `behavior.go:128`); trigger full
+                            // supplement scan so all media files inside the folder generate `.strm`.
+                            if matches!(ev.event_type, 14 | 23)
+                                && ev.sha1.trim().is_empty()
+                                && (snap.dir_map.contains_key(&ev.parent_id)
+                                    || snap.dir_map.contains_key(&ev.file_id))
+                            {
+                                needs_full_rescan = true;
+                                break;
+                            }
                             if let Some(parent_path) = snap.dir_map.get(&ev.parent_id).cloned()
                                 && !ev.file_name.is_empty()
                             {
@@ -875,9 +900,17 @@ impl IncrementalSyncer {
                                         },
                                     );
                                 }
-                            } else if let Some(parent_path) = new_parent
-                                && !ev.file_name.is_empty()
-                            {
+                            } else if let Some(parent_path) = new_parent {
+                                // Empty `sha1` on external move-in indicates a moved directory
+                                // (Go `behavior.go:128`); trigger supplement scan so nested files
+                                // generate `.strm` instead of being ignored as a single file.
+                                if ev.sha1.trim().is_empty() {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                if ev.file_name.is_empty() {
+                                    continue;
+                                }
                                 // File moved into scope from outside this task tree
                                 let full_path = join_cloud_path(&parent_path, &ev.file_name);
                                 let is_media = matches_ext_set(&ev.file_name, &strm_exts);
@@ -1191,8 +1224,12 @@ impl IncrementalSyncer {
                                 }
                             }
                         }
-                        // Extract / Recycle restore into monitored dir -> targeted full rescan
-                        7 | 19 | 20 if snap.dir_map.contains_key(&ev.parent_id) => {
+                        // Extract / Recycle restore / Directory rename (including root self-rename)
+                        // affecting monitored dir -> targeted full rescan
+                        7 | 19 | 20
+                            if snap.dir_map.contains_key(&ev.parent_id)
+                                || snap.dir_map.contains_key(&ev.file_id) =>
+                        {
                             needs_full_rescan = true;
                             break;
                         }
@@ -1204,10 +1241,11 @@ impl IncrementalSyncer {
                     if snap_dirty {
                         snap.task_key = baseline_key.clone();
                         snap.cursor = newest_cursor.clone();
+                        let baseline_output_dir = effective_output_dir(task, global_cfg);
                         if let Err(e) = save_baseline_snapshot(
                             &self.store,
                             account_key,
-                            &task.output_dir,
+                            &baseline_output_dir,
                             effective_gen,
                             &snap.root_dir_id,
                             &snap,
@@ -1922,5 +1960,197 @@ mod tests {
             .any(|p| p.ends_with("Arrival (2016).strm")));
         assert_eq!(rep.strm_reports[0].added_entries, rep.added_entries);
         assert_eq!(rep.strm_reports[0].removed_paths, rep.removed_paths);
+    }
+
+    #[tokio::test]
+    async fn empty_sha1_move_copy_transfer_folder_events_trigger_targeted_supplement_scan() {
+        for (idx, event_type) in [5_i32, 6, 14, 18, 23].into_iter().enumerate() {
+            let db = Database::open_in_memory().await.unwrap();
+            let store = db.store();
+            let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+            let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+            let out_movies = tempfile::tempdir().unwrap();
+            let out_tv = tempfile::tempdir().unwrap();
+            let tasks = vec![
+                StrmTaskConfig {
+                    name: "movies".into(),
+                    path: "/Movies".into(),
+                    output_dir: out_movies.path().to_string_lossy().into_owned(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                StrmTaskConfig {
+                    name: "tv".into(),
+                    path: "/TV".into(),
+                    output_dir: out_tv.path().to_string_lossy().into_owned(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ];
+            let cfg = StrmConfig::default();
+            let driver = Arc::new(MockIncrementalDriver::new("acct1"));
+
+            for t in &tasks {
+                generator.run_task(driver.clone(), &cfg, t, 1).await.unwrap();
+            }
+            driver.scan_calls.store(0, Ordering::SeqCst);
+            driver.scanned_roots.lock().unwrap().clear();
+
+            store
+                .upsert_life_event_state("acct1", 1, "id:100", 0, "")
+                .await
+                .unwrap();
+
+            // External directory (empty sha1) moved/transferred/copied into /Movies (cid-1)
+            *driver.events.lock().unwrap() = vec![BehaviorEvent {
+                id: 200 + idx as i64,
+                event_type,
+                file_id: format!("ext_dir_{event_type}"),
+                parent_id: "cid-1".into(),
+                file_name: "NewShowFolder".into(),
+                sha1: String::new(),
+                update_time: 1_700_000_200 + idx as i64,
+                ..Default::default()
+            }];
+
+            let rep = syncer
+                .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
+                .await
+                .unwrap();
+            assert!(
+                rep.triggered_full_fallback,
+                "event_type {event_type} with empty sha1 must trigger supplement full scan"
+            );
+            assert_eq!(
+                driver.scan_calls.load(Ordering::SeqCst),
+                1,
+                "event_type {event_type} should only scan affected /Movies task"
+            );
+            assert_eq!(
+                *driver.scanned_roots.lock().unwrap(),
+                vec!["/Movies".to_owned()]
+            );
+
+            // Contrast: non-empty sha1 for file events (5, 6, 14, 23) stays incremental (0 scans)
+            if event_type != 18 {
+                driver.scan_calls.store(0, Ordering::SeqCst);
+                *driver.events.lock().unwrap() = vec![BehaviorEvent {
+                    id: 300 + idx as i64,
+                    event_type,
+                    file_id: format!("ext_file_{event_type}"),
+                    parent_id: "cid-1".into(),
+                    file_name: format!("SingleFile_{event_type}.mkv"),
+                    pick_code: format!("pc_single_{event_type}"),
+                    sha1: "AABBCCDDEEFF00112233445566778899AABBCCDD".into(),
+                    update_time: 1_700_000_300 + idx as i64,
+                }];
+                let rep_file = syncer
+                    .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
+                    .await
+                    .unwrap();
+                assert!(
+                    !rep_file.triggered_full_fallback,
+                    "event_type {event_type} with non-empty sha1 should stay incremental"
+                );
+                assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+                assert!(
+                    out_movies
+                        .path()
+                        .join(format!("SingleFile_{event_type}.strm"))
+                        .exists()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn root_dir_self_rename_event_20_triggers_targeted_rescan_and_saves_effective_output_dir() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+        let global_out = tempfile::tempdir().unwrap();
+        let tv_out = tempfile::tempdir().unwrap();
+        let global_out_str = global_out.path().to_string_lossy().into_owned();
+        let cfg = StrmConfig {
+            output_dir: global_out_str.clone(),
+            ..Default::default()
+        };
+        // Task leaves `output_dir` empty so it inherits `global_cfg.output_dir`
+        let tasks = vec![
+            StrmTaskConfig {
+                name: "movies".into(),
+                path: "/Movies".into(),
+                output_dir: String::new(),
+                enabled: true,
+                ..Default::default()
+            },
+            StrmTaskConfig {
+                name: "tv".into(),
+                path: "/TV".into(),
+                output_dir: tv_out.path().to_string_lossy().into_owned(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let driver = Arc::new(MockIncrementalDriver::new("acct1"));
+
+        for t in &tasks {
+            generator.run_task(driver.clone(), &cfg, t, 1).await.unwrap();
+        }
+        driver.scan_calls.store(0, Ordering::SeqCst);
+        driver.scanned_roots.lock().unwrap().clear();
+        store
+            .upsert_life_event_state("acct1", 1, "id:100", 0, "")
+            .await
+            .unwrap();
+
+        // 1. Incremental file add persists baseline with effective_output_dir (not empty task.output_dir)
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 101,
+            event_type: 2,
+            file_id: "f_eff".into(),
+            parent_id: "cid-1".into(),
+            file_name: "Effective.mkv".into(),
+            pick_code: "pc_eff".into(),
+            sha1: "112233".into(),
+            update_time: 1_700_000_101,
+        }];
+        let r_inc = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
+            .await
+            .unwrap();
+        assert!(!r_inc.triggered_full_fallback);
+        let row = store
+            .get_strm_baseline("movies")
+            .await
+            .unwrap()
+            .expect("baseline row must exist");
+        assert_eq!(row.output_dir, global_out_str);
+
+        // 2. Root dir self-rename (event_type = 20): parent_id is "0" (outside dir_map),
+        //    only file_id ("cid-1") is in dir_map -> must trigger targeted full rescan for /Movies only!
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 102,
+            event_type: 20,
+            file_id: "cid-1".into(),
+            parent_id: "0".into(),
+            file_name: "MoviesRenamed".into(),
+            sha1: String::new(),
+            update_time: 1_700_000_102,
+            ..Default::default()
+        }];
+        let r_ren = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
+            .await
+            .unwrap();
+        assert!(r_ren.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *driver.scanned_roots.lock().unwrap(),
+            vec!["/Movies".to_owned()]
+        );
     }
 }

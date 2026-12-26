@@ -16,7 +16,7 @@ use hexgate_db::{
     ShareTransferSnapshotRow, Store,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::confidence::{
     assess_match_confidence, CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED,
@@ -25,7 +25,7 @@ use crate::douban::DoubanClient;
 use crate::episode_plan::{
     build_download_episode_plan, EpisodePlanBuildInput, EpisodePlanFileInput, EpisodePlanIndex,
 };
-use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY};
+use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING};
 use crate::naming::{
     category_dest_path, format_episode_filename_with_fields, format_extra_filename_with_fields,
     format_movie_filename_with_fields, movie_base_name, normalize_default_tv_template,
@@ -575,6 +575,37 @@ impl OrganizerEngine {
         }
 
         let src_norm = normalize_cloud_path(source_dir);
+        let is_locked_hint = hint.is_some_and(|h| h.effective_context().is_locked());
+        let has_snapshot_id = hint.is_some_and(|h| h.snapshot_id > 0);
+        let has_explicit_path_scope = norm_only_paths.as_ref().is_some_and(|paths| {
+            !paths.is_empty() && paths.iter().all(|p| p != "/" && p != &src_norm)
+        });
+        let has_explicit_id_scope = norm_only_ids.as_ref().is_some_and(|ids| !ids.is_empty());
+        let has_explicit_scope = has_explicit_path_scope || has_explicit_id_scope;
+
+        // Load 3-coordinate EpisodePlanIndex BEFORE any source scan so locked pipeline jobs
+        // without a snapshot can be validated for explicit plan scoping before touching the inbox.
+        let ep_plan_index = self
+            .load_episode_plan_index(options.plan_key.as_deref(), pipeline_job_id)
+            .await;
+        let has_episode_plan_scope = ep_plan_index.has_selected_entries();
+
+        // P0-5 core safety barrier (aligned with Go `media_pipeline.go` SNAPSHOT_MISSING):
+        // A locked-identity run with NO valid snapshot AND NO explicit path/ID/plan scope
+        // MUST NEVER fall through to scanning the entire inbox root and stamping unrelated files
+        // with the locked TMDB identity.
+        if is_locked_hint && !has_snapshot_id && !has_explicit_scope && !has_episode_plan_scope {
+            warn!(
+                task_name = %task_name,
+                source_dir = %src_norm,
+                pipeline_job_id,
+                "blocked locked-identity organize without valid snapshot or explicit target scope"
+            );
+            return Err(HexError::InvalidInput(format!(
+                "{MEDIA_ERROR_IDENTITY}: {MEDIA_ERROR_SNAPSHOT_MISSING}: 锁定身份媒体流水线缺少资源快照或明确目标范围，已阻止扫描收件箱 ({src_norm})"
+            )));
+        }
+
         let root_dir = driver.get_dir_by_path(&src_norm).await?;
 
         // 1. Scan source directory using 90s inbox cache (with targeted snapshot fast-path)
@@ -600,12 +631,9 @@ impl OrganizerEngine {
             HashSet::new()
         };
 
-        // Load 3-coordinate EpisodePlanIndex if plan_key or pipeline_job_id is active
-        let ep_plan_index = self
-            .load_episode_plan_index(options.plan_key.as_deref(), pipeline_job_id)
-            .await;
-
         // Collect valid video files (strictly applying selective `only_source_paths`/`only_source_ids` first!)
+        let require_episode_plan_match =
+            is_locked_hint && !has_snapshot_id && !has_explicit_scope && has_episode_plan_scope;
         let mut candidate_files: Vec<VfsFile> = Vec::new();
         for file in files {
             if file.is_dir {
@@ -617,6 +645,13 @@ impl OrganizerEngine {
                     norm_only_paths.as_ref(),
                     norm_only_ids.as_ref(),
                 )
+            {
+                continue;
+            }
+            if require_episode_plan_match
+                && !ep_plan_index
+                    .match_file(&file.path, &file.name)
+                    .is_some_and(|row| row.selected)
             {
                 continue;
             }
@@ -1779,17 +1814,29 @@ impl OrganizerEngine {
     ) -> Result<Vec<VfsFile>> {
         let acct = driver.account_name();
 
-        // 1. Targeted Snapshot fast-path (aligned with Go `scanOrganizerSourceTree`):
-        //    a) Hit unexpired 90s shared inbox cache if ALL snapshot top-level entries exist (0 RPCs);
-        //    b) On cache miss for direct single-segment top-level names, perform 1 lightweight `list_dir`:
-        //       - If all entries are direct files -> return immediately (`targeted_list`, 0 tree scans);
-        //       - If 1..=3 subdirs -> scan ONLY those subdirs via `list_flat_tree` (`targeted_subtree`).
+        // 1. Targeted Snapshot fast-path & strict safety barrier (aligned with Go
+        //    `scanOrganizerSourceTree` + `applyShareTransferOriginalNameFilter`):
+        //    Whenever `hint.snapshot_id > 0`, the run MUST stay strictly inside that snapshot's
+        //    top-level boundary and NEVER fall through to an unscoped full-inbox scan.
         if let Some(h) = hint
             && h.snapshot_id > 0
-            && let Some(snap) = self
+        {
+            let Some(snap) = self
                 .find_pending_share_transfer_snapshot_compat(h.snapshot_id, src_norm, task_index)
                 .await?
-        {
+            else {
+                warn!(
+                    snapshot_id = h.snapshot_id,
+                    pipeline_job_id = h.pipeline_job_id,
+                    source_dir = %src_norm,
+                    "blocked snapshot-scoped organize: pending snapshot missing or expired"
+                );
+                return Err(HexError::InvalidInput(format!(
+                    "{MEDIA_ERROR_IDENTITY}: {MEDIA_ERROR_SNAPSHOT_MISSING}: 快照 {} 不存在或已失效，已阻止扫描收件箱 ({src_norm})",
+                    h.snapshot_id
+                )));
+            };
+
             if h.pipeline_job_id > 0
                 && snap.pipeline_job_id > 0
                 && snap.pipeline_job_id != h.pipeline_job_id
@@ -1799,85 +1846,103 @@ impl OrganizerEngine {
                     snap.id, h.pipeline_job_id
                 )));
             }
+
             let top_names = decode_snapshot_top_levels(&snap.top_level_json);
-            if !top_names.is_empty() {
-                if let Some(cached) =
-                    self.inbox_cache
-                        .get_for_top_level(acct, src_norm, &root_dir.id, &top_names)
-                {
-                    return Ok(cached);
+            if top_names.is_empty() {
+                warn!(
+                    snapshot_id = snap.id,
+                    pipeline_job_id = h.pipeline_job_id,
+                    source_dir = %src_norm,
+                    "blocked snapshot-scoped organize: top_level_json is empty"
+                );
+                return Err(HexError::InvalidInput(format!(
+                    "{MEDIA_ERROR_IDENTITY}: {MEDIA_ERROR_SNAPSHOT_MISSING}: 快照 {} 缺少有效顶层条目 (top_level_json 为空)，已阻止扫描收件箱 ({src_norm})",
+                    snap.id
+                )));
+            }
+
+            if let Some(cached) =
+                self.inbox_cache
+                    .get_for_top_level(acct, src_norm, &root_dir.id, &top_names)
+            {
+                return Ok(cached);
+            }
+
+            if let Some(direct_names) = normalize_direct_top_level_names(&top_names)
+                && let Ok(children) = driver.list_dir(&root_dir.id).await
+            {
+                let by_name: HashMap<String, VfsFile> = children
+                    .into_iter()
+                    .filter(|c| !c.name.is_empty())
+                    .map(|c| (c.name.clone(), c))
+                    .collect();
+                let mut matched_files: Vec<VfsFile> = Vec::new();
+                let mut matched_dirs: Vec<VfsFile> = Vec::new();
+                for name in &direct_names {
+                    let Some(mut child) = by_name.get(name).cloned() else {
+                        continue;
+                    };
+                    child.path = if src_norm == "/" {
+                        normalize_cloud_path(&format!("/{name}"))
+                    } else {
+                        normalize_cloud_path(&format!("{src_norm}/{name}"))
+                    };
+                    if child.is_dir {
+                        matched_dirs.push(child);
+                    } else {
+                        matched_files.push(child);
+                    }
                 }
 
-                if let Some(direct_names) = normalize_direct_top_level_names(&top_names)
-                    && let Ok(children) = driver.list_dir(&root_dir.id).await
+                // Direct listing succeeded and NONE of the snapshot top-levels exist -> abort
+                // immediately without falling back to a full inbox `list_flat_tree`.
+                if matched_files.is_empty() && matched_dirs.is_empty() {
+                    return Err(HexError::NotFound(format!(
+                        "快照 {} 的文件不在待整理目录中 ({src_norm})",
+                        snap.id
+                    )));
+                }
+
+                if matched_dirs.is_empty() && !matched_files.is_empty() {
+                    self.inbox_cache
+                        .merge_entries(acct, src_norm, &root_dir.id, &matched_files);
+                    return Ok(matched_files);
+                }
+
+                if !matched_dirs.is_empty() && matched_dirs.len() <= MAX_TARGETED_SUBTREE_DIR_COUNT
                 {
-                    let by_name: HashMap<String, VfsFile> = children
-                        .into_iter()
-                        .filter(|c| !c.name.is_empty())
-                        .map(|c| (c.name.clone(), c))
-                        .collect();
-                    let mut all_found = true;
-                    let mut matched_files: Vec<VfsFile> = Vec::new();
-                    let mut matched_dirs: Vec<VfsFile> = Vec::new();
-                    for name in &direct_names {
-                        let Some(mut child) = by_name.get(name).cloned() else {
-                            all_found = false;
-                            break;
-                        };
-                        child.path = if src_norm == "/" {
-                            normalize_cloud_path(&format!("/{name}"))
-                        } else {
-                            normalize_cloud_path(&format!("{src_norm}/{name}"))
-                        };
-                        if child.is_dir {
-                            matched_dirs.push(child);
-                        } else {
-                            matched_files.push(child);
-                        }
-                    }
-
-                    if all_found && matched_dirs.is_empty() && !matched_files.is_empty() {
-                        self.inbox_cache
-                            .merge_entries(acct, src_norm, &root_dir.id, &matched_files);
-                        return Ok(matched_files);
-                    }
-
-                    if all_found
-                        && !matched_dirs.is_empty()
-                        && matched_dirs.len() <= MAX_TARGETED_SUBTREE_DIR_COUNT
-                    {
-                        let mut targeted_entries =
-                            Vec::with_capacity(matched_files.len() + matched_dirs.len());
-                        targeted_entries.extend(matched_files);
-                        let mut subtree_ok = true;
-                        for dir in matched_dirs {
-                            let dir_id = dir.id.clone();
-                            let dir_path = dir.path.clone();
-                            targeted_entries.push(dir);
-                            match driver.list_flat_tree(&dir_id, &dir_path, Some(4)).await {
-                                Ok(sub_entries) => targeted_entries.extend(sub_entries),
-                                Err(_) => {
-                                    subtree_ok = false;
-                                    break;
-                                }
+                    let mut targeted_entries =
+                        Vec::with_capacity(matched_files.len() + matched_dirs.len());
+                    targeted_entries.extend(matched_files);
+                    let mut subtree_ok = true;
+                    for dir in matched_dirs {
+                        let dir_id = dir.id.clone();
+                        let dir_path = dir.path.clone();
+                        targeted_entries.push(dir);
+                        match driver.list_flat_tree(&dir_id, &dir_path, Some(4)).await {
+                            Ok(sub_entries) => targeted_entries.extend(sub_entries),
+                            Err(_) => {
+                                subtree_ok = false;
+                                break;
                             }
                         }
-                        if subtree_ok {
-                            self.inbox_cache.merge_entries(
-                                acct,
-                                src_norm,
-                                &root_dir.id,
-                                &targeted_entries,
-                            );
-                            return Ok(targeted_entries);
-                        }
+                    }
+                    if subtree_ok {
+                        self.inbox_cache.merge_entries(
+                            acct,
+                            src_norm,
+                            &root_dir.id,
+                            &targeted_entries,
+                        );
+                        return Ok(targeted_entries);
                     }
                 }
+            }
 
-                // Fallback: full inbox scan (or existing cache) filtered strictly to snapshot top-levels
-                let all_files = if let Some(cached) =
-                    self.inbox_cache.get(acct, src_norm, &root_dir.id)
-                {
+            // Fallback (only for >3 subdirs, nested paths, or list_dir failure):
+            // scan or reuse cache, then filter strictly to snapshot top-levels.
+            let all_files =
+                if let Some(cached) = self.inbox_cache.get(acct, src_norm, &root_dir.id) {
                     cached
                 } else {
                     let scanned = driver
@@ -1887,20 +1952,17 @@ impl OrganizerEngine {
                         .store(acct, src_norm, &root_dir.id, scanned.clone());
                     scanned
                 };
-                let top_set: HashSet<String> = top_names
-                    .iter()
-                    .map(|s| s.trim_matches('/').to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let filtered: Vec<VfsFile> = all_files
-                    .into_iter()
-                    .filter(|f| {
-                        top_level_segment_under(src_norm, &f.path)
-                            .is_some_and(|seg| top_set.contains(seg))
-                    })
-                    .collect();
-                return Ok(filtered);
+            let filtered: Vec<VfsFile> = all_files
+                .into_iter()
+                .filter(|f| matches_snapshot_top_levels(src_norm, &f.path, &top_names))
+                .collect();
+            if filtered.is_empty() {
+                return Err(HexError::NotFound(format!(
+                    "快照 {} 的文件不在待整理目录中 ({src_norm})",
+                    snap.id
+                )));
             }
+            return Ok(filtered);
         }
 
         // 2. Standard full inbox scan with shared 90s cache reuse
@@ -1945,16 +2007,21 @@ impl OrganizerEngine {
         task_index: i64,
         hint: Option<&MediaHint>,
     ) -> Result<Vec<ShareTransferSnapshotRow>> {
-        if let Some(h) = hint
-            && h.snapshot_id > 0
-        {
-            if let Some(snap) = self
-                .find_pending_share_transfer_snapshot_compat(h.snapshot_id, src_norm, task_index)
-                .await?
-            {
-                return Ok(vec![snap]);
+        if let Some(h) = hint {
+            if h.snapshot_id > 0 {
+                if let Some(snap) = self
+                    .find_pending_share_transfer_snapshot_compat(h.snapshot_id, src_norm, task_index)
+                    .await?
+                {
+                    return Ok(vec![snap]);
+                }
+                return Ok(Vec::new());
             }
-            return Ok(Vec::new());
+            if h.effective_context().is_locked() || h.pipeline_job_id > 0 {
+                // Locked / pipeline runs without a snapshot must never hijack or complete
+                // unrelated pending share-transfer snapshots sitting in the same inbox.
+                return Ok(Vec::new());
+            }
         }
         let mut list = self
             .store
@@ -2740,6 +2807,27 @@ fn normalize_direct_top_level_names(top_level: &[String]) -> Option<Vec<String>>
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn matches_snapshot_top_levels(root_norm: &str, file_path: &str, top_names: &[String]) -> bool {
+    let ep = normalize_cloud_path(file_path);
+    let clean_root = normalize_cloud_path(root_norm);
+    for raw in top_names {
+        let trimmed = raw.trim().replace('\\', "/");
+        let name = trimmed.trim_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        let target = if clean_root == "/" {
+            normalize_cloud_path(&format!("/{name}"))
+        } else {
+            normalize_cloud_path(&format!("{clean_root}/{name}"))
+        };
+        if ep == target || ep.starts_with(&format!("{target}/")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Format an explicit Go-style path helper for callers that want direct access without templates.
@@ -4640,5 +4728,381 @@ mod tests {
             .unwrap();
         assert_eq!(rep3.deduped, 0);
         assert_eq!(rep3.succeeded, 1);
+    }
+
+    #[tokio::test]
+    async fn locked_identity_without_snapshot_or_empty_top_level_never_scans_or_touches_unrelated_inbox() {
+        use crate::media_context::LockedMediaContext;
+        use std::sync::atomic::AtomicUsize;
+
+        struct BarrierInboxDriver {
+            list_dir_calls: AtomicUsize,
+            tree_scan_dirs: Mutex<Vec<String>>,
+            moves: Mutex<Vec<(String, Vec<String>)>>,
+            renames: Mutex<HashMap<String, String>>,
+            root_children: Vec<VfsFile>,
+            trees_by_dir_id: HashMap<String, Vec<VfsFile>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for BarrierInboxDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "barrier115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                Ok(VfsFile {
+                    id: format!("dir:{norm}"),
+                    name: Path::new(&norm)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("/")
+                        .to_owned(),
+                    path: norm,
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                if dir_id == "dir:/HexGate收件箱" {
+                    self.list_dir_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(self.root_children.clone());
+                }
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                _root: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.tree_scan_dirs.lock().unwrap().push(dir_id.to_owned());
+                Ok(self
+                    .trees_by_dir_id
+                    .get(dir_id)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:new:{n}"))
+            }
+            async fn move_files(&self, dst: &str, ids: &[String]) -> Result<()> {
+                self.moves
+                    .lock()
+                    .unwrap()
+                    .push((dst.to_owned(), ids.to_vec()));
+                Ok(())
+            }
+            async fn batch_rename(&self, r: &HashMap<String, String>) -> Result<()> {
+                self.renames.lock().unwrap().extend(r.clone());
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let engine = OrganizerEngine::new(
+            store.clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+
+        let unrelated_ep = VfsFile {
+            id: "f_unrelated_tv".into(),
+            parent_id: "dir:/HexGate收件箱".into(),
+            name: "Unrelated.Show.S01E01.1080p.mkv".into(),
+            path: "/HexGate收件箱/Unrelated.Show.S01E01.1080p.mkv".into(),
+            size: 2_000_000_000,
+            ..Default::default()
+        };
+        let unrelated_movie = VfsFile {
+            id: "f_unrelated_movie".into(),
+            parent_id: "dir:/HexGate收件箱".into(),
+            name: "Other.Movie.2024.2160p.mkv".into(),
+            path: "/HexGate收件箱/Other.Movie.2024.2160p.mkv".into(),
+            size: 8_000_000_000,
+            ..Default::default()
+        };
+        let scoped_ep = VfsFile {
+            id: "f_scoped_e1".into(),
+            parent_id: "cid_locked_target".into(),
+            name: "Severance.S01E01.2160p.WEB-DL.mkv".into(),
+            path: "/HexGate收件箱/LockedTarget/Severance.S01E01.2160p.WEB-DL.mkv".into(),
+            size: 4_000_000_000,
+            ..Default::default()
+        };
+        let direct_scoped_ep = VfsFile {
+            id: "f_direct_e2".into(),
+            parent_id: "dir:/HexGate收件箱".into(),
+            name: "Severance.S01E02.2160p.WEB-DL.mkv".into(),
+            path: "/HexGate收件箱/Severance.S01E02.2160p.WEB-DL.mkv".into(),
+            size: 4_000_000_000,
+            ..Default::default()
+        };
+
+        let drv = Arc::new(BarrierInboxDriver {
+            list_dir_calls: AtomicUsize::new(0),
+            tree_scan_dirs: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()),
+            renames: Mutex::new(HashMap::new()),
+            root_children: vec![
+                unrelated_ep.clone(),
+                unrelated_movie.clone(),
+                direct_scoped_ep.clone(),
+                VfsFile {
+                    id: "cid_locked_target".into(),
+                    parent_id: "dir:/HexGate收件箱".into(),
+                    name: "LockedTarget".into(),
+                    path: "/HexGate收件箱/LockedTarget".into(),
+                    is_dir: true,
+                    ..Default::default()
+                },
+            ],
+            trees_by_dir_id: HashMap::from([
+                ("cid_locked_target".into(), vec![scoped_ep.clone()]),
+                (
+                    "dir:/HexGate收件箱".into(),
+                    vec![
+                        unrelated_ep.clone(),
+                        unrelated_movie.clone(),
+                        scoped_ep.clone(),
+                        direct_scoped_ep.clone(),
+                    ],
+                ),
+            ]),
+        });
+
+        let locked_ctx = LockedMediaContext::locked("tv", 95396, "Severance")
+            .with_year(2022)
+            .with_season(1);
+
+        // 1. Locked identity with snapshot_id == 0 and no explicit scope -> MUST fail before scanning inbox!
+        let err_zero = engine
+            .organize_with_options(
+                drv.clone(),
+                "locked-no-snap",
+                "/HexGate收件箱",
+                false,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        context: locked_ctx.clone(),
+                        snapshot_id: 0,
+                        pipeline_job_id: 101,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let msg_zero = err_zero.to_string();
+        assert!(msg_zero.contains(MEDIA_ERROR_IDENTITY), "err={msg_zero}");
+        assert!(msg_zero.contains(MEDIA_ERROR_SNAPSHOT_MISSING), "err={msg_zero}");
+        assert_eq!(drv.list_dir_calls.load(Ordering::SeqCst), 0);
+        assert!(drv.tree_scan_dirs.lock().unwrap().is_empty());
+        assert!(drv.moves.lock().unwrap().is_empty());
+        assert!(drv.renames.lock().unwrap().is_empty());
+
+        // 2. Locked identity with snapshot_id > 0 but top_level_json == "[]" or "" -> MUST fail before scanning!
+        for raw_top in ["[]", ""] {
+            let empty_snap = store
+                .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                    pipeline_job_id: 102,
+                    share_code: "sc_empty".into(),
+                    save_path: "/HexGate收件箱".into(),
+                    task_index: 0,
+                    top_level_json: raw_top.into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let err_empty = engine
+                .organize_with_options(
+                    drv.clone(),
+                    "locked-empty-top",
+                    "/HexGate收件箱",
+                    false,
+                    OrganizeRunOptions {
+                        hint: Some(MediaHint {
+                            context: locked_ctx.clone(),
+                            snapshot_id: empty_snap,
+                            pipeline_job_id: 102,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            let msg_empty = err_empty.to_string();
+            assert!(msg_empty.contains(MEDIA_ERROR_IDENTITY), "err={msg_empty}");
+            assert!(
+                msg_empty.contains(MEDIA_ERROR_SNAPSHOT_MISSING),
+                "err={msg_empty}"
+            );
+        }
+        assert_eq!(drv.list_dir_calls.load(Ordering::SeqCst), 0);
+        assert!(drv.tree_scan_dirs.lock().unwrap().is_empty());
+
+        // 3. Locked identity with non-existent snapshot_id -> MUST NOT fall through to full inbox scan!
+        let err_missing = engine
+            .organize_with_options(
+                drv.clone(),
+                "locked-missing-snap",
+                "/HexGate收件箱",
+                false,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        context: locked_ctx.clone(),
+                        snapshot_id: 999_999,
+                        pipeline_job_id: 103,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err_missing.to_string().contains(MEDIA_ERROR_SNAPSHOT_MISSING));
+        assert_eq!(drv.list_dir_calls.load(Ordering::SeqCst), 0);
+        assert!(drv.tree_scan_dirs.lock().unwrap().is_empty());
+
+        // 4. Snapshot whose top_level entry is absent from root list_dir -> MUST NOT call list_flat_tree on inbox!
+        let vanished_snap = store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                pipeline_job_id: 104,
+                share_code: "sc_vanished".into(),
+                save_path: "/HexGate收件箱".into(),
+                task_index: 0,
+                top_level_json: r#"["VanishedFolder"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let err_vanished = engine
+            .organize_with_options(
+                drv.clone(),
+                "locked-vanished",
+                "/HexGate收件箱",
+                false,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        context: locked_ctx.clone(),
+                        snapshot_id: vanished_snap,
+                        pipeline_job_id: 104,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err_vanished.to_string().contains("不在待整理目录中"));
+        assert!(drv.tree_scan_dirs.lock().unwrap().is_empty());
+
+        // 5. Valid scoped snapshot organizes ONLY LockedTarget and NEVER scans inbox root or touches unrelated files!
+        let valid_snap = store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                pipeline_job_id: 105,
+                share_code: "sc_valid".into(),
+                save_path: "/HexGate收件箱".into(),
+                task_index: 0,
+                top_level_json: r#"["LockedTarget"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let rep_ok = engine
+            .organize_with_options(
+                drv.clone(),
+                "locked-valid-snap",
+                "/HexGate收件箱",
+                false,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        context: locked_ctx.clone(),
+                        snapshot_id: valid_snap,
+                        pipeline_job_id: 105,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_ok.succeeded, 1);
+        assert_eq!(rep_ok.items.len(), 1);
+        assert_eq!(rep_ok.items[0].file.id, "f_scoped_e1");
+        assert_eq!(
+            drv.tree_scan_dirs.lock().unwrap().as_slice(),
+            &["cid_locked_target"],
+            "scoped snapshot must scan ONLY its own subdir, never the full inbox root"
+        );
+        let moved_ids: Vec<String> = drv
+            .moves
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect();
+        assert_eq!(moved_ids, vec!["f_scoped_e1".to_owned()]);
+        assert!(!moved_ids.contains(&"f_unrelated_tv".to_owned()));
+        assert!(!moved_ids.contains(&"f_unrelated_movie".to_owned()));
+
+        // 6. Locked identity with snapshot_id == 0 + explicit only_source_paths organizes ONLY that exact path!
+        let rep_explicit = engine
+            .organize_with_options(
+                drv.clone(),
+                "locked-explicit-path",
+                "/HexGate收件箱",
+                false,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        context: locked_ctx,
+                        snapshot_id: 0,
+                        pipeline_job_id: 106,
+                        ..Default::default()
+                    }),
+                    only_source_paths: Some(HashSet::from([
+                        "/HexGate收件箱/Severance.S01E02.2160p.WEB-DL.mkv".to_owned(),
+                    ])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_explicit.succeeded, 1);
+        assert_eq!(rep_explicit.items[0].file.id, "f_direct_e2");
+        let all_moved: Vec<String> = drv
+            .moves
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect();
+        assert!(!all_moved.contains(&"f_unrelated_tv".to_owned()));
+        assert!(!all_moved.contains(&"f_unrelated_movie".to_owned()));
     }
 }

@@ -12,8 +12,10 @@
 //! - Transparent HTTP streaming reverse proxy with single trusted `X-Forwarded-For` and upstream
 //!   302/307 STRM `Location` signing/rewriting.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -21,11 +23,12 @@ use axum::extract::ws::{CloseFrame as AxumCloseFrame, Message as AxumWsMsg, WebS
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
     ACCEPT_ENCODING, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
-    ETAG, HOST, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION, UPGRADE, VARY,
+    ETAG, HOST, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION, RANGE, UPGRADE, VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use hexgate_core::StreamRequest;
 use hexgate_p115::PlaybackRouteContext;
@@ -35,6 +38,7 @@ use hexgate_services::{
 };
 use reqwest::Url;
 use serde_json::{json, Value};
+use tokio::sync::{Notify, Semaphore};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode as TungCloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungCloseFrame;
@@ -48,15 +52,20 @@ use crate::auth::{
     PlaybackAuthIdentity, DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
 };
 use crate::redirect302::{
-    build_content_disposition, extract_user_agent, fetch_emby_user_group_ids,
+    build_content_disposition, compute_source_key, extract_user_agent, fetch_emby_user_group_ids,
     ip_matches_trusted_proxies, is_expired_notice_enabled, resolve_source_with_context,
     serve_expired_notice, serve_resolved_playback, should_proxy_stream, OptionalPeerIp,
 };
 use crate::state::{effective_emby_detail_preheat_debounce_ms, AppState};
 
 const MAX_INTERCEPT_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROGRESS_BODY_BYTES: usize = 1 << 20;
+const MAX_ASYNC_PROGRESS_WORKERS: usize = 64;
 const SOURCE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const ITEM_USER_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const INLINE_SEGMENT_FETCH_BUDGET: Duration = Duration::from_millis(2500);
+const SERIES_META_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_SERIES_META_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 struct TargetServerIndex(Option<usize>);
@@ -470,6 +479,16 @@ impl ParsedCloudSource {
                 pick_code: rest.trim().to_owned(),
             });
         }
+        if let Some(rest) = trimmed.strip_prefix("storage:")
+            && let Some((storage, path)) = rest.split_once(':')
+            && !storage.trim().is_empty()
+            && !path.trim().is_empty()
+        {
+            return Some(Self::StoragePath {
+                storage: storage.trim().to_owned(),
+                path: path.trim().to_owned(),
+            });
+        }
         if let Some(rest) = trimmed.strip_prefix("path:")
             && let Some((storage, path)) = rest.split_once(':')
             && !path.is_empty()
@@ -478,9 +497,6 @@ impl ParsedCloudSource {
                 storage: storage.to_owned(),
                 path: path.to_owned(),
             });
-        }
-        if let Some(parsed) = parse_cloud_source_url(trimmed) {
-            return Some(parsed);
         }
         if trimmed.starts_with('/') {
             return Some(Self::StoragePath {
@@ -492,17 +508,223 @@ impl ParsedCloudSource {
     }
 }
 
-fn parse_cloud_source_url(raw: &str) -> Option<ParsedCloudSource> {
+fn parse_port_from_addr(raw: &str) -> Option<u16> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let parse_str = if trimmed.starts_with('/') {
-        format!("http://hexgate.local{trimmed}")
+    if let Ok(port) = trimmed.parse::<u16>() {
+        return (port > 0).then_some(port);
+    }
+    trimmed
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+}
+
+fn push_normalized_strm_host(raw: &str, default_port: u16, push: &mut impl FnMut(String)) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains("请填写") {
+        return;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if let Ok(u) = Url::parse(trimmed)
+            && let Some(host) = u.host_str()
+        {
+            if let Some(port) = u.port() {
+                push(format!("{host}:{port}"));
+            } else if u.scheme().eq_ignore_ascii_case("https") {
+                push(format!("{host}:443"));
+            } else {
+                push(format!("{host}:80"));
+                if default_port != 80 {
+                    push(format!("{host}:{default_port}"));
+                }
+            }
+        }
+        return;
+    }
+    // Check if host already includes explicit port (`host:port` or `[ipv6]:port`)
+    if let Ok(u) = Url::parse(&format!("http://{trimmed}"))
+        && let Some(host) = u.host_str()
+        && let Some(port) = u.port()
+    {
+        push(format!("{host}:{port}"));
+        return;
+    }
+    let std_host = hexgate_core::config::standard_strm_host_for_port(trimmed, default_port);
+    if !std_host.is_empty() {
+        push(std_host);
+    }
+}
+
+/// Resolve Hexgate's own configured STRM host(s) matching Go `standardSTRMHost(cfg.System.Host)`
+/// plus explicit `strm.redirect_host` / `system.public_host` / additional server port rules.
+/// Only falls back to loopback on Hexgate's own playback port when NO host is configured at all.
+fn resolve_standard_strm_hosts(state: &AppState, target_idx: Option<usize>) -> Vec<String> {
+    let cfg = state.config.read();
+    let playback_port = parse_port_from_addr(&cfg.server.playback_listen_addr)
+        .or_else(|| {
+            std::env::var("HEXGATE_PLAYBACK_ADDR")
+                .ok()
+                .and_then(|v| parse_port_from_addr(&v))
+        })
+        .unwrap_or(2083);
+
+    let target_port = if let Some(idx) = target_idx {
+        cfg.emby
+            .additional_servers
+            .get(idx)
+            .map(|s| s.port)
+            .filter(|&p| p > 0)
+            .or_else(|| {
+                let mut already = HashSet::new();
+                already.insert(playback_port);
+                if let Some(mp) = parse_port_from_addr(&cfg.server.listen_addr) {
+                    already.insert(mp);
+                }
+                crate::resolve_additional_emby_ports(&cfg.emby.additional_servers, &already)
+                    .into_iter()
+                    .find(|(i, _)| *i == idx)
+                    .map(|(_, p)| p)
+            })
+            .unwrap_or(playback_port)
     } else {
-        trimmed.to_owned()
+        playback_port
     };
-    let parsed = Url::parse(&parse_str).ok()?;
+
+    let mut hosts: Vec<String> = Vec::new();
+    let push_unique = |hosts: &mut Vec<String>, h: String| {
+        let t = h.trim().to_owned();
+        if !t.is_empty() && !hosts.iter().any(|e| e.eq_ignore_ascii_case(&t)) {
+            hosts.push(t);
+        }
+    };
+
+    if let Some(idx) = target_idx
+        && let Some(srv) = cfg.emby.additional_servers.get(idx)
+        && let Some(raw) = srv.extra.get("standard_strm_host").and_then(|v| v.as_str())
+    {
+        push_normalized_strm_host(raw, target_port, &mut |h| push_unique(&mut hosts, h));
+    }
+    if let Some(raw) = cfg
+        .emby
+        .extra
+        .get("standard_strm_host")
+        .and_then(|v| v.as_str())
+    {
+        push_normalized_strm_host(raw, target_port, &mut |h| push_unique(&mut hosts, h));
+    }
+
+    if !cfg.system.host.trim().is_empty() {
+        let h = hexgate_core::config::standard_strm_host_for_port(&cfg.system.host, target_port);
+        push_unique(&mut hosts, h);
+        if target_port != playback_port {
+            let h2 =
+                hexgate_core::config::standard_strm_host_for_port(&cfg.system.host, playback_port);
+            push_unique(&mut hosts, h2);
+        }
+    }
+    if !cfg.system.public_host.trim().is_empty() {
+        push_normalized_strm_host(&cfg.system.public_host, target_port, &mut |h| {
+            push_unique(&mut hosts, h)
+        });
+    }
+    if !cfg.strm.redirect_host.trim().is_empty() {
+        push_normalized_strm_host(&cfg.strm.redirect_host, target_port, &mut |h| {
+            push_unique(&mut hosts, h)
+        });
+        let norm = hexgate_core::config::normalize_strm_redirect_host(
+            &cfg.strm.redirect_host,
+            &cfg.system.host,
+            target_port,
+        );
+        push_normalized_strm_host(&norm, target_port, &mut |h| push_unique(&mut hosts, h));
+    }
+    for task in &cfg.strm.tasks {
+        if task.redirect_port > 0 {
+            let eff = task.effective_redirect_host(&cfg.strm.redirect_host, &cfg.system.host);
+            push_normalized_strm_host(&eff, task.effective_redirect_port(), &mut |h| {
+                push_unique(&mut hosts, h)
+            });
+        }
+    }
+
+    if hosts.is_empty() {
+        push_unique(&mut hosts, format!("127.0.0.1:{target_port}"));
+        push_unique(&mut hosts, format!("localhost:{target_port}"));
+        push_unique(&mut hosts, format!("[::1]:{target_port}"));
+        if target_port != 2083 {
+            push_unique(&mut hosts, "127.0.0.1:2083".to_owned());
+            push_unique(&mut hosts, "localhost:2083".to_owned());
+            push_unique(&mut hosts, "[::1]:2083".to_owned());
+        }
+    }
+
+    hosts
+}
+
+fn url_host_matches_allowed(parsed: &Url, allowed_hosts: &[String]) -> bool {
+    if allowed_hosts.is_empty() {
+        return false;
+    }
+    let Some(req_host) = parsed.host_str() else {
+        return false;
+    };
+    let req_port = parsed.port_or_known_default();
+    for raw_allowed in allowed_hosts {
+        let trimmed = raw_allowed.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate_str = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_owned()
+        } else {
+            format!("http://{trimmed}")
+        };
+        let Ok(cand) = Url::parse(&candidate_str) else {
+            continue;
+        };
+        let Some(cand_host) = cand.host_str() else {
+            continue;
+        };
+        if !req_host.eq_ignore_ascii_case(cand_host) {
+            continue;
+        }
+        if cand.port().is_some() {
+            if req_port == cand.port() {
+                return true;
+            }
+        } else if trimmed.starts_with("https://") {
+            if req_port == Some(443) {
+                return true;
+            }
+        } else if trimmed.starts_with("http://") {
+            if req_port == Some(80) {
+                return true;
+            }
+        } else if matches!(req_port, Some(80) | Some(443)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a Hexgate STRM / 302 URL strictly validated against configured `allowed_hosts`
+/// (Go `extract115SourceFromString` parity). External third-party AList/OpenList `/d/*`
+/// or foreign `/strm/api/302` URLs are NEVER captured.
+fn parse_cloud_source_url(raw: &str, allowed_hosts: &[String]) -> Option<ParsedCloudSource> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || allowed_hosts.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url_host_matches_allowed(&parsed, allowed_hosts) {
+        return None;
+    }
     let url_path = parsed.path();
 
     if url_path.eq_ignore_ascii_case("/strm/api/302") {
@@ -562,13 +784,17 @@ fn parse_cloud_source_url(raw: &str) -> Option<ParsedCloudSource> {
     None
 }
 
-fn resolve_strm_file_source(state: &AppState, emby_path: &str) -> Option<ParsedCloudSource> {
+fn resolve_strm_file_source(
+    state: &AppState,
+    allowed_hosts: &[String],
+    emby_path: &str,
+) -> Option<ParsedCloudSource> {
     let trimmed = emby_path.trim();
     if trimmed.is_empty() {
         return None;
     }
     // 1. Direct URL stored in Emby Path / DirectStreamUrl
-    if let Some(src) = parse_cloud_source_url(trimmed) {
+    if let Some(src) = parse_cloud_source_url(trimmed, allowed_hosts) {
         return Some(src);
     }
     // 2. Local `.strm` file path (translating `emby_strm_path` prefix -> `hexgate_strm_path`)
@@ -596,7 +822,7 @@ fn resolve_strm_file_source(state: &AppState, emby_path: &str) -> Option<ParsedC
     }
     let content = std::fs::read_to_string(local_path).ok()?;
     let first_line = content.lines().find(|l| !l.trim().is_empty())?.trim();
-    parse_cloud_source_url(first_line)
+    parse_cloud_source_url(first_line, allowed_hosts)
 }
 
 fn cache_emby_source_memory(
@@ -740,6 +966,7 @@ async fn fetch_emby_items_json(
 async fn fetch_emby_item_cloud_source(
     state: &AppState,
     upstream: &UpstreamTarget,
+    allowed_hosts: &[String],
     item_id: &str,
     ms_id: Option<&str>,
 ) -> Option<ParsedCloudSource> {
@@ -763,7 +990,7 @@ async fn fetch_emby_item_cloud_source(
         {
             for field in ["Path", "DirectStreamUrl"] {
                 if let Some(p) = ms.get(field).and_then(Value::as_str)
-                    && let Some(parsed) = resolve_strm_file_source(state, p)
+                    && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p)
                 {
                     cache_emby_source(state, item_id, ms_id, &parsed);
                     return Some(parsed);
@@ -773,7 +1000,7 @@ async fn fetch_emby_item_cloud_source(
         for ms in sources {
             for field in ["Path", "DirectStreamUrl"] {
                 if let Some(p) = ms.get(field).and_then(Value::as_str)
-                    && let Some(parsed) = resolve_strm_file_source(state, p)
+                    && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p)
                 {
                     cache_emby_source(state, item_id, ms_id, &parsed);
                     return Some(parsed);
@@ -783,12 +1010,153 @@ async fn fetch_emby_item_cloud_source(
     }
 
     if let Some(p) = item.get("Path").and_then(Value::as_str)
-        && let Some(parsed) = resolve_strm_file_source(state, p)
+        && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p)
     {
         cache_emby_source(state, item_id, ms_id, &parsed);
         return Some(parsed);
     }
     None
+}
+
+// =============================================================================
+// P2-01 Proxy Policy Helpers (no_redirect_policy, Danmu Stub, Async Progress)
+// =============================================================================
+
+fn parse_yaml_bool_flag(val: &serde_yaml_ng::Value) -> Option<bool> {
+    if let Some(b) = val.as_bool() {
+        return Some(b);
+    }
+    if let Some(s) = val.as_str() {
+        let low = s.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
+            return Some(true);
+        }
+        if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn is_no_redirect_policy_enabled(state: &AppState, target_idx: Option<usize>) -> bool {
+    if let Ok(env_val) = std::env::var("HEXGATE_NO_REDIRECT_POLICY") {
+        let low = env_val.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
+            return true;
+        }
+        if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+            return false;
+        }
+    }
+    let cfg = state.config.read();
+    if let Some(idx) = target_idx
+        && let Some(srv) = cfg.emby.additional_servers.get(idx)
+        && let Some(val) = srv.extra.get("no_redirect_policy")
+        && let Some(b) = parse_yaml_bool_flag(val)
+    {
+        return b;
+    }
+    for map in [
+        &cfg.emby.extra,
+        &cfg.system.extra,
+        &cfg.server.extra,
+        &cfg.strm.extra,
+    ] {
+        if let Some(val) = map.get("no_redirect_policy")
+            && let Some(b) = parse_yaml_bool_flag(val)
+        {
+            return b;
+        }
+    }
+    false
+}
+
+fn is_emby_danmu_request(path: &str) -> bool {
+    path.to_ascii_lowercase().starts_with("/emby/api/danmu/")
+}
+
+fn respond_empty_danmu(path: &str) -> Response {
+    if path.to_ascii_lowercase().ends_with("/raw") {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(CACHE_CONTROL, "public, max-age=300")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::OK.into_response());
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "public, max-age=300")
+        .body(Body::from("[]"))
+        .unwrap_or_else(|_| StatusCode::OK.into_response())
+}
+
+fn is_async_playback_progress_request(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && path
+            .to_ascii_lowercase()
+            .ends_with("/sessions/playing/progress")
+}
+
+fn async_progress_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_ASYNC_PROGRESS_WORKERS)))
+}
+
+async fn handle_async_playback_progress(
+    state: &AppState,
+    upstream: &UpstreamTarget,
+    client_ip: &str,
+    req: Request,
+) -> Response {
+    let Ok(permit) = async_progress_semaphore().clone().try_acquire_owned() else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+
+    let uri = req.uri().clone();
+    let headers = req.headers().clone();
+    let Some(upstream_url) = build_upstream_url(&upstream.base_url, &uri) else {
+        drop(permit);
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_PROGRESS_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            drop(permit);
+            return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n").into_response();
+        }
+    };
+
+    let out_headers = copy_request_headers_for_upstream(
+        &headers,
+        client_ip,
+        &upstream_url,
+        true,
+        false,
+        false,
+    );
+    let http = state.proxy_http.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        match http
+            .post(&upstream_url)
+            .headers(out_headers)
+            .body(body_bytes)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let _ = resp.bytes().await;
+            }
+            Err(e) => {
+                warn!(error = %e, uri = %uri, "async Emby playback progress forward failed");
+            }
+        }
+    });
+
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // =============================================================================
@@ -831,8 +1199,37 @@ async fn handle_emby_proxy(
         return handle_websocket_proxy(state, upstream, client_ip, req).await;
     }
 
+    let allowed_hosts = resolve_standard_strm_hosts(&state, target_idx);
+
+    // 2b. P2-01: Respect `no_redirect_policy` switch — bypass all 302/proxy intercepts cleanly
+    if is_no_redirect_policy_enabled(&state, target_idx) {
+        return proxy_http_transparent(
+            &state,
+            &upstream,
+            &allowed_hosts,
+            &client_ip,
+            peer_ip,
+            req,
+            true,
+        )
+        .await;
+    }
+
+    // 2c. P2-01: Static empty `/emby/api/danmu/*` response intercept (matches Go `respondEmptyDanmu`)
+    if is_emby_danmu_request(&path) {
+        return respond_empty_danmu(&path);
+    }
+
     let method = req.method().clone();
     let uri = req.uri().clone();
+
+    // 2d. P2-01: Immediate HTTP 204 + async upstream forward for `POST */Sessions/Playing/Progress`
+    if is_async_playback_progress_request(&method, &path)
+        && !upstream.base_url.is_empty()
+        && extract_emby_token(req.headers(), uri.query()).is_some()
+    {
+        return handle_async_playback_progress(&state, &upstream, &client_ip, req).await;
+    }
 
     // 3. `/MediaSegments/{id}` or `/Items/{id}/MediaSegments` real-time segment injection
     if method == Method::GET
@@ -846,16 +1243,32 @@ async fn handle_emby_proxy(
 
     // 4. `/Items/{id}/PlaybackInfo` interception (preheat & direct-link rewrite)
     if let Some(item_id) = match_playback_info(&path) {
-        return handle_playback_info_intercept(state, upstream, item_id, client_ip, peer_ip, req)
-            .await;
+        return handle_playback_info_intercept(
+            state,
+            upstream,
+            allowed_hosts,
+            item_id,
+            client_ip,
+            peer_ip,
+            req,
+        )
+        .await;
     }
 
     // 5. `/Videos/{id}/stream*`, `/Audio/{id}/stream*`, `/Items/{id}/Download*` interception
     if (method == Method::GET || method == Method::HEAD)
         && let Some(item_id) = match_media_stream_or_download(&path)
     {
-        return handle_media_stream_intercept(state, upstream, item_id, client_ip, peer_ip, req)
-            .await;
+        return handle_media_stream_intercept(
+            state,
+            upstream,
+            allowed_hosts,
+            item_id,
+            client_ip,
+            peer_ip,
+            req,
+        )
+        .await;
     }
 
     // 6. Item detail & episode list `Chapters` injection + auth-first debounced detail preheat
@@ -895,6 +1308,7 @@ async fn handle_emby_proxy(
                     schedule_detail_preheat(
                         &state,
                         &upstream,
+                        &allowed_hosts,
                         &item_id,
                         &verified_uid,
                         &client_ip,
@@ -937,8 +1351,17 @@ async fn handle_emby_proxy(
         }
     }
 
-    // 7. General transparent HTTP reverse proxy (+ upstream 302/307 STRM Location rewrite)
-    proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await
+    // 7. General transparent HTTP reverse proxy (+ upstream 302/307 STRM Location single-hop rewrite)
+    proxy_http_transparent(
+        &state,
+        &upstream,
+        &allowed_hosts,
+        &client_ip,
+        peer_ip,
+        req,
+        false,
+    )
+    .await
 }
 
 // =============================================================================
@@ -973,43 +1396,30 @@ fn tung_close_to_axum(frame: Option<TungCloseFrame>) -> Option<AxumCloseFrame> {
     })
 }
 
-async fn handle_websocket_proxy(
-    state: AppState,
-    upstream: UpstreamTarget,
-    client_ip: String,
-    req: Request,
-) -> Response {
-    let uri = req.uri().clone();
-    let headers = req.headers().clone();
-    let Some(http_url) = build_upstream_url(&upstream.base_url, &uri) else {
-        return StatusCode::BAD_GATEWAY.into_response();
-    };
+/// Build an upstream WebSocket client handshake request matching Go `resolveEmbyProxyHost` (P0-1):
+/// - Skips `"host"` in the forwarded client header loop so `into_client_request()`'s `Host` is NEVER duplicated
+///   (duplicate `Host` causes Emby/Jellyfin Kestrel to return 400 -> 502).
+/// - Replaces the single `Host` header with `resolve_emby_proxy_host(headers, &parsed_http, true)`.
+fn build_upstream_ws_request(
+    http_url: &str,
+    headers: &HeaderMap,
+    client_ip: &str,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ()> {
     let ws_url = if let Some(rest) = http_url.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = http_url.strip_prefix("http://") {
         format!("ws://{rest}")
     } else {
-        http_url
+        http_url.to_owned()
     };
 
-    use axum::extract::FromRequestParts as _;
-    let (mut parts, _body) = req.into_parts();
-    let mut ws_upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
-        Ok(u) => u,
-        Err(e) => return e.into_response(),
-    };
-
-    // Audit 5.13: Connect to upstream WS BEFORE upgrading client so we can negotiate the exact
-    // `Sec-WebSocket-Protocol` selected by upstream and fail cleanly with 502 if upstream rejects.
-    let mut ws_req = match ws_url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-    };
-    for (k, v) in &headers {
+    let mut ws_req = ws_url.as_str().into_client_request().map_err(|_| ())?;
+    for (k, v) in headers {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "connection"
+            "host"
+                | "connection"
                 | "upgrade"
                 | "sec-websocket-key"
                 | "sec-websocket-version"
@@ -1028,12 +1438,44 @@ async fn handle_websocket_proxy(
             ws_req.headers_mut().append(hk, hv);
         }
     }
+    if let Ok(parsed_http) = Url::parse(http_url)
+        && let Some(resolved_host) = resolve_emby_proxy_host(headers, &parsed_http, true)
+        && let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&resolved_host)
+    {
+        ws_req.headers_mut().insert("host", hv);
+    }
     if !client_ip.is_empty()
-        && let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&client_ip)
+        && let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(client_ip)
     {
         ws_req.headers_mut().insert("x-forwarded-for", hv.clone());
         ws_req.headers_mut().insert("x-real-ip", hv);
     }
+    Ok(ws_req)
+}
+
+async fn handle_websocket_proxy(
+    state: AppState,
+    upstream: UpstreamTarget,
+    client_ip: String,
+    req: Request,
+) -> Response {
+    let uri = req.uri().clone();
+    let headers = req.headers().clone();
+    let Some(http_url) = build_upstream_url(&upstream.base_url, &uri) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+
+    use axum::extract::FromRequestParts as _;
+    let (mut parts, _body) = req.into_parts();
+    let mut ws_upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+
+    // Audit 5.13 + P0-1: Connect to upstream WS BEFORE upgrading client with strictly one Host header
+    let Ok(ws_req) = build_upstream_ws_request(&http_url, &headers, &client_ip) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
 
     let (upstream_ws, upstream_resp) = match tokio_tungstenite::connect_async(ws_req).await {
         Ok(pair) => pair,
@@ -1159,7 +1601,7 @@ fn is_emby_playback_url(raw: &str) -> bool {
         || p.starts_with("/audio/")
 }
 
-fn is_non_standard_strm_playback_path(raw: &str) -> bool {
+fn is_non_standard_strm_playback_path(raw: &str, allowed_hosts: &[String]) -> bool {
     let trimmed = raw.trim();
     let Ok(u) = Url::parse(trimmed) else {
         return false;
@@ -1167,13 +1609,13 @@ fn is_non_standard_strm_playback_path(raw: &str) -> bool {
     if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
         return false;
     }
-    if parse_cloud_source_url(trimmed).is_some() {
+    if parse_cloud_source_url(trimmed, allowed_hosts).is_some() {
         return false;
     }
     !is_emby_playback_url(trimmed)
 }
 
-fn rewrite_non_standard_strm_to_emby(doc: &mut Value) -> bool {
+fn rewrite_non_standard_strm_to_emby(doc: &mut Value, allowed_hosts: &[String]) -> bool {
     let Some(sources) = doc.get_mut("MediaSources").and_then(Value::as_array_mut) else {
         return false;
     };
@@ -1185,7 +1627,7 @@ fn rewrite_non_standard_strm_to_emby(doc: &mut Value) -> bool {
         let is_non_std = obj
             .get("Path")
             .and_then(Value::as_str)
-            .is_some_and(is_non_standard_strm_playback_path);
+            .is_some_and(|p| is_non_standard_strm_playback_path(p, allowed_hosts));
         if !is_non_std {
             continue;
         }
@@ -1208,6 +1650,7 @@ fn rewrite_non_standard_strm_to_emby(doc: &mut Value) -> bool {
 fn rewrite_remaining_strm_urls_and_sign(
     state: &AppState,
     doc: &mut Value,
+    allowed_hosts: &[String],
     client_headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     emby_uid: &str,
@@ -1233,15 +1676,10 @@ fn rewrite_remaining_strm_urls_and_sign(
             let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_owned) else {
                 continue;
             };
-            if parse_cloud_source_url(&raw).is_none() {
+            if parse_cloud_source_url(&raw, allowed_hosts).is_none() {
                 continue;
             }
-            let parse_str = if raw.starts_with('/') {
-                format!("http://hexgate.local{raw}")
-            } else {
-                raw.clone()
-            };
-            let Ok(mut parsed) = Url::parse(&parse_str) else {
+            let Ok(mut parsed) = Url::parse(&raw) else {
                 continue;
             };
             let mut next_url = if let Some(host_str) = req_host {
@@ -1298,6 +1736,7 @@ fn build_expired_notice_url_for_request(
 async fn handle_playback_info_intercept(
     state: AppState,
     upstream: UpstreamTarget,
+    allowed_hosts: Vec<String>,
     item_id: String,
     client_ip: String,
     peer_ip: Option<IpAddr>,
@@ -1428,7 +1867,7 @@ async fn handle_playback_info_intercept(
             }
             for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
                 if let Some(raw_p) = ms.get(field).and_then(Value::as_str)
-                    && let Some(parsed) = resolve_strm_file_source(&state, raw_p)
+                    && let Some(parsed) = resolve_strm_file_source(&state, &allowed_hosts, raw_p)
                 {
                     cache_emby_source(&state, &item_id, ms_id, &parsed);
                     found_source = Some((idx, parsed));
@@ -1462,7 +1901,7 @@ async fn handle_playback_info_intercept(
                         if ms
                             .get("TranscodingUrl")
                             .and_then(Value::as_str)
-                            .is_some_and(|u| parse_cloud_source_url(u).is_some())
+                            .is_some_and(|u| parse_cloud_source_url(u, &allowed_hosts).is_some())
                         {
                             ms.insert("TranscodingUrl".into(), Value::String(notice_url));
                         }
@@ -1497,8 +1936,9 @@ async fn handle_playback_info_intercept(
                     user_agent: user_agent.clone(),
                 }
                 .with_groups(&user_groups);
-                // P0 #1 / #5.5: ALWAYS rewrite PlaybackInfo when `IsPlayback=true` even if
-                // `playback_preheat_enabled == false` (matching Go `redir302_playbackinfo.go`).
+                // P0 #1 / #5.5 + P1-05: ALWAYS rewrite PlaybackInfo when `IsPlayback=true` even if
+                // `playback_preheat_enabled == false`, wiring `should_force_refresh_playback` and
+                // `mark_default_lease` consistently with Go `redir302_playbackinfo.go`.
                 if is_playback {
                     let (stor, path_s, pc_opt) = match &cloud_src {
                         ParsedCloudSource::PickCode { storage, pick_code } => {
@@ -1508,12 +1948,42 @@ async fn handle_playback_info_intercept(
                             (storage.as_str(), path.as_str(), None)
                         }
                     };
-                    if let Ok(resolved) =
-                        resolve_source_with_context(&state, stor, path_s, pc_opt, &route_ctx, false)
-                            .await
+                    let source_key = compute_source_key(stor, path_s, pc_opt.as_deref());
+                    let force_refresh = state
+                        .services
+                        .playbackstate
+                        .should_force_refresh_playback(
+                            &client_ip,
+                            &source_key,
+                            &user_agent,
+                            "GET",
+                            "",
+                        );
+                    if let Ok(resolved) = resolve_source_with_context(
+                        &state,
+                        stor,
+                        path_s,
+                        pc_opt,
+                        &route_ctx,
+                        force_refresh,
+                    )
+                    .await
                         && !should_proxy_stream(&state, stor, &resolved, &user_agent)
                         && !resolved.url.is_empty()
                     {
+                        let lease_account = if !resolved.account_name.trim().is_empty() {
+                            resolved.account_name.as_str()
+                        } else {
+                            resolved.driver_type.as_str()
+                        };
+                        if !lease_account.is_empty() {
+                            state.services.playbackstate.mark_default_lease(
+                                lease_account,
+                                &source_key,
+                                &client_ip,
+                                &user_agent,
+                            );
+                        }
                         let target_key = cloud_src.to_cache_string();
                         if let Some(sources) =
                             doc.get_mut("MediaSources").and_then(Value::as_array_mut)
@@ -1525,7 +1995,8 @@ async fn handle_playback_info_intercept(
                                 let mut matched_any_field = false;
                                 for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
                                     if let Some(raw_p) = obj.get(field).and_then(Value::as_str)
-                                        && let Some(parsed) = resolve_strm_file_source(&state, raw_p)
+                                        && let Some(parsed) =
+                                            resolve_strm_file_source(&state, &allowed_hosts, raw_p)
                                         && parsed.to_cache_string() == target_key
                                     {
                                         obj.insert(
@@ -1563,13 +2034,14 @@ async fn handle_playback_info_intercept(
         }
     } else {
         // Rewrite non-standard external `.strm` URLs back to Emby proxy playback URLs
-        let _ = rewrite_non_standard_strm_to_emby(&mut doc);
+        let _ = rewrite_non_standard_strm_to_emby(&mut doc, &allowed_hosts);
     }
 
     // Rewrite any remaining Hexgate STRM URLs to match incoming scheme+Host, and HMAC-sign on playback
     let _ = rewrite_remaining_strm_urls_and_sign(
         &state,
         &mut doc,
+        &allowed_hosts,
         &headers,
         peer_ip,
         &emby_uid,
@@ -1604,9 +2076,11 @@ fn spawn_background_preheat(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schedule_detail_preheat(
     state: &AppState,
     upstream: &UpstreamTarget,
+    allowed_hosts: &[String],
     item_id: &str,
     emby_uid: &str,
     client_ip: &str,
@@ -1615,6 +2089,7 @@ fn schedule_detail_preheat(
 ) {
     let st = state.clone();
     let up = upstream.clone();
+    let hosts = allowed_hosts.to_vec();
     let iid = item_id.to_owned();
     let uid = emby_uid.to_owned();
     let ip = client_ip.to_owned();
@@ -1626,7 +2101,7 @@ fn schedule_detail_preheat(
         move || async move {
             let src = match lookup_cached_emby_source_persistent(&st, &iid, None).await {
                 Some(s) => s,
-                None => match fetch_emby_item_cloud_source(&st, &up, &iid, None).await {
+                None => match fetch_emby_item_cloud_source(&st, &up, &hosts, &iid, None).await {
                     Some(s) => s,
                     None => {
                         st.services.playbackstate.record_detail_preheat_miss(&iid);
@@ -1682,6 +2157,7 @@ fn schedule_detail_preheat(
 async fn handle_media_stream_intercept(
     state: AppState,
     upstream: UpstreamTarget,
+    allowed_hosts: Vec<String>,
     item_id: String,
     client_ip: String,
     peer_ip: Option<IpAddr>,
@@ -1698,7 +2174,7 @@ async fn handle_media_stream_intercept(
             .and_then(|e| (Instant::now() < e.1).then(|| e.0.clone()))
     });
 
-    // Verify Emby token if provided (unauthenticated stream requests fall through to upstream Emby's own auth)
+    // Verify Emby token if provided (unauthenticated or Lux `luxpb_` ticket requests fall through to upstream Emby/Lux)
     let emby_token = extract_emby_token(&headers, uri.query());
     let verified_uid = if let Some(ref tok) = emby_token {
         match verify_emby_token_for_upstream(
@@ -1714,13 +2190,31 @@ async fn handle_media_stream_intercept(
             // P0 #7: NEVER fall back to unverified `claimed_uid` when upstream returned empty uid!
             Some(uid) => uid,
             None => {
-                // Invalid token -> proxy directly to Emby so Emby returns its native 401
-                return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
+                // Invalid token or Lux temporary ticket -> proxy to upstream (with upstream 302 single-hop rewrite)
+                return proxy_http_transparent(
+                    &state,
+                    &upstream,
+                    &allowed_hosts,
+                    &client_ip,
+                    peer_ip,
+                    req,
+                    false,
+                )
+                .await;
             }
         }
     } else {
         // No token on request -> fall through to upstream Emby
-        return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
+        return proxy_http_transparent(
+            &state,
+            &upstream,
+            &allowed_hosts,
+            &client_ip,
+            peer_ip,
+            req,
+            false,
+        )
+        .await;
     };
 
     // Enforce local Emby user expiry / ban state
@@ -1762,12 +2256,24 @@ async fn handle_media_stream_intercept(
     let cloud_src = match lookup_cached_emby_source_persistent(&state, &item_id, ms_id.as_deref()).await
     {
         Some(s) => Some(s),
-        None => fetch_emby_item_cloud_source(&state, &upstream, &item_id, ms_id.as_deref()).await,
+        None => {
+            fetch_emby_item_cloud_source(&state, &upstream, &allowed_hosts, &item_id, ms_id.as_deref())
+                .await
+        }
     };
 
     let Some(cloud_src) = cloud_src else {
         // Local / non-cloud Emby media -> transparent pass-through to Emby!
-        return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
+        return proxy_http_transparent(
+            &state,
+            &upstream,
+            &allowed_hosts,
+            &client_ip,
+            peer_ip,
+            req,
+            false,
+        )
+        .await;
     };
 
     let (storage, path_s, pick_code) = match cloud_src {
@@ -1791,7 +2297,16 @@ async fn handle_media_stream_intercept(
 
     // On transient 502/404 from cloud lookup, transparently fall back to native Emby stream
     if resp.status().is_server_error() || resp.status() == StatusCode::NOT_FOUND {
-        return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
+        return proxy_http_transparent(
+            &state,
+            &upstream,
+            &allowed_hosts,
+            &client_ip,
+            peer_ip,
+            req,
+            false,
+        )
+        .await;
     }
     resp
 }
@@ -1799,6 +2314,210 @@ async fn handle_media_stream_intercept(
 // =============================================================================
 // MediaSegments & Chapters Real-Time Injection (Stage 2E `MediaSegmentsService`)
 // =============================================================================
+
+#[derive(Debug, Clone)]
+struct SeriesProviderCacheEntry {
+    series_name: String,
+    imdb_id: String,
+    tmdb_id: i64,
+    tvdb_id: i64,
+    expires_at: Instant,
+}
+
+fn series_provider_cache() -> &'static DashMap<String, SeriesProviderCacheEntry> {
+    static CACHE: OnceLock<DashMap<String, SeriesProviderCacheEntry>> = OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
+}
+
+fn segment_inline_inflight() -> &'static DashMap<String, Arc<Notify>> {
+    static MAP: OnceLock<DashMap<String, Arc<Notify>>> = OnceLock::new();
+    MAP.get_or_init(DashMap::new)
+}
+
+struct SegmentInflightGuard {
+    key: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for SegmentInflightGuard {
+    fn drop(&mut self) {
+        segment_inline_inflight().remove(&self.key);
+        self.notify.notify_waiters();
+    }
+}
+
+/// P1-05: Always look up and prefer parent `Series` `ProviderIds` for TV episodes (30m cached per series)
+/// so episode-level IMDb/TMDB IDs NEVER override the series-level IDs required by IntroDB/TheIntroDB!
+async fn apply_cached_series_provider_ids(
+    state: &AppState,
+    upstream: &UpstreamTarget,
+    meta: &mut SegmentItemMeta,
+) {
+    let series_id = meta.series_id.trim();
+    if series_id.is_empty() || upstream.api_key.is_empty() {
+        return;
+    }
+    let cache_key = format!("{}|{}", upstream.base_url, series_id);
+    let now = Instant::now();
+    let entry_opt = if let Some(cached) = series_provider_cache().get(&cache_key)
+        && now < cached.expires_at
+    {
+        Some(cached.clone())
+    } else {
+        if let Some(sdoc) = fetch_emby_items_json(
+            state,
+            upstream,
+            series_id,
+            "ProviderIds",
+            Duration::from_secs(4),
+        )
+        .await
+            && let Some(ser) = sdoc
+                .get("Items")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        {
+            let mut extracted = SeriesProviderCacheEntry {
+                series_name: ser
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned(),
+                imdb_id: String::new(),
+                tmdb_id: 0,
+                tvdb_id: 0,
+                expires_at: now + SERIES_META_CACHE_TTL,
+            };
+            if let Some(pids) = ser.get("ProviderIds").and_then(Value::as_object) {
+                extracted.imdb_id = normalize_imdb_id(&lookup_provider_ci(pids, "Imdb"));
+                if let Ok(tmdb) = lookup_provider_ci(pids, "Tmdb").parse::<i64>()
+                    && tmdb > 0
+                {
+                    extracted.tmdb_id = tmdb;
+                }
+                if let Ok(tvdb) = lookup_provider_ci(pids, "Tvdb").parse::<i64>()
+                    && tvdb > 0
+                {
+                    extracted.tvdb_id = tvdb;
+                }
+            }
+            if !extracted.imdb_id.is_empty()
+                || extracted.tmdb_id > 0
+                || extracted.tvdb_id > 0
+                || !extracted.series_name.is_empty()
+            {
+                let cache = series_provider_cache();
+                if cache.len() >= MAX_SERIES_META_CACHE_ENTRIES {
+                    cache.retain(|_, v| now < v.expires_at);
+                }
+                cache.insert(cache_key, extracted.clone());
+                Some(extracted)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(entry) = entry_opt {
+        if meta.series_name.is_empty() && !entry.series_name.is_empty() {
+            meta.series_name = entry.series_name;
+        }
+        if !entry.imdb_id.is_empty() {
+            meta.imdb_id = entry.imdb_id;
+        }
+        if entry.tmdb_id > 0 {
+            meta.tmdb_id = entry.tmdb_id;
+        }
+        if entry.tvdb_id > 0 {
+            meta.tvdb_id = entry.tvdb_id;
+        }
+    }
+}
+
+/// P1-05: On cold cache miss, wait synchronously up to `budget` (default 2.5s, matching Go
+/// `inlineSegmentFetchBudget`) for IntroDB/TheIntroDB lookup and persist immediately so the
+/// first request gets skip markers. On timeout or transient failure, enqueue async backfill.
+async fn fetch_segments_sync_for_cold_cache_with_budget(
+    state: &AppState,
+    meta: &SegmentItemMeta,
+    reason: &'static str,
+    priority: i64,
+    budget: Duration,
+) -> bool {
+    if !meta.can_fetch_external() || meta.item_id.trim().is_empty() {
+        return false;
+    }
+    let seg_cfg = state.services.segments.config();
+    if !seg_cfg.enabled || (!seg_cfg.introdb_enabled && !seg_cfg.is_todb_enabled()) {
+        enqueue_segment_backfill_nonblocking(state, meta.clone(), reason, priority);
+        return false;
+    }
+
+    let sf_key = meta.item_id.trim().to_owned();
+    let existing_notify = match segment_inline_inflight().entry(sf_key.clone()) {
+        dashmap::mapref::entry::Entry::Occupied(occ) => Some(occ.get().clone()),
+        dashmap::mapref::entry::Entry::Vacant(vac) => {
+            let notify = Arc::new(Notify::new());
+            vac.insert(notify);
+            None
+        }
+    };
+
+    if let Some(notify) = existing_notify {
+        let _ = tokio::time::timeout(budget, notify.notified()).await;
+        return true;
+    }
+
+    let Some(notify) = segment_inline_inflight()
+        .get(&sf_key)
+        .map(|v| v.value().clone())
+    else {
+        return false;
+    };
+    let _guard = SegmentInflightGuard {
+        key: sf_key,
+        notify,
+    };
+
+    let seg_service = state.services.segments.clone();
+    let meta_clone = meta.clone();
+    match tokio::time::timeout(budget, async move {
+        let fetch_res = seg_service.fetch_episode_segments(&meta_clone).await;
+        let persisted = seg_service
+            .persist_fetch_result(&meta_clone, &fetch_res)
+            .await
+            .unwrap_or((false, false));
+        (persisted, fetch_res.transient_error.is_some())
+    })
+    .await
+    {
+        Ok(((true, _), _)) => true,
+        Ok(((false, true), _)) => false,
+        Ok(((false, false), _)) | Err(_) => {
+            enqueue_segment_backfill_nonblocking(state, meta.clone(), reason, priority);
+            false
+        }
+    }
+}
+
+async fn fetch_segments_sync_for_cold_cache(
+    state: &AppState,
+    meta: &SegmentItemMeta,
+    reason: &'static str,
+    priority: i64,
+) -> bool {
+    fetch_segments_sync_for_cold_cache_with_budget(
+        state,
+        meta,
+        reason,
+        priority,
+        INLINE_SEGMENT_FETCH_BUDGET,
+    )
+    .await
+}
 
 async fn resolve_segment_item_meta(
     state: &AppState,
@@ -1838,25 +2557,14 @@ async fn resolve_segment_item_meta(
             .and_then(|a| a.first())
     {
         populate_segment_meta_from_item(&mut meta, it);
-        if meta.item_type.eq_ignore_ascii_case("Episode")
-            && !meta.series_id.is_empty()
-            && let Some(sdoc) = fetch_emby_items_json(
-                state,
-                upstream,
-                &meta.series_id,
-                "ProviderIds",
-                Duration::from_secs(4),
-            )
-            .await
-            && let Some(ser) = sdoc
-                .get("Items")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-        {
-            apply_series_provider_ids(&mut meta, ser);
+        // P1-05: Episodes in Emby often carry episode-level IMDb/TMDB IDs — ALWAYS look up
+        // and prefer the parent Series ProviderIds instead of stopping on episode-level IDs!
+        if meta.item_type.eq_ignore_ascii_case("Episode") && !meta.series_id.is_empty() {
+            apply_cached_series_provider_ids(state, upstream, &mut meta).await;
         }
     }
 
+    meta.series_key.clear();
     meta.series_key = meta.canonical_series_key();
     meta
 }
@@ -1904,30 +2612,6 @@ fn populate_segment_meta_from_item(meta: &mut SegmentItemMeta, item: &Value) {
         meta.run_time_ms = ticks / hexgate_services::TICKS_PER_MILLISECOND;
     }
     if let Some(pids) = item.get("ProviderIds").and_then(Value::as_object) {
-        let imdb = normalize_imdb_id(&lookup_provider_ci(pids, "Imdb"));
-        if !imdb.is_empty() {
-            meta.imdb_id = imdb;
-        }
-        if let Ok(tmdb) = lookup_provider_ci(pids, "Tmdb").parse::<i64>()
-            && tmdb > 0
-        {
-            meta.tmdb_id = tmdb;
-        }
-        if let Ok(tvdb) = lookup_provider_ci(pids, "Tvdb").parse::<i64>()
-            && tvdb > 0
-        {
-            meta.tvdb_id = tvdb;
-        }
-    }
-}
-
-fn apply_series_provider_ids(meta: &mut SegmentItemMeta, series: &Value) {
-    if meta.series_name.is_empty()
-        && let Some(n) = series.get("Name").and_then(Value::as_str)
-    {
-        meta.series_name = n.trim().to_owned();
-    }
-    if let Some(pids) = series.get("ProviderIds").and_then(Value::as_object) {
         let imdb = normalize_imdb_id(&lookup_provider_ci(pids, "Imdb"));
         if !imdb.is_empty() {
             meta.imdb_id = imdb;
@@ -2023,7 +2707,12 @@ fn spawn_segment_backfill_check(
                     && resolved.segments.is_empty()
                     && !meta.series_id.trim().is_empty());
             if needs {
-                enqueue_segment_backfill_nonblocking(&state, meta, reason, priority);
+                if reason == "playback" && meta.can_fetch_external() {
+                    let _ =
+                        fetch_segments_sync_for_cold_cache(&state, &meta, reason, priority).await;
+                } else {
+                    enqueue_segment_backfill_nonblocking(&state, meta, reason, priority);
+                }
             }
         }
     });
@@ -2085,8 +2774,22 @@ async fn handle_media_segments_intercept(
         .inject_emby_media_segments(&meta, &upstream_json)
         .await
     {
-        Ok((payload, resolved)) => {
+        Ok((mut payload, mut resolved)) => {
             if resolved.needs_backfill {
+                if fetch_segments_sync_for_cold_cache(state, &meta, "playback", 100).await
+                    && let Ok((fresh_payload, fresh_resolved)) = state
+                        .services
+                        .segments
+                        .inject_emby_media_segments(&meta, &upstream_json)
+                        .await
+                {
+                    payload = fresh_payload;
+                    resolved = fresh_resolved;
+                }
+            } else if can_enqueue_segment_backfill(&meta)
+                && !meta.can_fetch_external()
+                && resolved.segments.is_empty()
+            {
                 enqueue_segment_backfill_nonblocking(state, meta, "playback", 100);
             }
             let mut resp = Json(payload).into_response();
@@ -2166,18 +2869,35 @@ async fn handle_item_chapters_intercept(
             ..Default::default()
         };
         populate_segment_meta_from_item(&mut meta, &doc);
-        // Enrich parent Series ProviderIds if this is an Episode with missing external IDs
-        if meta.item_type.eq_ignore_ascii_case("Episode") && !meta.can_fetch_external() {
-            meta = resolve_segment_item_meta(state, upstream, item_id, uri.query()).await;
+        // P1-05: For TV episodes, ALWAYS look up and prefer parent Series ProviderIds
+        // (even when the episode carries its own episode-level IMDb/TMDB ID!).
+        let is_episode_or_unknown =
+            meta.item_type.is_empty() || meta.item_type.eq_ignore_ascii_case("Episode");
+        if is_episode_or_unknown {
+            if !meta.series_id.is_empty() && meta.season_number > 0 && meta.episode_number > 0 {
+                apply_cached_series_provider_ids(state, upstream, &mut meta).await;
+                meta.series_key.clear();
+                meta.series_key = meta.canonical_series_key();
+            } else {
+                meta = resolve_segment_item_meta(state, upstream, item_id, uri.query()).await;
+            }
         } else {
+            meta.series_key.clear();
             meta.series_key = meta.canonical_series_key();
         }
-        if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
-            let needs_backfill = resolved.needs_backfill
-                || (can_enqueue_segment_backfill(&meta)
-                    && !meta.can_fetch_external()
-                    && resolved.segments.is_empty());
-            if needs_backfill {
+        if (meta.item_type.is_empty() || meta.item_type.eq_ignore_ascii_case("Episode"))
+            && let Ok(mut resolved) = state.services.segments.resolve_for_item(&meta, &[]).await
+        {
+            if resolved.needs_backfill {
+                if fetch_segments_sync_for_cold_cache(state, &meta, "detail_view", 80).await
+                    && let Ok(fresh) = state.services.segments.resolve_for_item(&meta, &[]).await
+                {
+                    resolved = fresh;
+                }
+            } else if can_enqueue_segment_backfill(&meta)
+                && !meta.can_fetch_external()
+                && resolved.segments.is_empty()
+            {
                 enqueue_segment_backfill_nonblocking(state, meta, "detail_view", 80);
             }
             if inject_emby_chapters(&mut doc, &resolved.segments) {
@@ -2217,6 +2937,10 @@ async fn handle_item_chapters_intercept(
             if !meta.item_type.is_empty() && !meta.item_type.eq_ignore_ascii_case("Episode") {
                 continue;
             }
+            if !meta.series_id.is_empty() {
+                apply_cached_series_provider_ids(state, upstream, &mut meta).await;
+            }
+            meta.series_key.clear();
             meta.series_key = meta.canonical_series_key();
             if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
                 let has_batch_row = batch_segments.contains_key(&meta.item_id);
@@ -2253,7 +2977,7 @@ async fn handle_item_chapters_intercept(
 }
 
 // =============================================================================
-// Transparent HTTP Proxy + Upstream 302/307 STRM Location Rewrite
+// Transparent HTTP Proxy + Upstream 302/307 STRM Single-Hop CDN Rewrite (P1-04)
 // =============================================================================
 
 fn rebuild_buffered_response(status: StatusCode, upstream_headers: &HeaderMap, body: Vec<u8>) -> Response {
@@ -2278,12 +3002,23 @@ fn rebuild_buffered_response(status: StatusCode, upstream_headers: &HeaderMap, b
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+enum UpstreamRedirectOutcome {
+    Unchanged,
+    RewriteRedirect {
+        location: String,
+        file_name: Option<String>,
+    },
+    ReplaceResponse(Response),
+}
+
 async fn proxy_http_transparent(
     state: &AppState,
     upstream: &UpstreamTarget,
+    allowed_hosts: &[String],
     client_ip: &str,
     peer_ip: Option<IpAddr>,
     req: Request,
+    skip_strm_redirect_rewrite: bool,
 ) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -2328,7 +3063,31 @@ async fn proxy_http_transparent(
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let redirect_outcome = if !skip_strm_redirect_rewrite
+        && status.is_redirection()
+        && let Some(raw_loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+    {
+        rewrite_upstream_strm_redirect(
+            state,
+            allowed_hosts,
+            raw_loc,
+            &method,
+            &client_headers,
+            client_ip,
+            peer_ip,
+            &uri,
+        )
+        .await
+    } else {
+        UpstreamRedirectOutcome::Unchanged
+    };
+
+    if let UpstreamRedirectOutcome::ReplaceResponse(replaced) = redirect_outcome {
+        return replaced;
+    }
+
     let mut builder = Response::builder().status(status);
+    let mut rewrote_redirect = false;
     if let Some(hdrs) = builder.headers_mut() {
         for (k, v) in resp.headers() {
             if is_hop_by_hop(k.as_str()) {
@@ -2337,25 +3096,27 @@ async fn proxy_http_transparent(
             hdrs.append(k.clone(), v.clone());
         }
 
-        // Rewrite upstream 302/307 STRM redirect Locations so internal addresses are never exposed unsigned
-        if status.is_redirection()
-            && let Some(raw_loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
-            && let Some(rewritten) = maybe_rewrite_upstream_redirect_location(
-                state,
-                raw_loc,
-                &client_headers,
-                peer_ip,
-                &uri,
-            )
-            && let Ok(hv) = HeaderValue::from_str(&rewritten)
+        if let UpstreamRedirectOutcome::RewriteRedirect {
+            location,
+            file_name,
+        } = redirect_outcome
+            && let Ok(hv) = HeaderValue::from_str(&location)
         {
+            rewrote_redirect = true;
             hdrs.insert(LOCATION, hv);
             hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             hdrs.insert(VARY, HeaderValue::from_static("User-Agent"));
+            if let Some(fname) = file_name
+                && !fname.trim().is_empty()
+                && let Ok(cd) = HeaderValue::from_str(&build_content_disposition(&fname))
+            {
+                hdrs.insert(CONTENT_DISPOSITION, cd);
+            }
+            hdrs.remove(CONTENT_LENGTH);
         }
     }
 
-    if method == Method::HEAD {
+    if method == Method::HEAD || rewrote_redirect {
         builder
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -2366,29 +3127,162 @@ async fn proxy_http_transparent(
     }
 }
 
-fn maybe_rewrite_upstream_redirect_location(
+/// P1-04: Match Go `rewriteUpstreamSTRMRedirect` (`plugins/redir302_emby.go:443-619`):
+/// When upstream Emby/Lux (e.g. after validating a `luxpb_` temporary ticket) redirects to a
+/// Hexgate STRM URL:
+/// 1. Extract real `emby_uid` (including `luxPlaybackUserId`) and enforce expiry/ban checks.
+/// 2. Resolve directly to the final CDN URL in a SINGLE hop (eliminating extra redirects & double-encoding).
+/// 3. On `proxy` stream mode or transient failure, fall back to rewriting to public `Host` + HMAC sig with `uid`.
+#[allow(clippy::too_many_arguments)]
+async fn rewrite_upstream_strm_redirect(
     state: &AppState,
+    allowed_hosts: &[String],
     raw_loc: &str,
+    method: &Method,
     client_headers: &HeaderMap,
+    client_ip: &str,
     peer_ip: Option<IpAddr>,
     orig_uri: &Uri,
-) -> Option<String> {
+) -> UpstreamRedirectOutcome {
     let trimmed = raw_loc.trim();
-    parse_cloud_source_url(trimmed)?;
-    let parse_str = if trimmed.starts_with('/') {
-        format!("http://hexgate.local{trimmed}")
-    } else {
-        trimmed.to_owned()
-    };
-    let mut loc_url = Url::parse(&parse_str).ok()?;
+    if trimmed.is_empty() {
+        return UpstreamRedirectOutcome::Unchanged;
+    }
+    let proto = resolve_request_scheme(state, client_headers, peer_ip);
     let req_host = client_headers
         .get(HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    // P0 #2: Only trust X-Forwarded-Proto when peer IP matches configured `trusted_proxies`.
-    let proto = resolve_request_scheme(state, client_headers, peer_ip);
 
+    let resolved_raw = if trimmed.starts_with('/') {
+        let Some(host_str) = req_host else {
+            return UpstreamRedirectOutcome::Unchanged;
+        };
+        format!("{proto}://{host_str}{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let Some(cloud_src) = parse_cloud_source_url(&resolved_raw, allowed_hosts) else {
+        return UpstreamRedirectOutcome::Unchanged;
+    };
+    let Ok(mut loc_url) = Url::parse(&resolved_raw) else {
+        return UpstreamRedirectOutcome::Unchanged;
+    };
+
+    let emby_uid = extract_emby_user_id(client_headers, orig_uri.query()).unwrap_or_default();
+
+    // 1. Enforce Emby user expiry & ban checks
+    match check_emby_user_playback_access(state, &emby_uid).await {
+        EmbyUserAccessStatus::Expired { .. } | EmbyUserAccessStatus::Banned { .. } => {
+            if is_expired_notice_enabled(state) {
+                let notice_url =
+                    build_expired_notice_url_for_request(state, client_headers, peer_ip);
+                return UpstreamRedirectOutcome::RewriteRedirect {
+                    location: notice_url,
+                    file_name: Some("账号过期提示.mp4".to_owned()),
+                };
+            }
+            return UpstreamRedirectOutcome::ReplaceResponse(
+                Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(Body::from("账号已到期，禁止播放\n"))
+                    .unwrap_or_else(|_| StatusCode::FORBIDDEN.into_response()),
+            );
+        }
+        EmbyUserAccessStatus::Allowed {
+            user_id,
+            user_name,
+            group_id,
+        } => {
+            // 2. Single-hop direct CDN resolution (matching Go `rewriteUpstreamSTRMRedirect`)
+            let user_agent = extract_user_agent(client_headers);
+            let range_header = client_headers
+                .get(RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let (storage, path_s, pick_code) = match &cloud_src {
+                ParsedCloudSource::PickCode { storage, pick_code } => {
+                    (storage.as_str(), "", Some(pick_code.clone()))
+                }
+                ParsedCloudSource::StoragePath { storage, path } => {
+                    (storage.as_str(), path.as_str(), None)
+                }
+            };
+            let source_key = compute_source_key(storage, path_s, pick_code.as_deref());
+            let has_lease = state
+                .services
+                .playbackstate
+                .has_lease_for_source(&source_key, client_ip, &user_agent);
+            let force_refresh = !has_lease
+                && state.services.playbackstate.should_force_refresh_playback(
+                    client_ip,
+                    &source_key,
+                    &user_agent,
+                    method.as_str(),
+                    range_header,
+                );
+            let user_groups = fetch_emby_user_group_ids(state, &user_id).await;
+            let route_ctx = PlaybackRouteContext {
+                emby_user_id: user_id,
+                emby_user_name: user_name,
+                emby_group_id: group_id,
+                client_ip: client_ip.to_owned(),
+                user_agent: user_agent.clone(),
+            }
+            .with_groups(&user_groups);
+
+            if let Ok(resolved) = resolve_source_with_context(
+                state,
+                storage,
+                path_s,
+                pick_code,
+                &route_ctx,
+                force_refresh,
+            )
+            .await
+                && !resolved.url.is_empty()
+                && !should_proxy_stream(state, storage, &resolved, &user_agent)
+            {
+                let lease_account = if !resolved.account_name.trim().is_empty() {
+                    resolved.account_name.as_str()
+                } else {
+                    resolved.driver_type.as_str()
+                };
+                if !lease_account.is_empty() {
+                    let stream_slot_key = format!("{source_key}|{client_ip}|{user_agent}");
+                    if !state
+                        .read_slot_guard
+                        .acquire(lease_account, &stream_slot_key)
+                    {
+                        return UpstreamRedirectOutcome::ReplaceResponse(
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                                .body(Body::from("网盘账号并发播放路数已达上限，请稍后再试\n"))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                                }),
+                        );
+                    }
+                    state.services.playbackstate.mark_default_lease(
+                        lease_account,
+                        &source_key,
+                        client_ip,
+                        &user_agent,
+                    );
+                }
+                return UpstreamRedirectOutcome::RewriteRedirect {
+                    location: resolved.url,
+                    file_name: (!resolved.file_name.is_empty()).then_some(resolved.file_name),
+                };
+            }
+        }
+    }
+
+    // 3. Fallback (proxy-mode storage or transient resolve miss): rewrite to public Host + HMAC sign
     if let Some(host_str) = req_host {
         let rebuilt = format!(
             "{proto}://{host_str}{}{}",
@@ -2403,13 +3297,16 @@ fn maybe_rewrite_upstream_redirect_location(
         }
     }
 
-    let uid = extract_emby_user_id(client_headers, orig_uri.query()).unwrap_or_default();
-    Some(sign_playback_url(
+    let signed = sign_playback_url(
         &state.strm_sign_secret_bytes(),
         loc_url.as_str(),
-        &uid,
+        &emby_uid,
         DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
-    ))
+    );
+    UpstreamRedirectOutcome::RewriteRedirect {
+        location: signed,
+        file_name: None,
+    }
 }
 
 #[cfg(test)]
@@ -2521,9 +3418,11 @@ mod tests {
         );
 
         // 2. Jellyfin /emby/Items 404 -> falls back to /Items using X-Emby-Token (zero ?api_key= leak)
-        let fetched = fetch_emby_item_cloud_source(&state, &upstream, "jf-item-1", None)
-            .await
-            .expect("Jellyfin /Items fallback should succeed");
+        let allowed_hosts = resolve_standard_strm_hosts(&state, None);
+        let fetched =
+            fetch_emby_item_cloud_source(&state, &upstream, &allowed_hosts, "jf-item-1", None)
+                .await
+                .expect("Jellyfin /Items fallback should succeed");
         assert_eq!(fetched.to_cache_string(), "pc:115:pc_jf_999");
         assert_eq!(items_hits.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -2787,5 +3686,998 @@ mod tests {
             }
             other => panic!("expected CloseFrame(4001, session_revoked), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn p0_1_websocket_upstream_request_has_strictly_one_host_header() {
+        use tokio_tungstenite::tungstenite::handshake::server::{
+            ErrorResponse, Request as WsReq, Response as WsResp,
+        };
+
+        // 1. Unit check: build_upstream_ws_request produces strictly ONE Host header matching resolve_emby_proxy_host
+        let mut client_headers = HeaderMap::new();
+        client_headers.insert(HOST, HeaderValue::from_static("emby.public.example.com:2083"));
+        client_headers.insert("origin", HeaderValue::from_static("https://emby.public.example.com"));
+
+        let http_local = "http://127.0.0.1:8096/embywebsocket?api_key=k1";
+        let ws_req_local = build_upstream_ws_request(http_local, &client_headers, "203.0.113.7")
+            .expect("local WS request should build");
+        let host_vals: Vec<&str> = ws_req_local
+            .headers()
+            .get_all("host")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let expected_local =
+            resolve_emby_proxy_host(&client_headers, &Url::parse(http_local).unwrap(), true)
+                .unwrap();
+        assert_eq!(
+            host_vals,
+            vec![expected_local.as_str()],
+            "upstream WS request must have strictly one Host header"
+        );
+        assert_eq!(expected_local, "emby.public.example.com:2083");
+
+        // Public HTTPS upstream with WS upgrade still preserves single client Host (avoids Origin mismatch)
+        let https_pub = "https://upstream.emby.example.org/embywebsocket";
+        let ws_req_pub = build_upstream_ws_request(https_pub, &client_headers, "203.0.113.7")
+            .expect("public HTTPS WS request should build");
+        let pub_hosts: Vec<&str> = ws_req_pub
+            .headers()
+            .get_all("host")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(pub_hosts, vec!["emby.public.example.com:2083"]);
+
+        // Missing client Host falls back to single upstream Host
+        let empty_headers = HeaderMap::new();
+        let ws_req_no_client_host =
+            build_upstream_ws_request(http_local, &empty_headers, "").unwrap();
+        let fallback_hosts: Vec<&str> = ws_req_no_client_host
+            .headers()
+            .get_all("host")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(fallback_hosts, vec!["127.0.0.1:8096"]);
+
+        // 2. Live handshake check: Kestrel-style upstream rejects >1 Host header with 400!
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let seen_hosts = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_hosts.clone();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = up_listener.accept().await {
+                let ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |req: &WsReq, resp: WsResp| -> Result<WsResp, ErrorResponse> {
+                        let hs: Vec<String> = req
+                            .headers()
+                            .get_all("host")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                            .collect();
+                        *seen_clone.lock() = hs.clone();
+                        if hs.len() != 1 {
+                            return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                                .status(400)
+                                .body(Some("duplicate Host header".into()))
+                                .unwrap());
+                        }
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+                let (mut tx, mut rx) = ws.split();
+                if let Some(Ok(TungMsg::Text(t))) = rx.next().await {
+                    let _ = tx.send(TungMsg::Text(format!("ok:{t}").into())).await;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.config.write().emby.url = format!("http://{up_addr}");
+
+        let proxy_app = emby_proxy_router(None).with_state(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{proxy_addr}/embywebsocket"
+        ))
+        .await
+        .expect("WS proxy handshake must succeed without duplicate Host 400");
+        ws.send(TungMsg::Text("hello".into())).await.unwrap();
+        match ws.next().await.unwrap().unwrap() {
+            TungMsg::Text(t) => assert_eq!(t.as_str(), "ok:hello"),
+            other => panic!("unexpected ws message: {other:?}"),
+        }
+        assert_eq!(*seen_hosts.lock(), vec![proxy_addr.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn p1_02_parse_cloud_source_url_rejects_external_alist_and_parses_configured_strm_host() {
+        let configured = vec!["192.168.10.50:2083".to_owned()];
+
+        // External third-party AList / OpenList `/d/*` STRMs MUST NOT be captured!
+        for external in [
+            "https://alist.example.com/d/movie.mkv",
+            "https://alist.example.com/d/115/Movies/Dune.mkv",
+            "http://192.168.10.50:5244/d/115/Movies/Dune.mkv",
+            "http://openlist.lan:5244/d/onedrive/Show/S01E01.mkv",
+            "https://foreign.hexgate.org:2083/strm/api/302?pickcode=pc1",
+            "/d/movies/local_nas_file.mkv",
+        ] {
+            assert!(
+                parse_cloud_source_url(external, &configured).is_none(),
+                "external/local path {external} must NOT be captured as Hexgate cloud source"
+            );
+        }
+
+        // Hexgate's configured STRM host IS parsed cleanly
+        let pc = parse_cloud_source_url(
+            "http://192.168.10.50:2083/strm/api/302?pickcode=abc123&path=Movies%2FDune.mkv",
+            &configured,
+        )
+        .expect("configured standard_strm_host /strm/api/302 should parse");
+        assert_eq!(pc.to_cache_string(), "pc:115:abc123");
+
+        let d_src = parse_cloud_source_url(
+            "http://192.168.10.50:2083/d/alist1/Movies/Dune.mkv",
+            &configured,
+        )
+        .expect("configured standard_strm_host /d/{storage}/{path} should parse");
+        assert_eq!(d_src.to_cache_string(), "path:alist1:Movies/Dune.mkv");
+
+        // PlaybackInfo with external AList `/d/*` STRM MUST NOT be rewritten to Hexgate Host + HMAC sig
+        let mock_emby = axum::Router::new().route(
+            "/emby/Items/ext-1/PlaybackInfo",
+            axum::routing::post(|| async {
+                Json(json!({
+                    "MediaSources": [{
+                        "Id": "ms-ext",
+                        "Path": "https://alist.thirdparty.example/d/115/Movies/Dune.mkv",
+                        "DirectStreamUrl": "/emby/Videos/ext-1/stream.mkv?Static=true"
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k1".into();
+            cfg.system.host = "192.168.10.50".into();
+        }
+
+        let app = emby_proxy_router(None).with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/ext-1/PlaybackInfo?IsPlayback=true&api_key=k1")
+                    .header(HOST, "public.hexgate.example:2083")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let ms0 = &doc["MediaSources"][0];
+        let p = ms0["Path"].as_str().unwrap_or("");
+        assert!(
+            !p.contains("public.hexgate.example") && !p.contains("sig="),
+            "external AList URL must NOT be rewritten to Hexgate Host + HMAC sig, got {p}"
+        );
+        // Non-standard external STRM falls back to Emby's DirectStreamUrl just like Go
+        assert_eq!(p, "/emby/Videos/ext-1/stream.mkv?Static=true");
+    }
+
+    #[tokio::test]
+    async fn p1_04_upstream_302_strm_single_hop_cdn_and_lux_playback_user_id() {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+
+        struct SingleHopDriver;
+
+        #[async_trait]
+        impl StorageDriver for SingleHopDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "luxstore"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f1".into(),
+                    name: "Show.mkv".into(),
+                    path: "/TV/Show.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/TV" {
+                    return Ok(VfsFile {
+                        id: "d-tv".into(),
+                        name: "TV".into(),
+                        path: "/TV".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn.singlehop.test/TV/Show.mkv?token=direct".into(),
+                    file_name: "Show.mkv".into(),
+                    file_size: 1024,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _prefix: &str,
+                _max_depth: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(
+                &self,
+                _target_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &std::path::Path,
+                _remote_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        // Mock Lux upstream: rejects luxpb_ ticket on standard Emby endpoints, returns 302 to internal STRM on /Videos/...
+        let mock_lux = axum::Router::new()
+            .route(
+                "/Videos/217311/stream.mkv",
+                get(|req: Request| async move {
+                    let q = req.uri().query().unwrap_or("");
+                    if !q.contains("api_key=luxpb_valid") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let target = if q.contains("mode=uncached") {
+                        "http://192.168.10.50:2083/strm/api/302?storage=missingdrv&path=%2FTV%2FShow.mkv"
+                    } else {
+                        "http://192.168.10.50:2083/strm/api/302?storage=luxstore&path=%2FTV%2FShow.mkv"
+                    };
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(LOCATION, target)
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .fallback(|| async { StatusCode::UNAUTHORIZED });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_lux).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.system.host = "192.168.10.50".into();
+            cfg.emby.extra.insert(
+                "expired_notice_enabled".into(),
+                serde_yaml_ng::Value::Bool(false),
+            );
+        }
+        state.drivers.register("luxstore", Arc::new(SingleHopDriver));
+        state
+            .services
+            .economy
+            .ensure_user_account("lux-live", "LiveLux")
+            .await
+            .unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("lux-expired", "ExpiredLux")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .set_user_expiry("lux-expired", Some("2020-01-01T00:00:00Z"), false)
+            .await
+            .unwrap();
+
+        let app = emby_proxy_router(None).with_state(state);
+
+        // 1. Active user with luxPlaybackUserId -> single-hop direct CDN redirect!
+        let r_direct = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/217311/stream.mkv?api_key=luxpb_valid&luxPlaybackUserId=lux-live")
+                    .header(HOST, "lux.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_direct.status(), StatusCode::FOUND);
+        assert_eq!(
+            r_direct.headers().get(LOCATION).unwrap(),
+            "https://cdn.singlehop.test/TV/Show.mkv?token=direct"
+        );
+        assert_eq!(r_direct.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+
+        // 2. Expired user identified ONLY via luxPlaybackUserId -> blocked with 403!
+        let r_exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/217311/stream.mkv?api_key=luxpb_valid&luxPlaybackUserId=lux-expired")
+                    .header(HOST, "lux.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_exp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Fallback (unresolvable storage) rewrites to public Host + HMAC signature WITH real uid!
+        let r_fb = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/217311/stream.mkv?mode=uncached&api_key=luxpb_valid&luxPlaybackUserId=lux-live")
+                    .header(HOST, "lux.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_fb.status(), StatusCode::FOUND);
+        let fb_loc = r_fb.headers().get(LOCATION).unwrap().to_str().unwrap();
+        let fb_url = Url::parse(fb_loc).unwrap();
+        let qp: HashMap<String, String> = fb_url.query_pairs().into_owned().collect();
+        assert_eq!(fb_url.host_str(), Some("lux.example.com"));
+        assert_eq!(qp.get("uid").map(String::as_str), Some("lux-live"));
+        assert!(qp.contains_key("sig") && qp.contains_key("exp"));
+    }
+
+    #[tokio::test]
+    async fn p1_05_playback_info_fast_path_marks_lease_and_triggers_force_refresh() {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+
+        struct CountingDriver {
+            resolve_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for CountingDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "countdrv"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f-pi".into(),
+                    name: "Fast.mkv".into(),
+                    path: "/Movies/Fast.mkv".into(),
+                    size: 2048,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "d-m".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                let n = self.resolve_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(DownloadInfo {
+                    url: format!("https://cdn.fast.test/Fast.mkv?ver={n}"),
+                    file_name: "Fast.mkv".into(),
+                    file_size: 2048,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _prefix: &str,
+                _max_depth: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(
+                &self,
+                _target_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &std::path::Path,
+                _remote_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let mock_emby = axum::Router::new().route(
+            "/emby/Items/pi-1/PlaybackInfo",
+            axum::routing::post(|| async {
+                Json(json!({
+                    "MediaSources": [{
+                        "Id": "ms-1",
+                        "Path": "http://127.0.0.1:2083/strm/api/302?storage=countdrv&path=%2FMovies%2FFast.mkv"
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k1".into();
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        state.drivers.register(
+            "countdrv",
+            Arc::new(CountingDriver {
+                resolve_calls: calls.clone(),
+            }),
+        );
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+        let call_pi = || {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/pi-1/PlaybackInfo?IsPlayback=true&api_key=k1")
+                    .header("user-agent", "Infuse/8.0")
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    SocketAddr::new("10.0.0.5".parse().unwrap(), 50000),
+                ));
+                let resp = app.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                doc["MediaSources"][0]["Path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned()
+            }
+        };
+
+        // Call 1: resolves ver=1 AND marks 8s active playback lease!
+        assert_eq!(call_pi().await, "https://cdn.fast.test/Fast.mkv?ver=1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let source_key = compute_source_key("countdrv", "/Movies/Fast.mkv", None);
+        assert!(
+            state
+                .services
+                .playbackstate
+                .has_lease("countdrv", &source_key, "10.0.0.5", "Infuse/8.0"),
+            "PlaybackInfo fast-path MUST mark active playback lease"
+        );
+
+        // Call 2: hits non-115 URL cache -> still ver=1 (no extra driver resolve)
+        assert_eq!(call_pi().await, "https://cdn.fast.test/Fast.mkv?ver=1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Call 3: 3rd reopen triggers `should_force_refresh_playback` -> bypasses cache and resolves ver=2!
+        assert_eq!(call_pi().await, "https://cdn.fast.test/Fast.mkv?ver=2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn p1_05_media_segments_cold_cache_wait_and_parent_series_provider_ids() {
+        use std::collections::HashMap;
+
+        let seen_introdb_imdb = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_introdb_imdb.clone();
+
+        // Mock IntroDB: returns intro immediately for fast series tt1111111, stalls 4s for slow tt2222222
+        let mock_introdb = axum::Router::new().route(
+            "/segments",
+            get(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                let sc = seen_clone.clone();
+                async move {
+                    let imdb = q.get("imdb_id").cloned().unwrap_or_default();
+                    sc.lock().push(imdb.clone());
+                    if imdb == "tt2222222" {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                    }
+                    if imdb == "tt1111111" {
+                        return Json(json!({
+                            "intro": { "start_ms": 12000, "end_ms": 88000, "confidence": 0.98 }
+                        }))
+                        .into_response();
+                    }
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }),
+        );
+        let introdb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let introdb_addr = introdb_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(introdb_listener, mock_introdb).await;
+        });
+
+        // Mock Emby: Episode carries its OWN episode-level IMDb tt9999999, while parent Series carries tt1111111!
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/MediaSegments/{id}",
+                get(|| async { Json(json!({ "Items": [], "TotalRecordCount": 0 })) }),
+            )
+            .route(
+                "/emby/Items",
+                get(|axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                    match q.get("Ids").map(String::as_str).unwrap_or("") {
+                        "ep-fast" => Json(json!({
+                            "Items": [{
+                                "Id": "ep-fast",
+                                "Type": "Episode",
+                                "Name": "Episode One",
+                                "SeriesId": "ser-fast",
+                                "SeriesName": "FastShow",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 1,
+                                "ProviderIds": { "Imdb": "tt9999999", "Tmdb": "888888" }
+                            }]
+                        })),
+                        "ser-fast" => Json(json!({
+                            "Items": [{
+                                "Id": "ser-fast",
+                                "Type": "Series",
+                                "Name": "FastShow",
+                                "ProviderIds": { "Imdb": "tt1111111", "Tmdb": "11111" }
+                            }]
+                        })),
+                        "ep-slow" => Json(json!({
+                            "Items": [{
+                                "Id": "ep-slow",
+                                "Type": "Episode",
+                                "Name": "Slow Episode",
+                                "SeriesId": "ser-slow",
+                                "SeriesName": "SlowShow",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 2,
+                                "ProviderIds": { "Imdb": "tt8888888" }
+                            }]
+                        })),
+                        "ser-slow" => Json(json!({
+                            "Items": [{
+                                "Id": "ser-slow",
+                                "Type": "Series",
+                                "Name": "SlowShow",
+                                "ProviderIds": { "Imdb": "tt2222222" }
+                            }]
+                        })),
+                        _ => Json(json!({ "Items": [] })),
+                    }
+                }),
+            )
+            .route(
+                "/emby/Users/u1/Items/ep-fast-detail",
+                get(|| async {
+                    Json(json!({
+                        "Id": "ep-fast-detail",
+                        "Type": "Episode",
+                        "Name": "Episode One Detail",
+                        "SeriesId": "ser-fast",
+                        "SeriesName": "FastShow",
+                        "ParentIndexNumber": 1,
+                        "IndexNumber": 1,
+                        "ProviderIds": { "Imdb": "tt9999999", "Tmdb": "888888" },
+                        "Chapters": []
+                    }))
+                }),
+            );
+        let emby_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let emby_addr = emby_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(emby_listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{emby_addr}");
+            cfg.emby.api_key = "k1".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.merge_chapters = true;
+            cfg.emby.media_segments.introdb_enabled = true;
+            cfg.emby.media_segments.introdb_base_url = format!("http://{introdb_addr}");
+            cfg.emby.media_segments.todb_enabled = false;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+
+        // 1. Cold-cache /MediaSegments/ep-fast waits synchronously, overrides episode IMDb tt9999999
+        //    with parent Series IMDb tt1111111, and returns the Intro segment on the VERY FIRST call!
+        let r_seg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/MediaSegments/ep-fast")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_seg.status(), StatusCode::OK);
+        let seg_bytes = axum::body::to_bytes(r_seg.into_body(), 65536).await.unwrap();
+        let seg_doc: Value = serde_json::from_slice(&seg_bytes).unwrap();
+        let items = seg_doc["Items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "cold-cache sync wait must return fetched Intro immediately");
+        assert_eq!(items[0]["Type"], "Intro");
+        assert_eq!(items[0]["StartTicks"], 12_000 * 10_000);
+        assert_eq!(items[0]["EndTicks"], 88_000 * 10_000);
+        assert!(
+            seen_introdb_imdb.lock().iter().all(|id| id != "tt9999999"),
+            "must NEVER query episode-level IMDb tt9999999; must override with parent Series tt1111111"
+        );
+        assert!(seen_introdb_imdb.lock().iter().any(|id| id == "tt1111111"));
+
+        // 2. Single-item detail with episode-level IMDb tt9999999 ALSO overrides to parent Series tt1111111
+        //    and injects Chapters on cold cache!
+        let r_det = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Users/u1/Items/ep-fast-detail")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_det.status(), StatusCode::OK);
+        let det_bytes = axum::body::to_bytes(r_det.into_body(), 65536).await.unwrap();
+        let det_doc: Value = serde_json::from_slice(&det_bytes).unwrap();
+        let chapters = det_doc["Chapters"].as_array().unwrap();
+        assert!(
+            chapters
+                .iter()
+                .any(|c| c.get("MarkerType").and_then(Value::as_str) == Some("IntroStart")),
+            "detail endpoint must override episode-level ProviderIds with parent Series and inject IntroStart"
+        );
+        assert!(
+            seen_introdb_imdb.lock().iter().all(|id| id != "tt9999999"),
+            "detail endpoint must NEVER query episode-level IMDb tt9999999"
+        );
+
+        // 3. Cold-cache timeout: slow provider (>2.5s) falls back cleanly around 2.5s and enqueues backfill!
+        let t0 = Instant::now();
+        let r_slow = app
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/MediaSegments/ep-slow")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(r_slow.status(), StatusCode::OK);
+        assert!(
+            elapsed >= Duration::from_millis(2300) && elapsed < Duration::from_millis(3600),
+            "expected ~2.5s cold-cache wait timeout, got {elapsed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let queued: Option<(String, String)> = sqlx::query_as(
+            "SELECT item_id, imdb_id FROM segment_backfill_queue WHERE item_id = 'ep-slow' LIMIT 1",
+        )
+        .fetch_optional(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            queued,
+            Some(("ep-slow".to_owned(), "tt2222222".to_owned())),
+            "timed-out cold-cache lookup must enqueue backfill with parent Series IMDb tt2222222"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_01_emby_proxy_danmu_stub_async_progress_and_no_redirect_policy() {
+        let danmu_upstream_hits = Arc::new(AtomicUsize::new(0));
+        let progress_received = Arc::new(AtomicUsize::new(0));
+        let video_upstream_hits = Arc::new(AtomicUsize::new(0));
+        let d_hits = danmu_upstream_hits.clone();
+        let p_hits = progress_received.clone();
+        let v_hits = video_upstream_hits.clone();
+
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/api/danmu/comments",
+                get(move || {
+                    let h = d_hits.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        Json(json!([{ "from": "upstream" }]))
+                    }
+                }),
+            )
+            .route(
+                "/emby/Sessions/Playing/Progress",
+                axum::routing::post(move || {
+                    let h = p_hits.clone();
+                    async move {
+                        // Slow upstream progress endpoint (400ms) to prove immediate 204 async forward!
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        h.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/emby/Videos/v-99/stream.mkv",
+                get(move || {
+                    let h = v_hits.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        "direct-from-emby"
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k1".into();
+        }
+        // Seed cached cloud source for v-99 so normal mode would intercept, whereas no_redirect_policy bypasses it
+        cache_emby_source_memory(
+            &state,
+            "v-99",
+            None,
+            &ParsedCloudSource::PickCode {
+                storage: "115".into(),
+                pick_code: "pc-blocked-by-policy".into(),
+            },
+        );
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+
+        // 1. `/emby/api/danmu/*` returns static `[]` (and empty text for `/raw`) without hitting upstream!
+        let r_danmu = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/api/danmu/comments?itemId=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_danmu.status(), StatusCode::OK);
+        assert_eq!(
+            r_danmu.headers().get(CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            axum::body::to_bytes(r_danmu.into_body(), 1024).await.unwrap().as_ref(),
+            b"[]"
+        );
+        assert_eq!(danmu_upstream_hits.load(Ordering::SeqCst), 0);
+
+        let r_danmu_raw = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/api/danmu/comments/raw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_danmu_raw.status(), StatusCode::OK);
+        assert_eq!(
+            r_danmu_raw.headers().get(CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert!(
+            axum::body::to_bytes(r_danmu_raw.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. `POST */Sessions/Playing/Progress` returns immediate 204 (<150ms) and forwards async!
+        let t0 = Instant::now();
+        let r_prog = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Sessions/Playing/Progress?api_key=k1")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"PositionTicks":12345}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_prog.status(), StatusCode::NO_CONTENT);
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "progress report must return 204 immediately without waiting for slow upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert_eq!(
+            progress_received.load(Ordering::SeqCst),
+            1,
+            "progress report must be forwarded upstream asynchronously"
+        );
+
+        // 3. `no_redirect_policy: true` bypasses danmu stub AND 302 video intercept straight to upstream Emby!
+        state.config.write().emby.extra.insert(
+            "no_redirect_policy".into(),
+            serde_yaml_ng::Value::Bool(true),
+        );
+        let r_danmu_pass = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/api/danmu/comments")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_danmu_pass.status(), StatusCode::OK);
+        assert_eq!(danmu_upstream_hits.load(Ordering::SeqCst), 1);
+
+        let r_vid_pass = app
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Videos/v-99/stream.mkv?api_key=k1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_vid_pass.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(r_vid_pass.into_body(), 1024).await.unwrap().as_ref(),
+            b"direct-from-emby"
+        );
+        assert_eq!(video_upstream_hits.load(Ordering::SeqCst), 1);
     }
 }

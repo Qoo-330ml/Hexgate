@@ -29,7 +29,8 @@ SERVER_PORT="${SERVER_PORT:-2084}"
 # 使用 ${VAR-default} 保留用户显式设置 HEXGATE_PLAYBACK_ADDR="" 以关闭 2083 副端口的能力
 HEXGATE_PLAYBACK_ADDR="${HEXGATE_PLAYBACK_ADDR-0.0.0.0:2083}"
 HEXGATE_WEB_DIST="${HEXGATE_WEB_DIST:-/app/frontend/dist}"
-HEXGATE_LOG_DIR="${HEXGATE_LOG_DIR:-/data/logs}"
+HEXGATE_LOG_DIR="${HEXGATE_LOG_DIR:-${CADDY_LOG_DIR:-/data/log}}"
+HEXGATE_LOG_FILE="${HEXGATE_LOG_FILE:-${HEXGATE_LOG_DIR}/server.log}"
 
 HEXGATE_DATA_DIR="${HEXGATE_DATA_DIR:-$(dirname "${CONFIG_PATH}")}"
 HEXGATE_DB="${HEXGATE_DB:-${HEXGATE_DATA_DIR}/hexgate.db}"
@@ -52,6 +53,7 @@ export CONFIG_PATH \
     HEXGATE_WEB_DIST \
     HEXGATE_AVATARS_DIR \
     HEXGATE_LOG_DIR \
+    HEXGATE_LOG_FILE \
     HEXGATE_PLUGIN_STATE_DIR \
     RUST_LOG
 
@@ -62,6 +64,7 @@ mkdir -p \
     "$(dirname "${HEXGATE_DB}")" \
     "${HEXGATE_AVATARS_DIR}" \
     "${HEXGATE_LOG_DIR}" \
+    "$(dirname "${HEXGATE_LOG_FILE}")" \
     "${HEXGATE_PLUGIN_STATE_DIR}"
 
 # 挂载点目录尽力创建（非 root 或只读根文件系统时不阻断启动）
@@ -111,6 +114,7 @@ if [ "${CURRENT_UID}" -eq 0 ] && { [ "${PUID}" != "0" ] || [ "${PGID}" != "0" ];
         "$(dirname "${HEXGATE_DB}")"
         "${HEXGATE_AVATARS_DIR}"
         "${HEXGATE_LOG_DIR}"
+        "$(dirname "${HEXGATE_LOG_FILE}")"
         "${HEXGATE_PLUGIN_STATE_DIR}"
     )
     if [ "${HEXGATE_DATA_DIR}" != "/data" ]; then
@@ -163,13 +167,9 @@ echo "  Config File  : ${CONFIG_PATH}"
 echo "  SQLite DB    : ${HEXGATE_DB}"
 echo "  Web SPA Dist : ${HEXGATE_WEB_DIST}"
 echo "  Avatars Dir  : ${HEXGATE_AVATARS_DIR}"
-echo "  Log Dir      : ${HEXGATE_LOG_DIR} (RUST_LOG=${RUST_LOG})"
+echo "  Log File     : ${HEXGATE_LOG_FILE} (RUST_LOG=${RUST_LOG})"
 echo "  Timezone/ID  : TZ=${TZ} | UID:GID=${RUN_UID}:${RUN_GID}"
 echo "========================================================================"
-
-if [ "${SERVER_PORT}" != "2084" ]; then
-    echo "◈ Hexgate · [提示] 检测到自定义 SERVER_PORT=${SERVER_PORT}，请确保 config.yaml 中 server.listen_addr 端口与之保持一致"
-fi
 
 # 7. 默认命令与 exec 启动（确保 PID 1 / tini 将 SIGTERM/SIGINT 无损透传给 hexgate-rs 触发优雅停机）
 if [ "$#" -eq 0 ]; then

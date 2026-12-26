@@ -56,7 +56,7 @@ ENV TZ=Asia/Shanghai \
     SERVER_PORT=2084 \
     HEXGATE_PLAYBACK_ADDR=0.0.0.0:2083 \
     HEXGATE_WEB_DIST=/app/frontend/dist \
-    HEXGATE_LOG_DIR=/data/logs \
+    HEXGATE_LOG_DIR=/data/log \
     RUST_LOG=info
 
 COPY --from=rust-builder /out/hexgate-rs /usr/local/bin/hexgate-rs
@@ -66,7 +66,7 @@ COPY data/config.example.yaml /app/config.example.yaml
 COPY entrypoint.rust.sh /entrypoint.sh
 RUN chmod 0755 /usr/local/bin/hexgate-rs /entrypoint.sh \
     && chmod 0644 /app/config.example.yaml \
-    && mkdir -p /data /data/avatars /data/logs /data/plugins/state /strm /media
+    && mkdir -p /data /data/avatars /data/log /data/plugins/state /strm /media
 
 # 2083: 原生 Axum Emby/302 播放入口（兼容 Go 版 Caddy :2083 既有 STRM）
 # 2084: 管理台 + 用户门户 + SPA + REST API + /healthz

@@ -251,8 +251,29 @@ impl DualDriver115 {
         true
     }
 
+    /// Returns the attached `Open115Client` ONLY when it explicitly matches the primary Cookie
+    /// `Driver115`'s numeric UID (fail-closed: returns `None` when either UID is missing or
+    /// mismatched, preventing cross-UID reads, writes, fallbacks, or HLS calls).
+    pub fn matched_open_client(&self) -> Option<&Arc<Open115Client>> {
+        let open = self.open_client.as_ref()?;
+        if open.matches_cookie_driver(&self.cookie_driver) {
+            Some(open)
+        } else {
+            None
+        }
+    }
+
+    /// Reports whether the attached Open115 client is UID-matched to the Cookie driver.
+    pub fn is_open_uid_matched(&self) -> bool {
+        self.matched_open_client().is_some()
+    }
+
+    pub fn policy(&self) -> Dual115RoutingPolicy {
+        self.config.policy
+    }
+
     pub fn has_open(&self) -> bool {
-        self.open_client.is_some()
+        self.is_open_uid_matched()
     }
 
     pub fn open_calls_today(&self) -> u64 {
@@ -276,7 +297,7 @@ impl DualDriver115 {
         if matches!(
             self.config.policy,
             Dual115RoutingPolicy::PreferOpenForReads | Dual115RoutingPolicy::OpenFirstAll
-        ) && let Some(open) = self.open_client.as_ref()
+        ) && let Some(open) = self.matched_open_client()
             && self.open_quota.try_consume()
         {
             return Some(open);
@@ -286,7 +307,7 @@ impl DualDriver115 {
 
     fn prefer_open_for_write(&self) -> Option<&Arc<Open115Client>> {
         if self.config.policy == Dual115RoutingPolicy::OpenFirstAll
-            && let Some(open) = self.open_client.as_ref()
+            && let Some(open) = self.matched_open_client()
             && self.open_quota.try_consume()
         {
             return Some(open);
@@ -297,7 +318,7 @@ impl DualDriver115 {
     fn fallback_open(&self) -> Option<&Arc<Open115Client>> {
         if self.config.allow_fallback
             && self.config.policy != Dual115RoutingPolicy::CookieOnly
-            && let Some(open) = self.open_client.as_ref()
+            && let Some(open) = self.matched_open_client()
             && self.open_quota.try_consume()
         {
             return Some(open);
@@ -355,9 +376,9 @@ impl DualDriver115 {
         Ok(res)
     }
 
-    /// Resolve cloud M3U8 transcode streams via 115 Open Platform when available (zero local FFmpeg!).
+    /// Resolve cloud M3U8 transcode streams via 115 Open Platform when UID-matched (zero local FFmpeg!).
     pub async fn resolve_cloud_hls(&self, pick_code: &str) -> Result<Option<serde_json::Value>> {
-        let Some(open) = &self.open_client else {
+        let Some(open) = self.matched_open_client() else {
             return Ok(None);
         };
         let info = open.video_play(pick_code).await?;
@@ -385,10 +406,7 @@ impl StorageDriver for DualDriver115 {
         path: &str,
         priority: RequestPriority,
     ) -> Result<VfsFile> {
-        if self.config.policy == Dual115RoutingPolicy::OpenFirstAll
-            && let Some(open) = self.open_client.as_ref()
-            && self.open_quota.try_consume()
-        {
+        if let Some(open) = self.prefer_open_for_write() {
             let (res, _) = route_dual_op(
                 || Self::walk_dir_by_path_via_open(open, path),
                 || self.cookie_driver.get_dir_by_path_with_priority(path, priority),
@@ -974,6 +992,7 @@ mod tests {
         let open_cli = Arc::new(
             Open115Client::new("open-tok", "open-rt")
                 .unwrap()
+                .with_user_id("1")
                 .with_base_urls(&server.base_url, &server.base_url, &server.base_url),
         );
 
@@ -986,6 +1005,9 @@ mod tests {
                 open_daily_budget: Some(3),
             },
         );
+
+        assert!(dual.is_open_uid_matched());
+        assert!(dual.has_open());
 
         let entries = dual.list_dir("0").await.unwrap();
         assert_eq!(entries.len(), 1);
@@ -1002,5 +1024,111 @@ mod tests {
 
         // 4th call exceeds open_daily_budget=3 -> quota returns false (spills over to Cookie)
         assert!(dual.prefer_open_for_read().is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_uid_and_unknown_uid_fail_closed_even_under_prefer_open() {
+        let open_hits = Arc::new(AtomicU64::new(0));
+        let hits_clone = open_hits.clone();
+        let server = MockServer::start(move |_req| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            MockResponse::json(200, json!({ "state": true, "code": 0, "data": [] }))
+        })
+        .await;
+
+        let cookie_drv = Arc::new(
+            Driver115::new(
+                "main",
+                "UID=12345_A1_1; CID=test; SEID=test",
+                None,
+                hexgate_core::AccountBudgetRegistry::default(),
+                5.0,
+                5.0,
+                0,
+            )
+            .unwrap(),
+        );
+
+        // 1. Mismatched Open115 UID (99999 != 12345) under PreferOpenForReads + allow_fallback=true
+        let mismatched_open = Arc::new(
+            Open115Client::new("open-tok", "open-rt")
+                .unwrap()
+                .with_user_id("99999")
+                .with_base_urls(&server.base_url, &server.base_url, &server.base_url),
+        );
+        let dual_mismatch = DualDriver115::new_with_config(
+            cookie_drv.clone(),
+            Some(mismatched_open),
+            Dual115Config {
+                policy: Dual115RoutingPolicy::PreferOpenForReads,
+                allow_fallback: true,
+                open_daily_budget: None,
+            },
+        );
+        assert!(!dual_mismatch.is_open_uid_matched());
+        assert!(!dual_mismatch.has_open());
+        assert!(dual_mismatch.matched_open_client().is_none());
+        assert!(dual_mismatch.prefer_open_for_read().is_none());
+        assert!(dual_mismatch.prefer_open_for_write().is_none());
+        assert!(dual_mismatch.fallback_open().is_none());
+        assert!(dual_mismatch.resolve_cloud_hls("pc101").await.unwrap().is_none());
+
+        // Even OpenFirstAll refuses cross-UID open routing
+        let dual_open_all = DualDriver115::new_with_config(
+            cookie_drv.clone(),
+            dual_mismatch.open_client().cloned(),
+            Dual115Config {
+                policy: Dual115RoutingPolicy::OpenFirstAll,
+                allow_fallback: true,
+                open_daily_budget: None,
+            },
+        );
+        assert!(dual_open_all.prefer_open_for_read().is_none());
+        assert!(dual_open_all.prefer_open_for_write().is_none());
+        assert!(dual_open_all.fallback_open().is_none());
+
+        // 2. Unknown Open115 UID (no with_user_id set) MUST ALSO fail closed
+        let unknown_uid_open = Arc::new(
+            Open115Client::new("open-tok", "open-rt")
+                .unwrap()
+                .with_base_urls(&server.base_url, &server.base_url, &server.base_url),
+        );
+        let dual_unknown = DualDriver115::new_with_config(
+            cookie_drv.clone(),
+            Some(unknown_uid_open),
+            Dual115Config {
+                policy: Dual115RoutingPolicy::PreferOpenForReads,
+                allow_fallback: true,
+                open_daily_budget: None,
+            },
+        );
+        assert!(!dual_unknown.is_open_uid_matched());
+        assert!(dual_unknown.prefer_open_for_read().is_none());
+        assert!(dual_unknown.fallback_open().is_none());
+        assert!(dual_unknown.resolve_cloud_hls("pc101").await.unwrap().is_none());
+
+        // 3. Matching UID under CookieOnly refuses open read/write/fallback routing
+        let matched_open = Arc::new(
+            Open115Client::new("open-tok", "open-rt")
+                .unwrap()
+                .with_user_id("12345")
+                .with_base_urls(&server.base_url, &server.base_url, &server.base_url),
+        );
+        let dual_cookie_only = DualDriver115::new_with_config(
+            cookie_drv,
+            Some(matched_open),
+            Dual115Config {
+                policy: Dual115RoutingPolicy::CookieOnly,
+                allow_fallback: true,
+                open_daily_budget: None,
+            },
+        );
+        assert!(dual_cookie_only.is_open_uid_matched());
+        assert!(dual_cookie_only.prefer_open_for_read().is_none());
+        assert!(dual_cookie_only.prefer_open_for_write().is_none());
+        assert!(dual_cookie_only.fallback_open().is_none());
+
+        // Zero requests ever hit the mock Open115 server across all fail-closed / CookieOnly cases
+        assert_eq!(open_hits.load(Ordering::SeqCst), 0);
     }
 }

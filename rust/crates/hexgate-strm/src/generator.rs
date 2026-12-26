@@ -524,7 +524,7 @@ impl StrmGenerator {
         let entry_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
         let entry_media_type = task.media_type.trim().to_owned();
         let mut expected_strm_paths = HashSet::new();
-        let mut strm_jobs: Vec<(PathBuf, String, StrmGeneratedEntry)> = Vec::new();
+        let mut strm_jobs: Vec<(PathBuf, String, bool, StrmGeneratedEntry)> = Vec::new();
         let mut meta_jobs: Vec<(VfsFile, PathBuf)> = Vec::new();
         let mut file_map: HashMap<String, BaselineFileEntry> = HashMap::with_capacity(files.len());
 
@@ -590,7 +590,8 @@ impl StrmGenerator {
                             driver_name: entry_driver_name.clone(),
                             media_type: entry_media_type.clone(),
                         };
-                        strm_jobs.push((out_path, content, gen_entry));
+                        let refresh_pickcode = should_refresh_pickcode_in_skip_mode(task, &f);
+                        strm_jobs.push((out_path, content, refresh_pickcode, gen_entry));
                     }
                     Ok(None) => {}
                     Err(e) => report.errors.push(format!("unsafe strm path {}: {e}", f.path)),
@@ -631,8 +632,10 @@ impl StrmGenerator {
         let skip_existing = self.effective_skip_existing(task);
         let write_results: Vec<std::result::Result<Option<StrmGeneratedEntry>, String>> =
             stream::iter(strm_jobs)
-                .map(|(path, content, entry)| async move {
-                    match write_strm_with_mode(&path, &content, skip_existing).await {
+                .map(|(path, content, refresh_pickcode, entry)| async move {
+                    match write_strm_with_mode(&path, &content, skip_existing, refresh_pickcode)
+                        .await
+                    {
                         Ok(true) => Ok(Some(entry)),
                         Ok(false) => Ok(None),
                         Err(e) => Err(e),
@@ -951,7 +954,8 @@ impl StrmGenerator {
             redirect_port_override,
         );
         let skip_existing = self.effective_skip_existing(task);
-        let written = write_strm_with_mode(&out_path, &content, skip_existing)
+        let refresh_pickcode = should_refresh_pickcode_in_skip_mode(task, &normalized_file);
+        let written = write_strm_with_mode(&out_path, &content, skip_existing, refresh_pickcode)
             .await
             .map_err(HexError::Other)?;
         Ok(if written { Some(out_path) } else { None })
@@ -1676,12 +1680,25 @@ async fn resolve_sidecar_download_key(
     }
 }
 
-fn effective_output_dir(task: &StrmTaskConfig, global_cfg: &StrmConfig) -> String {
+pub(crate) fn effective_output_dir(task: &StrmTaskConfig, global_cfg: &StrmConfig) -> String {
     if !task.output_dir.trim().is_empty() {
         task.output_dir.trim().to_owned()
     } else {
         global_cfg.output_dir.trim().to_owned()
     }
+}
+
+fn is_custom_storage_task(task: &StrmTaskConfig) -> bool {
+    let storage_type = task.storage_type.trim();
+    !storage_type.is_empty()
+        && !storage_type.eq_ignore_ascii_case("115")
+        && !storage_type.eq_ignore_ascii_case("115open")
+}
+
+fn should_refresh_pickcode_in_skip_mode(task: &StrmTaskConfig, file: &VfsFile) -> bool {
+    !is_custom_storage_task(task)
+        && task.effective_strm_format() == "pickcode"
+        && !file.pick_code.trim().is_empty()
 }
 
 fn is_video_only_ext_set(exts: &HashSet<String>) -> bool {
@@ -1819,6 +1836,25 @@ pub fn render_strm_content(
     render_strm_content_with_system_host(file, global_cfg, task, "", 0)
 }
 
+/// Percent-encode a STRM query value matching Go's `internal/strm/generator.go:escapeStrmQueryValue`:
+/// - Non-ASCII UTF-8 bytes (`>= 0x80`, e.g. Chinese/CJK characters) are preserved unescaped
+/// - Unreserved ASCII (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) is preserved unescaped
+/// - All other ASCII bytes (including `/`, space, `(`, `)`, `+`, etc.) are encoded as `%XX` uppercase hex
+pub fn escape_strm_query_value(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b >= 0x80 || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(HEX[(b >> 4) as usize]);
+            out.push(HEX[(b & 0x0F) as usize]);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// Render `.strm` file URL content with fallback `system_host` and optional `redirect_port_override`
 /// (`0` uses `task.effective_redirect_port()`, default `2083`).
 pub fn render_strm_content_with_system_host(
@@ -1842,12 +1878,9 @@ pub fn render_strm_content_with_system_host(
     };
     let host = normalize_strm_redirect_host(explicit_host, system_host, eff_port);
     let norm_path = normalize_cloud_path(&file.path);
-    let encoded_path = urlencoding::encode(&norm_path);
 
     let storage_type = task.storage_type.trim();
-    let is_custom_storage = !storage_type.is_empty()
-        && !storage_type.eq_ignore_ascii_case("115")
-        && !storage_type.eq_ignore_ascii_case("115open");
+    let is_custom_storage = is_custom_storage_task(task);
 
     if is_custom_storage {
         let storage = if !task.storage_name.trim().is_empty() {
@@ -1855,7 +1888,9 @@ pub fn render_strm_content_with_system_host(
         } else {
             storage_type
         };
-        let storage_enc = urlencoding::encode(storage);
+        let storage_enc = escape_strm_query_value(storage);
+        // Non-115 custom storages preserve leading `/` (matching Go `generator.go:357-362`).
+        let encoded_path = escape_strm_query_value(&norm_path);
         return if host.is_empty() {
             format!("/strm/api/302?storage={storage_enc}&path={encoded_path}")
         } else {
@@ -1863,8 +1898,12 @@ pub fn render_strm_content_with_system_host(
         };
     }
 
+    // 115 paths strip leading `/` identically to Go's `cleanRemotePath` -> `entry.Path`.
+    let clean_115_path = norm_path.trim_start_matches('/');
+    let encoded_path = escape_strm_query_value(clean_115_path);
+
     if task.effective_strm_format() == "pickcode" && !file.pick_code.trim().is_empty() {
-        let pc_enc = urlencoding::encode(file.pick_code.trim());
+        let pc_enc = escape_strm_query_value(file.pick_code.trim());
         return if host.is_empty() {
             format!("/strm/api/302?pickcode={pc_enc}&path={encoded_path}")
         } else {
@@ -2011,11 +2050,23 @@ async fn write_strm_with_mode(
     path: &Path,
     content: &str,
     skip_existing: bool,
+    refresh_pickcode_in_skip: bool,
 ) -> std::result::Result<bool, String> {
     if skip_existing && fs::try_exists(path).await.unwrap_or(false) {
-        return Ok(false);
-    }
-    if let Ok(existing) = fs::read_to_string(path).await
+        // Match Go `internal/strm/generator.go:368-378`:
+        // In skip mode, when pickcode links are active and the remote file has a non-empty
+        // pickcode, heal/rewrite existing `.strm` files whose trimmed content differs.
+        let should_heal = if refresh_pickcode_in_skip {
+            fs::read_to_string(path)
+                .await
+                .is_ok_and(|existing| existing.trim() != content)
+        } else {
+            false
+        };
+        if !should_heal {
+            return Ok(false);
+        }
+    } else if let Ok(existing) = fs::read_to_string(path).await
         && existing == content
     {
         return Ok(false);
@@ -2218,7 +2269,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. pickcode format appends redirect_port when host omits port & preserves remote path
+        // 1. pickcode format appends redirect_port when host omits port & strips leading `/` for 115
         let task_pc = StrmTaskConfig {
             strm_format: "pickcode".into(),
             redirect_port: 2077,
@@ -2226,7 +2277,7 @@ mod tests {
         };
         assert_eq!(
             render_strm_content(&file, &global_no_port, &task_pc),
-            "http://192.168.1.10:2077/strm/api/302?pickcode=pc_inc123&path=%2FMedia%2FMovies%2FInception%20%282010%29.mkv"
+            "http://192.168.1.10:2077/strm/api/302?pickcode=pc_inc123&path=Media%2FMovies%2FInception%20%282010%29.mkv"
         );
 
         // 2. host with explicit port preserves its own port
@@ -2236,20 +2287,20 @@ mod tests {
         };
         assert_eq!(
             render_strm_content(&file, &global_with_port, &task_pc),
-            "http://127.0.0.1:2084/strm/api/302?pickcode=pc_inc123&path=%2FMedia%2FMovies%2FInception%20%282010%29.mkv"
+            "http://127.0.0.1:2084/strm/api/302?pickcode=pc_inc123&path=Media%2FMovies%2FInception%20%282010%29.mkv"
         );
 
-        // 3. path format matches Go internal/strm `/strm/api/302?path=...`
+        // 3. path format matches Go internal/strm `/strm/api/302?path=...` (no leading `/` for 115)
         let task_path = StrmTaskConfig {
             strm_format: "path".into(),
             ..Default::default()
         };
         assert_eq!(
             render_strm_content(&file, &global_no_port, &task_path),
-            "http://192.168.1.10:2083/strm/api/302?path=%2FMedia%2FMovies%2FInception%20%282010%29.mkv"
+            "http://192.168.1.10:2083/strm/api/302?path=Media%2FMovies%2FInception%20%282010%29.mkv"
         );
 
-        // 4. non-115 custom storage includes storage parameter
+        // 4. non-115 custom storage includes storage parameter AND preserves leading `/` (Go parity)
         let task_webdav = StrmTaskConfig {
             storage_type: "webdav".into(),
             storage_name: "nas-dav".into(),
@@ -2258,6 +2309,23 @@ mod tests {
         assert_eq!(
             render_strm_content(&file, &global_no_port, &task_webdav),
             "http://192.168.1.10:2083/strm/api/302?storage=nas-dav&path=%2FMedia%2FMovies%2FInception%20%282010%29.mkv"
+        );
+
+        // 5. Go byte-for-byte parity with Chinese/UTF-8 path segments, spaces, parentheses, `+`, `{}`
+        let cjk_file = VfsFile {
+            id: "2".into(),
+            name: "怒火街头 + final.mkv".into(),
+            path: "/root/怒火街头 (2011)/Season 1/怒火街头 + final.mkv".into(),
+            pick_code: "abc 123+456".into(),
+            ..Default::default()
+        };
+        let go_global = StrmConfig {
+            redirect_host: "http://127.0.0.1:2083".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_strm_content(&cjk_file, &go_global, &task_pc),
+            "http://127.0.0.1:2083/strm/api/302?pickcode=abc%20123%2B456&path=root%2F怒火街头%20%282011%29%2FSeason%201%2F怒火街头%20%2B%20final.mkv"
         );
     }
 
@@ -2328,7 +2396,7 @@ mod tests {
         let content = tokio::fs::read_to_string(&expected).await.unwrap();
         assert_eq!(
             content,
-            "http://127.0.0.1:2084/strm/api/302?pickcode=pc_inc123&path=%2FMedia%2FMovies%2FInception%20%282010%29.mkv"
+            "http://127.0.0.1:2084/strm/api/302?pickcode=pc_inc123&path=Media%2FMovies%2FInception%20%282010%29.mkv"
         );
 
         // Second run skips unchanged file
@@ -2336,14 +2404,30 @@ mod tests {
         assert_eq!(r2.strm_written, 0);
         assert_eq!(r2.strm_unchanged, 1);
 
-        // task.mode = "skip" preserves manually customized strm content
-        tokio::fs::write(&expected, "custom-url").await.unwrap();
+        // task.mode = "skip" with pickcode format heals stale/changed pickcode (Go generator.go:368-378)
+        let stale_url = "http://127.0.0.1:2084/strm/api/302?pickcode=pc_stale_old&path=Media%2FMovies%2FInception%20%282010%29.mkv";
+        tokio::fs::write(&expected, stale_url).await.unwrap();
         let r3 = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
-        assert_eq!(r3.strm_written, 0);
-        assert_eq!(r3.strm_unchanged, 1);
+        assert_eq!(r3.strm_written, 1);
+        assert_eq!(r3.strm_unchanged, 0);
+        assert_eq!(tokio::fs::read_to_string(&expected).await.unwrap(), content);
+
+        // Trailing whitespace/newline with matching pickcode URL is still skipped in skip mode
+        tokio::fs::write(&expected, format!("{content}\n")).await.unwrap();
+        let r3b = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
+        assert_eq!(r3b.strm_written, 0);
+        assert_eq!(r3b.strm_unchanged, 1);
+
+        // task.mode = "skip" in path format preserves manually customized strm content
+        task.strm_format = "path".into();
+        tokio::fs::write(&expected, "custom-url").await.unwrap();
+        let r3c = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
+        assert_eq!(r3c.strm_written, 0);
+        assert_eq!(r3c.strm_unchanged, 1);
         assert_eq!(tokio::fs::read_to_string(&expected).await.unwrap(), "custom-url");
 
         // task.mode = "overwrite" overwrites customized strm content back to generated URL
+        task.strm_format = "pickcode".into();
         task.mode = "overwrite".into();
         let r4 = generator.run_task(driver, &global, &task, 0).await.unwrap();
         assert_eq!(r4.strm_written, 1);
@@ -2756,7 +2840,7 @@ mod tests {
         );
         assert_eq!(
             url_default,
-            "http://192.168.10.20:2083/strm/api/302?pickcode=pc_dune_1&path=%2FMedia%2FMovies%2FDune%20%282021%29.mkv"
+            "http://192.168.10.20:2083/strm/api/302?pickcode=pc_dune_1&path=Media%2FMovies%2FDune%20%282021%29.mkv"
         );
         assert!(url_default.starts_with("http://192.168.10.20:2083/"));
 
@@ -2775,7 +2859,7 @@ mod tests {
         let written_url = tokio::fs::read_to_string(&strm_path).await.unwrap();
         assert_eq!(
             written_url,
-            "http://nas.home.arpa:2099/strm/api/302?pickcode=pc_dune_1&path=%2FMedia%2FMovies%2FDune%20%282021%29.mkv"
+            "http://nas.home.arpa:2099/strm/api/302?pickcode=pc_dune_1&path=Media%2FMovies%2FDune%20%282021%29.mkv"
         );
 
         // 3. remote_file_cache was populated with real cloud file_id, pick_code, size, sha1

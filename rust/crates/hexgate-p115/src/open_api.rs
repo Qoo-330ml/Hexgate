@@ -4,6 +4,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
+use chrono::{DateTime, Utc};
+use hexgate_core::budget::{
+    AccountBudgetRegistry, PriorityPacer, RequestPriority, SharedPacerRegistry,
+};
 use hexgate_core::vfs::{DownloadInfo, SpaceInfo, VfsFile};
 use hexgate_core::{HexError, Result};
 use parking_lot::RwLock;
@@ -170,6 +174,21 @@ pub fn is_open_token_expired_code(code: i64) -> bool {
         || (40100000..40200000).contains(&code)
 }
 
+fn build_open_http_client(proxy: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(16);
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy_obj = reqwest::Proxy::all(p)
+            .map_err(|e| HexError::Config(format!("invalid proxy {p}: {e}")))?;
+        builder = builder.proxy(proxy_obj);
+    }
+    builder
+        .build()
+        .map_err(|e| HexError::Network(e.to_string()))
+}
+
 /// 115 Open Platform client supporting PKCE QR device login, automatic OAuth2 token refresh,
 /// cloud M3U8 transcode streams (zero-FFmpeg Web playback!), and full OpenAPI file operations.
 #[derive(Clone)]
@@ -177,24 +196,36 @@ pub struct Open115Client {
     http: reqwest::Client,
     client_id: String,
     account_name: String,
+    quota_key: String,
+    user_id: Arc<RwLock<String>>,
     api_base: String,
     auth_base: String,
     qrcode_base: String,
     tokens: Arc<RwLock<TokenState>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     token_refresh_hook: Arc<RwLock<Option<Open115TokenRefreshHook>>>,
+    budgets: Option<AccountBudgetRegistry>,
+    pacer: Option<PriorityPacer>,
 }
 
 impl Open115Client {
     pub fn new(access_token: impl Into<String>, refresh_token: impl Into<String>) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| HexError::Network(e.to_string()))?;
+        Self::new_with_proxy(access_token, refresh_token, None)
+    }
+
+    /// Construct an `Open115Client` with an optional HTTP/SOCKS proxy (matching `P115Client::new`).
+    pub fn new_with_proxy(
+        access_token: impl Into<String>,
+        refresh_token: impl Into<String>,
+        proxy: Option<&str>,
+    ) -> Result<Self> {
+        let http = build_open_http_client(proxy)?;
         Ok(Self {
             http,
             client_id: DEFAULT_OPEN_CLIENT_ID.to_owned(),
             account_name: String::new(),
+            quota_key: String::new(),
+            user_id: Arc::new(RwLock::new(String::new())),
             api_base: OPEN_API_BASE.to_owned(),
             auth_base: OPEN_PASSPORT_BASE.to_owned(),
             qrcode_base: OPEN_QRCODE_BASE.to_owned(),
@@ -208,11 +239,164 @@ impl Open115Client {
             })),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             token_refresh_hook: Arc::new(RwLock::new(None)),
+            budgets: None,
+            pacer: None,
         })
+    }
+
+    /// Configure (or clear) the HTTP/SOCKS proxy used by this Open115 client.
+    pub fn with_proxy(mut self, proxy: Option<&str>) -> Result<Self> {
+        self.http = build_open_http_client(proxy)?;
+        Ok(self)
+    }
+
+    /// Attach a shared priority-aware QPS rate limiter (honored on every Open115 API call).
+    pub fn with_rate_limiter(mut self, pacer: PriorityPacer) -> Self {
+        self.pacer = Some(pacer);
+        self
+    }
+
+    /// Attach a pacer obtained from a shared `SharedPacerRegistry` for `quota_key` at `qps`.
+    pub fn with_pacer_registry(
+        mut self,
+        registry: &SharedPacerRegistry,
+        quota_key: impl Into<String>,
+        qps: f64,
+    ) -> Self {
+        let key = quota_key.into().trim().to_owned();
+        if !key.is_empty() {
+            self.quota_key = key;
+        }
+        let eff_key = self.quota_key();
+        self.pacer = Some(registry.get_or_create(&eff_key, qps));
+        self
+    }
+
+    /// Attach a shared `AccountBudgetRegistry` (enforcing daily budget cutoff & 405/429 cooldowns).
+    pub fn with_budget(
+        mut self,
+        budgets: AccountBudgetRegistry,
+        quota_key: impl Into<String>,
+    ) -> Self {
+        let key = quota_key.into().trim().to_owned();
+        if !key.is_empty() {
+            self.quota_key = key;
+        }
+        let eff_key = self.quota_key();
+        if !self.account_name.is_empty() && !self.account_name.eq_ignore_ascii_case(&eff_key) {
+            budgets.register_alias(&self.account_name, &eff_key);
+        }
+        self.budgets = Some(budgets);
+        self
+    }
+
+    /// Attach a shared `AccountBudgetRegistry` and configure `daily_budget` when `> 0`.
+    pub fn with_budget_and_limit(
+        self,
+        budgets: AccountBudgetRegistry,
+        quota_key: impl Into<String>,
+        daily_budget: u64,
+    ) -> Self {
+        let client = self.with_budget(budgets, quota_key);
+        if daily_budget > 0
+            && let Some(ref reg) = client.budgets
+        {
+            reg.set_daily_budget(&client.quota_key(), daily_budget);
+        }
+        client
+    }
+
+    pub fn with_quota_key(mut self, quota_key: impl Into<String>) -> Self {
+        let key = quota_key.into().trim().to_owned();
+        if !key.is_empty() {
+            if let Some(ref reg) = self.budgets
+                && !self.account_name.is_empty()
+                && !self.account_name.eq_ignore_ascii_case(&key)
+            {
+                reg.register_alias(&self.account_name, &key);
+            }
+            self.quota_key = key;
+        }
+        self
+    }
+
+    /// Canonical quota/budget key for this Open115 client.
+    pub fn quota_key(&self) -> String {
+        if !self.quota_key.is_empty() {
+            return self.quota_key.clone();
+        }
+        if !self.account_name.is_empty() {
+            return self.account_name.clone();
+        }
+        format!("open:{}", self.client_id)
+    }
+
+    /// Pre-seed the known 115 numeric `user_id` associated with this Open115 token.
+    pub fn with_user_id(self, user_id: impl Into<String>) -> Self {
+        self.set_user_id(user_id);
+        self
+    }
+
+    pub fn set_user_id(&self, user_id: impl Into<String>) {
+        let trimmed = user_id.into().trim().to_owned();
+        if !trimmed.is_empty() {
+            *self.user_id.write() = trimmed;
+        }
+    }
+
+    /// Return the known 115 user ID (pre-seeded or cached from `get_user_info()`), if any.
+    pub fn cached_user_id(&self) -> Option<String> {
+        let uid = self.user_id.read();
+        (!uid.is_empty()).then(|| uid.clone())
+    }
+
+    /// Fail-closed check whether this Open115 account belongs to the same 115 UID as a Cookie
+    /// account. Returns `false` when either UID is unknown or mismatched.
+    pub fn matches_cookie_uid(&self, cookie_uid: i64) -> bool {
+        if cookie_uid <= 0 {
+            return false;
+        }
+        self.cached_user_id()
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|open_uid| open_uid > 0 && open_uid == cookie_uid)
+    }
+
+    /// Fail-closed check whether this Open115 client matches a Cookie `Driver115`'s numeric UID.
+    pub fn matches_cookie_driver(&self, cookie: &crate::Driver115) -> bool {
+        cookie
+            .numeric_user_id()
+            .is_some_and(|uid| self.matches_cookie_uid(uid))
+    }
+
+    async fn pace_and_charge(&self, priority: RequestPriority) -> Result<()> {
+        if let Some(ref budgets) = self.budgets {
+            budgets.acquire(&self.quota_key(), priority)?;
+        }
+        if let Some(ref pacer) = self.pacer {
+            pacer.wait(priority).await;
+        }
+        Ok(())
+    }
+
+    fn observe_upstream_result<T>(&self, res: Result<T>) -> Result<T> {
+        if let Err(ref err) = res
+            && err.is_rate_limited_or_risk()
+            && let Some(ref budgets) = self.budgets
+        {
+            budgets.record_rate_limit(&self.quota_key());
+        }
+        res
     }
 
     pub fn with_account_name(mut self, account_name: impl Into<String>) -> Self {
         self.account_name = account_name.into().trim().to_owned();
+        if let Some(ref reg) = self.budgets
+            && !self.account_name.is_empty()
+            && !self.quota_key.is_empty()
+            && !self.account_name.eq_ignore_ascii_case(&self.quota_key)
+        {
+            reg.register_alias(&self.account_name, &self.quota_key);
+        }
         self
     }
 
@@ -331,6 +515,7 @@ impl Open115Client {
 
     /// Start PKCE QR device code auth flow (`POST /open/authDeviceCode`).
     pub async fn auth_device_code(&self) -> Result<OpenDeviceCodeSession> {
+        self.pace_and_charge(RequestPriority::Foreground).await?;
         let verifier = generate_code_verifier();
         let challenge = derive_code_challenge(&verifier);
         let url = format!("{}/open/authDeviceCode", self.auth_base);
@@ -355,8 +540,8 @@ impl Open115Client {
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let json = parse_open_json(status, &body)?;
-        let res = check_open_ok(&json);
+        let json = self.observe_upstream_result(parse_open_json(status, &body))?;
+        let res = self.observe_upstream_result(check_open_ok(&json));
         self.trace_open_http(
             "POST",
             "/open/authDeviceCode",
@@ -378,6 +563,7 @@ impl Open115Client {
 
     /// Poll QR scan status (`GET /get/status/{uid}/{time}/{sign}`, matching Go `p115open`).
     pub async fn qrcode_status(&self, uid: &str, time: i64, sign: &str) -> Result<Value> {
+        self.pace_and_charge(RequestPriority::Foreground).await?;
         let url = format!(
             "{}/get/status/{}/{}/{}",
             self.qrcode_base,
@@ -401,7 +587,7 @@ impl Open115Client {
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let parsed = parse_open_json(status, &body);
+        let parsed = self.observe_upstream_result(parse_open_json(status, &body));
         self.trace_open_http(
             "GET",
             "/get/status/{uid}",
@@ -479,6 +665,7 @@ impl Open115Client {
         uid: &str,
         code_verifier: &str,
     ) -> Result<Open115QrResult> {
+        self.pace_and_charge(RequestPriority::Foreground).await?;
         let url = format!("{}/open/deviceCodeToToken", self.auth_base);
         let started = Instant::now();
         let resp = self
@@ -497,7 +684,7 @@ impl Open115Client {
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let json = parse_open_json(status, &body)?;
+        let json = self.observe_upstream_result(parse_open_json(status, &body))?;
         let data = json.get("data").unwrap_or(&json);
         let access_token = json_str(data.get("access_token"));
         let refresh_token = json_str(data.get("refresh_token"));
@@ -565,6 +752,7 @@ impl Open115Client {
         code: &str,
         redirect_uri: &str,
     ) -> Result<OpenTokenBundle> {
+        self.pace_and_charge(RequestPriority::Foreground).await?;
         let url = format!("{}/open/authCodeToToken", self.auth_base);
         let started = Instant::now();
         let resp = self
@@ -589,8 +777,8 @@ impl Open115Client {
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let json = parse_open_json(status, &body)?;
-        if let Err(err) = check_open_ok(&json) {
+        let json = self.observe_upstream_result(parse_open_json(status, &body))?;
+        if let Err(err) = self.observe_upstream_result(check_open_ok(&json)) {
             self.trace_open_http("POST", "/open/authCodeToToken", status, started, false, err.to_string());
             return Err(err);
         }
@@ -634,6 +822,7 @@ impl Open115Client {
         if rt.trim().is_empty() {
             return Err(HexError::Auth("115 open refresh_token is empty".into()));
         }
+        self.pace_and_charge(RequestPriority::Foreground).await?;
         let url = format!("{}/open/refreshToken", self.auth_base);
         let started = Instant::now();
         let resp = self
@@ -655,7 +844,7 @@ impl Open115Client {
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let json = parse_open_json(status, &body)?;
+        let json = self.observe_upstream_result(parse_open_json(status, &body))?;
         let data = json.get("data").unwrap_or(&json);
         let access = json_str(data.get("access_token"));
         let refresh = {
@@ -743,10 +932,16 @@ impl Open115Client {
         }
     }
 
-    async fn authed_get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    async fn authed_get_json_with_priority(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        priority: RequestPriority,
+    ) -> Result<Value> {
         self.maybe_proactive_refresh().await;
         let url = format!("{}{path}", self.api_base);
         for attempt in 0..2 {
+            self.pace_and_charge(priority).await?;
             let started = Instant::now();
             let resp = self
                 .http
@@ -764,7 +959,7 @@ impl Open115Client {
                 .bytes()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let json = match parse_open_json(status, &body) {
+            let json = match self.observe_upstream_result(parse_open_json(status, &body)) {
                 Ok(j) => j,
                 Err(err) => {
                     self.trace_open_http("GET", path, status, started, false, err.to_string());
@@ -789,16 +984,18 @@ impl Open115Client {
         Err(HexError::Auth("115 open token expired after retry".into()))
     }
 
-    async fn authed_post_multipart_json(
+    async fn authed_post_multipart_json_with_priority(
         &self,
         path: &str,
         fields: &[(&str, &str)],
         user_agent: Option<&str>,
+        priority: RequestPriority,
     ) -> Result<Value> {
         self.maybe_proactive_refresh().await;
         let url = format!("{}{path}", self.api_base);
         let (body_bytes, content_type) = build_multipart_form_bytes(fields);
         for attempt in 0..2 {
+            self.pace_and_charge(priority).await?;
             let started = Instant::now();
             let mut headers = self.bearer_headers(user_agent)?;
             headers.insert(
@@ -822,7 +1019,7 @@ impl Open115Client {
                 .bytes()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let json = match parse_open_json(status, &resp_body) {
+            let json = match self.observe_upstream_result(parse_open_json(status, &resp_body)) {
                 Ok(j) => j,
                 Err(err) => {
                     self.trace_open_http("POST", path, status, started, false, err.to_string());
@@ -850,8 +1047,10 @@ impl Open115Client {
     /// Fetch full 115 Open Platform account profile matching Go `account115open.go` (`open115AccountInfo`),
     /// including VIP level/expiry, face URL, storage usage, and rotated token snapshot fields.
     pub async fn get_user_info(&self) -> Result<Open115AccountInfo> {
-        let json = self.authed_get_json("/open/user/info", &[]).await?;
-        check_open_ok(&json)?;
+        let json = self
+            .authed_get_json_with_priority("/open/user/info", &[], RequestPriority::Foreground)
+            .await?;
+        self.observe_upstream_result(check_open_ok(&json))?;
         let data = json.get("data").unwrap_or(&json);
         let total = data
             .pointer("/rt_space_info/all_total/size")
@@ -880,6 +1079,10 @@ impl Open115Client {
             .or_else(|| data.get("expire"))
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
             .unwrap_or(0);
+        let user_id = json_str(data.get("user_id"));
+        if !user_id.trim().is_empty() {
+            *self.user_id.write() = user_id.trim().to_owned();
+        }
         let t = self.tokens.read();
         let expires_at = if t.obtained_at > 0 && t.expires_in > 0 {
             t.obtained_at.saturating_add(t.expires_in)
@@ -887,7 +1090,7 @@ impl Open115Client {
             0
         };
         Ok(Open115AccountInfo {
-            user_id: json_str(data.get("user_id")),
+            user_id,
             user_name: json_str(data.get("user_name")),
             face,
             level_name,
@@ -924,10 +1127,22 @@ impl Open115Client {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<VfsFile>> {
+        self.list_files_with_priority(cid, offset, limit, RequestPriority::Background)
+            .await
+    }
+
+    /// List directory entries via `GET /open/ufile/files` with explicit budget/pacer priority.
+    pub async fn list_files_with_priority(
+        &self,
+        cid: &str,
+        offset: usize,
+        limit: usize,
+        priority: RequestPriority,
+    ) -> Result<Vec<VfsFile>> {
         let offset_s = offset.to_string();
         let limit_s = limit.clamp(1, 1150).to_string();
         let json = self
-            .authed_get_json(
+            .authed_get_json_with_priority(
                 "/open/ufile/files",
                 &[
                     ("cid", cid),
@@ -935,9 +1150,10 @@ impl Open115Client {
                     ("limit", &limit_s),
                     ("show_dir", "1"),
                 ],
+                priority,
             )
             .await?;
-        check_open_ok(&json)?;
+        self.observe_upstream_result(check_open_ok(&json))?;
         let arr = json
             .get("data")
             .and_then(Value::as_array)
@@ -948,9 +1164,21 @@ impl Open115Client {
 
     /// Search files via `GET /open/ufile/search`.
     pub async fn search_files(&self, keyword: &str, cid: &str, limit: usize) -> Result<Vec<VfsFile>> {
+        self.search_files_with_priority(keyword, cid, limit, RequestPriority::Background)
+            .await
+    }
+
+    /// Search files via `GET /open/ufile/search` with explicit budget/pacer priority.
+    pub async fn search_files_with_priority(
+        &self,
+        keyword: &str,
+        cid: &str,
+        limit: usize,
+        priority: RequestPriority,
+    ) -> Result<Vec<VfsFile>> {
         let limit_s = limit.clamp(1, 100).to_string();
         let json = self
-            .authed_get_json(
+            .authed_get_json_with_priority(
                 "/open/ufile/search",
                 &[
                     ("search_value", keyword),
@@ -958,9 +1186,10 @@ impl Open115Client {
                     ("limit", &limit_s),
                     ("offset", "0"),
                 ],
+                priority,
             )
             .await?;
-        check_open_ok(&json)?;
+        self.observe_upstream_result(check_open_ok(&json))?;
         let arr = json
             .pointer("/data/data")
             .or_else(|| json.get("data"))
@@ -972,14 +1201,26 @@ impl Open115Client {
 
     /// Resolve a UA-bound direct CDN download URL via `POST /open/ufile/downurl`.
     pub async fn download_url(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo> {
+        self.download_url_with_priority(pick_code, user_agent, RequestPriority::Foreground)
+            .await
+    }
+
+    /// Resolve a UA-bound direct CDN download URL with explicit budget/pacer priority.
+    pub async fn download_url_with_priority(
+        &self,
+        pick_code: &str,
+        user_agent: &str,
+        priority: RequestPriority,
+    ) -> Result<DownloadInfo> {
         let json = self
-            .authed_post_multipart_json(
+            .authed_post_multipart_json_with_priority(
                 "/open/ufile/downurl",
                 &[("pick_code", pick_code)],
                 Some(user_agent),
+                priority,
             )
             .await?;
-        check_open_ok(&json)?;
+        self.observe_upstream_result(check_open_ok(&json))?;
         let data = json.get("data").unwrap_or(&json);
         let entry = if let Some(obj) = data.as_object() {
             obj.values().next().unwrap_or(data)
@@ -1016,13 +1257,14 @@ impl Open115Client {
 
     pub async fn mkdir(&self, parent_id: &str, name: &str) -> Result<VfsFile> {
         let json = self
-            .authed_post_multipart_json(
+            .authed_post_multipart_json_with_priority(
                 "/open/folder/add",
                 &[("pid", parent_id), ("file_name", name)],
                 None,
+                RequestPriority::Background,
             )
             .await?;
-        check_open_ok(&json)?;
+        self.observe_upstream_result(check_open_ok(&json))?;
         let data = json.get("data").unwrap_or(&json);
         Ok(VfsFile {
             id: json_str(data.get("file_id").or_else(|| data.get("cid"))),
@@ -1039,52 +1281,64 @@ impl Open115Client {
     pub async fn copy_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
         let joined = file_ids.join(",");
         let json = self
-            .authed_post_multipart_json(
+            .authed_post_multipart_json_with_priority(
                 "/open/ufile/copy",
                 &[("pid", dst_dir_id), ("file_id", &joined), ("nodupli", "1")],
                 None,
+                RequestPriority::Background,
             )
             .await?;
-        check_open_ok(&json)
+        self.observe_upstream_result(check_open_ok(&json))
     }
 
     pub async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
         let joined = file_ids.join(",");
         let json = self
-            .authed_post_multipart_json(
+            .authed_post_multipart_json_with_priority(
                 "/open/ufile/move",
                 &[("to_cid", dst_dir_id), ("file_ids", &joined)],
                 None,
+                RequestPriority::Background,
             )
             .await?;
-        check_open_ok(&json)
+        self.observe_upstream_result(check_open_ok(&json))
     }
 
     pub async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
         let joined = file_ids.join(",");
         let json = self
-            .authed_post_multipart_json("/open/ufile/delete", &[("file_ids", &joined)], None)
+            .authed_post_multipart_json_with_priority(
+                "/open/ufile/delete",
+                &[("file_ids", &joined)],
+                None,
+                RequestPriority::Background,
+            )
             .await?;
-        check_open_ok(&json)
+        self.observe_upstream_result(check_open_ok(&json))
     }
 
     pub async fn rename_file(&self, file_id: &str, new_name: &str) -> Result<()> {
         let json = self
-            .authed_post_multipart_json(
+            .authed_post_multipart_json_with_priority(
                 "/open/ufile/update",
                 &[("file_id", file_id), ("file_name", new_name)],
                 None,
+                RequestPriority::Background,
             )
             .await?;
-        check_open_ok(&json)
+        self.observe_upstream_result(check_open_ok(&json))
     }
 
     /// Query 115 cloud M3U8 HLS playback streams and video metadata (duration/width/height).
     pub async fn video_play(&self, pick_code: &str) -> Result<OpenVideoPlayInfo> {
         let json = self
-            .authed_get_json("/open/video/play", &[("pick_code", pick_code)])
+            .authed_get_json_with_priority(
+                "/open/video/play",
+                &[("pick_code", pick_code)],
+                RequestPriority::Foreground,
+            )
             .await?;
-        check_open_ok(&json)?;
+        self.observe_upstream_result(check_open_ok(&json))?;
         let data = json.get("data").unwrap_or(&json);
         let mut streams = Vec::new();
         if let Some(arr) = data.get("video_url").and_then(Value::as_array) {
@@ -1194,20 +1448,57 @@ fn json_str(v: Option<&Value>) -> String {
     }
 }
 
+fn first_non_empty_json_str(v: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        let s = json_str(v.get(k));
+        if !s.trim().is_empty() {
+            return s.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+fn first_positive_json_i64(v: &Value, keys: &[&str]) -> Option<i64> {
+    for &k in keys {
+        if let Some(n) = v
+            .get(k)
+            .and_then(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse::<i64>().ok()))
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
 fn parse_open_vfs_file(v: Value) -> VfsFile {
     let fc = json_str(v.get("fc"));
     let is_dir = fc == "0" || v.get("fid").is_none() && v.get("cid").is_some();
+    let thumb_url = first_non_empty_json_str(&v, &["thumb", "thumb_url", "u"]);
+    let modified_at = first_positive_json_i64(
+        &v,
+        &[
+            "upt",
+            "uet",
+            "utime",
+            "user_utime",
+            "te",
+            "tp",
+            "ctime",
+            "user_ptime",
+        ],
+    )
+    .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0));
     VfsFile {
-        id: json_str(v.get("fid").or_else(|| v.get("cid"))),
-        parent_id: json_str(v.get("pid")),
-        name: json_str(v.get("fn").or_else(|| v.get("n"))),
-        size: v
-            .get("fs")
-            .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
-            .unwrap_or(0),
+        id: first_non_empty_json_str(&v, &["fid", "cid", "file_id"]),
+        parent_id: first_non_empty_json_str(&v, &["pid", "parent_id"]),
+        name: first_non_empty_json_str(&v, &["fn", "n", "file_name"]),
+        size: first_positive_json_i64(&v, &["fs", "file_size", "s"]).unwrap_or(0),
         is_dir,
-        pick_code: json_str(v.get("pc")),
-        sha1: json_str(v.get("sha1")),
+        pick_code: first_non_empty_json_str(&v, &["pc", "pick_code"]),
+        sha1: first_non_empty_json_str(&v, &["sha1", "sha"]),
+        thumb_url,
+        modified_at,
         ..Default::default()
     }
 }
@@ -1523,5 +1814,191 @@ mod tests {
         assert_eq!(confirmed.access_token, "qr_at");
         assert_eq!(confirmed.refresh_token, "qr_rt");
         assert_eq!(confirmed.open_id, "oid_123");
+    }
+
+    #[tokio::test]
+    async fn list_and_search_preserve_modified_at_and_thumb_url() {
+        let app = Router::new()
+            .route(
+                "/open/ufile/files",
+                get(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": [
+                            {
+                                "fid": "f1",
+                                "pid": "0",
+                                "fn": "Movie.mkv",
+                                "fs": 2048,
+                                "fc": "1",
+                                "pc": "pc_movie",
+                                "sha1": "AABBCC",
+                                "upt": 1700001234,
+                                "thumb": "https://img.115.com/thumb1.jpg"
+                            },
+                            {
+                                "fid": "f2",
+                                "pid": "0",
+                                "fn": "Legacy.mkv",
+                                "fs": "4096",
+                                "fc": "1",
+                                "pc": "pc_legacy",
+                                "utime": "1700005678",
+                                "u": "https://img.115.com/thumb2.jpg"
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/open/ufile/search",
+                get(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "data": [
+                                {
+                                    "file_id": "f3",
+                                    "pid": "10",
+                                    "file_name": "Found.mkv",
+                                    "file_size": 8192,
+                                    "fc": "1",
+                                    "pick_code": "pc_found",
+                                    "user_utime": "1700009999",
+                                    "thumb_url": "https://img.115.com/thumb3.jpg"
+                                }
+                            ]
+                        }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let client = Open115Client::new("tok", "ref")
+            .unwrap()
+            .with_base_urls(&base, &base, &base);
+
+        let files = client.list_files("0", 0, 50).await.unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].id, "f1");
+        assert_eq!(files[0].thumb_url, "https://img.115.com/thumb1.jpg");
+        assert_eq!(
+            files[0].modified_at.map(|dt| dt.timestamp()),
+            Some(1_700_001_234)
+        );
+        assert_eq!(files[1].id, "f2");
+        assert_eq!(files[1].size, 4096);
+        assert_eq!(files[1].thumb_url, "https://img.115.com/thumb2.jpg");
+        assert_eq!(
+            files[1].modified_at.map(|dt| dt.timestamp()),
+            Some(1_700_005_678)
+        );
+
+        let found = client.search_files("Found", "0", 10).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "f3");
+        assert_eq!(found[0].thumb_url, "https://img.115.com/thumb3.jpg");
+        assert_eq!(
+            found[0].modified_at.map(|dt| dt.timestamp()),
+            Some(1_700_009_999)
+        );
+    }
+
+    #[tokio::test]
+    async fn honors_proxy_builder_shared_budget_rate_limiter_and_uid_matching() {
+        use axum::http::StatusCode;
+
+        // Proxy builder validates proxy URLs cleanly
+        let ok_proxied = Open115Client::new("tok", "ref")
+            .unwrap()
+            .with_proxy(Some("http://127.0.0.1:7890"));
+        assert!(ok_proxied.is_ok());
+        let bad_proxied = Open115Client::new_with_proxy("tok", "ref", Some("://not-a-valid-proxy"));
+        assert!(matches!(bad_proxied, Err(HexError::Config(_))));
+
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let lh = list_hits.clone();
+        let app = Router::new()
+            .route(
+                "/open/ufile/files",
+                get(move || {
+                    let lh = lh.clone();
+                    async move {
+                        let n = lh.fetch_add(1, Ordering::SeqCst);
+                        if n == 1 {
+                            (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(json!({ "state": false, "code": 429, "message": "rate limited" })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "state": true, "code": 0, "data": [] })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/open/user/info",
+                get(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "user_id": 777888,
+                            "user_name": "MatchedUser"
+                        }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let budgets = AccountBudgetRegistry::new();
+        let pacers = SharedPacerRegistry::new();
+        let base = format!("http://{addr}");
+        let client = Open115Client::new("tok", "ref")
+            .unwrap()
+            .with_account_name("open-main")
+            .with_base_urls(&base, &base, &base)
+            .with_budget_and_limit(budgets.clone(), "uid:777888", 10)
+            .with_pacer_registry(&pacers, "uid:777888", 100.0);
+
+        // Before get_user_info, UID matching fails closed
+        assert!(!client.matches_cookie_uid(777888));
+
+        // 1st list_files succeeds and charges budget
+        let _ = client.list_files("0", 0, 10).await.unwrap();
+        assert_eq!(budgets.snapshot("uid:777888").used, 1);
+
+        // 2nd list_files hits HTTP 429 -> records cooldown in shared AccountBudgetRegistry
+        let rl_err = client.list_files("0", 0, 10).await.unwrap_err();
+        assert!(matches!(rl_err, HexError::RateLimited(_)));
+        assert!(budgets.snapshot("uid:777888").background_blocked);
+
+        // 3rd background list_files is blocked locally by cooldown BEFORE sending HTTP
+        let cd_err = client.list_files("0", 0, 10).await.unwrap_err();
+        assert!(matches!(cd_err, HexError::RateLimitCooldown { .. }));
+        assert_eq!(list_hits.load(Ordering::SeqCst), 2);
+
+        // Foreground get_user_info still passes during background cooldown and populates cached_user_id
+        let info = client.get_user_info().await.unwrap();
+        assert_eq!(info.user_id, "777888");
+        assert_eq!(client.cached_user_id().as_deref(), Some("777888"));
+        assert!(client.matches_cookie_uid(777888));
+        assert!(!client.matches_cookie_uid(999999));
     }
 }

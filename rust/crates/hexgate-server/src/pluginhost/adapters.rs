@@ -61,9 +61,7 @@ async fn ensure_synced_client(
     last_boot_id: &Mutex<String>,
     force_upsert: bool,
 ) -> Result<Arc<UdsPluginClient>> {
-    let (client, boot_id) = manager.get_client(plugin_id).ok_or_else(|| {
-        HexError::Network(format!("外部插件 '{plugin_id}' 当前未运行"))
-    })?;
+    let (client, boot_id) = manager.ensure_client(plugin_id).await?;
 
     let mut synced = last_boot_id.lock().await;
     if !force_upsert && !synced.is_empty() && *synced == boot_id {

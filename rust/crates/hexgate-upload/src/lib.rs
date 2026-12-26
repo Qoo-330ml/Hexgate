@@ -13,10 +13,10 @@ pub use manifest::{
     UploadManifestEntry, UploadManifestStore, UPLOAD_MANIFEST_FILE_NAME,
 };
 pub use queue::{
-    is_completed_upload_status, ConflictMode, DeferredRapidItem, PostUploadEvent, PostUploadHook,
-    RapidUploadProber, UploadFileProgress, UploadFilterRules, UploadJobResult, UploadQueue,
-    UploadRunOptions, UploadTaskFilter, UploadTaskProgress, UploadTaskSummary,
-    DEFAULT_RAPID_COOLDOWNS, DEFAULT_TASK_COOLDOWN,
+    is_completed_upload_status, is_retryable_upload_record, ConflictMode, DeferredRapidItem,
+    PostUploadEvent, PostUploadHook, RapidUploadProber, UploadFileProgress, UploadFilterRules,
+    UploadJobResult, UploadQueue, UploadRetryOptions, UploadRunOptions, UploadTaskFilter,
+    UploadTaskProgress, UploadTaskSummary, DEFAULT_RAPID_COOLDOWNS, DEFAULT_TASK_COOLDOWN,
 };
 pub use runtime::{
     TaskCancelToken, TaskCancelTrigger, TaskHandle, TaskKind, TaskRuntimeRegistry,

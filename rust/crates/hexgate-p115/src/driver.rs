@@ -526,6 +526,11 @@ impl Driver115 {
         &self.quota_key
     }
 
+    /// Return the numeric 115 user ID parsed from this driver's Cookie credential, if available.
+    pub fn numeric_user_id(&self) -> Option<i64> {
+        self.client.credential().and_then(|c| c.numeric_user_id())
+    }
+
     pub fn invalidate_caches(&self) {
         self.dir_cache.clear();
         self.cid_to_paths.clear();

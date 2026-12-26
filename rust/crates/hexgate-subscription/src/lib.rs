@@ -75,12 +75,15 @@ pub use schedules::{
 
 // Strict Cloud-First router & post-delivery closed-loop orchestrator exports
 pub use orchestrator::{
-    classify_resource_link, is_third_party_cloud_share, load_wanted_selection_state,
-    rank_cloud_first_candidates, route_candidate_delivery, save_wanted_selection_state,
-    DeliveryCapabilities, DeliveryDispatchRecordInput, DeliveryDispatchRecordResult,
-    DeliveryRoute, LandingCheckResult, OfflinePollReport, OfflinePoller, OfflineTaskState,
-    OfflineTaskStatus, OrganizingPollReport, PipelineJobInspection, PostDeliveryOrchestrator,
-    PtDeliveryBackend, PtPollReport, PtStageUploadOutcome, PtStageUploadRequest, PtTorrentFile,
-    PtTorrentStatus, ResourceLinkKind, RoutedCandidate, SeasonPackClaimResult,
-    StuckRecoveryReport, WashCleanupBackend, WashDeletionRequest, DEFAULT_DELIVERY_ORDER,
+    candidate_input_to_resource_row, classify_resource_link, effective_delivery_order,
+    extract_hexpool_sha1, is_115_storage_provider, is_third_party_cloud_share,
+    load_wanted_selection_state, normalize_storage_provider, rank_cloud_first_candidates,
+    route_candidate_delivery, route_candidate_input, save_wanted_selection_state,
+    select_pt_torrent_files_for_wanted, DeliveryCapabilities, DeliveryDispatchRecordInput,
+    DeliveryDispatchRecordResult, DeliveryRoute, LandingCheckResult, OfflinePollReport,
+    OfflinePoller, OfflineTaskState, OfflineTaskStatus, OrganizingPollReport,
+    PipelineJobInspection, PostDeliveryOrchestrator, PtDeliveryBackend, PtFileSelectionPlan,
+    PtPollReport, PtStageUploadOutcome, PtStageUploadRequest, PtTorrentFile, PtTorrentStatus,
+    ResourceLinkKind, RoutedCandidate, SeasonPackClaimResult, StuckRecoveryReport,
+    WashCleanupBackend, WashDeletionRequest, DEFAULT_DELIVERY_ORDER,
 };

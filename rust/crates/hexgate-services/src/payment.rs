@@ -25,8 +25,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::economy::{
-    adjust_granules_tx, AdjustGranulesRequest, EconomyService, OrderRefundedPointsEvent,
-    BAN_REASON_EXPIRED_GRACE, TX_TYPE_ORDER_POINTS_HOLD, TX_TYPE_ORDER_POINTS_UNHOLD,
+    adjust_granules_tx, calculate_points_discount, AdjustGranulesRequest, EconomyService,
+    OrderRefundedPointsEvent, BAN_REASON_EXPIRED_GRACE, TX_TYPE_ORDER_POINTS_HOLD,
+    TX_TYPE_ORDER_POINTS_UNHOLD,
 };
 use crate::emby_client::EmbyHttpClient;
 
@@ -1592,14 +1593,15 @@ impl PaymentService {
         Ok(inserted)
     }
 
-    /// Preview points discount. Preserves backward-compatible `fallback_points_per_yuan` when
-    /// `economy_settings_v2` is not saved, and honors `economy_settings_v2` (`points_per_yuan`,
-    /// `max_points_discount_pct`) when configured.
+    /// Preview points discount using the shared authoritative `EconomyService` settings &
+    /// `calculate_points_discount` formula (identical to `economy.quote_points_discount` and
+    /// `create_order`, honoring `cfg.enabled`, `points_per_yuan`, and `max_points_discount_pct`).
+    /// `_fallback_points_per_yuan` is retained for signature compatibility only.
     pub async fn preview_discount(
         &self,
         product_id: &str,
         points_to_use: i64,
-        fallback_points_per_yuan: i64,
+        _fallback_points_per_yuan: i64,
     ) -> Result<DiscountPreview> {
         let row: Option<(i64,)> = sqlx::query_as(
             "SELECT price_cents FROM payment_products WHERE id = ? AND deleted_at IS NULL",
@@ -1611,55 +1613,15 @@ impl PaymentService {
         let (orig_cents,) =
             row.ok_or_else(|| HexError::NotFound(format!("product not found: {product_id}")))?;
 
-        let (rate_i64, max_pct) = self
-            .effective_discount_policy(fallback_points_per_yuan)
-            .await;
-        let rate = i128::from(rate_i64.max(1));
-        let max_discount_cents = ((i128::from(orig_cents) * i128::from(max_pct)) / 100)
-            .min(i128::from((orig_cents - 1).max(0)));
-        let requested_cents = (i128::from(points_to_use.max(0)) * 100) / rate;
-        let discount_cents = requested_cents.min(max_discount_cents);
-        let actual_points = ((discount_cents * rate + 99) / 100)
-            .min(i128::from(i64::MAX)) as i64;
-        let discount_cents_i64 = discount_cents as i64;
+        let cfg = self.economy_service().get_economy_settings().await?;
+        let quote = calculate_points_discount(&cfg, orig_cents, points_to_use, None);
         Ok(DiscountPreview {
             product_id: product_id.to_owned(),
-            original_amount_cents: orig_cents,
-            points_used: actual_points,
-            points_discount_cents: discount_cents_i64,
-            payable_cents: (orig_cents - discount_cents_i64).max(1),
+            original_amount_cents: quote.original_amount_cents,
+            points_used: quote.applied_points,
+            points_discount_cents: quote.discount_cents,
+            payable_cents: quote.final_amount_cents,
         })
-    }
-
-    async fn effective_discount_policy(&self, fallback_points_per_yuan: i64) -> (i64, i64) {
-        let eco = self.economy_service();
-        if eco.has_economy_settings_v2().await
-            && let Ok(cfg) = eco.get_economy_settings().await
-        {
-            return (cfg.points_per_yuan.max(1), cfg.max_points_discount_pct.clamp(0, 50));
-        }
-        let configured_rate: Option<i64> = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM economy_settings WHERE key = 'points_per_yuan'",
-        )
-        .fetch_optional(self.store.pool())
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.trim().parse::<i64>().ok());
-        let configured_pct: Option<i64> = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM economy_settings WHERE key = 'max_points_discount_pct'",
-        )
-        .fetch_optional(self.store.pool())
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.trim().parse::<i64>().ok());
-        (
-            configured_rate
-                .unwrap_or(fallback_points_per_yuan)
-                .max(1),
-            configured_pct.unwrap_or(50).clamp(0, 50),
-        )
     }
 
     // -------------------------------------------------------------------------
@@ -1771,7 +1733,7 @@ impl PaymentService {
             }
         }
 
-        let (discount_rate, max_discount_pct) = self.effective_discount_policy(100).await;
+        let eco_cfg = self.economy_service().get_economy_settings().await?;
 
         // Pre-check product type & `plan_new` username availability (reserved names + remote Emby)
         // BEFORE acquiring the SQLite write transaction so we never hold a DB lock across HTTP I/O.
@@ -1980,18 +1942,29 @@ impl PaymentService {
         let mut actual_points = 0_i64;
         let mut discount_cents = 0_i64;
         let mut points_held = 0_i64;
-        if req.points_used > 0 && !is_plan_new && !emby_user_id.is_empty() {
-            let rate_i128 = i128::from(discount_rate.max(1));
-            let max_disc_cents = ((i128::from(product.price_cents) * i128::from(max_discount_pct))
-                / 100)
-                .min(i128::from((product.price_cents - 1).max(0)));
-            let requested_cents = (i128::from(req.points_used.max(0)) * 100) / rate_i128;
-            let discount_i128 = requested_cents.min(max_disc_cents);
-            discount_cents = discount_i128 as i64;
-            actual_points = ((discount_i128 * rate_i128 + 99) / 100)
-                .min(i128::from(i64::MAX)) as i64;
-
-            if actual_points > 0 {
+        if req.points_used > 0
+            && !is_plan_new
+            && !emby_user_id.is_empty()
+            && eco_cfg.enabled
+            && eco_cfg.max_points_discount_pct > 0
+        {
+            let user_bal: i64 = sqlx::query_scalar(
+                "SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(emby_user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+            .unwrap_or(0);
+            let quote = calculate_points_discount(
+                &eco_cfg,
+                product.price_cents,
+                req.points_used,
+                Some(user_bal),
+            );
+            if quote.applied_points > 0 && quote.discount_cents > 0 {
+                actual_points = quote.applied_points;
+                discount_cents = quote.discount_cents;
                 let _ = adjust_granules_tx(
                     &mut tx,
                     &AdjustGranulesRequest {
@@ -4816,4 +4789,162 @@ pub fn verify_xorpay_signature(
 #[allow(dead_code)]
 fn _keep_ban_reason_linked() -> &'static str {
     BAN_REASON_EXPIRED_GRACE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::economy::{
+        EconomySettings, DEFAULT_MAX_POINTS_DISCOUNT_PCT, DEFAULT_POINTS_PER_YUAN,
+    };
+    use hexgate_db::Database;
+
+    #[tokio::test]
+    async fn p1_33_empty_db_defaults_match_between_preview_and_order_creation() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"p1-33-test-secret",
+        )
+        .unwrap();
+
+        // Confirm `economy_settings_v2` has NOT been saved in the empty DB.
+        assert!(!eco.has_economy_settings_v2().await);
+        assert_eq!(pay.seed_default_products().await.unwrap(), 5);
+
+        eco.ensure_user_account("u-p133", "alice").await.unwrap();
+        eco.admin_airdrop(&["u-p133".into()], 1000, "seed", "admin")
+            .await
+            .unwrap();
+
+        // 1. Capped request (`prod_month` = 1500 cents, Go default 10 pts/CNY & 25% max -> 37 pts, 370 cents, 1130 payable)
+        let quote = eco.quote_points_discount("u-p133", 1500, 500).await.unwrap();
+        assert!(quote.enabled);
+        assert_eq!(quote.points_per_yuan, DEFAULT_POINTS_PER_YUAN);
+        assert_eq!(quote.max_discount_pct, DEFAULT_MAX_POINTS_DISCOUNT_PCT);
+        assert_eq!(quote.applied_points, 37);
+        assert_eq!(quote.discount_cents, 370);
+        assert_eq!(quote.final_amount_cents, 1130);
+
+        let preview = pay.preview_discount("prod_month", 500, 100).await.unwrap();
+        assert_eq!(preview.points_used, quote.applied_points);
+        assert_eq!(preview.points_discount_cents, quote.discount_cents);
+        assert_eq!(preview.payable_cents, quote.final_amount_cents);
+
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-p133".into(),
+                emby_user_name: "alice".into(),
+                points_used: 500,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ord.points_used, quote.applied_points);
+        assert_eq!(ord.points_discount_cents, quote.discount_cents);
+        assert_eq!(ord.payable_cents, quote.final_amount_cents);
+        assert_eq!(eco.get_user_balance("u-p133").await.unwrap(), 1000 - 37);
+
+        // 2. Uncapped request (15 pts -> 150 cents discount -> 1350 payable)
+        let quote2 = eco.quote_points_discount("u-p133", 1500, 15).await.unwrap();
+        let preview2 = pay.preview_discount("prod_month", 15, 100).await.unwrap();
+        let ord2 = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-p133".into(),
+                emby_user_name: "alice".into(),
+                points_used: 15,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(quote2.applied_points, 15);
+        assert_eq!(quote2.discount_cents, 150);
+        assert_eq!(quote2.final_amount_cents, 1350);
+        assert_eq!(preview2.points_used, 15);
+        assert_eq!(preview2.points_discount_cents, 150);
+        assert_eq!(preview2.payable_cents, 1350);
+        assert_eq!(ord2.points_used, 15);
+        assert_eq!(ord2.points_discount_cents, 150);
+        assert_eq!(ord2.payable_cents, 1350);
+        assert_eq!(
+            eco.get_user_balance("u-p133").await.unwrap(),
+            1000 - 37 - 15
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_33_disabled_economy_prevents_points_discount_on_checkout() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"p1-33-disabled-secret",
+        )
+        .unwrap();
+
+        assert_eq!(pay.seed_default_products().await.unwrap(), 5);
+        eco.save_economy_settings(&EconomySettings {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        eco.ensure_user_account("u-off", "bob").await.unwrap();
+        eco.admin_airdrop(&["u-off".into()], 1000, "seed", "admin")
+            .await
+            .unwrap();
+
+        let quote = eco.quote_points_discount("u-off", 1500, 30).await.unwrap();
+        assert!(!quote.enabled);
+        assert_eq!(quote.applied_points, 0);
+        assert_eq!(quote.discount_cents, 0);
+        assert_eq!(quote.final_amount_cents, 1500);
+
+        let preview = pay.preview_discount("prod_month", 30, 10).await.unwrap();
+        assert_eq!(preview.points_used, 0);
+        assert_eq!(preview.points_discount_cents, 0);
+        assert_eq!(preview.payable_cents, 1500);
+
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-off".into(),
+                emby_user_name: "bob".into(),
+                points_used: 30,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ord.points_used, 0);
+        assert_eq!(ord.points_discount_cents, 0);
+        assert_eq!(ord.payable_cents, 1500);
+        assert_eq!(
+            eco.get_user_balance("u-off").await.unwrap(),
+            1000,
+            "disabled economy must not deduct or hold points on checkout"
+        );
+    }
 }

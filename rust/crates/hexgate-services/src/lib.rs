@@ -270,10 +270,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pay.seed_default_products().await.unwrap(), 5);
+        // Go authoritative default: 10 pts/CNY, max 25% discount (1500 * 25% = 375 -> 37 pts = 370 cents)
         let disc = pay.preview_discount("prod_month", 500, 100).await.unwrap();
         assert_eq!(disc.original_amount_cents, 1500);
-        assert_eq!(disc.points_discount_cents, 500);
-        assert_eq!(disc.payable_cents, 1000);
+        assert_eq!(disc.points_used, 37);
+        assert_eq!(disc.points_discount_cents, 370);
+        assert_eq!(disc.payable_cents, 1130);
 
         // Client attempts to forge amount_cents=1 and points_discount_cents=1499 -> server ignores!
         let ord = pay
@@ -292,8 +294,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ord.original_amount_cents, 1500);
-        assert_eq!(ord.points_discount_cents, 500);
-        assert_eq!(ord.payable_cents, 1000);
+        assert_eq!(ord.points_used, 37);
+        assert_eq!(ord.points_discount_cents, 370);
+        assert_eq!(ord.payable_cents, 1130);
         assert!(pay.verify_query_token(&ord.order_id, &ord.query_token).await.unwrap());
         assert!(!pay.verify_query_token(&ord.order_id, "wrong-token").await.unwrap());
 
@@ -312,7 +315,7 @@ mod tests {
                 emby_user_id: "u-1".into(),
                 emby_user_name: "alice".into(),
                 amount_cents: 0,
-                points_used: 100,
+                points_used: 20,
                 points_discount_cents: 0,
                 provider: "epay".into(),
                 pay_type: "alipay".into(),
@@ -321,7 +324,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             eco.ensure_user_account("u-1", "alice").await.unwrap().granules,
-            bal_before_close - 100
+            bal_before_close - 20
         );
         assert!(pay.close_order(&ord2.order_id).await.unwrap());
         assert_eq!(
@@ -331,7 +334,7 @@ mod tests {
 
         let pstats = pay.stats().await.unwrap();
         assert_eq!(pstats.paid_orders, 1);
-        assert_eq!(pstats.total_revenue_cents, 1000);
+        assert_eq!(pstats.total_revenue_cents, 1130);
         let csv = pay.export_reconcile_csv().await.unwrap();
         assert!(csv.contains(&ord.order_id));
 
@@ -594,7 +597,7 @@ mod tests {
                 emby_user_name: "Alice".into(),
                 provider: "epay".into(),
                 pay_type: "alipay".into(),
-                points_used: 200, // 200 cents discount -> payable 800 cents
+                points_used: 20, // 10 pts/CNY -> 200 cents discount -> payable 800 cents
                 ..Default::default()
             })
             .await
@@ -606,7 +609,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Expire the unpaid order -> closes order, releases reserved stock and refunds 200 held points
+        // Expire the unpaid order -> closes order, releases reserved stock and refunds 20 held points
         sqlx::query("UPDATE payment_orders SET expires_at = '2020-01-01T00:00:00Z' WHERE order_id = ?")
             .bind(&order.order_id)
             .execute(db.store().pool())

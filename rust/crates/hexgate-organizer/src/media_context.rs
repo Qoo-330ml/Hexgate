@@ -19,6 +19,7 @@ pub const MEDIA_ERROR_TYPE_CONFLICT: &str = "MEDIA_TYPE_CONFLICT";
 pub const MEDIA_ERROR_TMDB_CONFLICT: &str = "TMDB_TYPE_CONFLICT";
 pub const MEDIA_ERROR_EPISODE_PARSE: &str = "EPISODE_PARSE_FAILED";
 pub const MEDIA_ERROR_IDENTITY: &str = "SNAPSHOT_IDENTITY_MISMATCH";
+pub const MEDIA_ERROR_SNAPSHOT_MISSING: &str = "SNAPSHOT_MISSING";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

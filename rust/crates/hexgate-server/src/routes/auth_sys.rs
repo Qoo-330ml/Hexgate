@@ -28,6 +28,7 @@ use hexgate_core::hexlog::{format_narrative_export, HexLogEvent, HexLogExportEnt
 use hexgate_core::trusted_proxy::is_ip_trusted;
 use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
 use hexgate_db::{MediaPipelineJobRow, ShareTransferSnapshotRow, SystemLogQuery};
+use hexgate_organizer::{DoubanClient, TmdbClient, MEDIA_ERROR_SNAPSHOT_MISSING};
 use hexgate_p115::{
     clear_debug_115_events, is_debug_115_enabled, list_debug_115_events, set_debug_115_enabled,
 };
@@ -35,7 +36,7 @@ use hexgate_services::{
     decrypt_wechat_work_callback, extract_wechat_work_xml_encrypt, NotificationChannel,
     NotificationMessage, RichNotificationMessage, TestNotificationRequest,
 };
-use hexgate_sources::SearchQuery;
+use hexgate_sources::{extract_magnet_info_hash, AddTorrentOptions, SearchQuery};
 use hexgate_subscription::{extract_115_share_code, inspect_resource_links};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,7 +48,7 @@ use crate::auth::{
     verify_password, AdminAuth,
 };
 use crate::routes::{api_err, api_ok, verify_webhook_or_admin};
-use crate::state::{AppState, ManualOfflineTrackEntry};
+use crate::state::{AppState, DownloaderMediaHintEntry, ManualOfflineTrackEntry};
 
 const CONFIG_REVISION_HEADER: &str = "x-hexgate-config-revision";
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
@@ -3918,32 +3919,42 @@ async fn execute_unified_transfer(
             .filter(|n| !before_names.contains(n))
             .collect();
 
-        let snapshot_id = state
-            .store
-            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
-                share_code: share_code.clone(),
-                receive_code: receive_code.clone(),
-                save_path: save_path.clone(),
-                task_index: org_task_index,
-                top_level_json: serde_json::to_string(&after_names).unwrap_or_else(|_| "[]".into()),
-                files_json: "[]".into(),
-                status: "pending".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap_or(0);
-
-        let stage = if auto_organize {
-            "organize"
-        } else if auto_generate_strm {
-            "strm"
+        let snapshot_id = if after_names.is_empty() {
+            0
         } else {
-            "completed"
+            state
+                .store
+                .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                    share_code: share_code.clone(),
+                    receive_code: receive_code.clone(),
+                    save_path: save_path.clone(),
+                    task_index: org_task_index,
+                    top_level_json: serde_json::to_string(&after_names)
+                        .unwrap_or_else(|_| "[]".into()),
+                    files_json: "[]".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or(0)
         };
-        let status = if auto_organize || auto_generate_strm {
-            "pending"
+
+        // Match Go `markMediaPipelineTransferred`: NEVER enqueue a pending organize job
+        // when `snapshot_id == 0` / top-level snapshot is empty; route to `needs_review` with
+        // `SNAPSHOT_MISSING` so the organizer never scans the whole inbox under locked identity.
+        let (stage, status, error_code, error_message) = if auto_organize && snapshot_id == 0 {
+            (
+                "organize",
+                "needs_review",
+                MEDIA_ERROR_SNAPSHOT_MISSING,
+                "转存完成但未能记录资源快照，已阻止自动整理",
+            )
+        } else if auto_organize && snapshot_id > 0 {
+            ("organize", "pending", "", "")
+        } else if auto_generate_strm {
+            ("strm", "pending", "", "")
         } else {
-            "done"
+            ("completed", "done", "", "")
         };
 
         let pipeline_job_id = state
@@ -3972,8 +3983,8 @@ async fn execute_unified_transfer(
                 snapshot_id,
                 stage: stage.into(),
                 status: status.into(),
-                error_code: String::new(),
-                error_message: String::new(),
+                error_code: error_code.into(),
+                error_message: error_message.into(),
                 attempts: 0,
                 last_attempt_at: None,
                 created_at: String::new(),
@@ -4060,27 +4071,35 @@ async fn execute_unified_transfer(
                     } else {
                         found.info_hash.clone()
                     };
-                    if !eff_hash.is_empty() {
-                        state.manual_offline_tracker.insert(
-                            eff_hash.clone(),
-                            ManualOfflineTrackEntry {
-                                info_hash: eff_hash.clone(),
-                                account_name: driver.account_name().to_owned(),
-                                save_dir_id: dir_id,
-                                save_path: save_path.clone(),
-                                hint_json: json!({
-                                    "origin": origin,
-                                    "tmdb_id": input.tmdb_id,
-                                    "media_type": media_type,
-                                    "canonical_title": input.canonical_title,
-                                })
-                                .to_string(),
-                                added_at: Utc::now().timestamp(),
-                                auto_organize,
-                                strm_task_index: strm_indexes.first().copied().unwrap_or(-1),
-                            },
-                        );
-                    }
+                    let track_key = if !eff_hash.is_empty() {
+                        eff_hash.clone()
+                    } else {
+                        dl_url.clone()
+                    };
+                    state.manual_offline_tracker.insert(
+                        track_key.clone(),
+                        ManualOfflineTrackEntry {
+                            info_hash: track_key,
+                            account_name: driver.account_name().to_owned(),
+                            save_dir_id: dir_id,
+                            save_path: save_path.clone(),
+                            hint_json: json!({
+                                "origin": origin,
+                                "tmdb_id": input.tmdb_id,
+                                "media_type": media_type,
+                                "canonical_title": input.canonical_title.trim(),
+                                "original_title": input.canonical_title.trim(),
+                                "year": input.year,
+                                "season_number": input.season_number.unwrap_or(0),
+                                "organizer_task_index": org_task_index,
+                                "strm_task_indexes": strm_indexes,
+                            })
+                            .to_string(),
+                            added_at: Utc::now().timestamp(),
+                            auto_organize,
+                            strm_task_index: strm_indexes.first().copied().unwrap_or(-1),
+                        },
+                    );
                     ("115_offline".to_owned(), storage_name.clone(), eff_hash)
                 }
                 Err(offline_err) => {
@@ -4089,15 +4108,44 @@ async fn execute_unified_transfer(
                         && let Some((dl_id, dl)) =
                             pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
                     {
-                        let sp = (!input.target_dir.trim().is_empty())
-                            .then_some(input.target_dir.trim());
-                        dl.add_url(&dl_url, sp, None).await.map_err(|e| {
+                        let opts = AddTorrentOptions {
+                            save_path: (!input.target_dir.trim().is_empty())
+                                .then(|| input.target_dir.trim().to_owned()),
+                            tags: vec!["Hexgate".into(), origin.clone()],
+                            ..Default::default()
+                        };
+                        let sub_res = dl.add_url_with_options(&dl_url, &opts).await.map_err(|e| {
                             (
                                 StatusCode::BAD_GATEWAY,
                                 format!("115 离线失败({offline_err})且下载器提交失败: {e}"),
                             )
                         })?;
-                        ("downloader".to_owned(), dl_id, found.info_hash.clone())
+                        let eff_hash = if !sub_res.info_hash.trim().is_empty() {
+                            sub_res.info_hash.trim().to_ascii_lowercase()
+                        } else if !found.info_hash.trim().is_empty() {
+                            found.info_hash.trim().to_ascii_lowercase()
+                        } else {
+                            extract_magnet_info_hash(&dl_url).unwrap_or_default()
+                        };
+                        if !eff_hash.is_empty()
+                            && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
+                        {
+                            state.register_downloader_media_hint(
+                                &dl_id,
+                                &eff_hash,
+                                DownloaderMediaHintEntry {
+                                    tmdb_id: input.tmdb_id,
+                                    media_type: media_type.clone(),
+                                    canonical_title: input.canonical_title.trim().to_owned(),
+                                    original_title: input.canonical_title.trim().to_owned(),
+                                    media_year: input.year,
+                                    season_number: input.season_number.filter(|&s| s > 0),
+                                    origin: origin.clone(),
+                                    recorded_at: Utc::now().timestamp(),
+                                },
+                            );
+                        }
+                        ("downloader".to_owned(), dl_id, eff_hash)
                     } else {
                         return Err((
                             StatusCode::BAD_GATEWAY,
@@ -4110,11 +4158,42 @@ async fn execute_unified_transfer(
             && let Some((dl_id, dl)) =
                 pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
         {
-            let sp = (!input.target_dir.trim().is_empty()).then_some(input.target_dir.trim());
-            dl.add_url(&dl_url, sp, None)
+            let opts = AddTorrentOptions {
+                save_path: (!input.target_dir.trim().is_empty())
+                    .then(|| input.target_dir.trim().to_owned()),
+                tags: vec!["Hexgate".into(), origin.clone()],
+                ..Default::default()
+            };
+            let sub_res = dl
+                .add_url_with_options(&dl_url, &opts)
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, format!("提交下载器失败: {e}")))?;
-            ("downloader".to_owned(), dl_id, found.info_hash.clone())
+            let eff_hash = if !sub_res.info_hash.trim().is_empty() {
+                sub_res.info_hash.trim().to_ascii_lowercase()
+            } else if !found.info_hash.trim().is_empty() {
+                found.info_hash.trim().to_ascii_lowercase()
+            } else {
+                extract_magnet_info_hash(&dl_url).unwrap_or_default()
+            };
+            if !eff_hash.is_empty()
+                && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
+            {
+                state.register_downloader_media_hint(
+                    &dl_id,
+                    &eff_hash,
+                    DownloaderMediaHintEntry {
+                        tmdb_id: input.tmdb_id,
+                        media_type: media_type.clone(),
+                        canonical_title: input.canonical_title.trim().to_owned(),
+                        original_title: input.canonical_title.trim().to_owned(),
+                        media_year: input.year,
+                        season_number: input.season_number.filter(|&s| s > 0),
+                        origin: origin.clone(),
+                        recorded_at: Utc::now().timestamp(),
+                    },
+                );
+            }
+            ("downloader".to_owned(), dl_id, eff_hash)
         } else {
             return Err((
                 StatusCode::BAD_GATEWAY,
@@ -4122,65 +4201,11 @@ async fn execute_unified_transfer(
             ));
         };
 
-        let pipeline_job_id = state
-            .store
-            .create_media_pipeline_job(&MediaPipelineJobRow {
-                id: 0,
-                correlation_id: format!(
-                    "{origin}_{kind}_{}",
-                    if info_hash.is_empty() {
-                        Uuid::now_v7().simple().to_string()
-                    } else {
-                        info_hash.clone()
-                    }
-                ),
-                identity_mode: if input.tmdb_id > 0 { "locked" } else { "infer" }.into(),
-                origin: origin.clone(),
-                subscription_id: 0,
-                media_request_id: 0,
-                media_type,
-                tmdb_id: input.tmdb_id,
-                canonical_title: input.canonical_title.trim().to_owned(),
-                original_title: input.canonical_title.trim().to_owned(),
-                media_year: input.year,
-                season_number: input.season_number,
-                start_episode_number: 0,
-                total_episode_count: 1,
-                organizer_task_index: org_task_index,
-                strm_task_indexes_json: serde_json::to_string(&strm_indexes)
-                    .unwrap_or_else(|_| "[]".into()),
-                auto_organize,
-                auto_generate_strm,
-                overwrite_existing: false,
-                snapshot_id: 0,
-                stage: if auto_organize {
-                    "organize"
-                } else if auto_generate_strm {
-                    "strm"
-                } else {
-                    "completed"
-                }
-                .into(),
-                status: if auto_organize || auto_generate_strm {
-                    "pending"
-                } else {
-                    "done"
-                }
-                .into(),
-                error_code: String::new(),
-                error_message: String::new(),
-                attempts: 0,
-                last_attempt_at: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-            })
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("创建媒体流水线任务失败: {e}"),
-                )
-            })?;
+        // Match Go handoff (P0-5 / P1-25): NEVER pre-enqueue a `snapshot_id=0` pipeline job
+        // before offline/BT download completes. The offline completion poller
+        // (`poll_manual_offline_tracker`) or standalone downloader completion poller creates
+        // the scoped `MediaPipelineJob` once files actually arrive.
+        let pipeline_job_id: i64 = 0;
 
         state.emit_debounced_event(
             "downloads",
@@ -4198,7 +4223,7 @@ async fn execute_unified_transfer(
             "success",
             "download",
             format!(
-                "[{origin}] 已通过 {delivery}（{delivery_target}）提交 {kind} 任务，流水线 #{pipeline_job_id}"
+                "[{origin}] 已通过 {delivery}（{delivery_target}）提交 {kind} 任务，下载完成后将自动进入整理流水线"
             ),
             Some(json!({
                 "action": "shortcut.offline_submitted",
@@ -4218,7 +4243,7 @@ async fn execute_unified_transfer(
             "info_hash": info_hash,
             "save_path": save_path,
             "pipeline_job_id": pipeline_job_id,
-            "message": format!("已提交 {delivery} 任务，后续将自动整理并刷新 STRM"),
+            "message": format!("已提交 {delivery} 任务，下载完成后将自动整理并刷新 STRM"),
         }));
     }
 
@@ -4232,63 +4257,39 @@ async fn execute_unified_transfer(
                 "未配置可用的下载器（qBittorrent / Transmission），无法投递种子链接".to_owned(),
             ));
         };
-        let sp = (!input.target_dir.trim().is_empty()).then_some(input.target_dir.trim());
-        dl.add_url(&resolved_link, sp, None)
+        let opts = AddTorrentOptions {
+            save_path: (!input.target_dir.trim().is_empty())
+                .then(|| input.target_dir.trim().to_owned()),
+            tags: vec!["Hexgate".into(), origin.clone()],
+            ..Default::default()
+        };
+        let sub_res = dl
+            .add_url_with_options(&resolved_link, &opts)
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, format!("提交下载器失败: {e}")))?;
+        let eff_hash = sub_res.info_hash.trim().to_ascii_lowercase();
+        if !eff_hash.is_empty()
+            && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
+        {
+            state.register_downloader_media_hint(
+                &dl_id,
+                &eff_hash,
+                DownloaderMediaHintEntry {
+                    tmdb_id: input.tmdb_id,
+                    media_type: media_type.clone(),
+                    canonical_title: input.canonical_title.trim().to_owned(),
+                    original_title: input.canonical_title.trim().to_owned(),
+                    media_year: input.year,
+                    season_number: input.season_number.filter(|&s| s > 0),
+                    origin: origin.clone(),
+                    recorded_at: Utc::now().timestamp(),
+                },
+            );
+        }
 
-        let pipeline_job_id = state
-            .store
-            .create_media_pipeline_job(&MediaPipelineJobRow {
-                id: 0,
-                correlation_id: format!("{origin}_torrent_{}", Uuid::now_v7().simple()),
-                identity_mode: if input.tmdb_id > 0 { "locked" } else { "infer" }.into(),
-                origin: origin.clone(),
-                subscription_id: 0,
-                media_request_id: 0,
-                media_type,
-                tmdb_id: input.tmdb_id,
-                canonical_title: input.canonical_title.trim().to_owned(),
-                original_title: input.canonical_title.trim().to_owned(),
-                media_year: input.year,
-                season_number: input.season_number,
-                start_episode_number: 0,
-                total_episode_count: 1,
-                organizer_task_index: org_task_index,
-                strm_task_indexes_json: serde_json::to_string(&strm_indexes)
-                    .unwrap_or_else(|_| "[]".into()),
-                auto_organize,
-                auto_generate_strm,
-                overwrite_existing: false,
-                snapshot_id: 0,
-                stage: if auto_organize {
-                    "organize"
-                } else if auto_generate_strm {
-                    "strm"
-                } else {
-                    "completed"
-                }
-                .into(),
-                status: if auto_organize || auto_generate_strm {
-                    "pending"
-                } else {
-                    "done"
-                }
-                .into(),
-                error_code: String::new(),
-                error_message: String::new(),
-                attempts: 0,
-                last_attempt_at: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-            })
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("创建媒体流水线任务失败: {e}"),
-                )
-            })?;
+        // Match Go handoff (P0-5 / P1-25): do NOT pre-enqueue `snapshot_id=0` pipeline jobs
+        // before the BT downloader completes.
+        let pipeline_job_id: i64 = 0;
 
         state.emit_debounced_event(
             "downloads",
@@ -4296,17 +4297,19 @@ async fn execute_unified_transfer(
                 "action": "torrent_submitted",
                 "origin": origin,
                 "downloader_id": dl_id,
+                "info_hash": eff_hash,
                 "pipeline_job_id": pipeline_job_id,
             }),
         );
         state.emit_system_log(
             "success",
             "download",
-            format!("[{origin}] 已投递种子至下载器「{dl_id}」，流水线 #{pipeline_job_id}"),
+            format!("[{origin}] 已投递种子至下载器「{dl_id}」，下载完成后将自动进入整理流水线"),
             Some(json!({
                 "action": "shortcut.torrent_submitted",
                 "origin": origin,
                 "downloader_id": dl_id,
+                "info_hash": eff_hash,
                 "pipeline_job_id": pipeline_job_id,
             })),
         );
@@ -4316,8 +4319,9 @@ async fn execute_unified_transfer(
             "kind": "torrent",
             "delivery": "downloader",
             "downloader_id": dl_id,
+            "info_hash": eff_hash,
             "pipeline_job_id": pipeline_job_id,
-            "message": format!("已投递至下载器「{dl_id}」，后续将自动整理并刷新 STRM"),
+            "message": format!("已投递至下载器「{dl_id}」，下载完成后将自动整理并刷新 STRM"),
         }));
     }
 
@@ -5640,6 +5644,127 @@ fn verify_shortcut_token(
     }
 }
 
+fn serialize_shortcut_tmdb_match(m: &hexgate_organizer::TmdbMatch) -> Value {
+    json!({
+        "id": m.tmdb_id,
+        "title": m.title,
+        "original_title": m.original_title,
+        "year": m.year.unwrap_or(0),
+        "type": m.media_type,
+        "score": m.score,
+        "runtime": m.runtime,
+        "confidence": m.confidence,
+        "ambiguous_count": m.ambiguous_count,
+        "genre_ids": m.genre_ids,
+        "original_language": m.original_language,
+        "origin_country": m.origin_country,
+        "seasons": m.seasons,
+        "release_date": m.release_date,
+        "poster_path": m.poster_path,
+        "overview": m.overview,
+        "vote_average": m.vote_average,
+    })
+}
+
+fn serialize_shortcut_douban_hint(subj: &hexgate_organizer::DoubanSubject) -> Value {
+    json!({
+        "id": subj.id,
+        "title": subj.title,
+        "original_title": subj.original_title,
+        "year": subj.year.unwrap_or(0),
+        "media_type": subj.media_type,
+        "imdb_id": subj.imdb_id,
+        "rating": subj.rating,
+        "poster_url": subj.poster_url,
+        "overview": subj.overview,
+        "cast_cn": subj.cast_cn,
+    })
+}
+
+async fn shortcut_search_with_clients(
+    state: &AppState,
+    tmdb: Option<Arc<TmdbClient>>,
+    douban: Arc<DoubanClient>,
+    keyword: &str,
+    media_type: &str,
+    year: Option<i32>,
+    limit: usize,
+) -> Response {
+    let search_query = SearchQuery {
+        keyword: keyword.to_owned(),
+        media_type: media_type.to_owned(),
+        ..Default::default()
+    };
+    let compact_items = search_active_sources_parallel(state, &search_query, limit).await;
+    let items_json: Vec<Value> = compact_items.iter().map(CompactSearchResult::to_json).collect();
+
+    // Go `shortcut.go` TMDB + Douban fallback contract:
+    // 1. Search TMDB when configured, mapping to Go `TMDBMatch` schema (`id`, NOT `tmdb_id`).
+    // 2. When TMDB fails, returns empty, OR is unconfigured (and no active source items matched),
+    //    fall back to Douban `search_subject` and return `200 OK` with `douban_hint`.
+    let mut tmdb_results: Vec<Value> = Vec::new();
+    let mut tmdb_err: Option<String> = None;
+    let mut should_try_douban = false;
+
+    if let Some(tmdb_cli) = tmdb {
+        match tmdb_cli.search_options(media_type, keyword, year).await {
+            Ok(matches) => {
+                tmdb_results = matches
+                    .iter()
+                    .take(8)
+                    .map(serialize_shortcut_tmdb_match)
+                    .collect();
+                if tmdb_results.is_empty() {
+                    should_try_douban = true;
+                }
+            }
+            Err(e) => {
+                tmdb_err = Some(e.to_string());
+                should_try_douban = true;
+            }
+        }
+    } else if items_json.is_empty() {
+        should_try_douban = true;
+    }
+
+    let mut douban_hint: Option<Value> = None;
+    if should_try_douban
+        && let Ok(Some(subj)) = douban.search_subject(keyword, media_type).await
+    {
+        douban_hint = Some(serialize_shortcut_douban_hint(&subj));
+    }
+
+    if let Some(err_msg) = tmdb_err
+        && douban_hint.is_none()
+        && items_json.is_empty()
+    {
+        return api_err(StatusCode::BAD_GATEWAY, err_msg);
+    }
+
+    let results_out = if !tmdb_results.is_empty() {
+        tmdb_results.clone()
+    } else if douban_hint.is_some() {
+        Vec::new()
+    } else {
+        items_json.clone()
+    };
+
+    let mut payload = json!({
+        "query": keyword,
+        "count": items_json.len(),
+        "items": items_json,
+        "results": results_out,
+        "tmdb_results": tmdb_results,
+    });
+    if let Some(hint) = douban_hint
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("douban_hint".into(), hint);
+    }
+
+    api_ok(payload)
+}
+
 async fn shortcut_search(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5664,50 +5789,16 @@ async fn shortcut_search(
     };
     let limit = q.limit.unwrap_or(20).clamp(1, 50);
 
-    let search_query = SearchQuery {
-        keyword: keyword.clone(),
-        media_type: media_type.clone(),
-        ..Default::default()
-    };
-    let compact_items = search_active_sources_parallel(&state, &search_query, limit).await;
-    let items_json: Vec<Value> = compact_items.iter().map(CompactSearchResult::to_json).collect();
-
-    // Optional TMDB enrichment matching Go `shortcut.go` when TMDB key is configured
-    let tmdb_results: Vec<Value> = if items_json.is_empty()
-        && let Some(tmdb) = state.shared_tmdb_client()
-    {
-        tmdb.search_options(&media_type, &keyword, q.year)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .take(8)
-            .map(|m| {
-                json!({
-                    "tmdb_id": m.tmdb_id,
-                    "title": m.title,
-                    "original_title": m.original_title,
-                    "year": m.year,
-                    "media_type": m.media_type,
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let results_out = if !items_json.is_empty() {
-        items_json.clone()
-    } else {
-        tmdb_results.clone()
-    };
-
-    api_ok(json!({
-        "query": keyword,
-        "count": items_json.len(),
-        "items": items_json,
-        "results": results_out,
-        "tmdb_results": tmdb_results,
-    }))
+    shortcut_search_with_clients(
+        &state,
+        state.shared_tmdb_client(),
+        state.shared_douban_client(),
+        &keyword,
+        &media_type,
+        q.year,
+        limit,
+    )
+    .await
 }
 
 #[derive(Deserialize, Default)]
@@ -7160,6 +7251,7 @@ mod tests {
         struct Mock115Driver {
             received_shares: Arc<Mutex<Vec<(String, String, String)>>>,
             offline_urls: Arc<Mutex<Vec<(String, String)>>>,
+            inbox_entries: Arc<Mutex<Vec<VfsFile>>>,
         }
         #[async_trait]
         impl StorageDriver for Mock115Driver {
@@ -7179,7 +7271,7 @@ mod tests {
                 })
             }
             async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
-                Ok(Vec::new())
+                Ok(self.inbox_entries.lock().unwrap().clone())
             }
             async fn list_flat_tree(
                 &self,
@@ -7226,6 +7318,13 @@ mod tests {
                     receive_code.to_owned(),
                     target_dir_id.to_owned(),
                 ));
+                self.inbox_entries.lock().unwrap().push(VfsFile {
+                    id: format!("f_{share_code}"),
+                    name: format!("Dune.2024.{share_code}.mkv"),
+                    path: format!("{DEFAULT_TRANSFER_INBOX_DIR}/Dune.2024.{share_code}.mkv"),
+                    is_dir: false,
+                    ..Default::default()
+                });
                 Ok(())
             }
             async fn add_offline_download(
@@ -7339,6 +7438,7 @@ mod tests {
             Arc::new(Mock115Driver {
                 received_shares: received_shares.clone(),
                 offline_urls: offline_urls.clone(),
+                inbox_entries: Arc::new(Mutex::new(Vec::new())),
             }),
         );
         state.downloaders.insert(
@@ -7395,7 +7495,7 @@ mod tests {
             vec![("sw998877".into(), "abcd".into(), "dir_inbox".into())]
         );
 
-        // 4. Transfer PT item via payload_token -> redeems server-side & submits to qb1
+        // 4. Transfer PT item via payload_token -> redeems server-side & submits to qb1 (no pre-enqueued snapshot=0 pipeline job!)
         let (st, _, t2) = send_req(
             &app,
             "POST",
@@ -7408,12 +7508,13 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let t2_json: Value = serde_json::from_slice(&t2).unwrap();
         assert_eq!(t2_json["delivery"], "downloader");
+        assert_eq!(t2_json["pipeline_job_id"], 0);
         assert_eq!(
             *submitted_dl.lock().unwrap(),
             vec!["https://pt.example/download.php?id=99&passkey=LEAKME999".to_owned()]
         );
 
-        // 5. Transfer magnet -> submits to 115 offline & tracks manual offline + MediaPipelineJob
+        // 5. Transfer magnet -> submits to 115 offline & tracks manual offline (no pre-enqueued snapshot=0 pipeline job!)
         let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune";
         let (st, _, t3) = send_req(
             &app,
@@ -7421,19 +7522,51 @@ mod tests {
             "/api/shortcut/transfer",
             None,
             &[("x-shortcut-token", &sc_tok)],
-            Some(json!({ "link": magnet })),
+            Some(json!({
+                "link": magnet,
+                "tmdb_id": 693134,
+                "media_type": "movie",
+                "canonical_title": "Dune: Part Two"
+            })),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
         let t3_json: Value = serde_json::from_slice(&t3).unwrap();
         assert_eq!(t3_json["kind"], "magnet");
         assert_eq!(t3_json["delivery"], "115_offline");
+        assert_eq!(t3_json["pipeline_job_id"], 0);
         assert_eq!(offline_urls.lock().unwrap().len(), 1);
         assert!(state
             .manual_offline_tracker
             .contains_key("0123456789abcdef0123456789abcdef01234567"));
 
-        // 6. Expired/unknown payload_token -> 400 Bad Request
+        // 6. Transfer magnet to explicit downloader -> registers downloader_media_hints & no pre-enqueued pipeline job
+        let magnet2 = "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=Dune2";
+        let (st, _, t4) = send_req(
+            &app,
+            "POST",
+            "/api/shortcut/transfer",
+            None,
+            &[("x-shortcut-token", &sc_tok)],
+            Some(json!({
+                "link": magnet2,
+                "downloader_id": "qb1",
+                "tmdb_id": 693134,
+                "media_type": "movie",
+                "canonical_title": "Dune: Part Two"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let t4_json: Value = serde_json::from_slice(&t4).unwrap();
+        assert_eq!(t4_json["delivery"], "downloader");
+        assert_eq!(t4_json["pipeline_job_id"], 0);
+        assert!(state.has_downloader_media_hint(
+            "qb1",
+            "fedcba9876543210fedcba9876543210fedcba98"
+        ));
+
+        // 7. Expired/unknown payload_token -> 400 Bad Request
         let (st, _, _) = send_req(
             &app,
             "POST",
@@ -7445,9 +7578,170 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // Verify all 3 pipeline jobs persisted in SQLite with origin = "shortcut"
+        // P0-5: ONLY the synchronous 115 share transfer (with real non-empty snapshot) created a pipeline job;
+        // offline download and BT downloader submissions MUST NOT pre-enqueue `snapshot_id == 0` jobs!
         let jobs = state.store.list_media_pipeline_jobs(10).await.unwrap();
-        assert_eq!(jobs.len(), 3);
-        assert!(jobs.iter().all(|j| j.origin == "shortcut"));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].origin, "shortcut");
+        assert!(jobs[0].snapshot_id > 0);
+    }
+
+    #[tokio::test]
+    async fn wave15_p1_26_shortcut_search_returns_go_tmdb_id_schema_and_douban_fallback() {
+        use axum::routing::get as ax_get;
+
+        // Spawn local mock TMDB & Douban HTTP servers
+        let mock_app = Router::new()
+            .route(
+                "/3/search/movie",
+                ax_get(|Query(params): Query<HashMap<String, String>>| async move {
+                    let q = params.get("query").map(String::as_str).unwrap_or("");
+                    if q.contains("fail") {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "boom" })));
+                    }
+                    if q.contains("empty") {
+                        return (StatusCode::OK, Json(json!({ "results": [] })));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "results": [
+                                {
+                                    "id": 693134,
+                                    "title": "沙丘2",
+                                    "original_title": "Dune: Part Two",
+                                    "release_date": "2024-02-27",
+                                    "vote_average": 8.3,
+                                    "genre_ids": [878, 12],
+                                    "original_language": "en",
+                                    "overview": "Paul Atreides unites with Chani.",
+                                    "poster_path": "/dune2.jpg"
+                                }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/rexxar/api/v2/search",
+                ax_get(|| async move {
+                    Json(json!({
+                        "subjects": {
+                            "items": [
+                                {
+                                    "target_type": "movie",
+                                    "target": {
+                                        "id": "35699105",
+                                        "title": "沙丘2",
+                                        "year": "2024",
+                                        "rating": { "value": 8.2 },
+                                        "cover_url": "https://img.doubanio.com/dune2.jpg"
+                                    }
+                                }
+                            ]
+                        }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let (_dir, state, _app, _admin_tok) = setup_app().await;
+        let tmdb = Arc::new(
+            TmdbClient::with_options("test-key", "zh-CN", "CN", None)
+                .with_base_urls(vec![format!("http://{addr}/3")]),
+        );
+        let douban = Arc::new(DoubanClient::new().with_base_url(format!("http://{addr}/rexxar/api/v2")));
+
+        // 1. TMDB hit -> exact Go schema (`id` instead of `tmdb_id`, plus `type`, `year`, `score`, `genre_ids`, `seasons`, ...)
+        let resp_ok = shortcut_search_with_clients(
+            &state,
+            Some(tmdb.clone()),
+            douban.clone(),
+            "Dune",
+            "movie",
+            Some(2024),
+            10,
+        )
+        .await;
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let body_ok = axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let j_ok: Value = serde_json::from_slice(&body_ok).unwrap();
+        let first = &j_ok["results"][0];
+        assert_eq!(first["id"], 693134, "expected `id` field, got: {first}");
+        assert!(
+            first.get("tmdb_id").is_none(),
+            "shortcut TMDB match should use `id` instead of `tmdb_id`: {first}"
+        );
+        assert_eq!(first["title"], "沙丘2");
+        assert_eq!(first["year"], 2024);
+        assert_eq!(first["type"], "movie");
+        assert!(first["genre_ids"].is_array());
+        assert!(first["seasons"].is_array());
+        assert!(first["origin_country"].is_array());
+        assert!(first.get("score").is_some());
+        assert!(first.get("confidence").is_some());
+
+        // 2. TMDB returns empty -> automatic Douban fallback with `douban_hint`
+        let resp_empty = shortcut_search_with_clients(
+            &state,
+            Some(tmdb.clone()),
+            douban.clone(),
+            "empty-query",
+            "movie",
+            None,
+            10,
+        )
+        .await;
+        assert_eq!(resp_empty.status(), StatusCode::OK);
+        let body_empty = axum::body::to_bytes(resp_empty.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let j_empty: Value = serde_json::from_slice(&body_empty).unwrap();
+        assert_eq!(j_empty["douban_hint"]["id"], "35699105");
+        assert_eq!(j_empty["douban_hint"]["title"], "沙丘2");
+        assert_eq!(j_empty["douban_hint"]["year"], 2024);
+
+        // 3. TMDB fails (500) -> automatic Douban fallback returns 200 OK with `douban_hint`
+        let resp_fail = shortcut_search_with_clients(
+            &state,
+            Some(tmdb),
+            douban.clone(),
+            "fail-query",
+            "movie",
+            None,
+            10,
+        )
+        .await;
+        assert_eq!(resp_fail.status(), StatusCode::OK);
+        let body_fail = axum::body::to_bytes(resp_fail.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let j_fail: Value = serde_json::from_slice(&body_fail).unwrap();
+        assert_eq!(j_fail["douban_hint"]["id"], "35699105");
+
+        // 4. TMDB unconfigured (`None`) -> automatic Douban fallback returns 200 OK with `douban_hint`
+        let resp_unconf = shortcut_search_with_clients(
+            &state,
+            None,
+            douban,
+            "沙丘2",
+            "movie",
+            None,
+            10,
+        )
+        .await;
+        assert_eq!(resp_unconf.status(), StatusCode::OK);
+        let body_unconf = axum::body::to_bytes(resp_unconf.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let j_unconf: Value = serde_json::from_slice(&body_unconf).unwrap();
+        assert_eq!(j_unconf["douban_hint"]["id"], "35699105");
     }
 }

@@ -3,7 +3,7 @@
 //! Cloud189 PC QR, Alipan OAuth QR), instance actions (including all 11 Dian115 actions),
 //! diagnostics, and static-embedded packages & UI-bridge compatibility endpoints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -31,7 +31,7 @@ use hexgate_drivers::{
     WebDavDriver,
 };
 use hexgate_p115::open_api::{DEFAULT_OPEN_CLIENT_ID, OPEN_PASSPORT_BASE};
-use hexgate_p115::{OpenDeviceCodeSession, Pan115Client};
+use hexgate_p115::{Credential, Driver115, OpenDeviceCodeSession, Pan115Client, QRCodeSession};
 use hexgate_sources::downloaders::DownloaderClient;
 use hexgate_sources::ptadapter::parse_package_json;
 use hexgate_sources::ptcatalog;
@@ -57,8 +57,10 @@ use crate::routes::{api_err, api_ok};
 use crate::state::{AppState, PluginOAuthPendingState};
 
 const PLUGIN_OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
+const COOKIE_QR_META_TTL: Duration = Duration::from_secs(15 * 60);
 const PLUGIN_UI_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_UI_TICKETS: usize = 512;
+const PLUGIN_SECRET_MASK: &str = "••••••••";
 const PLUGIN_SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'";
 
 // =============================================================================
@@ -90,6 +92,13 @@ struct Open115AuthEntry {
 }
 
 #[derive(Clone)]
+struct CookieQrMeta {
+    auto_complete: bool,
+    app: String,
+    created_at: Instant,
+}
+
+#[derive(Clone)]
 struct OAuthStartMeta {
     client_id: String,
     client_secret: String,
@@ -113,6 +122,7 @@ static ALIPAN_AUTH_SESSIONS: LazyLock<DashMap<String, AlipanAuthEntry>> =
     LazyLock::new(DashMap::new);
 static OPEN115_AUTH_SESSIONS: LazyLock<DashMap<String, Open115AuthEntry>> =
     LazyLock::new(DashMap::new);
+static COOKIE_QR_META: LazyLock<DashMap<String, CookieQrMeta>> = LazyLock::new(DashMap::new);
 static OAUTH_CALLBACK_RESULTS: LazyLock<DashMap<String, Value>> = LazyLock::new(DashMap::new);
 static OAUTH_START_META: LazyLock<DashMap<String, OAuthStartMeta>> = LazyLock::new(DashMap::new);
 static PLUGIN_UI_TICKETS: LazyLock<DashMap<String, PluginUiTicketEntry>> =
@@ -1414,6 +1424,106 @@ async fn get_plugin_catalog(
     }))
 }
 
+fn pt_instance_effective_driver(inst: &PluginInstanceConfig) -> String {
+    let explicit = extra_str(inst, "driver");
+    if !explicit.is_empty() {
+        return explicit.to_ascii_lowercase();
+    }
+    let raw_kind = inst.plugin_type.trim().to_ascii_lowercase();
+    if raw_kind == "torznab" {
+        return "torznab".into();
+    }
+    let site_id = {
+        let s = extra_str(inst, "site_id");
+        if !s.is_empty() { s } else { inst.id.clone() }
+    };
+    if let Some(preset) = ptcatalog::find_builtin_by_id(&site_id)
+        && !preset.driver.trim().is_empty()
+    {
+        return preset.driver.trim().to_ascii_lowercase();
+    }
+    ptcatalog::DRIVER_NEXUSPHP.to_owned()
+}
+
+fn pt_instance_needs_auto_rss_fill(inst: &PluginInstanceConfig, force: bool) -> bool {
+    if !inst.enabled || normalize_plugin_type(&inst.plugin_type) != "pt" {
+        return false;
+    }
+    if pt_instance_effective_driver(inst) != ptcatalog::DRIVER_NEXUSPHP {
+        return false;
+    }
+    let has_cookie = !inst.token.trim().is_empty() || !extra_str(inst, "cookie").is_empty();
+    let has_passkey = !extra_str(inst, "passkey").is_empty();
+    let has_auto_rss = !extra_str(inst, "auto_rss_url").is_empty();
+    if !has_cookie && !has_passkey {
+        return false;
+    }
+    if force {
+        return true;
+    }
+    !has_passkey || !has_auto_rss
+}
+
+async fn auto_fill_pt_rss_for_instance(state: &AppState, instance_id: &str, force: bool) -> bool {
+    let inst = {
+        let cfg = state.config.read();
+        cfg.plugins
+            .instances
+            .iter()
+            .find(|i| i.id.eq_ignore_ascii_case(instance_id))
+            .cloned()
+    };
+    let Some(inst) = inst else {
+        return false;
+    };
+    if !pt_instance_needs_auto_rss_fill(&inst, force) {
+        return false;
+    }
+    let Ok(src) = build_pt_source(state, &inst) else {
+        return false;
+    };
+    let Ok(res) = tokio::time::timeout(Duration::from_secs(8), src.discover_rss(force)).await
+    else {
+        return false;
+    };
+    let pk = res.passkey.trim().to_owned();
+    let auto_rss = res.auto_rss_url.trim().to_owned();
+    if !res.supported || (pk.is_empty() && auto_rss.is_empty()) {
+        return false;
+    }
+
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
+    let mut changed = false;
+    if let Some(slot) = next
+        .plugins
+        .instances
+        .iter_mut()
+        .find(|i| i.id.eq_ignore_ascii_case(instance_id))
+    {
+        let cur_pk = extra_str(slot, "passkey");
+        if !pk.is_empty() && (cur_pk.is_empty() || force) && cur_pk != pk {
+            slot.extra
+                .insert("passkey".into(), serde_yaml_ng::Value::String(pk));
+            changed = true;
+        }
+        let cur_auto = extra_str(slot, "auto_rss_url");
+        if !auto_rss.is_empty() && cur_auto != auto_rss {
+            slot.extra
+                .insert("auto_rss_url".into(), serde_yaml_ng::Value::String(auto_rss));
+            changed = true;
+        }
+    }
+    if !changed {
+        return false;
+    }
+    if state.persist_config(None, next.clone()).is_ok() {
+        state.after_config_saved(&old_cfg, &next).await;
+        return true;
+    }
+    false
+}
+
 async fn create_plugin_instance(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -1451,16 +1561,22 @@ async fn create_plugin_instance(
         );
     }
     let created_id = inst.id.clone();
+    let created_is_pt = inst.plugin_type == "pt" && inst.enabled;
     next.plugins.instances.push(inst);
-    let masked_inst = next
-        .masked_for_api()
-        .plugins
-        .instances
-        .into_iter()
-        .find(|i| i.id == created_id);
     match state.persist_config(None, next.clone()) {
-        Ok(rev) => {
+        Ok(mut rev) => {
             state.after_config_saved(&old_cfg, &next).await;
+            if created_is_pt && auto_fill_pt_rss_for_instance(&state, &created_id, false).await {
+                rev = state.config_revision();
+            }
+            let masked_inst = state
+                .config
+                .read()
+                .masked_for_api()
+                .plugins
+                .instances
+                .into_iter()
+                .find(|i| i.id == created_id);
             api_ok(json!({
                 "saved": true,
                 "revision": rev,
@@ -1509,30 +1625,59 @@ async fn update_plugin_instance(
     if inst.category.trim().is_empty() {
         inst.category = infer_plugin_category(&inst.plugin_type).to_owned();
     }
-    if inst.password.trim() == "••••••••" {
+    if inst.password.trim() == PLUGIN_SECRET_MASK {
         inst.password = "********".into();
     }
-    if inst.token.trim() == "••••••••" {
+    if inst.token.trim() == PLUGIN_SECRET_MASK {
         inst.token = "********".into();
     }
     for v in inst.extra.values_mut() {
-        if v.as_str().is_some_and(|s| s.trim() == "••••••••") {
+        if v.as_str().is_some_and(|s| s.trim() == PLUGIN_SECRET_MASK) {
             *v = serde_yaml_ng::Value::String("********".into());
         }
     }
+    if inst.plugin_type == "pt" {
+        let old_pk = extra_str(slot, "passkey");
+        let new_pk_raw = extra_str(&inst, "passkey");
+        let effective_pk = if (new_pk_raw.is_empty() || is_secret_mask_sentinel(&new_pk_raw))
+            && !old_pk.is_empty()
+        {
+            inst.extra
+                .insert("passkey".into(), serde_yaml_ng::Value::String(old_pk.clone()));
+            old_pk.clone()
+        } else {
+            new_pk_raw
+        };
+        let old_auto = extra_str(slot, "auto_rss_url");
+        let new_auto = extra_str(&inst, "auto_rss_url");
+        if new_auto.is_empty()
+            && !old_auto.is_empty()
+            && slot.base_url.trim().eq_ignore_ascii_case(inst.base_url.trim())
+            && effective_pk == old_pk
+        {
+            inst.extra
+                .insert("auto_rss_url".into(), serde_yaml_ng::Value::String(old_auto));
+        }
+    }
+    let updated_is_pt = inst.plugin_type == "pt" && inst.enabled;
     *slot = inst;
     // Preserve masked passwords/tokens/extra secrets from existing config
     next.merge_secrets_from(&existing);
 
-    let masked_inst = next
-        .masked_for_api()
-        .plugins
-        .instances
-        .into_iter()
-        .find(|i| i.id == instance_id);
     match state.persist_config(None, next.clone()) {
-        Ok(rev) => {
+        Ok(mut rev) => {
             state.after_config_saved(&existing, &next).await;
+            if updated_is_pt && auto_fill_pt_rss_for_instance(&state, &instance_id, false).await {
+                rev = state.config_revision();
+            }
+            let masked_inst = state
+                .config
+                .read()
+                .masked_for_api()
+                .plugins
+                .instances
+                .into_iter()
+                .find(|i| i.id == instance_id);
             api_ok(json!({
                 "updated": true,
                 "revision": rev,
@@ -1790,7 +1935,7 @@ async fn get_plugin_form_options(
     Query(q): Query<FormOptionsQuery>,
 ) -> Response {
     let norm = normalize_plugin_type(&plugin_id);
-    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await {
         let req = json!({
             "field_key": q.field,
             "field": q.field,
@@ -1811,7 +1956,7 @@ async fn post_plugin_form_options(
 ) -> Response {
     let raw = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     let norm = normalize_plugin_type(&plugin_id);
-    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await {
         return match client.form_options(&raw).await {
             Ok(val) => api_ok(val),
             Err(e) => map_hex_error_response(e),
@@ -2487,8 +2632,8 @@ async fn run_instance_connectivity_test(
 
     let started = Instant::now();
 
-    // Forward connectivity test to external UDS plugin if running for `kind`
-    if let Some((client, _)) = state.plugin_host.get_client(&kind) {
+    // Forward connectivity test to external UDS plugin if running/respawnable for `kind`
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&kind).await {
         let test_id = format!("__test_{}", Uuid::now_v7().simple());
         let cfg_json = build_remote_instance_config_json(&state, &inst, &test_id, &kind);
         let ext_manifest = state
@@ -2987,6 +3132,136 @@ async fn auth_flow_start_typed(
     start_auth_flow_impl(state, plugin, flow, raw).await
 }
 
+fn p115_cookie_qrcode_image_url(uid: &str) -> String {
+    format!(
+        "https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid={}",
+        urlencoding::encode(uid.trim())
+    )
+}
+
+fn format_p115_cookie_header_and_parts(cred: &Credential) -> (String, Value) {
+    let mut map = serde_json::Map::new();
+    map.insert("UID".into(), json!(cred.uid));
+    map.insert("CID".into(), json!(cred.cid));
+    map.insert("SEID".into(), json!(cred.seid));
+    let kid = cred.kid.trim();
+    if !kid.is_empty() {
+        map.insert("KID".into(), json!(kid));
+    }
+    let header = if kid.is_empty() {
+        format!("UID={}; CID={}; SEID={}", cred.uid, cred.cid, cred.seid)
+    } else {
+        format!(
+            "UID={}; CID={}; SEID={}; KID={}",
+            cred.uid, cred.cid, cred.seid, kid
+        )
+    };
+    (header, Value::Object(map))
+}
+
+fn parse_cookie_qr_start_opts(params: &Value) -> (bool, String) {
+    let unwrapped = params.get("params").unwrap_or(params);
+    let auto_complete = unwrapped
+        .get("auto_complete")
+        .or_else(|| params.get("auto_complete"))
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Some(true),
+                    "false" | "0" | "no" => Some(false),
+                    _ => None,
+                })
+            })
+        })
+        .unwrap_or(true);
+    let app = first_non_empty(&[&json_nested_str(params, "app"), "web"]);
+    (auto_complete, app)
+}
+
+fn build_p115_cookie_qr_start_payload(session: &QRCodeSession) -> Value {
+    let qr_img_url = p115_cookie_qrcode_image_url(&session.uid);
+    let result_val = json!({
+        "uid": session.uid,
+        "time": session.time,
+        "sign": session.sign,
+        "qrcode": session.qrcode,
+    });
+    json!({
+        "session_id": session.uid,
+        "status": "pending",
+        "qrcode_url": qr_img_url,
+        "qrcode_content": session.qrcode,
+        "scan_url": session.qrcode,
+        "message": "请使用 115 手机 App 扫描二维码",
+        "result": result_val,
+    })
+}
+
+fn build_p115_cookie_qr_completion_payload(
+    sid: &str,
+    raw_status: i32,
+    msg: &str,
+    cred: &Credential,
+    account_name: &str,
+) -> Value {
+    let (cookie_str, cookie_parts) = format_p115_cookie_header_and_parts(cred);
+    let acct = account_name.trim();
+    json!({
+        "session_id": sid,
+        "status": "completed",
+        "raw_status": raw_status,
+        "message": "扫码登录成功",
+        "msg": msg,
+        "result": {
+            "raw_status": raw_status,
+            "cookie": cookie_str,
+            "cookie_str": cookie_str,
+            "token": cookie_str,
+            "cookie_parts": cookie_parts,
+            "user_name": acct,
+            "account_name": acct,
+        },
+    })
+}
+
+fn build_p115_cookie_qr_result_payload(app: &str, cred: &Credential, account_name: &str) -> Value {
+    let (cookie_str, cookie_parts) = format_p115_cookie_header_and_parts(cred);
+    let acct = account_name.trim();
+    json!({
+        "ok": true,
+        "message": format!("扫码登录成功 (app={app})"),
+        "data": {
+            "cookie": cookie_parts,
+            "cookie_str": cookie_str,
+            "cookie_string": cookie_str,
+            "user_name": acct,
+            "account_name": acct,
+        }
+    })
+}
+
+async fn resolve_p115_cookie_account_name(client: &Pan115Client, fallback: &str) -> String {
+    if let Ok(user) = client.get_user().await {
+        let name = user.user_name.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+    }
+    fallback.trim().to_owned()
+}
+
+fn resolve_open115_qr_client_id(params: &Value, cfg: &HexgateConfig) -> String {
+    let from_req = json_nested_str(params, "client_id");
+    if !from_req.is_empty() {
+        return from_req;
+    }
+    let from_cfg = cfg.open_platform.client_id.trim();
+    if !from_cfg.is_empty() {
+        return from_cfg.to_owned();
+    }
+    DEFAULT_OPEN_CLIENT_ID.to_owned()
+}
+
 async fn start_auth_flow_impl(
     state: AppState,
     plugin: String,
@@ -2994,7 +3269,7 @@ async fn start_auth_flow_impl(
     params: Value,
 ) -> Response {
     let norm = normalize_plugin_type(&plugin);
-    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await {
         let inner = params
             .get("params")
             .filter(|v| v.is_object())
@@ -3020,19 +3295,10 @@ async fn start_auth_flow_impl(
     match norm.as_str() {
         "115" => {
             if flow_low.contains("open") || flow_low.contains("pkce") {
-                let client_id = params
-                    .get("client_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| state.config.read().open_platform.client_id.trim().to_owned());
-                if client_id.is_empty() {
-                    return api_err(
-                        StatusCode::BAD_REQUEST,
-                        "open_platform.client_id is required for Open115 PKCE QR login",
-                    );
-                }
+                let client_id = {
+                    let cfg = state.config.read();
+                    resolve_open115_qr_client_id(&params, &cfg)
+                };
                 let client = state.open_anon_client().with_client_id(&client_id);
                 match client.auth_device_code().await {
                     Ok(session) => {
@@ -3043,6 +3309,7 @@ async fn start_auth_flow_impl(
                             "time": session.time,
                             "sign": session.sign,
                             "qrcode": session.qrcode,
+                            "code_verifier": session.code_verifier,
                         });
                         OPEN115_AUTH_SESSIONS.insert(
                             sid.clone(),
@@ -3053,7 +3320,9 @@ async fn start_auth_flow_impl(
                         );
                         api_ok(json!({
                             "session_id": sid,
+                            "status": "pending",
                             "qrcode_url": qr,
+                            "message": "请使用 115 手机 App 扫描二维码进行开放平台授权",
                             "result": res_val,
                             "data": { "session_id": sid, "qrcode_url": qr, "result": res_val },
                         }))
@@ -3061,7 +3330,8 @@ async fn start_auth_flow_impl(
                     Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
                 }
             } else {
-                // Default 115 Cookie QR login (preserves QRCodeModal.tsx wire format)
+                // Default 115 Cookie QR login (aligned with Go drivers/115/actions.go & QRCodeModal.tsx)
+                let (auto_complete, app) = parse_cookie_qr_start_opts(&params);
                 let client = match state.shared_qr_pan_client() {
                     Ok(c) => c,
                     Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -3069,19 +3339,18 @@ async fn start_auth_flow_impl(
                 match client.qrcode_start().await {
                     Ok(session) => {
                         let sid = session.uid.clone();
-                        let qrcode_url = session.qrcode.clone();
-                        let result_val = json!({
-                            "uid": session.uid,
-                            "time": session.time,
-                            "sign": session.sign,
-                            "qrcode": session.qrcode,
-                        });
-                        state.qr_sessions.insert(sid.clone(), session);
-                        api_ok(json!({
-                            "session_id": sid,
-                            "qrcode_url": qrcode_url,
-                            "result": result_val,
-                        }))
+                        let payload = build_p115_cookie_qr_start_payload(&session);
+                        COOKIE_QR_META.retain(|_, v| v.created_at.elapsed() <= COOKIE_QR_META_TTL);
+                        COOKIE_QR_META.insert(
+                            sid.clone(),
+                            CookieQrMeta {
+                                auto_complete,
+                                app,
+                                created_at: Instant::now(),
+                            },
+                        );
+                        state.qr_sessions.insert(sid, session);
+                        api_ok(payload)
                     }
                     Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
                 }
@@ -3222,22 +3491,76 @@ async fn poll_auth_flow_impl(
         return api_err(StatusCode::BAD_REQUEST, "session_id is required");
     }
     let norm = normalize_plugin_type(&plugin);
-    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await {
         return match client.poll_auth_flow(&flow, sid).await {
-            Ok(val) => api_ok(val),
+            Ok(mut val) => {
+                if val.get("status").and_then(Value::as_str) == Some("completed")
+                    && let Some(res_val) = val.get("result").cloned()
+                {
+                    let inst_id = res_val
+                        .get("instance_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let manifest = state
+                        .plugin_host
+                        .get_running_plugin(&norm)
+                        .map(|s| s.manifest);
+                    if !inst_id.is_empty()
+                        && persist_plugin_extra_fields(
+                            &state,
+                            &norm,
+                            &inst_id,
+                            &res_val,
+                            manifest.as_ref(),
+                        )
+                        .await
+                        && let Some(res_obj) =
+                            val.get_mut("result").and_then(Value::as_object_mut)
+                    {
+                        res_obj.insert("persisted".into(), json!(true));
+                    }
+                }
+                api_ok(val)
+            }
             Err(e) => map_hex_error_response(e),
         };
     }
 
     let flow_low = flow.trim().to_ascii_lowercase();
 
-    // Check if an OAuth browser redirect callback completed for this session_id
+    // Check if an OAuth browser redirect callback completed or failed for this session_id
     if let Some(cb) = OAUTH_CALLBACK_RESULTS.get(sid).map(|e| e.value().clone()) {
+        let ok = cb
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| cb.get("status").and_then(Value::as_str) == Some("completed"));
+        let status_str = if ok { "completed" } else { "failed" };
+        let message = cb
+            .get("message")
+            .or_else(|| cb.get("error_description"))
+            .or_else(|| cb.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(if ok { "OAuth 授权已完成" } else { "OAuth 授权失败" })
+            .to_owned();
         return api_ok(json!({
             "session_id": sid,
-            "status": "completed",
+            "status": status_str,
+            "message": message,
+            "result": cb,
             "callback": cb,
             "data": cb,
+        }));
+    }
+
+    // Pending browser OAuth state still awaiting redirect callback
+    if state.plugin_oauth_states.contains_key(sid) {
+        return api_ok(json!({
+            "session_id": sid,
+            "status": "pending",
+            "message": "等待 OAuth 回调完成授权",
+            "result": {},
         }));
     }
 
@@ -3303,7 +3626,7 @@ async fn poll_auth_flow_impl(
                     }))
                 }
             } else {
-                // 115 Cookie QR status (exact QRCodeModal.tsx wire compat)
+                // 115 Cookie QR status (honors auto_complete matching Go drivers/115/actions.go)
                 let Some(session) = state.qr_sessions.get(sid).map(|e| e.value().clone()) else {
                     return api_err(StatusCode::NOT_FOUND, "qr session not found or expired");
                 };
@@ -3313,23 +3636,67 @@ async fn poll_auth_flow_impl(
                 };
                 match client.qrcode_status(&session).await {
                     Ok(st) => {
-                        let status_str = match st.status {
-                            0 => "pending",
-                            1 => "scanned",
-                            2 => "completed",
-                            -1 => "expired",
-                            -2 => "canceled",
-                            _ => "unknown",
-                        };
                         if st.is_expired() || st.is_canceled() {
                             state.qr_sessions.remove(sid);
+                            COOKIE_QR_META.remove(sid);
+                            return api_ok(json!({
+                                "session_id": sid,
+                                "status": "expired",
+                                "raw_status": st.status,
+                                "message": "二维码已失效或取消",
+                                "msg": st.msg,
+                                "result": { "raw_status": st.status },
+                            }));
                         }
-                        api_ok(json!({
-                            "session_id": sid,
-                            "status": status_str,
-                            "raw_status": st.status,
-                            "msg": st.msg,
-                        }))
+                        if st.is_allowed() {
+                            let meta = COOKIE_QR_META.get(sid).map(|e| e.value().clone());
+                            let auto_complete = meta.as_ref().map(|m| m.auto_complete).unwrap_or(true);
+                            if !auto_complete {
+                                return api_ok(json!({
+                                    "session_id": sid,
+                                    "status": "completed",
+                                    "raw_status": st.status,
+                                    "message": "已确认授权",
+                                    "msg": st.msg,
+                                    "result": { "raw_status": st.status },
+                                }));
+                            }
+                            let app = meta
+                                .as_ref()
+                                .map(|m| m.app.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("web");
+                            match client.qrcode_login_with_app(&session, app).await {
+                                Ok(cred) => {
+                                    state.qr_sessions.remove(sid);
+                                    COOKIE_QR_META.remove(sid);
+                                    let account_name =
+                                        resolve_p115_cookie_account_name(&client, "").await;
+                                    api_ok(build_p115_cookie_qr_completion_payload(
+                                        sid,
+                                        st.status,
+                                        &st.msg,
+                                        &cred,
+                                        &account_name,
+                                    ))
+                                }
+                                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                            }
+                        } else {
+                            let (status_str, message) = match st.status {
+                                0 => ("pending", "等待扫码"),
+                                1 => ("scanned", "已扫码，请在手机确认登录"),
+                                _ => ("pending", ""),
+                            };
+                            api_ok(json!({
+                                "session_id": sid,
+                                "status": status_str,
+                                "raw_status": st.status,
+                                "message": message,
+                                "msg": st.msg,
+                                "result": { "raw_status": st.status },
+                            }))
+                        }
                     }
                     Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
                 }
@@ -3412,18 +3779,6 @@ async fn poll_auth_flow_impl(
             format!("unsupported auth status flow: plugin={other} flow={flow}"),
         ),
     }
-}
-
-#[derive(Deserialize, Default)]
-struct OAuthCallbackQuery {
-    #[serde(default)]
-    code: String,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    error: String,
-    #[serde(default)]
-    error_description: String,
 }
 
 fn base64url_no_pad(input: &[u8]) -> String {
@@ -3860,29 +4215,40 @@ async fn start_plugin_oauth_impl(state: AppState, plugin_id: String, raw: Value)
 
 async fn oauth_callback_generic(
     State(state): State<AppState>,
-    Query(q): Query<OAuthCallbackQuery>,
+    uri: Uri,
+    Query(raw_query): Query<BTreeMap<String, String>>,
 ) -> Response {
-    handle_oauth_callback(state, None, None, q).await
+    handle_oauth_callback(state, None, None, uri, raw_query).await
 }
 
 async fn oauth_callback_typed(
     State(state): State<AppState>,
     Path(plugin_id): Path<String>,
-    Query(q): Query<OAuthCallbackQuery>,
+    uri: Uri,
+    Query(raw_query): Query<BTreeMap<String, String>>,
 ) -> Response {
-    handle_oauth_callback(state, Some(normalize_plugin_type(&plugin_id)), None, q).await
+    handle_oauth_callback(
+        state,
+        Some(normalize_plugin_type(&plugin_id)),
+        None,
+        uri,
+        raw_query,
+    )
+    .await
 }
 
 async fn oauth_callback_with_session(
     State(state): State<AppState>,
     Path((plugin_id, session_id)): Path<(String, String)>,
-    Query(q): Query<OAuthCallbackQuery>,
+    uri: Uri,
+    Query(raw_query): Query<BTreeMap<String, String>>,
 ) -> Response {
     handle_oauth_callback(
         state,
         Some(normalize_plugin_type(&plugin_id)),
         Some(session_id),
-        q,
+        uri,
+        raw_query,
     )
     .await
 }
@@ -3892,6 +4258,7 @@ struct ExchangedOAuthTokens {
     refresh_token: String,
     expires_in: i64,
     expires_at: i64,
+    persist_extra: Option<Value>,
 }
 
 async fn exchange_oauth_authorization_code(
@@ -4069,12 +4436,409 @@ async fn exchange_oauth_authorization_code(
         })
         .unwrap_or_else(|| if expires_in > 0 { now_ts + expires_in } else { 0 });
 
+    let persist_extra = data
+        .get("persist_extra")
+        .or_else(|| parsed.get("persist_extra"))
+        .filter(|v| v.is_object())
+        .cloned();
+
     Ok(ExchangedOAuthTokens {
         access_token,
         refresh_token,
         expires_in,
         expires_at,
+        persist_extra,
     })
+}
+
+fn allowed_plugin_schema_keys(manifest: Option<&Value>) -> HashSet<String> {
+    let mut allowed = HashSet::new();
+    let Some(m) = manifest else {
+        return allowed;
+    };
+    if let Some(fields) = m.pointer("/config_schema/fields").and_then(Value::as_array) {
+        for f in fields {
+            if let Some(k) = f.get("key").and_then(Value::as_str).map(str::trim)
+                && !k.is_empty()
+            {
+                allowed.insert(k.to_owned());
+            }
+        }
+    }
+    if let Some(sections) = m
+        .pointer("/settings_schema/sections")
+        .and_then(Value::as_array)
+    {
+        for sec in sections {
+            if let Some(fields) = sec.get("fields").and_then(Value::as_array) {
+                for f in fields {
+                    if let Some(k) = f.get("key").and_then(Value::as_str).map(str::trim)
+                        && !k.is_empty()
+                    {
+                        allowed.insert(k.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    allowed
+}
+
+/// Automatically persist `persist_extra` returned by OAuth callback / auth poll / plugin action
+/// into the matching plugin instance's `extra` map and save `config.yaml` (matching Go
+/// `internal/server/plugin_oauth.go:persistPluginExtraFieldsWithManifest`).
+async fn persist_plugin_extra_fields(
+    state: &AppState,
+    plugin_id: &str,
+    instance_id: &str,
+    data: &Value,
+    manifest: Option<&Value>,
+) -> bool {
+    let norm = normalize_plugin_type(plugin_id);
+    let iid = instance_id.trim();
+    if norm.is_empty() || iid.is_empty() {
+        return false;
+    }
+    let Some(raw_persist) = data.get("persist_extra").and_then(Value::as_object) else {
+        return false;
+    };
+    if raw_persist.is_empty() {
+        return false;
+    }
+
+    let allowed = allowed_plugin_schema_keys(manifest);
+    let mut updates: Vec<(String, serde_yaml_ng::Value)> = Vec::new();
+    for (k, v) in raw_persist {
+        let key = k.trim();
+        if key.is_empty() || key.starts_with('_') || v.is_null() {
+            continue;
+        }
+        if !allowed.is_empty() && !allowed.contains(key) {
+            continue;
+        }
+        if let Ok(yv) = serde_yaml_ng::to_value(v) {
+            updates.push((key.to_owned(), yv));
+        }
+    }
+    if updates.is_empty() {
+        return false;
+    }
+
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
+    let Some(slot) = next.plugins.instances.iter_mut().find(|cur| {
+        normalize_plugin_type(&cur.plugin_type) == norm
+            && (cur.id.eq_ignore_ascii_case(iid) || cur.name.eq_ignore_ascii_case(iid))
+    }) else {
+        return false;
+    };
+    for (k, yv) in updates {
+        slot.extra.insert(k, yv);
+    }
+    let updated_inst = slot.clone();
+    if state.persist_config(None, next.clone()).is_err() {
+        return false;
+    }
+    state.after_config_saved(&old_cfg, &next).await;
+    if updated_inst.enabled
+        && let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await
+    {
+        let cfg_json =
+            build_remote_instance_config_json(state, &updated_inst, &updated_inst.id, &norm);
+        let _ = client.upsert_instance(&updated_inst.id, &cfg_json).await;
+    }
+    true
+}
+
+fn resolve_plugin_oauth_callback_action(
+    manifest: Option<&Value>,
+    plugin_id: &str,
+) -> (Option<String>, String) {
+    let display_name = manifest
+        .and_then(|m| m.get("display_name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(plugin_id)
+        .to_owned();
+    let Some(m) = manifest else {
+        return (Some("complete_oauth_callback".to_owned()), display_name);
+    };
+    let Some(flows) = m.get("auth_flows").and_then(Value::as_array) else {
+        return (Some("complete_oauth_callback".to_owned()), display_name);
+    };
+    if flows.is_empty() {
+        return (Some("complete_oauth_callback".to_owned()), display_name);
+    }
+    for flow in flows {
+        let kind = flow
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if kind.eq_ignore_ascii_case("oauth") {
+            let cb = flow
+                .get("callback_action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("complete_oauth_callback");
+            return (Some(cb.to_owned()), display_name);
+        }
+    }
+    (None, display_name)
+}
+
+fn inject_system_proxy_into_action_params(state: &AppState, plugin_id: &str, params: &mut Value) {
+    let sys_proxy = state.config.read().system.proxy.trim().to_owned();
+    if sys_proxy.is_empty() {
+        return;
+    }
+    let is_source = state
+        .plugin_host
+        .get_running_plugin(plugin_id)
+        .is_some_and(|s| s.category.eq_ignore_ascii_case("source"))
+        || infer_plugin_category(plugin_id) == "source";
+    if !is_source {
+        return;
+    }
+    if let Some(obj) = params.as_object_mut() {
+        let has_proxy = obj
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_proxy {
+            obj.insert("proxy_url".into(), Value::String(sys_proxy));
+            obj.insert("_proxy_source".into(), Value::String("system".into()));
+        }
+    }
+}
+
+fn query_val<'a>(q: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    q.get(key).map(|s| s.trim()).unwrap_or("")
+}
+
+async fn handle_external_uds_oauth_callback(
+    state: AppState,
+    plugin_id: String,
+    session_id: Option<String>,
+    uri: Uri,
+    raw_query: BTreeMap<String, String>,
+) -> Option<Response> {
+    let (client, _) = state.plugin_host.ensure_client(&plugin_id).await.ok()?;
+    let manifest = state
+        .plugin_host
+        .get_running_plugin(&plugin_id)
+        .map(|s| s.manifest);
+    let (action_opt, display_name) =
+        resolve_plugin_oauth_callback_action(manifest.as_ref(), &plugin_id);
+    let Some(action_id) = action_opt else {
+        return Some(render_plugin_oauth_result_page(
+            StatusCode::BAD_REQUEST,
+            false,
+            &format!("{display_name} 不支持 OAuth 回调"),
+            "该插件未声明 OAuth 认证流。",
+            false,
+            json!({ "ok": false, "status": "failed", "plugin_id": plugin_id, "error": "unsupported_oauth" }),
+        ));
+    };
+
+    let mut params = serde_json::Map::new();
+    for (k, v) in &raw_query {
+        params.insert(k.clone(), Value::String(v.trim().to_owned()));
+    }
+    params.insert("callback_url".into(), Value::String(uri.to_string()));
+
+    let sid = first_non_empty(&[
+        session_id.as_deref().unwrap_or(""),
+        query_val(&raw_query, "session_id"),
+    ]);
+    if !sid.is_empty() {
+        params.insert("session_id".into(), Value::String(sid.clone()));
+    }
+
+    let state_param = query_val(&raw_query, "state");
+    let pid_param = query_val(&raw_query, "pid");
+    let code_param = query_val(&raw_query, "code");
+    let access_token_param = query_val(&raw_query, "access_token");
+    let token_param = query_val(&raw_query, "token");
+    if sid.is_empty()
+        && state_param.is_empty()
+        && pid_param.is_empty()
+        && code_param.is_empty()
+        && access_token_param.is_empty()
+        && token_param.is_empty()
+    {
+        return Some(render_plugin_oauth_result_page(
+            StatusCode::BAD_REQUEST,
+            false,
+            "授权参数不完整",
+            "缺少授权会话标识，请返回 Hexgate 重新点击登录。",
+            false,
+            json!({ "ok": false, "status": "failed", "plugin_id": plugin_id, "error": "missing_session_id" }),
+        ));
+    }
+
+    let set_if_empty = |map: &mut serde_json::Map<String, Value>, key: &str, cands: &[&str]| {
+        let already = map
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !already {
+            let val = first_non_empty(cands);
+            if !val.is_empty() {
+                map.insert(key.to_owned(), Value::String(val));
+            }
+        }
+    };
+    set_if_empty(&mut params, "access_token", &[token_param]);
+    set_if_empty(
+        &mut params,
+        "userid",
+        &[
+            query_val(&raw_query, "user_id"),
+            query_val(&raw_query, "userId"),
+            query_val(&raw_query, "uid"),
+            query_val(&raw_query, "id"),
+        ],
+    );
+    set_if_empty(
+        &mut params,
+        "proxy_user_key",
+        &[
+            query_val(&raw_query, "proxyUserKey"),
+            query_val(&raw_query, "user_key"),
+            query_val(&raw_query, "userKey"),
+            query_val(&raw_query, "key"),
+        ],
+    );
+    set_if_empty(
+        &mut params,
+        "username",
+        &[
+            query_val(&raw_query, "name"),
+            query_val(&raw_query, "nickname"),
+            query_val(&raw_query, "display_name"),
+        ],
+    );
+    set_if_empty(&mut params, "error", &[query_val(&raw_query, "err")]);
+    set_if_empty(
+        &mut params,
+        "error_description",
+        &[query_val(&raw_query, "message")],
+    );
+
+    let mut params_val = Value::Object(params);
+    inject_system_proxy_into_action_params(&state, &plugin_id, &mut params_val);
+
+    let cache_key = first_non_empty(&[&sid, state_param, pid_param]);
+    let resp = match client.execute_plugin_action(&action_id, params_val).await {
+        Ok(r) => r,
+        Err(err) => {
+            let err_str = err.to_string();
+            let payload = json!({
+                "ok": false,
+                "status": "failed",
+                "plugin_id": plugin_id,
+                "error": err_str,
+                "message": err_str,
+            });
+            if !cache_key.is_empty() {
+                OAUTH_CALLBACK_RESULTS.insert(cache_key, payload.clone());
+            }
+            return Some(render_plugin_oauth_result_page(
+                StatusCode::BAD_REQUEST,
+                false,
+                &format!("{display_name} 授权失败"),
+                &err_str,
+                false,
+                payload,
+            ));
+        }
+    };
+
+    let resp_ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    if !resp_ok {
+        let msg = resp
+            .get("message")
+            .or_else(|| resp.get("error"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{display_name} 授权未完成，请返回 Hexgate 重试。"));
+        let payload = json!({
+            "ok": false,
+            "status": "failed",
+            "plugin_id": plugin_id,
+            "error": msg,
+            "message": msg,
+        });
+        if !cache_key.is_empty() {
+            OAUTH_CALLBACK_RESULTS.insert(cache_key, payload.clone());
+        }
+        return Some(render_plugin_oauth_result_page(
+            StatusCode::BAD_REQUEST,
+            false,
+            &format!("{display_name} 授权失败"),
+            &msg,
+            false,
+            payload,
+        ));
+    }
+
+    let data = resp
+        .get("data")
+        .filter(|d| d.is_object())
+        .unwrap_or(&resp);
+    let inst_id = first_non_empty(&[
+        data.get("instance_id").and_then(Value::as_str).unwrap_or(""),
+        query_val(&raw_query, "instance_id"),
+    ]);
+    let auto_saved = if !inst_id.is_empty() {
+        persist_plugin_extra_fields(&state, &plugin_id, &inst_id, data, manifest.as_ref()).await
+    } else {
+        false
+    };
+
+    let detail = resp
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{display_name} 账号授权已完成。"));
+
+    let mut stored = data.clone();
+    if let Some(obj) = stored.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("status".into(), json!("completed"));
+        obj.insert("plugin_id".into(), json!(plugin_id));
+        if !inst_id.is_empty() {
+            obj.insert("instance_id".into(), json!(inst_id));
+        }
+        obj.insert("auto_saved".into(), json!(auto_saved));
+        obj.insert("persisted".into(), json!(auto_saved));
+        obj.insert("message".into(), json!(detail));
+        obj.insert("received_at".into(), json!(Utc::now().to_rfc3339()));
+    }
+    if !cache_key.is_empty() {
+        OAUTH_CALLBACK_RESULTS.insert(cache_key, stored.clone());
+    }
+
+    Some(render_plugin_oauth_result_page(
+        StatusCode::OK,
+        true,
+        &format!("{display_name} 账号授权成功"),
+        &detail,
+        auto_saved,
+        json!({
+            "ok": true,
+            "plugin_id": plugin_id,
+            "instance_id": inst_id,
+            "auto_saved": auto_saved,
+            "persisted": auto_saved,
+        }),
+    ))
 }
 
 fn persist_oauth_tokens_to_config(
@@ -4194,14 +4958,36 @@ async fn handle_oauth_callback(
     state: AppState,
     plugin_hint: Option<String>,
     session_id: Option<String>,
-    q: OAuthCallbackQuery,
+    uri: Uri,
+    raw_query: BTreeMap<String, String>,
 ) -> Response {
     prune_expired_oauth_states(&state);
 
-    let oauth_state = first_non_empty(&[
-        q.state.trim(),
-        session_id.as_deref().unwrap_or("").trim(),
+    // Forward to external UDS plugin if `plugin_hint` matches a running/respawnable UDS plugin
+    if let Some(ref hint) = plugin_hint
+        && !hint.is_empty()
+        && hint != "oauth"
+        && let Some(ext_resp) = handle_external_uds_oauth_callback(
+            state.clone(),
+            hint.clone(),
+            session_id.clone(),
+            uri.clone(),
+            raw_query.clone(),
+        )
+        .await
+    {
+        return ext_resp;
+    }
+
+    let q_code = query_val(&raw_query, "code");
+    let q_state = query_val(&raw_query, "state");
+    let q_error = first_non_empty(&[query_val(&raw_query, "error"), query_val(&raw_query, "err")]);
+    let q_error_description = first_non_empty(&[
+        query_val(&raw_query, "error_description"),
+        query_val(&raw_query, "message"),
     ]);
+
+    let oauth_state = first_non_empty(&[q_state, session_id.as_deref().unwrap_or("").trim()]);
     if oauth_state.is_empty() {
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
@@ -4209,7 +4995,7 @@ async fn handle_oauth_callback(
             "授权参数不完整",
             "缺少 OAuth state 防伪参数，请返回 Hexgate 重新发起授权。",
             false,
-            json!({ "ok": false, "error": "missing_state" }),
+            json!({ "ok": false, "status": "failed", "error": "missing_state" }),
         );
     }
 
@@ -4221,19 +5007,27 @@ async fn handle_oauth_callback(
             "OAuth 状态校验失败",
             "OAuth state 无效、已使用或已过期（CSRF 防护），请返回 Hexgate 重新发起授权。",
             false,
-            json!({ "ok": false, "error": "invalid_or_expired_state", "state": oauth_state }),
+            json!({ "ok": false, "status": "failed", "error": "invalid_or_expired_state", "state": oauth_state }),
         );
     };
     let meta = OAUTH_START_META.remove(&oauth_state).map(|(_, v)| v);
 
     if pending.created_at.elapsed() > PLUGIN_OAUTH_STATE_TTL {
+        let payload = json!({
+            "ok": false,
+            "status": "failed",
+            "error": "state_expired",
+            "message": "OAuth 授权会话已过期",
+            "plugin_id": pending.plugin_id,
+        });
+        OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
             false,
             "授权会话已过期",
             "OAuth 授权会话已超过 10 分钟有效期，请返回 Hexgate 重新发起授权。",
             false,
-            json!({ "ok": false, "error": "state_expired", "plugin_id": pending.plugin_id }),
+            payload,
         );
     }
 
@@ -4242,17 +5036,27 @@ async fn handle_oauth_callback(
         && hint != "oauth"
         && hint != &pending.plugin_id
     {
+        let payload = json!({
+            "ok": false,
+            "status": "failed",
+            "error": "plugin_mismatch",
+            "message": "OAuth state 归属插件与回调路径不匹配",
+            "plugin_id": pending.plugin_id,
+        });
+        OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
             false,
             "插件标识不匹配",
             "OAuth state 归属插件与回调路径不匹配，已拒绝本次请求。",
             false,
-            json!({ "ok": false, "error": "plugin_mismatch", "plugin_id": pending.plugin_id }),
+            payload,
         );
     }
 
-    let display_name = find_builtin_manifest(&pending.plugin_id)
+    let builtin_manifest = find_builtin_manifest(&pending.plugin_id);
+    let display_name = builtin_manifest
+        .as_ref()
         .and_then(|m| {
             m.get("display_name")
                 .and_then(Value::as_str)
@@ -4260,14 +5064,16 @@ async fn handle_oauth_callback(
         })
         .unwrap_or_else(|| pending.plugin_id.clone());
 
-    if !q.error.trim().is_empty() {
-        let detail = first_non_empty(&[q.error_description.trim(), q.error.trim()]);
+    if !q_error.is_empty() {
+        let detail = first_non_empty(&[&q_error_description, &q_error]);
         let payload = json!({
             "ok": false,
+            "status": "failed",
             "plugin_id": pending.plugin_id,
             "instance_id": pending.instance_id,
-            "error": q.error,
-            "error_description": q.error_description,
+            "error": q_error,
+            "error_description": q_error_description,
+            "message": detail,
         });
         OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
@@ -4280,15 +5086,23 @@ async fn handle_oauth_callback(
         );
     }
 
-    let code = q.code.trim();
-    if code.is_empty() {
+    if q_code.is_empty() {
+        let payload = json!({
+            "ok": false,
+            "status": "failed",
+            "plugin_id": pending.plugin_id,
+            "instance_id": pending.instance_id,
+            "error": "missing_code",
+            "message": "回调缺少 authorization code",
+        });
+        OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
         return render_plugin_oauth_result_page(
             StatusCode::BAD_REQUEST,
             false,
             &format!("{display_name} 授权参数不完整"),
             "回调缺少 authorization code，请返回 Hexgate 重新点击授权。",
             false,
-            json!({ "ok": false, "plugin_id": pending.plugin_id, "error": "missing_code" }),
+            payload,
         );
     }
 
@@ -4302,7 +5116,7 @@ async fn handle_oauth_callback(
         &pending,
         meta.as_ref(),
         matched_inst.as_ref(),
-        code,
+        q_code,
     )
     .await
     {
@@ -4310,9 +5124,11 @@ async fn handle_oauth_callback(
         Err(err) => {
             let payload = json!({
                 "ok": false,
+                "status": "failed",
                 "plugin_id": pending.plugin_id,
                 "instance_id": pending.instance_id,
                 "error": err,
+                "message": err,
             });
             OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
             return render_plugin_oauth_result_page(
@@ -4326,42 +5142,87 @@ async fn handle_oauth_callback(
         }
     };
 
-    let auto_saved = match persist_oauth_tokens_to_config(&state, &pending, &tokens) {
+    let mut auto_saved = match persist_oauth_tokens_to_config(&state, &pending, &tokens) {
         Ok(saved) => saved,
         Err(err) => {
+            let payload = json!({
+                "ok": false,
+                "status": "failed",
+                "plugin_id": pending.plugin_id,
+                "instance_id": pending.instance_id,
+                "error": err,
+                "message": err,
+            });
+            OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
             return render_plugin_oauth_result_page(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 false,
                 &format!("{display_name} 凭证保存失败"),
                 &err,
                 false,
-                json!({ "ok": false, "plugin_id": pending.plugin_id, "error": err }),
+                payload,
             );
         }
     };
 
-    let payload = json!({
-        "ok": true,
-        "plugin_id": pending.plugin_id,
-        "instance_id": pending.instance_id,
-        "auto_saved": auto_saved,
-        "expires_at": tokens.expires_at,
-        "received_at": Utc::now().to_rfc3339(),
-    });
-    OAUTH_CALLBACK_RESULTS.insert(oauth_state, payload.clone());
+    if let Some(ref extra_val) = tokens.persist_extra {
+        let effective_iid = first_non_empty(&[
+            &pending.instance_id,
+            matched_inst.as_ref().map(|i| i.id.as_str()).unwrap_or(""),
+        ]);
+        if !effective_iid.is_empty()
+            && persist_plugin_extra_fields(
+                &state,
+                &pending.plugin_id,
+                &effective_iid,
+                &json!({ "persist_extra": extra_val }),
+                builtin_manifest.as_ref(),
+            )
+            .await
+        {
+            auto_saved = true;
+        }
+    }
 
     let detail = if auto_saved {
         format!("{display_name} OAuth 授权已完成并自动写入配置。")
     } else {
         format!("{display_name} OAuth 授权已完成。")
     };
+
+    let poll_payload = json!({
+        "ok": true,
+        "status": "completed",
+        "message": detail,
+        "plugin_id": pending.plugin_id,
+        "instance_id": pending.instance_id,
+        "auto_saved": auto_saved,
+        "persisted": auto_saved,
+        "access_token": tokens.access_token,
+        "refresh_token": tokens.refresh_token,
+        "expires_in": tokens.expires_in,
+        "expires_at": tokens.expires_at,
+        "received_at": Utc::now().to_rfc3339(),
+    });
+    OAUTH_CALLBACK_RESULTS.insert(oauth_state, poll_payload);
+
+    let post_payload = json!({
+        "ok": true,
+        "plugin_id": pending.plugin_id,
+        "instance_id": pending.instance_id,
+        "auto_saved": auto_saved,
+        "persisted": auto_saved,
+        "expires_at": tokens.expires_at,
+        "received_at": Utc::now().to_rfc3339(),
+    });
+
     render_plugin_oauth_result_page(
         StatusCode::OK,
         true,
         &format!("{display_name} 账号授权成功"),
         &detail,
         auto_saved,
-        payload,
+        post_payload,
     )
 }
 
@@ -4529,6 +5390,8 @@ struct QrResultParams {
     app: String,
     #[serde(default, alias = "session_id")]
     uid: String,
+    #[serde(default)]
+    display_name: String,
 }
 fn default_qr_app() -> String {
     "web".into()
@@ -4542,12 +5405,22 @@ struct QrResultReq {
     app: String,
     #[serde(default, alias = "session_id")]
     uid: String,
+    #[serde(default)]
+    display_name: String,
 }
 
 async fn handle_p115_qrcode_result(state: &AppState, raw: Value) -> Response {
     let req: QrResultReq = serde_json::from_value(raw).unwrap_or_default();
-    let (uid, app) = if let Some(p) = req.params {
-        (p.uid, p.app)
+    let (uid, app, display_name) = if let Some(p) = req.params {
+        (
+            p.uid,
+            if p.app.trim().is_empty() {
+                default_qr_app()
+            } else {
+                p.app
+            },
+            p.display_name,
+        )
     } else {
         (
             req.uid,
@@ -4556,6 +5429,7 @@ async fn handle_p115_qrcode_result(state: &AppState, raw: Value) -> Response {
             } else {
                 req.app
             },
+            req.display_name,
         )
     };
     let sid = uid.trim();
@@ -4566,18 +5440,323 @@ async fn handle_p115_qrcode_result(state: &AppState, raw: Value) -> Response {
         Ok(c) => c,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    match client.qrcode_login_with_app(&session, app.trim()).await {
+    let app_trim = app.trim();
+    match client.qrcode_login_with_app(&session, app_trim).await {
         Ok(cred) => {
             state.qr_sessions.remove(sid);
-            let cookie_string = cred.to_cookie_header();
-            api_ok(json!({
-                "data": {
-                    "cookie": cred,
-                    "cookie_string": cookie_string,
-                }
-            }))
+            COOKIE_QR_META.remove(sid);
+            let account_name = resolve_p115_cookie_account_name(&client, &display_name).await;
+            api_ok(build_p115_cookie_qr_result_payload(
+                app_trim,
+                &cred,
+                &account_name,
+            ))
         }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+fn clean_115_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    parts.join("/")
+}
+
+fn is_alnum_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn take_leading_alnum(s: &str) -> String {
+    s.chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn parse_115_receive_code(raw: &str, parsed: Option<&url::Url>) -> String {
+    if let Some(u) = parsed {
+        for (k, v) in u.query_pairs() {
+            if matches!(
+                k.to_ascii_lowercase().as_str(),
+                "password" | "pwd" | "receive_code"
+            ) {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return val.to_owned();
+                }
+            }
+        }
+        if let Some(frag) = u.fragment() {
+            let trimmed = frag.trim();
+            if trimmed.len() >= 4 && is_alnum_token(trimmed) {
+                return trimmed.to_owned();
+            }
+        }
+    }
+
+    // Fallback scan for query params inside raw text
+    let lower = raw.to_ascii_lowercase();
+    for key in ["password=", "pwd=", "receive_code="] {
+        if let Some(idx) = lower.find(key) {
+            let rest = &raw[idx + key.len()..];
+            let tok = take_leading_alnum(rest.trim_start());
+            if !tok.is_empty() {
+                return tok;
+            }
+        }
+    }
+
+    // Fallback scan for fragment `#xxxx`
+    if let Some(idx) = raw.find('#') {
+        let rest = &raw[idx + 1..];
+        let tok = take_leading_alnum(rest);
+        if tok.len() >= 4 {
+            return tok;
+        }
+    }
+
+    // Fallback scan for Chinese labels: 访问码 / 访问密码 / 提取码 / 密码
+    for label in ["访问密码", "访问码", "提取码", "密码"] {
+        if let Some(idx) = raw.find(label) {
+            let mut rest = raw[idx + label.len()..].trim_start();
+            rest = rest
+                .strip_prefix(':')
+                .or_else(|| rest.strip_prefix('：'))
+                .unwrap_or(rest)
+                .trim_start();
+            let tok = take_leading_alnum(rest);
+            if !tok.is_empty() {
+                return tok;
+            }
+        }
+    }
+
+    String::new()
+}
+
+fn parse_115_share_link_with_fallback(
+    raw: &str,
+    fallback_share_code: &str,
+    fallback_receive_code: &str,
+) -> Result<(String, String), String> {
+    let mut share_code = fallback_share_code.trim().to_owned();
+    let mut receive_code = fallback_receive_code.trim().to_owned();
+    let raw_trim = raw.trim();
+    if raw_trim.is_empty() {
+        if !share_code.is_empty() && !receive_code.is_empty() {
+            return Ok((share_code, receive_code));
+        }
+        return Err("缺少分享链接".into());
+    }
+
+    let first_url_token = raw_trim
+        .split_whitespace()
+        .find(|t| {
+            let l = t.to_ascii_lowercase();
+            l.contains("115.com/s/") || l.contains("115cdn.com/s/") || l.starts_with("s/")
+        })
+        .unwrap_or(raw_trim);
+
+    let normalized = if first_url_token.contains("://") {
+        first_url_token.to_owned()
+    } else {
+        format!("https://{first_url_token}")
+    };
+    let parsed = url::Url::parse(&normalized).ok();
+
+    if let Some(ref u) = parsed {
+        let segs: Vec<&str> = u.path().trim_matches('/').split('/').collect();
+        for idx in 0..segs.len() {
+            if segs[idx].eq_ignore_ascii_case("s") && idx + 1 < segs.len() {
+                let cand = take_leading_alnum(segs[idx + 1].trim());
+                if !cand.is_empty() && share_code.is_empty() {
+                    share_code = cand;
+                }
+                break;
+            }
+        }
+    }
+    if share_code.is_empty() {
+        let low = raw_trim.to_ascii_lowercase();
+        if let Some(pos) = low.find("/s/") {
+            let cand = take_leading_alnum(&raw_trim[pos + 3..]);
+            if !cand.is_empty() {
+                share_code = cand;
+            }
+        } else if let Some(rest) = raw_trim.strip_prefix("s/").or_else(|| raw_trim.strip_prefix("S/"))
+        {
+            let cand = take_leading_alnum(rest);
+            if !cand.is_empty() {
+                share_code = cand;
+            }
+        }
+    }
+    if receive_code.is_empty() {
+        receive_code = parse_115_receive_code(raw_trim, parsed.as_ref());
+    }
+
+    if !share_code.is_empty() && !receive_code.is_empty() {
+        Ok((share_code, receive_code))
+    } else {
+        Err("无法解析 115 分享链接，请确认链接包含分享码和提取码".into())
+    }
+}
+
+fn is_115_share_already_received(msg: &str) -> bool {
+    msg.contains("文件已接收")
+        || msg.contains("已接收")
+        || msg.contains("已经转存过")
+        || msg.contains("4200045")
+        || msg.contains("4100024")
+}
+
+fn map_115_share_error_response(op: &str, err: HexError) -> Response {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let (status, share_err) = if msg.contains("已过期")
+        || msg.contains("已取消")
+        || msg.contains("不存在")
+        || lower.contains("expired")
+        || lower.contains("4100010")
+        || lower.contains("4100012")
+    {
+        (StatusCode::NOT_FOUND, Some("share_expired"))
+    } else if msg.contains("违规")
+        || msg.contains("封禁")
+        || msg.contains("禁止")
+        || lower.contains("forbid")
+        || lower.contains("banned")
+        || matches!(err, HexError::RiskBlocked(_))
+    {
+        (StatusCode::FORBIDDEN, Some("share_banned"))
+    } else if msg.contains("空间不足")
+        || lower.contains("quota")
+        || lower.contains("space")
+        || matches!(err, HexError::RateLimited(_))
+    {
+        (StatusCode::TOO_MANY_REQUESTS, Some("quota_exceeded"))
+    } else {
+        return map_hex_error_response(err);
+    };
+    let mut body = json!({
+        "ok": false,
+        "error": format!("{op}: {msg}"),
+    });
+    if let Some(code) = share_err
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("details".into(), json!({ "share_error": code }));
+    }
+    (status, Json(body)).into_response()
+}
+
+fn resolve_p115_driver(state: &AppState, account_hint: Option<&str>) -> Option<std::sync::Arc<Driver115>> {
+    if let Some(hint) = account_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(drv) = state.pool115.driver_by_name(hint) {
+            return Some(drv);
+        }
+        let lower = hint.to_ascii_lowercase();
+        let cfg = state.config.read();
+        if let Some(idx_str) = lower.strip_prefix("115-main-")
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx > 0
+            && let Some(entry) = cfg.cookies.main_cookies.get(idx - 1)
+            && !entry.name.trim().is_empty()
+            && let Some(drv) = state.pool115.driver_by_name(entry.name.trim())
+        {
+            return Some(drv);
+        }
+        if let Some(idx_str) = lower.strip_prefix("115-guest-")
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx > 0
+            && let Some(entry) = cfg.cookies.guest_cookies.get(idx - 1)
+            && !entry.name.trim().is_empty()
+            && let Some(drv) = state.pool115.driver_by_name(entry.name.trim())
+        {
+            return Some(drv);
+        }
+    }
+    state.pool115.primary_driver()
+}
+
+fn json_string_slice(params: &Value, key: &str) -> Vec<String> {
+    params
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn clean_distinct_sorted_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut set: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in names {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            set.push(trimmed.to_owned());
+        }
+    }
+    set.sort();
+    set
+}
+
+async fn resolve_115_share_top_level(
+    drv: &Driver115,
+    share_code: &str,
+    receive_code: &str,
+    root_files: &[hexgate_core::VfsFile],
+    requested_ids: &[String],
+    requested_names: &[String],
+) -> Vec<String> {
+    if requested_ids.is_empty() {
+        return clean_distinct_sorted_names(root_files.iter().map(|f| f.name.clone()));
+    }
+    let explicit_names = clean_distinct_sorted_names(requested_names.iter().cloned());
+    if !explicit_names.is_empty() {
+        return explicit_names;
+    }
+    let want: HashSet<&str> = requested_ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let mut matched_ids: HashSet<&str> = HashSet::new();
+    let mut root_matched: Vec<String> = Vec::new();
+    for f in root_files {
+        let id = f.id.trim();
+        if want.contains(id) {
+            matched_ids.insert(id);
+            root_matched.push(f.name.clone());
+        }
+    }
+    let root_matched_clean = clean_distinct_sorted_names(root_matched);
+    if matched_ids.len() == want.len() && !root_matched_clean.is_empty() {
+        return root_matched_clean;
+    }
+    if let Ok(all_entries) = drv.list_share_files_recursive(share_code, receive_code, 4).await {
+        let found: Vec<String> = all_entries
+            .into_iter()
+            .filter(|e| want.contains(e.id.trim()))
+            .map(|e| e.name)
+            .collect();
+        let cleaned = clean_distinct_sorted_names(found);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if !root_matched_clean.is_empty() {
+        root_matched_clean
+    } else {
+        clean_distinct_sorted_names(root_files.iter().map(|f| f.name.clone()))
     }
 }
 
@@ -4709,6 +5888,186 @@ async fn dispatch_p115_action(
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
+        "share_list" => {
+            let link = params
+                .get("link")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let share_code_in = params
+                .get("share_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let receive_code_in = params
+                .get("receive_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (share_code, receive_code) =
+                match parse_115_share_link_with_fallback(link, share_code_in, receive_code_in) {
+                    Ok(pair) => pair,
+                    Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+                };
+            let max_depth = params
+                .get("max_depth")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
+                .map(|n| (n as usize).clamp(1, 8))
+                .unwrap_or(4);
+            let Some(drv) = resolve_p115_driver(state, account_hint) else {
+                return api_err(StatusCode::NOT_FOUND, "未找到可用的 115 Cookie 账号");
+            };
+            match drv
+                .list_share_files_recursive(&share_code, &receive_code, max_depth)
+                .await
+            {
+                Ok(entries) => {
+                    let files: Vec<Value> = entries
+                        .iter()
+                        .map(|f| {
+                            let mut obj = json!({
+                                "id": f.id,
+                                "name": f.name,
+                                "path": f.path,
+                                "size": f.size,
+                                "is_dir": f.is_dir,
+                            });
+                            if let Some(m) = obj.as_object_mut() {
+                                if !f.parent_id.is_empty() {
+                                    m.insert("parent_id".into(), json!(f.parent_id));
+                                }
+                                if !f.sha1.is_empty() {
+                                    m.insert("sha1".into(), json!(f.sha1));
+                                }
+                            }
+                            obj
+                        })
+                        .collect();
+                    let count = files.len();
+                    api_ok(json!({
+                        "ok": true,
+                        "message": format!("读取到 {count} 个分享条目"),
+                        "data": {
+                            "share_code": share_code,
+                            "receive_code": receive_code,
+                            "share_title": "",
+                            "files": files,
+                        },
+                    }))
+                }
+                Err(e) => map_115_share_error_response("share list", e),
+            }
+        }
+        "share_transfer" => {
+            let link = params
+                .get("link")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let share_code_in = params
+                .get("share_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let receive_code_in = params
+                .get("receive_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (share_code, receive_code) =
+                match parse_115_share_link_with_fallback(link, share_code_in, receive_code_in) {
+                    Ok(pair) => pair,
+                    Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+                };
+            let save_path = clean_115_path(
+                params
+                    .get("save_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let Some(drv) = resolve_p115_driver(state, account_hint) else {
+                return api_err(StatusCode::NOT_FOUND, "未找到可用的 115 Cookie 账号");
+            };
+            let dst_dir_id = if save_path.is_empty() {
+                "0".to_owned()
+            } else {
+                match drv.ensure_dir_path(&save_path).await {
+                    Ok(id) => id,
+                    Err(e) => return map_hex_error_response(e),
+                }
+            };
+            let requested_ids = json_string_slice(params, "file_ids");
+            let requested_names = json_string_slice(params, "file_names");
+            let (root_files, file_ids) = if !requested_ids.is_empty() {
+                let root = if requested_names.is_empty() {
+                    drv.list_share_files(&share_code, &receive_code, "0")
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (root, requested_ids.clone())
+            } else {
+                let root = match drv.list_share_files(&share_code, &receive_code, "0").await {
+                    Ok(v) => v,
+                    Err(e) => return map_115_share_error_response("get share snap", e),
+                };
+                let mut seen: HashSet<String> = HashSet::new();
+                let ids: Vec<String> = root
+                    .iter()
+                    .map(|f| f.id.trim().to_owned())
+                    .filter(|id| !id.is_empty() && id != "0" && seen.insert(id.clone()))
+                    .collect();
+                if ids.is_empty() {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "分享链接中没有可转存的文件（快照条目 {} 个，但没有解析到文件 ID）",
+                            root.len()
+                        ),
+                    );
+                }
+                (root, ids)
+            };
+
+            let mut already_received = false;
+            if let Err(err) = drv
+                .receive_share_selective(&share_code, &receive_code, &dst_dir_id, Some(&file_ids))
+                .await
+            {
+                if is_115_share_already_received(&err.to_string()) {
+                    already_received = true;
+                } else {
+                    return map_115_share_error_response("share receive", err);
+                }
+            }
+
+            let top_level = resolve_115_share_top_level(
+                &drv,
+                &share_code,
+                &receive_code,
+                &root_files,
+                &requested_ids,
+                &requested_names,
+            )
+            .await;
+            let received_file_ids: Vec<String> = if already_received {
+                Vec::new()
+            } else {
+                file_ids.clone()
+            };
+            api_ok(json!({
+                "ok": true,
+                "message": "分享转存完成",
+                "data": {
+                    "share_code": share_code,
+                    "receive_code": receive_code,
+                    "save_path": save_path,
+                    "dst_dir_id": dst_dir_id,
+                    "received_file_ids": received_file_ids,
+                    "already_received": already_received,
+                    "requested_files": file_ids.len(),
+                    "top_level": top_level,
+                },
+            }))
+        }
         "offline_add" => {
             let urls = params
                 .get("urls")
@@ -4808,9 +6167,42 @@ async fn plugin_action_typed(
         .cloned()
         .unwrap_or_else(|| raw.clone());
 
-    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
-        return match client.execute_plugin_action(&action, params).await {
-            Ok(val) => api_ok(val),
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await {
+        let mut ext_params = params;
+        inject_system_proxy_into_action_params(&state, &norm, &mut ext_params);
+        return match client.execute_plugin_action(&action, ext_params).await {
+            Ok(mut val) => {
+                let is_ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                if is_ok
+                    && let Some(data_val) = val.get("data").cloned()
+                {
+                    let inst_id = data_val
+                        .get("instance_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let manifest = state
+                        .plugin_host
+                        .get_running_plugin(&norm)
+                        .map(|s| s.manifest);
+                    if !inst_id.is_empty()
+                        && persist_plugin_extra_fields(
+                            &state,
+                            &norm,
+                            &inst_id,
+                            &data_val,
+                            manifest.as_ref(),
+                        )
+                        .await
+                        && let Some(data_obj) =
+                            val.get_mut("data").and_then(Value::as_object_mut)
+                    {
+                        data_obj.insert("persisted".into(), json!(true));
+                    }
+                }
+                api_ok(val)
+            }
             Err(e) => map_hex_error_response(e),
         };
     }
@@ -5055,6 +6447,928 @@ async fn instance_action_typed(
     dispatch_instance_action(state, inst, action, params).await
 }
 
+fn dian115_json_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .or_else(|_| s.trim().parse::<f64>().map(|f| f as i64))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn dian115_json_bool(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
+fn dian115_json_str(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(true)) => "true".into(),
+        _ => String::new(),
+    }
+}
+
+fn dian115_classify_share_kind(share_kind: &str, offline_type: &str) -> (&'static str, &'static str) {
+    let sk = share_kind.trim().to_ascii_lowercase();
+    let ot = offline_type.trim().to_ascii_lowercase();
+    if sk == "offline" || !ot.is_empty() {
+        if ot == "ed2k" {
+            ("ed2k", "ed2k")
+        } else {
+            ("magnet", "magnet")
+        }
+    } else {
+        ("cloud_share", "115")
+    }
+}
+
+fn dian115_inline_share_link(obj: &Value) -> (String, String) {
+    let raw_url = first_non_empty(&[
+        &dian115_json_str(obj.get("url_115")),
+        &dian115_json_str(obj.get("url")),
+        &dian115_json_str(obj.get("cached_url")),
+    ]);
+    let sc = dian115_json_str(obj.get("share_code"));
+    let rc = first_non_empty(&[
+        &dian115_json_str(obj.get("receive_code")),
+        &dian115_json_str(obj.get("cached_receive_code")),
+    ]);
+    if !raw_url.is_empty() {
+        return (raw_url, rc);
+    }
+    if !sc.is_empty() {
+        let u = if rc.is_empty() {
+            format!("https://115cdn.com/s/{sc}")
+        } else {
+            format!("https://115cdn.com/s/{sc}?password={rc}")
+        };
+        return (u, rc);
+    }
+    (String::new(), String::new())
+}
+
+fn dian115_membership_label(m: &str) -> &'static str {
+    match m.trim().to_ascii_lowercase().as_str() {
+        "permanent" => "永久会员",
+        "member" => "限期会员",
+        _ => "成长等级",
+    }
+}
+
+fn dian115_flatten_entitlements(raw: &Value) -> Value {
+    if raw.get("unlock_daily_remaining").is_some() {
+        return raw.clone();
+    }
+    let membership = dian115_json_str(raw.get("membership"));
+    let growth = raw.get("growth").unwrap_or(&Value::Null);
+    let benefits = raw.get("benefits").unwrap_or(&Value::Null);
+    let usage = raw.get("usage").unwrap_or(&Value::Null);
+    let remaining = raw.get("remaining").unwrap_or(&Value::Null);
+    json!({
+        "membership": membership,
+        "membership_label": dian115_membership_label(&membership),
+        "level": dian115_json_i64(growth.get("level")),
+        "level_name": dian115_json_str(growth.get("name")),
+        "xp": dian115_json_i64(growth.get("xp")),
+        "elder": dian115_json_bool(growth.get("elder")),
+        "signin_days": dian115_json_i64(growth.get("signin_days")),
+        "age_days": dian115_json_i64(growth.get("age_days")),
+        "date": dian115_json_str(usage.get("date")),
+        "resets_at": dian115_json_str(raw.get("resets_at")),
+        "unlock_daily_limit": dian115_json_i64(benefits.get("unlock_daily")),
+        "unlock_daily_used": dian115_json_i64(usage.get("unlocks")),
+        "unlock_daily_remaining": dian115_json_i64(remaining.get("unlock_daily")),
+        "big_package_daily_limit": dian115_json_i64(benefits.get("big_package_daily")),
+        "big_package_daily_used": dian115_json_i64(usage.get("big_package_unlocks")),
+        "big_package_daily_remaining": dian115_json_i64(remaining.get("big_package_daily")),
+        "api_daily_limit": dian115_json_i64(benefits.get("api_daily")),
+        "api_daily_used": dian115_json_i64(usage.get("api_calls")),
+        "api_daily_remaining": dian115_json_i64(remaining.get("api_daily")),
+        "api_minute_limit": dian115_json_i64(benefits.get("api_minute")),
+    })
+}
+
+fn dian115_base_url_for_inst(inst: &PluginInstanceConfig) -> String {
+    let raw = if !inst.base_url.trim().is_empty() {
+        inst.base_url.trim().to_owned()
+    } else {
+        extra_str(inst, "base_url")
+    };
+    if raw.is_empty() {
+        "https://m.dian115.com".into()
+    } else {
+        raw.trim_end_matches('/').to_owned()
+    }
+}
+
+fn dian115_normalize_list_big_packages_params(params: &Value) -> Value {
+    let mut obj = params.as_object().cloned().unwrap_or_default();
+    if !obj.contains_key("q")
+        && let Some(kw) = obj.get("keyword").cloned()
+    {
+        obj.insert("q".into(), kw);
+    }
+    if let Some(cost_range) = obj
+        .get("cost_range")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_owned)
+    {
+        let (min_c, max_c) = match cost_range.as_str() {
+            "40-99" => (40, 99),
+            "100-199" => (100, 199),
+            "200-300" => (200, 300),
+            "300+" => (300, 0),
+            _ => (0, 0),
+        };
+        if min_c > 0 && !obj.contains_key("min_cost") {
+            obj.insert("min_cost".into(), json!(min_c));
+        }
+        if max_c > 0 && !obj.contains_key("max_cost") {
+            obj.insert("max_cost".into(), json!(max_c));
+        }
+    }
+    if let Some(size_range) = obj
+        .get("size_range")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_owned)
+    {
+        let (min_gb, max_gb) = match size_range.as_str() {
+            "0-100" => (0.0, 99.999),
+            "100-500" => (100.0, 499.999),
+            "500-1024" => (500.0, 1023.999),
+            "1024+" => (1024.0, 0.0),
+            _ => (0.0, 0.0),
+        };
+        if min_gb > 0.0 && !obj.contains_key("min_size_gb") {
+            obj.insert("min_size_gb".into(), json!(min_gb));
+        }
+        if max_gb > 0.0 && !obj.contains_key("max_size_gb") {
+            obj.insert("max_size_gb".into(), json!(max_gb));
+        }
+    }
+    Value::Object(obj)
+}
+
+fn dian115_normalize_list_collections_params(params: &Value) -> Value {
+    let mut obj = params.as_object().cloned().unwrap_or_default();
+    if !obj.contains_key("q")
+        && let Some(kw) = obj.get("keyword").cloned()
+    {
+        obj.insert("q".into(), kw);
+    }
+    if let Some(items_range) = obj
+        .get("items_range")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_owned)
+    {
+        let (min_i, max_i) = match items_range.as_str() {
+            "1-9" => (1, 9),
+            "10-29" => (10, 29),
+            "30+" => (30, 0),
+            _ => (0, 0),
+        };
+        if min_i > 0 && !obj.contains_key("min_items") {
+            obj.insert("min_items".into(), json!(min_i));
+        }
+        if max_i > 0 && !obj.contains_key("max_items") {
+            obj.insert("max_items".into(), json!(max_i));
+        }
+    }
+    Value::Object(obj)
+}
+
+fn dian115_normalize_big_packages_data(raw: &Value, base_url: &str) -> Value {
+    let raw_items = raw
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items: Vec<Value> = raw_items
+        .iter()
+        .map(|entry| {
+            let res = entry.get("resource").filter(|r| r.is_object()).unwrap_or(entry);
+            let res_id = {
+                let id1 = dian115_json_i64(entry.get("resource_id"));
+                if id1 > 0 { id1 } else { dian115_json_i64(res.get("id")) }
+            };
+            let min_cost = {
+                let c = dian115_json_i64(entry.get("min_unlock_cost"));
+                if c > 0 {
+                    c
+                } else {
+                    dian115_json_i64(res.get("unlock_cost"))
+                }
+            };
+            let detail_url = {
+                let d = dian115_json_str(entry.get("detail_url"));
+                if !d.is_empty() {
+                    d
+                } else if res_id > 0 {
+                    format!(
+                        "{base_url}{}",
+                        hexgate_sources::dian115::resource_by_id_page_path(res_id)
+                    )
+                } else {
+                    String::new()
+                }
+            };
+            let unlock_count = {
+                let u = dian115_json_i64(entry.get("unlock_count"));
+                if u > 0 { u } else { dian115_json_i64(res.get("unlock_count")) }
+            };
+            let view_count = {
+                let v = dian115_json_i64(entry.get("view_count"));
+                if v > 0 { v } else { dian115_json_i64(res.get("view_count")) }
+            };
+            json!({
+                "resource_id": res_id,
+                "resource_key": if res_id > 0 { hexgate_sources::dian115::resource_by_id_key(res_id) } else { String::new() },
+                "title": first_non_empty(&[&dian115_json_str(entry.get("title")), &dian115_json_str(res.get("title"))]),
+                "description": first_non_empty(&[&dian115_json_str(entry.get("description")), &dian115_json_str(res.get("description"))]),
+                "poster_url": first_non_empty(&[&dian115_json_str(entry.get("poster_url")), &dian115_json_str(res.get("poster_url"))]),
+                "backdrop_url": first_non_empty(&[&dian115_json_str(entry.get("backdrop_url")), &dian115_json_str(res.get("backdrop_url"))]),
+                "min_unlock_cost": min_cost,
+                "max_size_bytes": dian115_json_i64(entry.get("max_size_bytes")),
+                "max_size_human": dian115_json_str(entry.get("max_size_human")),
+                "share_count": dian115_json_i64(entry.get("share_count")),
+                "has_chn_sub": dian115_json_bool(entry.get("has_chn_sub")),
+                "is_unlocked": dian115_json_bool(entry.get("is_unlocked")),
+                "unlock_count": unlock_count,
+                "view_count": view_count,
+                "created_at": first_non_empty(&[&dian115_json_str(entry.get("created_at")), &dian115_json_str(res.get("created_at"))]),
+                "updated_at": first_non_empty(&[&dian115_json_str(entry.get("updated_at")), &dian115_json_str(res.get("updated_at"))]),
+                "detail_url": detail_url,
+            })
+        })
+        .collect();
+    let total = {
+        let t = dian115_json_i64(raw.get("total"));
+        if t > 0 { t } else { items.len() as i64 }
+    };
+    let page = dian115_json_i64(raw.get("page")).max(1);
+    let size = {
+        let s = dian115_json_i64(raw.get("size"));
+        if s > 0 { s } else { 16 }
+    };
+    json!({
+        "total": total,
+        "page": page,
+        "size": size,
+        "items": items,
+    })
+}
+
+fn dian115_normalize_big_package_detail_data(
+    raw: &Value,
+    fallback_res_id: i64,
+    base_url: &str,
+) -> Value {
+    let container = if dian115_json_i64(raw.pointer("/resource/id")) == 0
+        && raw.get("data").is_some_and(Value::is_object)
+    {
+        raw.get("data").unwrap_or(raw)
+    } else {
+        raw
+    };
+    let res = container.get("resource").unwrap_or(&Value::Null);
+    let res_id = {
+        let a = dian115_json_i64(res.get("resource_id"));
+        let b = dian115_json_i64(res.get("id"));
+        if a > 0 {
+            a
+        } else if b > 0 {
+            b
+        } else {
+            fallback_res_id
+        }
+    };
+    let res_title = dian115_json_str(res.get("title"));
+    let default_cost = {
+        let c = dian115_json_i64(res.get("default_unlock_cost"));
+        if c > 0 {
+            c
+        } else {
+            dian115_json_i64(res.get("unlock_cost"))
+        }
+    };
+    let res_detail_url = if res_id > 0 {
+        format!(
+            "{base_url}{}",
+            hexgate_sources::dian115::resource_by_id_page_path(res_id)
+        )
+    } else {
+        String::new()
+    };
+    let res_map = json!({
+        "resource_id": res_id,
+        "resource_key": if res_id > 0 { hexgate_sources::dian115::resource_by_id_key(res_id) } else { String::new() },
+        "kind": first_non_empty(&[&dian115_json_str(res.get("kind")), "big_package"]),
+        "title": res_title,
+        "description": dian115_json_str(res.get("description")),
+        "poster_url": dian115_json_str(res.get("poster_url")),
+        "backdrop_url": dian115_json_str(res.get("backdrop_url")),
+        "default_unlock_cost": default_cost,
+        "is_unlocked": dian115_json_bool(res.get("is_unlocked")),
+        "unlock_count": dian115_json_i64(res.get("unlock_count")),
+        "view_count": dian115_json_i64(res.get("view_count")),
+        "created_at": dian115_json_str(res.get("created_at")),
+        "detail_url": res_detail_url,
+    });
+
+    let raw_shares = container
+        .get("shares")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut shares = Vec::with_capacity(raw_shares.len());
+    for sh in &raw_shares {
+        let status = dian115_json_str(sh.get("status")).to_ascii_lowercase();
+        if matches!(status.as_str(), "deleted" | "disabled" | "banned" | "invalid") {
+            continue;
+        }
+        let share_id = {
+            let s1 = dian115_json_i64(sh.get("share_id"));
+            if s1 > 0 { s1 } else { dian115_json_i64(sh.get("id")) }
+        };
+        if share_id <= 0 {
+            continue;
+        }
+        let sh_res_id = {
+            let r = dian115_json_i64(sh.get("resource_id"));
+            if r > 0 { r } else { res_id }
+        };
+        let share_kind = dian115_json_str(sh.get("share_kind")).to_ascii_lowercase();
+        let offline_type = dian115_json_str(sh.get("offline_type")).to_ascii_lowercase();
+        let (source_kind, provider) = dian115_classify_share_kind(&share_kind, &offline_type);
+        let title = first_non_empty(&[
+            &dian115_json_str(sh.get("title")),
+            &dian115_json_str(sh.get("title_override")),
+            &dian115_json_str(sh.get("offline_title")),
+            &dian115_json_str(sh.get("file_name")),
+            &res_title,
+        ]);
+        let (cached_url, cached_rc) = dian115_inline_share_link(sh);
+        let unlocked = dian115_json_bool(sh.get("is_unlocked")) || !cached_url.is_empty();
+        let cost = if unlocked {
+            0
+        } else {
+            dian115_json_i64(sh.get("unlock_cost")).max(0)
+        };
+        let sharer_nickname = first_non_empty(&[
+            &dian115_json_str(sh.get("sharer_nickname")),
+            &dian115_json_str(sh.pointer("/sharer/nickname")),
+        ]);
+        let sharer_official = dian115_json_bool(sh.get("sharer_official"))
+            || dian115_json_bool(sh.pointer("/sharer/is_official"));
+        let share_detail_url = format!(
+            "{base_url}{}",
+            hexgate_sources::dian115::share_page_path(share_id)
+        );
+        shares.push(json!({
+            "share_id": share_id,
+            "resource_id": sh_res_id,
+            "external_id": format!("dian115:share:{share_id}:res:{sh_res_id}"),
+            "source_kind": source_kind,
+            "provider": provider,
+            "share_kind": share_kind,
+            "offline_type": offline_type,
+            "title": title,
+            "subtitle": dian115_json_str(sh.get("subtitle")),
+            "unlock_cost": cost,
+            "is_unlocked": unlocked,
+            "cached_unlocked": !cached_url.is_empty(),
+            "cached_url": cached_url,
+            "cached_receive_code": cached_rc,
+            "total_size_bytes": dian115_json_i64(sh.get("total_size_bytes")),
+            "total_size_human": dian115_json_str(sh.get("total_size_human")),
+            "episode_count": dian115_json_i64(sh.get("episode_count")),
+            "file_extension": dian115_json_str(sh.get("file_extension")),
+            "file_list": sh.get("file_list").cloned().unwrap_or_else(|| json!([])),
+            "subtitle_label": dian115_json_str(sh.get("subtitle_label")),
+            "has_chinese_subtitle": dian115_json_bool(sh.get("has_chinese_subtitle")),
+            "tag_decoded": sh.get("tag_decoded").cloned().unwrap_or_else(|| json!({})),
+            "sharer_nickname": sharer_nickname,
+            "sharer_official": sharer_official,
+            "created_at": dian115_json_str(sh.get("created_at")),
+            "detail_url": share_detail_url,
+            "is_big_package": true,
+        }));
+    }
+
+    json!({
+        "resource": res_map,
+        "shares": shares,
+    })
+}
+
+fn dian115_normalize_collections_list_data(raw: &Value, base_url: &str) -> Value {
+    let raw_items = raw
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let items: Vec<Value> = raw_items
+        .iter()
+        .map(|col| {
+            let cid = dian115_json_i64(col.get("id"));
+            let detail_url = {
+                let d = dian115_json_str(col.get("detail_url"));
+                if !d.is_empty() {
+                    d
+                } else if cid > 0 {
+                    format!("{base_url}/collections/{cid}")
+                } else {
+                    String::new()
+                }
+            };
+            json!({
+                "id": cid,
+                "title": dian115_json_str(col.get("title")),
+                "description": dian115_json_str(col.get("description")),
+                "cover_url": dian115_json_str(col.get("cover_url")),
+                "backdrop_url": dian115_json_str(col.get("backdrop_url")),
+                "item_count": dian115_json_i64(col.get("item_count")),
+                "unlock_count": dian115_json_i64(col.get("unlock_count")),
+                "follower_count": dian115_json_i64(col.get("follower_count")),
+                "owner_nickname": dian115_json_str(col.get("owner_nickname")),
+                "created_at": dian115_json_str(col.get("created_at")),
+                "updated_at": dian115_json_str(col.get("updated_at")),
+                "detail_url": detail_url,
+            })
+        })
+        .collect();
+    let total = {
+        let t = dian115_json_i64(raw.get("total"));
+        if t > 0 { t } else { items.len() as i64 }
+    };
+    let page = dian115_json_i64(raw.get("page")).max(1);
+    let size = {
+        let s = dian115_json_i64(raw.get("size"));
+        if s > 0 { s } else { 30 }
+    };
+    json!({
+        "total": total,
+        "page": page,
+        "size": size,
+        "items": items,
+    })
+}
+
+fn dian115_parse_seasons_vec(v: Option<&Value>) -> Vec<i32> {
+    match v {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| {
+                let n = dian115_json_i64(Some(x)) as i32;
+                (n > 0).then_some(n)
+            })
+            .collect(),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .filter(|&x| x > 0)
+            .map(|x| vec![x as i32])
+            .unwrap_or_default(),
+        Some(Value::String(s)) => s
+            .split([',', ';', ' ', '/'])
+            .filter_map(|p| p.trim().parse::<i32>().ok().filter(|&x| x > 0))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn dian115_normalize_collection_detail_data(raw: &Value, base_url: &str) -> Value {
+    let col_outer = raw.get("collection").unwrap_or(&Value::Null);
+    let col = col_outer
+        .get("collection")
+        .filter(|v| v.is_object())
+        .unwrap_or(col_outer);
+    let col_id = dian115_json_i64(col.get("id"));
+    let col_map = json!({
+        "id": col_id,
+        "title": dian115_json_str(col.get("title")),
+        "description": dian115_json_str(col.get("description")),
+        "cover_url": dian115_json_str(col.get("cover_url")),
+        "backdrop_url": dian115_json_str(col.get("backdrop_url")),
+        "item_count": dian115_json_i64(col.get("item_count")),
+        "unlock_count": dian115_json_i64(col.get("unlock_count")),
+        "follower_count": dian115_json_i64(col.get("follower_count")),
+        "owner_nickname": dian115_json_str(col.get("owner_nickname")),
+        "created_at": dian115_json_str(col.get("created_at")),
+        "updated_at": dian115_json_str(col.get("updated_at")),
+        "detail_url": if col_id > 0 { format!("{base_url}/collections/{col_id}") } else { String::new() },
+    });
+
+    let items_outer = raw.get("items").unwrap_or(&Value::Null);
+    let raw_items: Vec<Value> = items_outer
+        .as_array()
+        .or_else(|| items_outer.get("items").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+
+    struct MediaAgg {
+        media_type: String,
+        tmdb_id: i64,
+        title: String,
+        year: i64,
+        poster_url: String,
+        overview: String,
+        seasons: HashSet<i32>,
+        share_count: usize,
+        min_unlock_cost: i64,
+        has_cost: bool,
+        order: usize,
+    }
+
+    let mut media_by_key: HashMap<String, MediaAgg> = HashMap::new();
+    let mut item_maps: Vec<Value> = Vec::with_capacity(raw_items.len());
+
+    for (idx, it) in raw_items.iter().enumerate() {
+        let status = dian115_json_str(it.get("status")).to_ascii_lowercase();
+        if matches!(status.as_str(), "deleted" | "disabled" | "banned" | "invalid") {
+            continue;
+        }
+        let share_id = dian115_json_i64(it.get("share_id"));
+        let res_id = dian115_json_i64(it.get("resource_id"));
+        let tmdb_id = dian115_json_i64(it.get("tmdb_id"));
+        let media_type = hexgate_sources::dian115::normalize_media_type(&dian115_json_str(
+            it.get("media_type"),
+        ));
+        let share_kind = dian115_json_str(it.get("share_kind")).to_ascii_lowercase();
+        let offline_type = dian115_json_str(it.get("offline_type")).to_ascii_lowercase();
+        let (source_kind, provider) = dian115_classify_share_kind(&share_kind, &offline_type);
+        let (cached_url, cached_rc) = dian115_inline_share_link(it);
+        let unlocked = dian115_json_bool(it.get("is_unlocked")) || !cached_url.is_empty();
+        let cost = if unlocked {
+            0
+        } else {
+            dian115_json_i64(it.get("unlock_cost")).max(0)
+        };
+        let resource_title = dian115_json_str(it.get("resource_title"));
+        let display_title = first_non_empty(&[
+            &dian115_json_str(it.get("display_title")),
+            &dian115_json_str(it.get("title_override")),
+            &dian115_json_str(it.get("offline_title")),
+            &dian115_json_str(it.get("file_name")),
+            &resource_title,
+        ]);
+        let season = dian115_json_i64(it.get("season")) as i32;
+        let seasons = dian115_parse_seasons_vec(it.get("seasons"));
+        let detail_url = if share_id > 0 {
+            format!(
+                "{base_url}{}",
+                hexgate_sources::dian115::share_page_path(share_id)
+            )
+        } else {
+            String::new()
+        };
+        let ext_id = if share_id > 0 {
+            format!("dian115:share:{share_id}:res:{res_id}")
+        } else {
+            String::new()
+        };
+
+        item_maps.push(json!({
+            "item_id": dian115_json_i64(it.get("item_id")),
+            "position": dian115_json_i64(it.get("position")),
+            "resource_id": res_id,
+            "share_id": share_id,
+            "external_id": ext_id,
+            "tmdb_id": tmdb_id,
+            "media_type": media_type,
+            "resource_title": resource_title,
+            "display_title": display_title,
+            "resource_year": dian115_json_i64(it.get("resource_year")),
+            "resource_poster": dian115_json_str(it.get("resource_poster")),
+            "resource_overview": dian115_json_str(it.get("resource_overview")),
+            "season": season,
+            "seasons": seasons,
+            "seasons_csv": dian115_json_str(it.get("seasons_csv")),
+            "episode_count": dian115_json_i64(it.get("episode_count")),
+            "total_episode_count": dian115_json_i64(it.get("total_episode_count")),
+            "source_kind": source_kind,
+            "provider": provider,
+            "share_kind": share_kind,
+            "offline_type": offline_type,
+            "size_bytes": dian115_json_i64(it.get("size_bytes")),
+            "size_human": dian115_json_str(it.get("size_human")),
+            "has_chinese_subtitle": dian115_json_bool(it.get("has_chinese_subtitle")),
+            "subtitle_label": dian115_json_str(it.get("subtitle_label")),
+            "tag_decoded": it.get("tag_decoded").cloned().unwrap_or_else(|| json!({})),
+            "unlock_cost": cost,
+            "is_unlocked": unlocked,
+            "cached_unlocked": !cached_url.is_empty(),
+            "cached_url": cached_url,
+            "cached_receive_code": cached_rc,
+            "note": dian115_json_str(it.get("note")),
+            "detail_url": detail_url,
+        }));
+
+        if tmdb_id > 0 {
+            let mkey = format!("{media_type}:{tmdb_id}");
+            let agg = media_by_key.entry(mkey).or_insert_with(|| MediaAgg {
+                media_type: media_type.to_owned(),
+                tmdb_id,
+                title: resource_title.clone(),
+                year: dian115_json_i64(it.get("resource_year")),
+                poster_url: dian115_json_str(it.get("resource_poster")),
+                overview: dian115_json_str(it.get("resource_overview")),
+                seasons: HashSet::new(),
+                share_count: 0,
+                min_unlock_cost: 0,
+                has_cost: false,
+                order: idx,
+            });
+            agg.share_count += 1;
+            if !agg.has_cost || cost < agg.min_unlock_cost {
+                agg.min_unlock_cost = cost;
+                agg.has_cost = true;
+            }
+            if media_type == "tv" {
+                if season > 0 {
+                    agg.seasons.insert(season);
+                }
+                for s in &seasons {
+                    if *s > 0 {
+                        agg.seasons.insert(*s);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut media_list: Vec<MediaAgg> = media_by_key.into_values().collect();
+    media_list.sort_by_key(|a| a.order);
+    let media_summary: Vec<Value> = media_list
+        .into_iter()
+        .map(|agg| {
+            let mut seasons: Vec<i32> = agg.seasons.into_iter().collect();
+            seasons.sort();
+            json!({
+                "media_type": agg.media_type,
+                "tmdb_id": agg.tmdb_id,
+                "title": agg.title,
+                "year": agg.year,
+                "poster_url": agg.poster_url,
+                "overview": agg.overview,
+                "seasons": seasons,
+                "share_count": agg.share_count,
+                "min_unlock_cost": agg.min_unlock_cost,
+            })
+        })
+        .collect();
+
+    json!({
+        "collection": col_map,
+        "items": item_maps,
+        "media_summary": media_summary,
+    })
+}
+
+async fn execute_dian115_action_normalized(
+    inst: &PluginInstanceConfig,
+    src: &Dian115Source,
+    action: &str,
+    params: &Value,
+) -> Response {
+    let act = action.trim().to_ascii_lowercase();
+    let base_url = dian115_base_url_for_inst(inst);
+    match act.as_str() {
+        "entitlements" => {
+            let ent_res = match src.execute_action("entitlements", params).await {
+                Ok(r) => r,
+                Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            };
+            let acc_info_res = src.execute_action("account_info", &json!({})).await.ok();
+            let mut points_by_key: HashMap<String, (i64, String, bool)> = HashMap::new();
+            let mut today_spent_points = 0i64;
+            let mut daily_point_budget = 0i64;
+            let mut cached_unlocked_count = 0i64;
+            if let Some(ref ai) = acc_info_res {
+                today_spent_points = dian115_json_i64(ai.data.get("today_spent_points"));
+                daily_point_budget = dian115_json_i64(ai.data.get("daily_point_budget"));
+                cached_unlocked_count = dian115_json_i64(ai.data.get("cached_unlocked_count"));
+                if let Some(arr) = ai.data.get("accounts").and_then(Value::as_array) {
+                    for entry in arr {
+                        let k = dian115_json_str(entry.get("account_key"));
+                        if !k.is_empty() && dian115_json_bool(entry.get("ok")) {
+                            let user = entry.get("user").unwrap_or(&Value::Null);
+                            let pts = dian115_json_i64(user.get("points"));
+                            let nick = first_non_empty(&[
+                                &dian115_json_str(user.get("nickname")),
+                                &dian115_json_str(user.get("username")),
+                            ]);
+                            let vip = dian115_json_bool(user.get("vip"));
+                            points_by_key.insert(k, (pts, nick, vip));
+                        }
+                    }
+                }
+            }
+
+            let raw_accounts = ent_res
+                .data
+                .get("accounts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            let mut total_points = 0i64;
+            let mut total_unlock_rem = 0i64;
+            let mut total_unlock_limit = 0i64;
+            let mut total_unlock_used = 0i64;
+            let mut has_unlimited_unlock = false;
+            let mut total_bp_rem = 0i64;
+            let mut total_bp_limit = 0i64;
+            let mut total_bp_used = 0i64;
+            let mut has_unlimited_bp = false;
+            let mut ok_count = 0usize;
+            let mut normalized_accounts = Vec::with_capacity(raw_accounts.len());
+
+            for acc in &raw_accounts {
+                let key = dian115_json_str(acc.get("account_key"));
+                let ok = dian115_json_bool(acc.get("ok"));
+                let pts_info = points_by_key.get(&key);
+                let label = first_non_empty(&[
+                    &dian115_json_str(acc.get("account_label")),
+                    pts_info.map(|(_, n, _)| n.as_str()).unwrap_or(""),
+                    &key,
+                ]);
+                let mut item = json!({
+                    "account_key": key,
+                    "account_label": if label.is_empty() { "主账号".to_owned() } else { label },
+                    "in_risk_cooldown": dian115_json_bool(acc.get("in_risk_cooldown")),
+                    "ok": ok,
+                });
+                if let Some((pts, nick, vip)) = pts_info {
+                    total_points += *pts;
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("points".into(), json!(pts));
+                        obj.insert("vip".into(), json!(vip));
+                        if !nick.is_empty() {
+                            obj.insert("nickname".into(), json!(nick));
+                        }
+                    }
+                }
+                if !ok {
+                    if let Some(err) = acc.get("error")
+                        && let Some(obj) = item.as_object_mut()
+                    {
+                        obj.insert("error".into(), err.clone());
+                    }
+                    normalized_accounts.push(item);
+                    continue;
+                }
+                ok_count += 1;
+                if let Some(raw_ent) = acc.get("entitlements").filter(|v| v.is_object()) {
+                    let flat = dian115_flatten_entitlements(raw_ent);
+                    let u_lim = dian115_json_i64(flat.get("unlock_daily_limit"));
+                    let u_rem = dian115_json_i64(flat.get("unlock_daily_remaining"));
+                    let u_used = dian115_json_i64(flat.get("unlock_daily_used"));
+                    if u_lim < 0 {
+                        has_unlimited_unlock = true;
+                    } else {
+                        total_unlock_limit += u_lim;
+                        if u_rem > 0 {
+                            total_unlock_rem += u_rem;
+                        }
+                    }
+                    total_unlock_used += u_used;
+
+                    let bp_lim = dian115_json_i64(flat.get("big_package_daily_limit"));
+                    let bp_rem = dian115_json_i64(flat.get("big_package_daily_remaining"));
+                    let bp_used = dian115_json_i64(flat.get("big_package_daily_used"));
+                    if bp_lim < 0 {
+                        has_unlimited_bp = true;
+                    } else {
+                        total_bp_limit += bp_lim;
+                        if bp_rem > 0 {
+                            total_bp_rem += bp_rem;
+                        }
+                    }
+                    total_bp_used += bp_used;
+
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("entitlements".into(), flat);
+                    }
+                }
+                normalized_accounts.push(item);
+            }
+
+            let daily_unlock_reserve = extra_u64(inst, "daily_unlock_reserve", 0) as i64;
+            api_ok(json!({
+                "ok": true,
+                "message": ent_res.message,
+                "data": {
+                    "account_count": raw_accounts.len(),
+                    "available_account_count": ok_count,
+                    "total_points": total_points,
+                    "total_unlock_remaining": total_unlock_rem,
+                    "total_unlock_limit": total_unlock_limit,
+                    "total_unlock_used": total_unlock_used,
+                    "has_unlimited_unlock": has_unlimited_unlock,
+                    "total_big_package_remaining": total_bp_rem,
+                    "total_big_package_limit": total_bp_limit,
+                    "total_big_package_used": total_bp_used,
+                    "has_unlimited_big_package": has_unlimited_bp,
+                    "daily_unlock_reserve": daily_unlock_reserve,
+                    "today_spent_points": today_spent_points,
+                    "daily_point_budget": daily_point_budget,
+                    "cached_unlocked_count": cached_unlocked_count,
+                    "accounts": normalized_accounts,
+                },
+            }))
+        }
+        "list_big_packages" => {
+            let norm_params = dian115_normalize_list_big_packages_params(params);
+            match src.execute_action("list_big_packages", &norm_params).await {
+                Ok(res) => api_ok(json!({
+                    "ok": res.ok,
+                    "message": res.message,
+                    "data": dian115_normalize_big_packages_data(&res.data, &base_url),
+                })),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        "big_package_detail" => {
+            let rid = dian115_json_i64(params.get("resource_id").or_else(|| params.get("id")));
+            match src.execute_action("big_package_detail", params).await {
+                Ok(res) => api_ok(json!({
+                    "ok": res.ok,
+                    "message": res.message,
+                    "data": dian115_normalize_big_package_detail_data(&res.data, rid, &base_url),
+                })),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        "list_collections" => {
+            let norm_params = dian115_normalize_list_collections_params(params);
+            match src.execute_action("list_collections", &norm_params).await {
+                Ok(res) => api_ok(json!({
+                    "ok": res.ok,
+                    "message": res.message,
+                    "data": dian115_normalize_collections_list_data(&res.data, &base_url),
+                })),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        "collection_detail" => match src.execute_action("collection_detail", params).await {
+            Ok(res) => {
+                let normalized = dian115_normalize_collection_detail_data(&res.data, &base_url);
+                let item_cnt = normalized
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let media_cnt = normalized
+                    .get("media_summary")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let title = dian115_json_str(normalized.pointer("/collection/title"));
+                let msg = if title.is_empty() {
+                    res.message
+                } else {
+                    format!("片单《{title}》共 {item_cnt} 条资源（{media_cnt} 部可订阅影视）")
+                };
+                api_ok(json!({
+                    "ok": res.ok,
+                    "message": msg,
+                    "data": normalized,
+                }))
+            }
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        },
+        _ => {
+            let normalized_action = match act.as_str() {
+                "unlock_resource" => "unlock_share",
+                _ => action,
+            };
+            match src.execute_action(normalized_action, params).await {
+                Ok(res) => api_ok(json!({
+                    "ok": res.ok,
+                    "message": res.message,
+                    "data": res.data,
+                })),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+    }
+}
+
 async fn dispatch_instance_action(
     state: AppState,
     inst: PluginInstanceConfig,
@@ -5064,8 +7378,8 @@ async fn dispatch_instance_action(
     let kind = normalize_plugin_type(&inst.plugin_type);
     let act = action.trim().to_ascii_lowercase();
 
-    // Forward to external UDS plugin if running for `kind`
-    if let Some((client, _)) = state.plugin_host.get_client(&kind) {
+    // Forward to external UDS plugin if running/respawnable for `kind`
+    if let Ok((client, _)) = state.plugin_host.ensure_client(&kind).await {
         let cfg_json = build_remote_instance_config_json(&state, &inst, &inst.id, &kind);
         if let Err(e) = client.upsert_instance(&inst.id, &cfg_json).await {
             return map_hex_error_response(e);
@@ -5089,24 +7403,13 @@ async fn dispatch_instance_action(
             dispatch_p115_action(&state, hint, &action, &params).await
         }
         // All 11+ Dian115 actions delegated natively to `Dian115Source::execute_action`
-        // (supports both `accounts` & `accounts_text`, plus `daily_signin`/`account_status`/`unlock_resource`)
+        // with Go-canonical schema normalization for the full embedded sandbox UI console
         "dian115" => {
             let src = match build_dian115_source(&state, &inst) {
                 Ok(s) => s,
                 Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
             };
-            let normalized_action = match act.as_str() {
-                "unlock_resource" => "unlock_share",
-                _ => action.as_str(),
-            };
-            match src.execute_action(normalized_action, &params).await {
-                Ok(res) => api_ok(json!({
-                    "ok": res.ok,
-                    "message": res.message,
-                    "data": res.data,
-                })),
-                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-            }
+            execute_dian115_action_normalized(&inst, &src, &action, &params).await
         }
         // All Go TG actions wired to the long-lived `Arc<TgChannelSource>` in `state.tg_sources`
         "tg" => {
@@ -5128,6 +7431,59 @@ async fn dispatch_instance_action(
         "pt" => {
             if act == "list_site_catalog" {
                 return list_pt_site_catalog_response(&state).await;
+            }
+            if matches!(act.as_str(), "sync_cookie" | "update_cookie" | "cookie_sync") {
+                let new_cookie = first_non_empty(&[
+                    params.get("cookie").and_then(Value::as_str).unwrap_or(""),
+                    params.get("token").and_then(Value::as_str).unwrap_or(""),
+                ]);
+                if new_cookie.is_empty() {
+                    return api_err(StatusCode::BAD_REQUEST, "cookie is required");
+                }
+                let old_cfg = state.config.read().clone();
+                let mut next = old_cfg.clone();
+                if let Some(slot) = next
+                    .plugins
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.id == inst.id)
+                {
+                    slot.token = new_cookie;
+                }
+                if let Err(e) = state.persist_config(None, next.clone()) {
+                    return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                }
+                state.after_config_saved(&old_cfg, &next).await;
+                let rss_discovered = auto_fill_pt_rss_for_instance(&state, &inst.id, false).await;
+                let refreshed = state
+                    .config
+                    .read()
+                    .plugins
+                    .instances
+                    .iter()
+                    .find(|i| i.id == inst.id)
+                    .cloned();
+                let auto_rss_url = refreshed
+                    .as_ref()
+                    .map(|i| extra_str(i, "auto_rss_url"))
+                    .unwrap_or_default();
+                let has_passkey = refreshed
+                    .as_ref()
+                    .is_some_and(|i| !extra_str(i, "passkey").is_empty());
+                return api_ok(json!({
+                    "ok": true,
+                    "message": if rss_discovered {
+                        "Cookie 已同步并自动提取 Passkey 与 RSS 链接"
+                    } else {
+                        "Cookie 已同步"
+                    },
+                    "data": {
+                        "synced": true,
+                        "rss_discovered": rss_discovered,
+                        "has_passkey": has_passkey,
+                        "auto_rss_url": auto_rss_url,
+                    }
+                }));
             }
             let src = match build_pt_source(&state, &inst) {
                 Ok(s) => s,
@@ -5581,7 +7937,7 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
         .cloned();
     if let Some(inst) = fallback_inst {
         let kind = normalize_plugin_type(&inst.plugin_type);
-        if let Some((client, _)) = state.plugin_host.get_client(&kind)
+        if let Ok((client, _)) = state.plugin_host.ensure_client(&kind).await
             && let Some(ext_snap) = state.plugin_host.get_running_plugin(&kind)
         {
             let cfg_json = build_remote_instance_config_json(&state, &inst, &inst.id, &kind);
@@ -6168,10 +8524,15 @@ async fn check_package_update(
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
     let req = body.map(|b| b.0).unwrap_or_default();
-    let (use_proxy, _) = resolve_package_proxy_opts(&state, req.use_proxy);
+    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, req.use_proxy);
     match state
         .plugin_installer
-        .check_update(&plugin_id, req.auth_header.as_deref(), use_proxy)
+        .check_update_with_proxy(
+            &plugin_id,
+            req.auth_header.as_deref(),
+            use_proxy,
+            proxy_url.as_deref(),
+        )
         .await
     {
         Ok(res) => api_ok(res),
@@ -6190,10 +8551,15 @@ async fn upgrade_package(
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
     let req = body.map(|b| b.0).unwrap_or_default();
-    let (use_proxy, _) = resolve_package_proxy_opts(&state, req.use_proxy);
+    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, req.use_proxy);
     match state
         .plugin_installer
-        .upgrade_from_manifest(&plugin_id, req.auth_header.as_deref(), use_proxy)
+        .upgrade_from_manifest_with_proxy(
+            &plugin_id,
+            req.auth_header.as_deref(),
+            use_proxy,
+            proxy_url.as_deref(),
+        )
         .await
     {
         Ok(res) => {
@@ -6511,49 +8877,7 @@ pre { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--bg);
 
 const SANDBOX_ICON_SVG: &str = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="12" fill="#6366f1"/><path d="M16 18h16v4H16zm0 8h10v4H16z" fill="#fff"/></svg>"###;
 
-const DIAN115_SANDBOX_HTML: &str = r###"<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>颠影（MADREEL）资源与权益面板</title>
-<link rel="stylesheet" href="./style.css" />
-</head>
-<body>
-  <header class="header">
-    <div>
-      <h1 class="title">颠影（MADREEL）资源与权益</h1>
-      <p class="sub">多账号积分签到、每日解锁额度、大包专区与公开片单助手</p>
-    </div>
-    <div class="row">
-      <button id="btn-account" class="btn">刷新账号积分</button>
-      <button id="btn-signin" class="btn btn-primary">每日签到</button>
-      <button id="btn-entitlements" class="btn">同步额度</button>
-    </div>
-  </header>
-  <main class="main">
-    <section class="card">
-      <div class="row">
-        <input id="q-input" class="input" type="text" placeholder="搜索大包专区或公开片单关键词..." />
-        <button id="btn-bigpkg" class="btn btn-primary">浏览大包专区</button>
-        <button id="btn-collections" class="btn">浏览公开片单</button>
-        <button id="btn-clear-cache" class="btn">清理本地解锁缓存</button>
-      </div>
-      <div id="status-bar" class="row" style="margin-top:10px;">
-        <span class="badge">等待宿主 Bridge 初始化...</span>
-      </div>
-    </section>
-    <section class="card">
-      <div class="row" style="justify-content:space-between;">
-        <strong>执行结果</strong>
-        <span id="meta-label" class="sub"></span>
-      </div>
-      <pre id="output">点击上方按钮通过安全沙箱 Bridge 执行颠影动作。</pre>
-    </section>
-  </main>
-  <script src="./app.js"></script>
-</body>
-</html>"###;
+const DIAN115_SANDBOX_HTML: &str = include_str!("dian115_ui.html");
 
 const DIAN115_SANDBOX_JS: &str = r###"(() => {
   const CHANNEL = "hexgate-plugin-bridge";
@@ -6782,24 +9106,37 @@ fn build_sandbox_bytes_response(content_type: &str, body: Vec<u8>) -> Response {
     resp
 }
 
+fn has_valid_admin_auth(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(token) = crate::auth::extract_bearer_header(headers) else {
+        return false;
+    };
+    crate::auth::decode_token(&state.jwt_secret(), &token)
+        .is_ok_and(|claims| claims.role == "admin")
+}
+
+fn ui_asset_unauthorized(msg: &str) -> Response {
+    let mut resp = api_err(StatusCode::UNAUTHORIZED, msg);
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn serve_plugin_ui_asset_inner(
     state: &AppState,
+    headers: &HeaderMap,
     id: &str,
     raw_filepath: &str,
     ticket: &str,
 ) -> Response {
-    let clean_path = match sanitize_ui_asset_path(raw_filepath) {
-        Ok(p) => p,
-        Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
-    };
-
     let plugin_id = normalize_plugin_type(id);
     if plugin_id.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
 
-    // If a one-time UI ticket is presented, strictly validate and atomically consume it
-    // (single-use + plugin-scoped; never hold a DashMap Ref across remove()).
+    // Strict authentication gate (aligned with Go plugin_ui.go + AdminAuth fallback):
+    // Unauthenticated requests with empty/missing `?ticket=` are ALWAYS rejected (401).
+    // Access is permitted ONLY when EITHER a valid single-use `?ticket=` matching `plugin_id`
+    // (and not expired) is presented OR a valid AdminAuth bearer JWT is authenticated.
     let raw_ticket = ticket.trim();
     if !raw_ticket.is_empty() {
         prune_expired_ui_tickets();
@@ -6815,17 +9152,24 @@ async fn serve_plugin_ui_asset_inner(
                 .get(&hashed)
                 .map(|entry| (entry.plugin_id.clone(), entry.expires_at));
             return match reason {
-                None => api_err(StatusCode::UNAUTHORIZED, "UI 票据无效或已使用"),
+                None => ui_asset_unauthorized("UI 票据无效或已使用"),
                 Some((pid, _)) if pid != plugin_id => {
-                    api_err(StatusCode::UNAUTHORIZED, "UI 票据与目标插件不匹配")
+                    ui_asset_unauthorized("UI 票据与目标插件不匹配")
                 }
                 Some(_) => {
                     PLUGIN_UI_TICKETS.remove(&hashed);
-                    api_err(StatusCode::UNAUTHORIZED, "UI 票据已过期")
+                    ui_asset_unauthorized("UI 票据已过期")
                 }
             };
         }
+    } else if !has_valid_admin_auth(state, headers) {
+        return ui_asset_unauthorized("缺少一次性 UI 票据");
     }
+
+    let clean_path = match sanitize_ui_asset_path(raw_filepath) {
+        Ok(p) => p,
+        Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+    };
 
     // 1. Prefer external UDS plugin UI assets (UDS /v1/ui-assets/* + static_dir fallback)
     match state
@@ -6885,34 +9229,38 @@ async fn serve_plugin_ui_asset_inner(
 
 async fn serve_ui_asset_root(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &headers, &id, "index.html", &q.ticket).await
 }
 
 async fn serve_ui_asset(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((id, filepath)): Path<(String, String)>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &id, &filepath, &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &headers, &id, &filepath, &q.ticket).await
 }
 
 async fn serve_third_party_plugin_asset_root(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &headers, &id, "index.html", &q.ticket).await
 }
 
 async fn serve_third_party_plugin_asset(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((id, filepath)): Path<(String, String)>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &id, &filepath, &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &headers, &id, &filepath, &q.ticket).await
 }
 
 fn find_plugin_instance_index(
@@ -7015,24 +9363,34 @@ fn mask_plugin_instance_for_ui(
     let mut secret_fields_set = Vec::new();
 
     if !raw_inst.password.trim().is_empty() {
-        masked_inst.password = "********".into();
+        masked_inst.password = PLUGIN_SECRET_MASK.into();
         secret_fields_set.push("password".into());
     }
     if !raw_inst.token.trim().is_empty() {
-        masked_inst.token = "********".into();
+        masked_inst.token = PLUGIN_SECRET_MASK.into();
         secret_fields_set.push("token".into());
     }
     for (k, v) in &raw_inst.extra {
         if is_ui_config_secret_key(state, k, plugin_id) {
             if yaml_value_is_non_empty(v) {
-                masked_inst
-                    .extra
-                    .insert(k.clone(), serde_yaml_ng::Value::String("********".into()));
+                masked_inst.extra.insert(
+                    k.clone(),
+                    serde_yaml_ng::Value::String(PLUGIN_SECRET_MASK.into()),
+                );
                 secret_fields_set.push(k.clone());
             } else {
                 masked_inst
                     .extra
                     .insert(k.clone(), serde_yaml_ng::Value::String(String::new()));
+            }
+        }
+    }
+    // Normalize any star-masked values produced by `masked_for_api()` to canonical 8-bullet sentinel
+    for (k, v) in masked_inst.extra.iter_mut() {
+        if v.as_str().is_some_and(|s| s.trim() == "********") {
+            *v = serde_yaml_ng::Value::String(PLUGIN_SECRET_MASK.into());
+            if !secret_fields_set.iter().any(|existing| existing == k) {
+                secret_fields_set.push(k.clone());
             }
         }
     }
@@ -7190,16 +9548,25 @@ async fn patch_instance_ui_config(
     }
     state.after_config_saved(&old_cfg, &next).await;
 
-    let updated_inst = &next.plugins.instances[idx];
+    let updated_id = next.plugins.instances[idx].id.clone();
+    let updated_enabled = next.plugins.instances[idx].enabled;
+    if updated_enabled && norm == "pt" {
+        let _ = auto_fill_pt_rss_for_instance(&state, &updated_id, false).await;
+    }
+
+    let latest_cfg = state.config.read().clone();
+    let latest_idx = find_plugin_instance_index(&latest_cfg, &norm, &updated_id).unwrap_or(idx);
+    let updated_inst = &latest_cfg.plugins.instances[latest_idx];
     if updated_inst.enabled
-        && let Some((client, _)) = state.plugin_host.get_client(&norm)
+        && let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await
     {
         let cfg_json =
             build_remote_instance_config_json(&state, updated_inst, &updated_inst.id, &norm);
         let _ = client.upsert_instance(&updated_inst.id, &cfg_json).await;
     }
 
-    let (masked, secret_fields_set) = mask_plugin_instance_for_ui(&state, &next, idx, &norm);
+    let (masked, secret_fields_set) =
+        mask_plugin_instance_for_ui(&state, &latest_cfg, latest_idx, &norm);
     state.emit_topic_event(
         "config",
         json!({
@@ -7560,12 +9927,12 @@ mod tests {
         let (st_reuse, _, _) = send_req(&app, "GET", &entry_url, None, None).await;
         assert_eq!(st_reuse, StatusCode::UNAUTHORIZED);
 
-        // 3. Static JS, CSS, SVG and /third-party-tools/plugin/* route return 200 with exact MIME types
+        // 3. Static JS, CSS, SVG and /third-party-tools/plugin/* route return 200 with exact MIME types when AdminAuth is presented
         let (st_js, hdr_js, js_body) = send_req(
             &app,
             "GET",
             "/api/plugins/dian115/ui-assets/app.js",
-            None,
+            Some(&tok),
             None,
         )
         .await;
@@ -7582,7 +9949,7 @@ mod tests {
             &app,
             "GET",
             "/api/plugins/dian115/ui-assets/style.css",
-            None,
+            Some(&tok),
             None,
         )
         .await;
@@ -7598,7 +9965,7 @@ mod tests {
             &app,
             "GET",
             "/third-party-tools/plugin/115/icon.svg",
-            None,
+            Some(&tok),
             None,
         )
         .await;
@@ -7609,21 +9976,21 @@ mod tests {
             &app,
             "GET",
             "/third-party-tools/plugin/alipan/index.html",
-            None,
+            Some(&tok),
             None,
         )
         .await;
         assert_eq!(st_gen, StatusCode::OK);
         assert!(gen_html.contains("阿里云盘"));
 
-        // 4. Path traversal attempts MUST be rejected with 400 Bad Request
+        // 4. Path traversal attempts MUST be rejected with 400 Bad Request (even when authenticated)
         for bad_uri in [
             "/api/plugins/dian115/ui-assets/..%2F..%2Fetc%2Fpasswd",
             "/api/plugins/dian115/ui-assets/sub/../../secret.txt",
             "/third-party-tools/plugin/dian115/%2e%2e/config.yaml",
             "/api/plugins/dian115/ui-assets/index.html%00.png",
         ] {
-            let (st_bad, _, _) = send_req(&app, "GET", bad_uri, None, None).await;
+            let (st_bad, _, _) = send_req(&app, "GET", bad_uri, Some(&tok), None).await;
             assert!(
                 st_bad == StatusCode::BAD_REQUEST || st_bad == StatusCode::FORBIDDEN,
                 "expected 400/403 for traversal URI {bad_uri}, got {st_bad}"
@@ -8445,9 +10812,9 @@ mod tests {
         assert!(!body_get.contains("real-portal-token"));
         assert!(!body_get.contains("super-secret-api-key"));
         let get_val: Value = serde_json::from_str(&body_get).unwrap();
-        assert_eq!(get_val["config"]["password"], "********");
-        assert_eq!(get_val["config"]["token"], "********");
-        assert_eq!(get_val["config"]["extra"]["api_key"], "********");
+        assert_eq!(get_val["config"]["password"], PLUGIN_SECRET_MASK);
+        assert_eq!(get_val["config"]["token"], PLUGIN_SECRET_MASK);
+        assert_eq!(get_val["config"]["extra"]["api_key"], PLUGIN_SECRET_MASK);
         assert_eq!(get_val["config"]["extra"]["daily_point_budget"], 30);
         let secret_set: Vec<&str> = get_val["secret_fields_set"]
             .as_array()
@@ -8483,7 +10850,7 @@ mod tests {
             );
         }
 
-        // 5. Valid PATCH updates safe fields in real config.yaml while preserving masked secrets
+        // 5. Valid PATCH updates safe fields in real config.yaml while preserving BOTH "••••••••" AND "********" masked secrets
         let (st_patch, _, body_patch) = send_req(
             &app,
             "PATCH",
@@ -8491,7 +10858,7 @@ mod tests {
             Some(&tok),
             Some(json!({
                 "name": "Dian115 Updated",
-                "password": "********",
+                "password": "••••••••",
                 "token": "",
                 "extra": {
                     "api_key": "********",
@@ -8506,6 +10873,9 @@ mod tests {
         let patch_val: Value = serde_json::from_str(&body_patch).unwrap();
         assert_eq!(patch_val["saved"], true);
         assert_eq!(patch_val["config"]["name"], "Dian115 Updated");
+        assert_eq!(patch_val["config"]["password"], PLUGIN_SECRET_MASK);
+        assert_eq!(patch_val["config"]["token"], PLUGIN_SECRET_MASK);
+        assert_eq!(patch_val["config"]["extra"]["api_key"], PLUGIN_SECRET_MASK);
         assert_eq!(patch_val["config"]["extra"]["daily_point_budget"], 50);
 
         let updated = state
@@ -8817,5 +11187,1359 @@ mod tests {
             .contains("connect-src 'none'"));
 
         state.shutdown_runtime_plugins().await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_ui_assets_reject_unauthenticated_empty_ticket_and_enforce_ticket_or_admin_auth() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let user_tok =
+            crate::auth::issue_user_token(&state.jwt_secret(), "u1", "guest", 1).unwrap();
+
+        // (a) No auth & missing/empty ?ticket= MUST be rejected with 401 on ALL UI asset routes
+        for uri in [
+            "/api/plugins/dian115/ui-assets",
+            "/api/plugins/dian115/ui-assets/index.html",
+            "/api/plugins/dian115/ui-assets/index.html?ticket=",
+            "/api/plugins/dian115/ui-assets/index.html?ticket=%20%20",
+            "/third-party-tools/plugin/dian115",
+            "/third-party-tools/plugin/dian115/index.html",
+            "/third-party-tools/plugin/115/icon.svg?ticket=",
+        ] {
+            let (st, hdr, _) = send_req(&app, "GET", uri, None, None).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "expected 401 for {uri}");
+            assert_eq!(hdr.get(CACHE_CONTROL).unwrap(), "no-store");
+        }
+        // Non-admin user JWT without ticket is also rejected with 401
+        let (st_user, _, _) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/dian115/ui-assets/index.html",
+            Some(&user_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_user, StatusCode::UNAUTHORIZED);
+
+        // (b) Invalid ticket & wrong-plugin ticket MUST be rejected with 401
+        let (st_inv, _, _) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/dian115/ui-assets/index.html?ticket=bogus-ticket-123",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_inv, StatusCode::UNAUTHORIZED);
+
+        let (st_tk, _, body_tk) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/ui-ticket",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_tk, StatusCode::OK, "body={body_tk}");
+        let ticket = serde_json::from_str::<Value>(&body_tk).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Wrong plugin ID with dian115's ticket -> 401 (and does NOT consume dian115's ticket!)
+        let (st_wrong, _, _) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/alipan/ui-assets/index.html?ticket={ticket}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_wrong, StatusCode::UNAUTHORIZED);
+
+        // (c) Valid ticket on matching plugin -> 200 OK (single-use: second reuse -> 401)
+        let (st_ok, _, body_ok) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/dian115/ui-assets/index.html?ticket={ticket}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert!(body_ok.contains("颠影资源与权益"));
+
+        let (st_reuse, _, _) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/dian115/ui-assets/index.html?ticket={ticket}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_reuse, StatusCode::UNAUTHORIZED);
+
+        // (d) Valid AdminAuth without ?ticket= -> 200 OK on both primary and alias routes
+        let (st_adm1, _, body_adm1) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/dian115/ui-assets/index.html",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_adm1, StatusCode::OK);
+        assert!(body_adm1.contains("颠影资源与权益"));
+
+        let (st_adm2, _, _) = send_req(
+            &app,
+            "GET",
+            "/third-party-tools/plugin/115/icon.svg",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_adm2, StatusCode::OK);
+    }
+
+    #[test]
+    fn p0_3_115_cookie_qr_png_url_empty_kid_account_name_and_auto_complete() {
+        let sess = QRCodeSession {
+            uid: "q_uid+123/abc".into(),
+            sign: "sig99".into(),
+            time: 1_700_000_000,
+            qrcode: "https://115.com/scan/dg-xyz".into(),
+        };
+        let start = build_p115_cookie_qr_start_payload(&sess);
+        assert_eq!(
+            start["qrcode_url"],
+            "https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=q_uid%2B123%2Fabc"
+        );
+        assert_eq!(start["qrcode_content"], "https://115.com/scan/dg-xyz");
+        assert_eq!(start["scan_url"], "https://115.com/scan/dg-xyz");
+        assert_eq!(start["result"]["qrcode"], "https://115.com/scan/dg-xyz");
+        assert_eq!(start["status"], "pending");
+
+        // Empty KID must NOT emit trailing `; KID=` or `"KID": ""`
+        let cred_no_kid = Credential {
+            uid: "12345_A1_1700".into(),
+            cid: "cid_abc".into(),
+            seid: "seid_def".into(),
+            kid: String::new(),
+        };
+        let (hdr_no_kid, parts_no_kid) = format_p115_cookie_header_and_parts(&cred_no_kid);
+        assert_eq!(hdr_no_kid, "UID=12345_A1_1700; CID=cid_abc; SEID=seid_def");
+        assert!(!hdr_no_kid.contains("KID="));
+        assert!(parts_no_kid.get("KID").is_none());
+
+        // Non-empty KID IS included cleanly
+        let cred_with_kid = Credential {
+            uid: "12345_A1_1700".into(),
+            cid: "cid_abc".into(),
+            seid: "seid_def".into(),
+            kid: "kid_777".into(),
+        };
+        let (hdr_kid, parts_kid) = format_p115_cookie_header_and_parts(&cred_with_kid);
+        assert_eq!(
+            hdr_kid,
+            "UID=12345_A1_1700; CID=cid_abc; SEID=seid_def; KID=kid_777"
+        );
+        assert_eq!(parts_kid["KID"], "kid_777");
+
+        // Completion payload & result payload include user_name and account_name
+        let comp =
+            build_p115_cookie_qr_completion_payload("sid-1", 2, "ok", &cred_no_kid, "Alice115");
+        assert_eq!(comp["status"], "completed");
+        assert_eq!(comp["result"]["user_name"], "Alice115");
+        assert_eq!(comp["result"]["account_name"], "Alice115");
+        assert_eq!(
+            comp["result"]["cookie"],
+            "UID=12345_A1_1700; CID=cid_abc; SEID=seid_def"
+        );
+        assert!(comp["result"]["cookie_parts"].get("KID").is_none());
+
+        let res_payload = build_p115_cookie_qr_result_payload("qandroid", &cred_no_kid, "Alice115");
+        assert_eq!(res_payload["ok"], true);
+        assert_eq!(res_payload["data"]["user_name"], "Alice115");
+        assert_eq!(res_payload["data"]["account_name"], "Alice115");
+        assert_eq!(
+            res_payload["data"]["cookie_str"],
+            "UID=12345_A1_1700; CID=cid_abc; SEID=seid_def"
+        );
+        assert!(res_payload["data"]["cookie"].get("KID").is_none());
+
+        // auto_complete option parsing: default true, honors nested & top-level false + app
+        assert_eq!(parse_cookie_qr_start_opts(&json!({})), (true, "web".into()));
+        assert_eq!(
+            parse_cookie_qr_start_opts(&json!({ "params": { "auto_complete": false, "app": "qandroid" } })),
+            (false, "qandroid".into())
+        );
+        assert_eq!(
+            parse_cookie_qr_start_opts(&json!({ "auto_complete": false, "app": "tv" })),
+            (false, "tv".into())
+        );
+    }
+
+    #[test]
+    fn p1_07_open115_qrcode_unwraps_nested_params_and_defaults_client_id() {
+        let mut cfg = HexgateConfig::default();
+        cfg.open_platform.client_id.clear();
+
+        // 1. Nested params.client_id (PluginAuthModal.tsx shape)
+        assert_eq!(
+            resolve_open115_qr_client_id(&json!({ "params": { "client_id": "nested_999" } }), &cfg),
+            "nested_999"
+        );
+        // 2. Top-level client_id
+        assert_eq!(
+            resolve_open115_qr_client_id(&json!({ "client_id": "top_888" }), &cfg),
+            "top_888"
+        );
+        // 3. Blank/omitted with empty config -> defaults to 100195135 (never 400!)
+        assert_eq!(
+            resolve_open115_qr_client_id(&json!({ "params": {} }), &cfg),
+            "100195135"
+        );
+        assert_eq!(
+            resolve_open115_qr_client_id(&json!({ "params": { "client_id": "   " } }), &cfg),
+            "100195135"
+        );
+        // 4. Config fallback when request omits client_id
+        cfg.open_platform.client_id = "cfg_cid_777".into();
+        assert_eq!(
+            resolve_open115_qr_client_id(&json!({ "params": {} }), &cfg),
+            "cfg_cid_777"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_08_115_share_list_and_share_transfer_actions_end_to_end() {
+        // 1. Unit verify share link parser formats
+        assert_eq!(
+            parse_115_share_link_with_fallback("https://115.com/s/sw3abc?password=ab12", "", "")
+                .unwrap(),
+            ("sw3abc".into(), "ab12".into())
+        );
+        assert_eq!(
+            parse_115_share_link_with_fallback("https://115cdn.com/s/sw9xyz#9988", "", "").unwrap(),
+            ("sw9xyz".into(), "9988".into())
+        );
+        assert_eq!(
+            parse_115_share_link_with_fallback("115.com/s/sw7kkk 提取码：z1x2", "", "").unwrap(),
+            ("sw7kkk".into(), "z1x2".into())
+        );
+        assert_eq!(
+            parse_115_share_link_with_fallback("", "swDirect", "rc99").unwrap(),
+            ("swDirect".into(), "rc99".into())
+        );
+        assert!(parse_115_share_link_with_fallback("not-a-link", "", "").is_err());
+
+        // 2. End-to-end HTTP test via mock 115 share_snap + share_receive + dir endpoints
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let receive_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let receive_calls_srv = receive_calls.clone();
+
+        let (mock_base, recorded) = spawn_mock_http(move |_method, path, _body| {
+            if path.starts_with("/share/snap") {
+                if path.contains("cid=dir100") {
+                    return (
+                        200,
+                        "application/json",
+                        json!({
+                            "state": true,
+                            "data": {
+                                "count": 1,
+                                "list": [
+                                    { "fid": "f200", "pid": "dir100", "n": "Ep01.mkv", "s": 4096, "fc": 1, "sha": "SHA200" }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                return (
+                    200,
+                    "application/json",
+                    json!({
+                        "state": true,
+                        "data": {
+                            "count": 2,
+                            "shareinfo": { "share_title": "Test Share" },
+                            "list": [
+                                { "cid": "dir100", "pid": "0", "n": "Season 01", "s": 0, "fc": 0 },
+                                { "fid": "f101", "pid": "0", "n": "Movie.mkv", "s": 2048, "fc": 1, "sha": "SHA101" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/files/getid") {
+                return (
+                    200,
+                    "application/json",
+                    json!({ "state": true, "id": "dst999" }).to_string(),
+                );
+            }
+            if path.starts_with("/share/receive") {
+                let n = receive_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    return (200, "application/json", json!({ "state": true }).to_string());
+                }
+                return (
+                    200,
+                    "application/json",
+                    json!({ "state": false, "errno": 4200045, "error": "文件已接收" }).to_string(),
+                );
+            }
+            (404, "application/json", json!({ "state": false }).to_string())
+        })
+        .await;
+
+        // Seed 115 cookie account in config & re-point driver endpoints to mock server
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.cookies.main_cookies.push(hexgate_core::config::CookieAccount {
+                name: "main-test".into(),
+                cookie: "UID=1001_A1_1700; CID=cid1; SEID=seid1".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+            state.sync_runtime_from_config().unwrap();
+        }
+        let drv = state
+            .pool115
+            .primary_driver()
+            .expect("115 primary driver must be active");
+        let mut eps = drv.client().api_endpoints();
+        eps.share_snap = format!("{mock_base}/share/snap");
+        eps.share_receive = format!("{mock_base}/share/receive");
+        eps.dir_name_2_cid = format!("{mock_base}/files/getid");
+        drv.client().set_api_endpoints(eps);
+
+        // Missing link -> 400
+        let (st_bad, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/share_list",
+            Some(&tok),
+            Some(json!({ "params": {} })),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+        // share_list returns recursive items
+        let (st_list, _, body_list) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/share_list",
+            Some(&tok),
+            Some(json!({
+                "params": {
+                    "link": "https://115.com/s/swtest1?password=abcd",
+                    "max_depth": 4
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "share_list body={body_list}");
+        let list_val: Value = serde_json::from_str(&body_list).unwrap();
+        assert_eq!(list_val["ok"], true);
+        assert_eq!(list_val["data"]["share_code"], "swtest1");
+        assert_eq!(list_val["data"]["receive_code"], "abcd");
+        let files = list_val["data"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3, "expected root dir + root file + nested file: {files:?}");
+        assert!(files.iter().any(|f| f["id"] == "f200" && f["path"] == "/Season 01/Ep01.mkv"));
+
+        // share_transfer transfers root items into /待整理 -> dst999
+        let (st_tr1, _, body_tr1) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/share_transfer",
+            Some(&tok),
+            Some(json!({
+                "params": {
+                    "link": "https://115.com/s/swtest1?password=abcd",
+                    "save_path": "/待整理"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_tr1, StatusCode::OK, "share_transfer body={body_tr1}");
+        let tr1: Value = serde_json::from_str(&body_tr1).unwrap();
+        assert_eq!(tr1["ok"], true);
+        assert_eq!(tr1["data"]["dst_dir_id"], "dst999");
+        assert_eq!(tr1["data"]["already_received"], false);
+        assert_eq!(tr1["data"]["requested_files"], 2);
+        let top: Vec<&str> = tr1["data"]["top_level"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(top, vec!["Movie.mkv", "Season 01"]);
+
+        // Second share_transfer hitting 4200045 -> ok=true with already_received=true
+        let (st_tr2, _, body_tr2) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/share_transfer",
+            Some(&tok),
+            Some(json!({
+                "params": {
+                    "share_code": "swtest1",
+                    "receive_code": "abcd",
+                    "save_path": "/待整理",
+                    "file_ids": ["f101"],
+                    "file_names": ["Movie.mkv"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_tr2, StatusCode::OK, "share_transfer 2 body={body_tr2}");
+        let tr2: Value = serde_json::from_str(&body_tr2).unwrap();
+        assert_eq!(tr2["ok"], true);
+        assert_eq!(tr2["data"]["already_received"], true);
+        assert_eq!(tr2["data"]["top_level"], json!(["Movie.mkv"]));
+        assert!(recorded.lock().unwrap().iter().any(|(_, p, _)| p.starts_with("/share/receive")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_28_oauth_poll_result_failed_status_uds_callback_and_persist_extra() {
+        use tokio::net::UnixListener;
+
+        let (dir, state, app, tok) = test_app_and_token().await;
+
+        // Seed built-in alipan instance + external mockoauth instance
+        {
+            let mut cfg = state.config.read().clone();
+            let mut ali_extra = BTreeMap::new();
+            ali_extra.insert("client_id".into(), serde_yaml_ng::Value::String("cid-1".into()));
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "ali-p28".into(),
+                name: "Ali P28".into(),
+                category: "storage".into(),
+                plugin_type: "alipan".into(),
+                enabled: true,
+                extra: ali_extra,
+                ..Default::default()
+            });
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "ext-oauth-1".into(),
+                name: "Ext OAuth".into(),
+                category: "storage".into(),
+                plugin_type: "mockoauth".into(),
+                enabled: true,
+                extra: BTreeMap::new(),
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // (a)+(b) Built-in OAuth start -> pending poll -> failed callback -> poll MUST return "failed" (never "completed") + top-level `result`
+        let (st_s, _, body_s) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/alipan/oauth/start",
+            Some(&tok),
+            Some(json!({ "instance_id": "ali-p28" })),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK, "body={body_s}");
+        let st_tok = serde_json::from_str::<Value>(&body_s).unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (st_pend, _, body_pend) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/alipan/auth/oauth/status?session_id={st_tok}"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_pend, StatusCode::OK, "body={body_pend}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_pend).unwrap()["status"],
+            "pending"
+        );
+
+        let (st_err_cb, _, _) = send_req(
+            &app,
+            "GET",
+            &format!(
+                "/api/plugins/alipan/oauth/callback?state={st_tok}&error=access_denied&error_description=User%20cancelled"
+            ),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_err_cb, StatusCode::BAD_REQUEST);
+
+        let (st_fail_poll, _, body_fail_poll) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/alipan/auth/oauth/status?session_id={st_tok}"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_fail_poll, StatusCode::OK, "body={body_fail_poll}");
+        let fail_json: Value = serde_json::from_str(&body_fail_poll).unwrap();
+        assert_eq!(fail_json["status"], "failed");
+        assert_eq!(fail_json["result"]["ok"], false);
+        assert_eq!(fail_json["result"]["error"], "access_denied");
+        assert!(fail_json["message"].as_str().unwrap().contains("User cancelled"));
+
+        // (c)+(d) External UDS plugin OAuth callback forwarding + automatic persist_extra persistence
+        let sock_path = dir.path().join("mock_oauth.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let cb_received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cb_rec_srv = cb_received.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let rec = cb_rec_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let body_val: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let resp_body = if first_line.starts_with("GET /v1/health") {
+                        json!({
+                            "status": "ok",
+                            "plugin_id": "mockoauth",
+                            "api_version": "vfs.v1",
+                            "boot_id": "boot-mockoauth-1"
+                        })
+                    } else if first_line.starts_with("GET /v1/manifest") {
+                        json!({
+                            "id": "mockoauth",
+                            "category": "storage",
+                            "display_name": "Mock OAuth Plugin",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1",
+                            "auth_flows": [
+                                {
+                                    "id": "web_oauth",
+                                    "title": "Web OAuth",
+                                    "kind": "oauth",
+                                    "callback_action": "finish_custom_oauth"
+                                }
+                            ],
+                            "config_schema": {
+                                "fields": [
+                                    { "key": "oauth_token", "label": "OAuth Token", "type": "password", "secret": true },
+                                    { "key": "account_uid", "label": "Account UID", "type": "text" }
+                                ]
+                            }
+                        })
+                    } else if first_line.starts_with("POST /v1/actions/finish_custom_oauth") {
+                        rec.lock().unwrap().push(body_val.clone());
+                        json!({
+                            "ok": true,
+                            "message": "外置插件 OAuth 完成",
+                            "data": {
+                                "instance_id": "ext-oauth-1",
+                                "oauth_token": "ext_live_tok_555",
+                                "persist_extra": {
+                                    "oauth_token": "ext_live_tok_555",
+                                    "account_uid": "uid_42",
+                                    "disallowed_field": "should_be_ignored"
+                                }
+                            }
+                        })
+                    } else if first_line.starts_with("GET /v1/auth/web_oauth/status") {
+                        json!({
+                            "session_id": "uds-sess-1",
+                            "status": "completed",
+                            "result": {
+                                "instance_id": "ext-oauth-1",
+                                "oauth_token": "ext_live_tok_555",
+                                "persist_extra": {
+                                    "account_uid": "uid_polled_99"
+                                }
+                            }
+                        })
+                    } else {
+                        json!({ "ok": true })
+                    }
+                    .to_string();
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        state
+            .plugin_host
+            .attach_socket("mockoauth", &sock_path)
+            .await
+            .unwrap();
+
+        // Hit external OAuth callback URL with session path param & query aliases
+        let (st_uds_cb, _, html_uds) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/mockoauth/oauth/callback/uds-sess-1?code=ext_code&token=qtok&user_id=u42",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_uds_cb, StatusCode::OK, "html={html_uds}");
+        assert!(html_uds.contains("外置插件 OAuth 完成"));
+        assert!(html_uds.contains("自动回传并保存"));
+
+        // Verify UDS plugin received forwarded callback with normalized aliases
+        {
+            let got = cb_received.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            let params = &got[0]["params"];
+            assert_eq!(params["session_id"], "uds-sess-1");
+            assert_eq!(params["code"], "ext_code");
+            assert_eq!(params["access_token"], "qtok");
+            assert_eq!(params["userid"], "u42");
+        }
+
+        // Verify persist_extra persisted allowed fields into config.yaml and filtered unknown keys
+        {
+            let cfg = state.config.read().clone();
+            let inst = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "ext-oauth-1")
+                .unwrap();
+            assert_eq!(extra_str(inst, "oauth_token"), "ext_live_tok_555");
+            assert_eq!(extra_str(inst, "account_uid"), "uid_42");
+            assert!(
+                extra_str(inst, "disallowed_field").is_empty(),
+                "disallowed_field must not be persisted outside manifest schema"
+            );
+            let disk_yaml = std::fs::read_to_string(&state.config_path).unwrap();
+            assert!(disk_yaml.contains("ext_live_tok_555"));
+        }
+
+        // Verify UDS auth poll also returns top-level `result` and auto-persists `persist_extra`
+        let (st_uds_poll, _, body_uds_poll) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/mockoauth/auth/web_oauth/status?session_id=uds-sess-1",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_uds_poll, StatusCode::OK, "body={body_uds_poll}");
+        let uds_poll: Value = serde_json::from_str(&body_uds_poll).unwrap();
+        assert_eq!(uds_poll["status"], "completed");
+        assert_eq!(uds_poll["result"]["persisted"], true);
+        let cfg_after_poll = state.config.read().clone();
+        let inst_after = cfg_after_poll
+            .plugins
+            .instances
+            .iter()
+            .find(|i| i.id == "ext-oauth-1")
+            .unwrap();
+        assert_eq!(extra_str(inst_after, "account_uid"), "uid_polled_99");
+
+        state.shutdown_runtime_plugins().await;
+    }
+
+    #[tokio::test]
+    async fn p1_29_package_check_update_and_upgrade_use_live_system_proxy() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        // 1. Verify resolve_package_proxy_opts tracks live config.system.proxy mutations
+        assert_eq!(resolve_package_proxy_opts(&state, None), (false, None));
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.system.proxy = "http://127.0.0.1:19999".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+        assert_eq!(
+            resolve_package_proxy_opts(&state, None),
+            (true, Some("http://127.0.0.1:19999".into()))
+        );
+        assert_eq!(resolve_package_proxy_opts(&state, Some(false)), (false, None));
+
+        // 2. Seed an installed.json manifest_url record and verify check-update uses live proxy
+        let host_plat = crate::pluginhost::host_platform();
+        let manifest_json = json!({
+            "schema": crate::pluginhost::PLUGIN_PACKAGE_SCHEMA_V1,
+            "id": "demo-live-proxy",
+            "category": "source",
+            "display_name": "Demo Live Proxy",
+            "version": "2.0.0",
+            "api_version": "vfs.v1",
+            "artifacts": {
+                host_plat: {
+                    "url": "./demo.bin",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "size": 128
+                }
+            }
+        })
+        .to_string();
+        let (mock_base, _) = spawn_mock_http(move |_m, path, _b| {
+            if path == "/manifest.json" {
+                (200, "application/json", manifest_json.clone())
+            } else {
+                (404, "text/plain", "not found".into())
+            }
+        })
+        .await;
+
+        let install_root = std::path::PathBuf::from(state.plugin_installer.host_info().install_root);
+        std::fs::create_dir_all(&install_root).unwrap();
+        let installed_meta = json!({
+            "version": 1,
+            "plugins": {
+                "demo-live-proxy": {
+                    "id": "demo-live-proxy",
+                    "category": "source",
+                    "display_name": "Demo Live Proxy",
+                    "version": "1.0.0",
+                    "api_version": "vfs.v1",
+                    "binary_name": "hexgate-source-demo-live-proxy",
+                    "binary_path": install_root.join("sources/demo-live-proxy").to_string_lossy(),
+                    "sha256": "aaa",
+                    "source_url": format!("{mock_base}/manifest.json"),
+                    "install_method": "manifest_url",
+                    "installed_at": "2026-12-26T00:00:00Z",
+                    "updated_at": "2026-12-26T00:00:00Z"
+                }
+            }
+        });
+        std::fs::write(
+            install_root.join("installed.json"),
+            serde_json::to_string_pretty(&installed_meta).unwrap(),
+        )
+        .unwrap();
+
+        // With use_proxy=false (direct), check-update succeeds against local mock manifest
+        let (st_direct, _, body_direct) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/demo-live-proxy/check-update",
+            Some(&tok),
+            Some(json!({ "use_proxy": false })),
+        )
+        .await;
+        assert_eq!(st_direct, StatusCode::OK, "body={body_direct}");
+        let direct_val: Value = serde_json::from_str(&body_direct).unwrap();
+        assert_eq!(direct_val["has_update"], true);
+        assert_eq!(direct_val["latest_version"], "2.0.0");
+
+        // With live invalid proxy URL in config.system.proxy + default use_proxy, check-update MUST attempt live proxy and fail rather than ignoring config.system.proxy!
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.system.proxy = "http://127.0.0.1:1".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+        let (st_proxied, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/demo-live-proxy/check-update",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_ne!(
+            st_proxied,
+            StatusCode::OK,
+            "check-update must honor live config.system.proxy instead of silently bypassing it"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_30_dian115_full_ui_and_normalized_console_actions() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        // 1. Embedded dian115 UI is the complete 1,117-line Go console
+        let (st_ui, _, html_ui) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/dian115/ui-assets/index.html",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_ui, StatusCode::OK);
+        assert!(
+            html_ui.lines().count() >= 1100,
+            "expected full 1117-line Go dian115 UI, got {} lines",
+            html_ui.lines().count()
+        );
+        for marker in [
+            "list_big_packages",
+            "big_package_detail",
+            "list_collections",
+            "collection_detail",
+            "unlock_share",
+            "create_subscription",
+            "submit_link",
+            "media_summary",
+            "total_big_package_remaining",
+        ] {
+            assert!(html_ui.contains(marker), "dian115 UI missing {marker}");
+        }
+
+        // 2. Mock MADREEL portal API (including browser-challenge + Set-Cookie browser-session) to exercise ALL console actions end-to-end
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_base = format!("http://{addr}");
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let rec_clone = recorded.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let rec = rec_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = hdr.split("\r\n");
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_owned();
+                    let path = parts.next().unwrap_or("/").to_owned();
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let n = match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .into_owned();
+                    rec.lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), body));
+
+                    let (status, extra_hdr, resp_body) = if path == "/api/portal/auth/browser-challenge" {
+                        (
+                            200,
+                            "",
+                            json!({ "code": "ok", "proof": "mock-browser-proof", "ttl": 300 }).to_string(),
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            200,
+                            "Set-Cookie: __Host-portal_browser=mock_browser_sess; Path=/\r\n",
+                            json!({ "code": "ok", "session_id": "bs-1", "ttl": 300 }).to_string(),
+                        )
+                    } else if path == "/api/portal/auth/policy" || path == "/api/portal/policy" {
+                        (
+                            200,
+                            "",
+                            json!({ "code": "ok", "turnstile_enabled": false }).to_string(),
+                        )
+                    } else if path == "/api/portal/me" {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "unlock_count": 12,
+                                "user": { "id": 7, "username": "neo", "nickname": "Neo", "points": 250, "vip": true, "consecutive_signin": 5 }
+                            })
+                            .to_string(),
+                        )
+                    } else if path == "/api/portal/me/entitlements" {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "entitlements": {
+                                    "membership": "member",
+                                    "growth": { "level": 4, "name": "影迷", "xp": 320, "elder": false, "signin_days": 20, "age_days": 100 },
+                                    "benefits": { "unlock_daily": 20, "big_package_daily": 2, "api_daily": 500, "api_minute": 30 },
+                                    "usage": { "date": "2026-12-26", "unlocks": 5, "big_package_unlocks": 1, "api_calls": 10 },
+                                    "remaining": { "unlock_daily": 15, "big_package_daily": 1, "api_daily": 490 },
+                                    "resets_at": "2026-12-27T00:00:00+08:00"
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/api/portal/resources?") {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "total": 1,
+                                "page": 1,
+                                "size": 16,
+                                "items": [{
+                                    "has_chn_sub": true,
+                                    "is_unlocked": false,
+                                    "max_size_bytes": 536870912000_i64,
+                                    "max_size_human": "500 GB",
+                                    "min_unlock_cost": 120,
+                                    "share_count": 2,
+                                    "resource": {
+                                        "id": 88,
+                                        "title": "Studio Ghibli Complete 4K",
+                                        "description": "Remux Pack",
+                                        "poster_url": "https://img/ghibli.jpg",
+                                        "unlock_count": 42,
+                                        "view_count": 300
+                                    }
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/api/portal/resource-detail") {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "resource": {
+                                    "id": 88,
+                                    "kind": "big_package",
+                                    "title": "Studio Ghibli Complete 4K",
+                                    "description": "Remux Pack",
+                                    "default_unlock_cost": 120,
+                                    "unlock_count": 42,
+                                    "view_count": 300
+                                },
+                                "shares": [{
+                                    "id": 501,
+                                    "resource_id": 88,
+                                    "status": "active",
+                                    "share_kind": "115",
+                                    "title_override": "Ghibli 4K Pack",
+                                    "unlock_cost": 120,
+                                    "is_unlocked": false,
+                                    "total_size_human": "500 GB",
+                                    "has_chinese_subtitle": true,
+                                    "subtitle_label": "简繁中字"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/api/portal/collections?") {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "total": 1,
+                                "page": 1,
+                                "size": 30,
+                                "items": [{
+                                    "id": 7,
+                                    "title": "Top Sci-Fi 4K",
+                                    "description": "Curated Sci-Fi",
+                                    "item_count": 2,
+                                    "unlock_count": 99,
+                                    "follower_count": 33,
+                                    "owner_nickname": "Curator"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if path == "/api/portal/collections/7" {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "collection": {
+                                    "id": 7,
+                                    "title": "Top Sci-Fi 4K",
+                                    "description": "Curated Sci-Fi",
+                                    "item_count": 2,
+                                    "unlock_count": 99,
+                                    "follower_count": 33,
+                                    "owner_nickname": "Curator"
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if path == "/api/portal/collections/7/items" {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "items": [
+                                    {
+                                        "item_id": 1,
+                                        "resource_id": 201,
+                                        "share_id": 901,
+                                        "tmdb_id": 438631,
+                                        "media_type": "movie",
+                                        "resource_title": "Dune",
+                                        "resource_year": 2021,
+                                        "file_name": "Dune.2021.2160p.mkv",
+                                        "size_human": "60 GB",
+                                        "unlock_cost": 10,
+                                        "is_unlocked": false,
+                                        "status": "active"
+                                    },
+                                    {
+                                        "item_id": 2,
+                                        "resource_id": 202,
+                                        "share_id": 902,
+                                        "tmdb_id": 1396,
+                                        "media_type": "tv",
+                                        "resource_title": "Breaking Bad",
+                                        "resource_year": 2008,
+                                        "season": 1,
+                                        "seasons": [1, 2],
+                                        "title_override": "Breaking Bad S01-S02 4K",
+                                        "unlock_cost": 5,
+                                        "is_unlocked": false,
+                                        "status": "active"
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else if path == "/api/portal/unlock" {
+                        (
+                            200,
+                            "",
+                            json!({
+                                "code": "ok",
+                                "payload": {
+                                    "url_115": "https://115cdn.com/s/swghibli?password=9999",
+                                    "receive_code": "9999",
+                                    "share_kind": "115"
+                                },
+                                "unlock": { "cost_points": 120, "already": false }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (404, "", json!({ "code": "not_found" }).to_string())
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(raw.as_bytes()).await;
+                    let _ = socket.write_all(resp_body.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "dian115-ui-test".into(),
+                name: "Dian115 Console".into(),
+                category: "source".into(),
+                plugin_type: "dian115".into(),
+                enabled: true,
+                base_url: mock_base.clone(),
+                token: "portal_token=test_tok".into(),
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // entitlements
+        let (st_e, _, body_e) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/instances/dian115-ui-test/actions/entitlements",
+            Some(&tok),
+            Some(json!({ "params": { "force": true } })),
+        )
+        .await;
+        assert_eq!(st_e, StatusCode::OK, "entitlements={body_e}");
+        let ev: Value = serde_json::from_str(&body_e).unwrap();
+        assert_eq!(ev["data"]["total_points"], 250);
+        assert_eq!(ev["data"]["total_unlock_remaining"], 15);
+        assert_eq!(ev["data"]["total_unlock_limit"], 20);
+        assert_eq!(ev["data"]["total_big_package_remaining"], 1);
+        assert_eq!(ev["data"]["total_big_package_limit"], 2);
+        assert_eq!(ev["data"]["accounts"][0]["entitlements"]["level_name"], "影迷");
+        assert_eq!(
+            ev["data"]["accounts"][0]["entitlements"]["unlock_daily_remaining"],
+            15
+        );
+
+        // list_big_packages (including cost_range & size_range translation + flattened resource fields)
+        let (st_bp, _, body_bp) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/instances/dian115-ui-test/actions/list_big_packages",
+            Some(&tok),
+            Some(json!({ "params": { "q": "Ghibli", "cost_range": "100-199", "size_range": "500-1024" } })),
+        )
+        .await;
+        assert_eq!(st_bp, StatusCode::OK, "list_big_packages={body_bp}");
+        let bpv: Value = serde_json::from_str(&body_bp).unwrap();
+        assert_eq!(bpv["data"]["total"], 1);
+        assert_eq!(bpv["data"]["items"][0]["resource_id"], 88);
+        assert_eq!(bpv["data"]["items"][0]["title"], "Studio Ghibli Complete 4K");
+        assert_eq!(bpv["data"]["items"][0]["min_unlock_cost"], 120);
+        assert!(recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p, _)| p.contains("min_cost=100") && p.contains("max_cost=199") && p.contains("min_size_gb=500")));
+
+        // big_package_detail (resource.resource_id + shares[*].share_id & title)
+        let (st_bpd, _, body_bpd) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/instances/dian115-ui-test/actions/big_package_detail",
+            Some(&tok),
+            Some(json!({ "params": { "resource_id": 88 } })),
+        )
+        .await;
+        assert_eq!(st_bpd, StatusCode::OK, "big_package_detail={body_bpd}");
+        let bpdv: Value = serde_json::from_str(&body_bpd).unwrap();
+        assert_eq!(bpdv["data"]["resource"]["resource_id"], 88);
+        assert_eq!(bpdv["data"]["shares"][0]["share_id"], 501);
+        assert_eq!(bpdv["data"]["shares"][0]["title"], "Ghibli 4K Pack");
+        assert_eq!(bpdv["data"]["shares"][0]["is_big_package"], true);
+
+        // list_collections (items_range translation)
+        let (st_lc, _, body_lc) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/instances/dian115-ui-test/actions/list_collections",
+            Some(&tok),
+            Some(json!({ "params": { "items_range": "1-9" } })),
+        )
+        .await;
+        assert_eq!(st_lc, StatusCode::OK, "list_collections={body_lc}");
+        let lcv: Value = serde_json::from_str(&body_lc).unwrap();
+        assert_eq!(lcv["data"]["items"][0]["id"], 7);
+        assert_eq!(lcv["data"]["items"][0]["title"], "Top Sci-Fi 4K");
+
+        // collection_detail (unwrapped collection + items + deduplicated media_summary for batch subscribe)
+        let (st_cd, _, body_cd) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/instances/dian115-ui-test/actions/collection_detail",
+            Some(&tok),
+            Some(json!({ "params": { "collection_id": 7 } })),
+        )
+        .await;
+        assert_eq!(st_cd, StatusCode::OK, "collection_detail={body_cd}");
+        let cdv: Value = serde_json::from_str(&body_cd).unwrap();
+        assert_eq!(cdv["data"]["collection"]["title"], "Top Sci-Fi 4K");
+        assert_eq!(cdv["data"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(cdv["data"]["items"][0]["display_title"], "Dune.2021.2160p.mkv");
+        let summary = cdv["data"]["media_summary"].as_array().unwrap();
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0]["tmdb_id"], 438631);
+        assert_eq!(summary[0]["media_type"], "movie");
+        assert_eq!(summary[1]["tmdb_id"], 1396);
+        assert_eq!(summary[1]["media_type"], "tv");
+        assert_eq!(summary[1]["seasons"], json!([1, 2]));
+
+        // unlock_share
+        let (st_u, _, body_u) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/dian115/instances/dian115-ui-test/actions/unlock_share",
+            Some(&tok),
+            Some(json!({ "params": { "share_id": 501, "resource_id": 88, "is_big_package": true } })),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::OK, "unlock_share={body_u}");
+        let uv: Value = serde_json::from_str(&body_u).unwrap();
+        assert_eq!(uv["ok"], true);
+        assert!(uv["data"]["url"].as_str().unwrap().contains("swghibli"));
+    }
+
+    #[tokio::test]
+    async fn p1_32_pt_save_and_cookie_sync_trigger_rss_discovery() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let (pt_mock, _) = spawn_mock_http(|_m, path, _b| {
+            if path.contains("usercp.php") {
+                (
+                    200,
+                    "text/html; charset=utf-8",
+                    "<html><body>Passkey: abcdef0123456789abcdef0123456789</body></html>".into(),
+                )
+            } else {
+                (200, "text/html; charset=utf-8", "<html>ok</html>".into())
+            }
+        })
+        .await;
+
+        // 1. Creating an enabled NexusPHP PT instance with Cookie automatically triggers RSS discovery
+        let (st_create, _, body_create) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-auto-create",
+                "name": "PT Auto Create",
+                "plugin_type": "pt",
+                "enabled": true,
+                "base_url": pt_mock,
+                "token": "c_secure_uid=10; c_secure_pass=xyz",
+                "extra": {
+                    "site_id": "hdsky",
+                    "driver": "nexusphp"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::OK, "create body={body_create}");
+        let cfg_after_create = state.config.read().clone();
+        let created = cfg_after_create
+            .plugins
+            .instances
+            .iter()
+            .find(|i| i.id == "pt-auto-create")
+            .unwrap();
+        assert_eq!(
+            extra_str(created, "passkey"),
+            "abcdef0123456789abcdef0123456789"
+        );
+        assert!(extra_str(created, "auto_rss_url")
+            .contains("passkey=abcdef0123456789abcdef0123456789"));
+
+        // 2. Updating a PT instance (adding Cookie when passkey/auto_rss_url blank) triggers RSS discovery
+        let (st_seed, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-auto-update",
+                "name": "PT Auto Update",
+                "plugin_type": "pt",
+                "enabled": true,
+                "base_url": pt_mock,
+                "token": "",
+                "extra": {
+                    "site_id": "hdsky",
+                    "driver": "nexusphp"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_seed, StatusCode::OK);
+        assert!(extra_str(
+            state
+                .config
+                .read()
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "pt-auto-update")
+                .unwrap(),
+            "auto_rss_url"
+        )
+        .is_empty());
+
+        let (st_upd, _, body_upd) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/pt/instances/pt-auto-update",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-auto-update",
+                "name": "PT Auto Update",
+                "plugin_type": "pt",
+                "enabled": true,
+                "base_url": pt_mock,
+                "token": "c_secure_uid=20; c_secure_pass=uvw",
+                "extra": {
+                    "site_id": "hdsky",
+                    "driver": "nexusphp"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_upd, StatusCode::OK, "update body={body_upd}");
+        let updated = state
+            .config
+            .read()
+            .plugins
+            .instances
+            .iter()
+            .find(|i| i.id == "pt-auto-update")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            extra_str(&updated, "passkey"),
+            "abcdef0123456789abcdef0123456789"
+        );
+        assert!(extra_str(&updated, "auto_rss_url")
+            .contains("passkey=abcdef0123456789abcdef0123456789"));
+
+        // 3. PT sync_cookie plugin action saves cookie and triggers RSS discovery
+        let (st_seed3, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-auto-sync",
+                "name": "PT Auto Sync",
+                "plugin_type": "pt",
+                "enabled": true,
+                "base_url": pt_mock,
+                "token": "",
+                "extra": {
+                    "site_id": "hdsky",
+                    "driver": "nexusphp"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_seed3, StatusCode::OK);
+
+        let (st_sync, _, body_sync) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances/pt-auto-sync/actions/sync_cookie",
+            Some(&tok),
+            Some(json!({ "params": { "cookie": "c_secure_uid=30; c_secure_pass=kkk" } })),
+        )
+        .await;
+        assert_eq!(st_sync, StatusCode::OK, "sync_cookie body={body_sync}");
+        let sync_val: Value = serde_json::from_str(&body_sync).unwrap();
+        assert_eq!(sync_val["data"]["synced"], true);
+        assert_eq!(sync_val["data"]["rss_discovered"], true);
+        assert!(sync_val["data"]["auto_rss_url"]
+            .as_str()
+            .unwrap()
+            .contains("passkey=abcdef0123456789abcdef0123456789"));
     }
 }

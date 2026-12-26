@@ -63,7 +63,7 @@ pub use localtask::{
 pub use media_context::{
     normalized_media_type, LockedMediaContext, MediaContext, MediaHint, MediaIdentityMode,
     MediaOrigin, MEDIA_ERROR_CONTEXT_INVALID, MEDIA_ERROR_EPISODE_PARSE, MEDIA_ERROR_IDENTITY,
-    MEDIA_ERROR_TMDB_CONFLICT, MEDIA_ERROR_TYPE_CONFLICT,
+    MEDIA_ERROR_SNAPSHOT_MISSING, MEDIA_ERROR_TMDB_CONFLICT, MEDIA_ERROR_TYPE_CONFLICT,
 };
 pub use metadata::{
     render_episode_nfo, render_season_nfo, render_show_or_movie_nfo, MetadataScrapeReport,

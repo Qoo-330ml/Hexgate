@@ -22,13 +22,13 @@ mod plugins;
 use std::path::PathBuf;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS, CACHE_CONTROL, CONTENT_TYPE,
-    ORIGIN, VARY,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, VARY,
 };
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -224,6 +224,9 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
         ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"),
     );
+    if is_preflight {
+        hdrs.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+    }
 
     resp
 }
@@ -299,7 +302,10 @@ fn detect_web_dist_dir() -> Option<PathBuf> {
         .find(|c| c.join("index.html").is_file())
 }
 
-/// Resolve and ensure the user avatar directory (`HEXGATE_AVATARS_DIR` or `<config_dir>/avatars`).
+/// Resolve and ensure the user avatar directory matching Go `internal/server/static.go` priority:
+/// 1. Explicit `HEXGATE_AVATARS_DIR` env override
+/// 2. `<config_dir>/avatars` (Go `filepath.Join(filepath.Dir(configPath), "avatars")`)
+/// 3. Legacy fallback `data/uploads/avatars` (if present) or `data/avatars` only when `config_path` has no parent dir.
 fn ensure_avatars_dir(state: &AppState) -> PathBuf {
     if let Ok(env_dir) = std::env::var("HEXGATE_AVATARS_DIR")
         && !env_dir.trim().is_empty()
@@ -308,18 +314,118 @@ fn ensure_avatars_dir(state: &AppState) -> PathBuf {
         let _ = std::fs::create_dir_all(&p);
         return p;
     }
+    if let Some(parent) = state
+        .config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let dir = parent.join("avatars");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let legacy = PathBuf::from("data/uploads/avatars");
     if legacy.is_dir() {
         return legacy;
     }
-    let dir = state
-        .config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join("avatars"))
-        .unwrap_or_else(|| PathBuf::from("data/avatars"));
+    let dir = PathBuf::from("data/avatars");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+fn is_safe_single_avatar_filename(raw_uri_path: &str, extracted_path: &str) -> bool {
+    let raw_suffix = raw_uri_path
+        .strip_prefix("/uploads/avatars/")
+        .unwrap_or("");
+    if raw_suffix.is_empty()
+        || raw_suffix == "."
+        || raw_suffix == ".."
+        || raw_suffix.contains('/')
+        || raw_suffix.contains('\\')
+        || raw_suffix.contains("..")
+    {
+        return false;
+    }
+    let raw_low = raw_suffix.to_ascii_lowercase();
+    if raw_low.contains("%2f") || raw_low.contains("%5c") || raw_low.contains("%00") {
+        return false;
+    }
+
+    let filename = extracted_path.trim();
+    !(filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains("..")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0'))
+}
+
+fn avatar_content_type(filename: &str) -> &'static str {
+    let low = filename.to_ascii_lowercase();
+    if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".gif") {
+        "image/gif"
+    } else if low.ends_with(".avif") {
+        "image/avif"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Strictly single-segment avatar file handler matching Go `serveUploadedAvatar` (`GET /uploads/avatars/:filename`).
+/// Rejects nested subpaths, encoded slashes, parent traversal (`..`), directories, and escaping symlinks with `404`.
+async fn serve_uploaded_avatar(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    AxumPath(path_param): AxumPath<String>,
+) -> Response {
+    if !is_safe_single_avatar_filename(uri.path(), &path_param) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let filename = path_param.trim();
+    let avatars_dir = ensure_avatars_dir(&state);
+    let Ok(canonical_dir) = tokio::fs::canonicalize(&avatars_dir).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let candidate = canonical_dir.join(filename);
+    let Ok(canonical_file) = tokio::fs::canonicalize(&candidate).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if canonical_file.parent() != Some(canonical_dir.as_path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(meta) = tokio::fs::metadata(&canonical_file).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !meta.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let content_type = avatar_content_type(filename);
+    let len_str = meta.len().to_string();
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        let Ok(bytes) = tokio::fs::read(&canonical_file).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        Body::from(bytes)
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, len_str)
+        .header(CACHE_CONTROL, "public, max-age=86400")
+        .header("x-content-type-options", "nosniff")
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Build the strictly isolated `:2083` Playback + Emby Reverse Proxy router (P0-03).
@@ -415,8 +521,11 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
             get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),
         );
 
-    let avatars_dir = ensure_avatars_dir(&state);
-    router = router.nest_service("/uploads/avatars", ServeDir::new(avatars_dir));
+    let _ = ensure_avatars_dir(&state);
+    router = router.route(
+        "/uploads/avatars/{*path}",
+        get(serve_uploaded_avatar).head(serve_uploaded_avatar),
+    );
 
     if let Some(dir) = spa_dir {
         let index_html = dir.join("index.html");
@@ -448,4 +557,168 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
         .layer(middleware::from_fn(cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hexgate_db::Database;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn cors_preflight_sets_access_control_max_age_600() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = build_router_with_spa_dir(state, None);
+
+        // PT extension preflight
+        let pt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/pt/extension/ping")
+                    .header(ORIGIN, "chrome-extension://abcdefghijklmnop")
+                    .header(
+                        ACCESS_CONTROL_REQUEST_HEADERS,
+                        "Authorization, X-Sync-Token, Content-Type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pt_resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            pt_resp
+                .headers()
+                .get(ACCESS_CONTROL_MAX_AGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("600")
+        );
+        assert_eq!(
+            pt_resp
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        // Sandboxed plugin iframe preflight (Origin: null) also caches preflight for 600s
+        let iframe_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/plugins/demo/ui-assets/index.html")
+                    .header(ORIGIN, "null")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(iframe_resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            iframe_resp
+                .headers()
+                .get(ACCESS_CONTROL_MAX_AGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("600")
+        );
+        assert_eq!(
+            iframe_resp
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("null")
+        );
+    }
+
+    #[tokio::test]
+    async fn avatar_dir_priority_and_single_segment_path_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let spa_dir = dir.path().join("spa");
+        std::fs::create_dir_all(&spa_dir).unwrap();
+        std::fs::write(spa_dir.join("index.html"), "<html>spa</html>").unwrap();
+
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
+
+        // <config_dir>/avatars MUST take priority over any legacy relative path
+        let resolved_dir = ensure_avatars_dir(&state);
+        assert_eq!(resolved_dir, dir.path().join("avatars"));
+
+        // Write a valid single-segment avatar AND a nested file + sibling secret file
+        std::fs::write(resolved_dir.join("user1.png"), b"\x89PNG\r\n\x1a\navatar").unwrap();
+        let nested_dir = resolved_dir.join("sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(nested_dir.join("nested.png"), b"nested-secret").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), b"top-secret").unwrap();
+
+        let app = build_router_with_spa_dir(state, Some(spa_dir));
+
+        // 1. Valid single-segment avatar succeeds (GET + HEAD)
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/uploads/avatars/user1.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get(CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            ok_resp.headers().get(CACHE_CONTROL).unwrap(),
+            "public, max-age=86400"
+        );
+        let body = axum::body::to_bytes(ok_resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), b"\x89PNG\r\n\x1a\navatar");
+
+        let head_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/uploads/avatars/user1.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert!(axum::body::to_bytes(head_resp.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 2. Nested subpath, parent traversal, encoded slashes, and directory MUST return 404 (not SPA 200!)
+        for bad_uri in [
+            "/uploads/avatars/sub/nested.png",
+            "/uploads/avatars/sub",
+            "/uploads/avatars/..%2Fsecret.txt",
+            "/uploads/avatars/%2e%2e%2fsecret.txt",
+            "/uploads/avatars/sub%5Cnested.png",
+            "/uploads/avatars/.",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for invalid avatar path {bad_uri}"
+            );
+        }
+    }
 }

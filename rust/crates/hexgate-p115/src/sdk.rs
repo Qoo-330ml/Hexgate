@@ -2806,23 +2806,20 @@ impl Pan115Client {
                 HeaderValue::from_static("application/x-www-form-urlencoded"),
             );
 
-            let resp = self
+            let init_url = self.endpoints.read().upload_init.clone();
+            let req = self
                 .http
-                .post(API_UPLOAD_INIT)
+                .post(&init_url)
                 .query(&[("k_ec", k_ec)])
                 .headers(headers)
-                .body(encrypted_body)
-                .send()
-                .await
-                .map_err(Self::map_reqwest_err)?;
-            let status = resp.status().as_u16();
-            let raw_bytes = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-            Self::check_raw_http_status(status, &raw_bytes)?;
+                .body(encrypted_body);
+            let (status, raw_bytes) = self.send_traced("POST", &init_url, req).await?;
+            self.check_raw_http_status_for_client(status, &raw_bytes)?;
 
             let decrypted = cipher.decrypt(&raw_bytes)?;
             let json: Value = serde_json::from_slice(&decrypted)
                 .map_err(|e| HexError::Serialization(e.to_string()))?;
-            Self::check_upload_init_status(&json)?;
+            self.check_upload_init_status_for_client(&json)?;
 
             let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
             let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
@@ -3623,5 +3620,80 @@ mod tests {
         assert_eq!(free_user.vip_expire, 0);
         assert_eq!(free_user.effective_vip_expire_at(), Some(0));
         assert_eq!(parse_sso_ent_from_cookie("UID=10086_d1_123; CID=c; SEID=s"), "D1");
+    }
+
+    #[tokio::test]
+    async fn rapid_upload_init_uses_dynamic_endpoint_and_for_client_hooks() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use parking_lot::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let init_hits = Arc::new(AtomicUsize::new(0));
+        let ih = init_hits.clone();
+        let app = Router::new()
+            .route(
+                "/upload_info",
+                post(|| async {
+                    r#"{"user_id":10086,"userkey":"uk_test_key","size_limit":1073741824}"#
+                }),
+            )
+            .route(
+                "/custom_initupload",
+                post(move || {
+                    let ih = ih.clone();
+                    async move {
+                        ih.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::UNAUTHORIZED, "unauthorized")
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Pan115Client::from_cookie("UID=10086_A1_1700000000; CID=c1; SEID=s1", None)
+            .unwrap();
+        client.set_account_name("upload-hook-test");
+        client.set_api_endpoints(ApiEndpoints {
+            upload_info: format!("{base}/upload_info"),
+            upload_init: format!("{base}/custom_initupload"),
+            ..Default::default()
+        });
+
+        let hook_events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let he = hook_events.clone();
+        client.set_cookie_failure_hook(Some(Arc::new(move |acct, reason| {
+            he.lock().push((acct.to_owned(), reason.to_owned()));
+        })));
+
+        let err = client
+            .rapid_upload_init::<std::io::Cursor<Vec<u8>>>(
+                1024,
+                "demo.mkv",
+                "0",
+                "AABBCCDDEEFF00112233445566778899AABBCCDD",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HexError::Auth(_)));
+        assert_eq!(init_hits.load(Ordering::SeqCst), 1);
+
+        let snap = client.debug_snapshot();
+        assert!(snap["total_requests"].as_u64().unwrap_or(0) >= 2);
+        assert_eq!(snap["auth_failures"].as_u64(), Some(1));
+        assert_eq!(snap["cookie_failure_hooks_fired"].as_u64(), Some(1));
+
+        let fired = hook_events.lock();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].0, "upload-hook-test");
+        assert!(fired[0].1.contains("401"));
     }
 }

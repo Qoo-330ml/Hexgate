@@ -12,7 +12,7 @@ pub use baseline::{
 };
 pub use generator::{
     check_strm_ready, check_strm_task, collect_excluded_nested_roots, effective_redirect_host,
-    effective_redirect_host_with_fallback, render_strm_content,
+    effective_redirect_host_with_fallback, escape_strm_query_value, render_strm_content,
     render_strm_content_with_system_host, resolve_sidecar_output_path, resolve_strm_output_path,
     write_bytes_atomic, StrmGenerateOptions, StrmGeneratedEntry, StrmGenerator, StrmMissingEntry,
     StrmReadyCheckResult, StrmRunOptions, StrmRunReport, StrmTaskCheckReport,

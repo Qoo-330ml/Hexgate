@@ -33,6 +33,7 @@ use crate::identity::{
     prepare_media_identity, CandidateIdentityInput, MediaIdentity,
 };
 use crate::ruleset::QualitySnapshot;
+use crate::scorer::CandidateInput;
 use crate::shares::{
     commit_part_state_on_fulfilled, extract_115_share_code, merge_unique_parts,
     revert_part_followup_state, wanted_unit_keys, PartFollowupOptions, ShareCacheManager,
@@ -103,6 +104,125 @@ impl ResourceLinkKind {
     }
 }
 
+/// Canonicalize a storage ID or provider name (including named 115 accounts like
+/// `"115-vip"`, `"115-main"`, `"115_pro"`, `"open115-main"`, `"p115"`, `"115pan"`,
+/// or third-party storages like `"quark-1"`, `"123pan-main"`, `"alipan-1"`, `"baidu-1"`)
+/// into its canonical cloud provider identifier (`"115"`, `"quark"`, `"123"`, `"aliyun"`, `"baidu"`, ...).
+pub fn normalize_storage_provider(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    let has_token = |targets: &[&str]| -> bool {
+        if targets.contains(&lower.as_str()) {
+            return true;
+        }
+        lower
+            .split(['-', '_', ':', '/', '.', ' '])
+            .any(|tok| !tok.is_empty() && targets.contains(&tok))
+    };
+
+    if has_token(&["quark", "quarkpan", "quarkdrive"]) {
+        return "quark".to_owned();
+    }
+    if has_token(&["123", "123pan", "pan123", "123cloud"]) {
+        return "123".to_owned();
+    }
+    if has_token(&["aliyun", "alipan", "aliyundrive", "ali"]) {
+        return "aliyun".to_owned();
+    }
+    if has_token(&["baidu", "baidupan", "baiduyun", "baidudisk"]) {
+        return "baidu".to_owned();
+    }
+    if has_token(&["xunlei", "thunder"]) {
+        return "xunlei".to_owned();
+    }
+    if has_token(&["uc", "ucpan", "ucdrive"]) {
+        return "uc".to_owned();
+    }
+    if has_token(&["189", "tianyi", "cloud189"]) {
+        return "189".to_owned();
+    }
+    if has_token(&["pikpak"]) {
+        return "pikpak".to_owned();
+    }
+
+    if is_115_token_match(&lower) {
+        return "115".to_owned();
+    }
+    lower
+}
+
+fn is_115_token_match(lower: &str) -> bool {
+    const EXACT_115: &[&str] = &[
+        "115",
+        "p115",
+        "open115",
+        "115open",
+        "115pan",
+        "115cdn",
+        "115drive",
+        "115cloud",
+        "dian115",
+    ];
+    if EXACT_115.contains(&lower) {
+        return true;
+    }
+    for tok in lower.split(['-', '_', ':', '/', '.', ' ']) {
+        if tok.is_empty() {
+            continue;
+        }
+        if EXACT_115.contains(&tok) {
+            return true;
+        }
+        // Match compact named accounts like `"115vip"`, `"115main"`, `"vip115"`,
+        // while rejecting unrelated numbers such as `"1150"` or `"2115"`.
+        if let Some(rest) = tok.strip_prefix("115")
+            && rest.chars().next().is_some_and(|c| !c.is_ascii_digit())
+        {
+            return true;
+        }
+        if let Some(prefix) = tok.strip_suffix("115")
+            && prefix.chars().last().is_some_and(|c| !c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `storage_id_or_provider` refers to a 115 storage account
+/// (empty default, literal `"115"`, or named 115 accounts like `"115-vip"`, `"115-main"`, `"open115"`).
+pub fn is_115_storage_provider(storage_id_or_provider: &str) -> bool {
+    let trimmed = storage_id_or_provider.trim();
+    trimmed.is_empty() || normalize_storage_provider(trimmed) == "115"
+}
+
+fn is_locked_dian115_reference_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("dian115:")
+        || low.starts_with("madreel:")
+        || low.starts_with("share:")
+        || low.starts_with("resource:")
+    {
+        return true;
+    }
+    if (low.starts_with("http://") || low.starts_with("https://"))
+        && (low.contains("dian115") || low.contains("madreel"))
+        && (low.contains("/s/")
+            || low.contains("/r/")
+            || low.contains("/resource/")
+            || low.contains("/resources/"))
+    {
+        return true;
+    }
+    false
+}
+
 /// Returns `true` for third-party cloud shares (Quark/123/Aliyun/Baidu) that must NEVER be
 /// submitted to 115 offline download or PT/BT downloaders (qB/TR).
 pub fn is_third_party_cloud_share(kind: ResourceLinkKind) -> bool {
@@ -130,6 +250,7 @@ pub fn classify_resource_link(url: &str, source_kind: &str) -> ResourceLinkKind 
     if lower.contains("115.com/s/")
         || lower.contains("115cdn.com/s/")
         || lower.contains("anxia.com/s/")
+        || is_locked_dian115_reference_url(raw)
     {
         return ResourceLinkKind::P115Share;
     }
@@ -140,7 +261,9 @@ pub fn classify_resource_link(url: &str, source_kind: &str) -> ResourceLinkKind 
         || lower.contains("123pan.cn/s/")
         || lower.contains("123684.com/s/")
         || lower.contains("123865.com/s/")
+        || lower.contains("123865.cn/s/")
         || lower.contains("123912.com/s/")
+        || lower.contains("123912.cn/s/")
     {
         return ResourceLinkKind::Pan123Share;
     }
@@ -229,7 +352,14 @@ impl DeliveryRoute {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryCapabilities {
+    /// Cloud storage provider (`"115"`, `"quark"`, `"123"`, `"aliyun"`, `"baidu"`) or a named
+    /// storage account ID (e.g. `"115-vip"`, `"115-main"`, `"quark-1"`), automatically
+    /// canonicalized via [`normalize_storage_provider`] during routing.
     pub storage_provider: String,
+    /// Optional concrete storage account / driver name (e.g. `"115-vip"`, `"my-vip-drive"`)
+    /// preserved for named-driver dispatch.
+    #[serde(default)]
+    pub storage_id: String,
     pub supports_share_transfer: bool,
     pub supports_offline_download: bool,
     pub supports_hexpool_rapid: bool,
@@ -241,6 +371,7 @@ impl Default for DeliveryCapabilities {
     fn default() -> Self {
         Self {
             storage_provider: "115".to_owned(),
+            storage_id: "115".to_owned(),
             supports_share_transfer: true,
             supports_offline_download: true,
             supports_hexpool_rapid: true,
@@ -250,9 +381,325 @@ impl Default for DeliveryCapabilities {
     }
 }
 
+impl DeliveryCapabilities {
+    /// Build delivery capabilities for a concrete storage account (including named 115 accounts
+    /// such as `"115-vip"` or `"115-main"`, or a custom-named 115 account paired with
+    /// `explicit_provider = Some("115")`).
+    pub fn for_storage(storage_id: impl Into<String>, explicit_provider: Option<&str>) -> Self {
+        let sid = storage_id.into().trim().to_owned();
+        let prov = explicit_provider
+            .map(normalize_storage_provider)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let norm = normalize_storage_provider(&sid);
+                if norm.is_empty() {
+                    "115".to_owned()
+                } else {
+                    norm
+                }
+            });
+        Self {
+            storage_provider: prov,
+            storage_id: if sid.is_empty() {
+                "115".to_owned()
+            } else {
+                sid
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Canonical storage provider (`"115"`, `"quark"`, `"123"`, `"aliyun"`, `"baidu"`, ...).
+    pub fn canonical_provider(&self) -> String {
+        let p = normalize_storage_provider(&self.storage_provider);
+        if !p.is_empty() {
+            p
+        } else {
+            normalize_storage_provider(&self.storage_id)
+        }
+    }
+
+    /// Concrete storage/driver ID to dispatch against (`storage_id` when set, else `storage_provider`).
+    pub fn effective_storage_id(&self) -> &str {
+        let sid = self.storage_id.trim();
+        if !sid.is_empty() {
+            sid
+        } else {
+            let sp = self.storage_provider.trim();
+            if !sp.is_empty() { sp } else { "115" }
+        }
+    }
+
+    pub fn with_share_transfer(mut self, enabled: bool) -> Self {
+        self.supports_share_transfer = enabled;
+        self
+    }
+
+    pub fn with_offline_download(mut self, enabled: bool) -> Self {
+        self.supports_offline_download = enabled;
+        self
+    }
+
+    pub fn with_hexpool_rapid(mut self, enabled: bool) -> Self {
+        self.supports_hexpool_rapid = enabled;
+        self
+    }
+
+    pub fn with_downloader(mut self, enabled: bool) -> Self {
+        self.has_downloader = enabled;
+        self
+    }
+
+    pub fn with_paid_lazy_unlock(mut self, enabled: bool) -> Self {
+        self.allow_paid_lazy_unlock = enabled;
+        self
+    }
+}
+
+/// Resolve the effective `delivery_order`: subscription override -> config default -> `DEFAULT_DELIVERY_ORDER`.
+pub fn effective_delivery_order(sub_order: &[String], config_order: &[String]) -> Vec<String> {
+    let pick = if !sub_order.is_empty() {
+        sub_order
+    } else if !config_order.is_empty() {
+        config_order
+    } else {
+        return DEFAULT_DELIVERY_ORDER
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+    };
+    let cleaned: Vec<String> = pick
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        DEFAULT_DELIVERY_ORDER
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        cleaned
+    }
+}
+
+/// Extract normalized uppercase SHA-1 for a HexPool rapid-transfer candidate (from `sha1`,
+/// `fingerprint` `"hexpool:<sha1>"`, or `download_url` `"hexpool:<sha1>"`).
+pub fn extract_hexpool_sha1(cand: &ResourceCandidateRow) -> Option<String> {
+    let direct = cand.sha1.trim();
+    if !direct.is_empty() {
+        return Some(direct.to_ascii_uppercase());
+    }
+    for raw in [cand.fingerprint.trim(), cand.download_url.trim()] {
+        if let Some(rest) = raw
+            .strip_prefix("hexpool:")
+            .or_else(|| raw.strip_prefix("HEXPOOL:"))
+        {
+            let sha = rest.trim();
+            if !sha.is_empty() {
+                return Some(sha.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+fn extract_magnet_info_hash(url: &str) -> String {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(idx) = lower.find("xt=urn:btih:") else {
+        return String::new();
+    };
+    let rest = &lower[idx + "xt=urn:btih:".len()..];
+    rest.split(['&', '#', ' ', '\t', '\r', '\n'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+/// Convert a [`CandidateInput`] (used by `SubscriptionEngine` and `execute_subscription_dispatch`)
+/// into a [`ResourceCandidateRow`] for strict routing via [`route_candidate_delivery`].
+pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandidateRow {
+    let url = input.download_url.trim();
+    let sk = input.source_kind.trim().to_ascii_lowercase();
+    let link_kind = classify_resource_link(url, &sk);
+
+    let sha1 = if matches!(sk.as_str(), "hexpool" | "hexpool_rapid") {
+        input
+            .fingerprint
+            .trim()
+            .strip_prefix("hexpool:")
+            .or_else(|| input.fingerprint.trim().strip_prefix("HEXPOOL:"))
+            .or_else(|| url.strip_prefix("hexpool:"))
+            .or_else(|| url.strip_prefix("HEXPOOL:"))
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let ed2k = if link_kind == ResourceLinkKind::Ed2k && url.to_ascii_lowercase().starts_with("ed2k://") {
+        url.to_owned()
+    } else {
+        String::new()
+    };
+
+    let info_hash = if link_kind == ResourceLinkKind::Magnet {
+        extract_magnet_info_hash(url)
+    } else {
+        String::new()
+    };
+
+    let provider = if let Some(p) = link_kind.cloud_provider() {
+        p.to_owned()
+    } else if matches!(sk.as_str(), "hexpool" | "hexpool_rapid") {
+        "hexpool".to_owned()
+    } else if matches!(sk.as_str(), "115_share" | "dian115") {
+        "115".to_owned()
+    } else {
+        String::new()
+    };
+
+    let requires_unlock = is_locked_dian115_reference_url(url);
+
+    ResourceCandidateRow {
+        fingerprint: input.fingerprint.clone(),
+        source_kind: input.source_kind.clone(),
+        provider,
+        title: input.title.clone(),
+        download_url: input.download_url.clone(),
+        receive_code: input.receive_code.clone(),
+        sha1,
+        ed2k,
+        info_hash,
+        size_bytes: input.size_bytes,
+        seeders: input.seeders.map(|s| s as i64),
+        requires_unlock,
+        ..Default::default()
+    }
+}
+
+/// Route a [`CandidateInput`] directly through [`route_candidate_delivery`] honoring
+/// `delivery_order`, `hexpool_rapid`, named 115 drivers, and strict external-share / `OtherHttps` blocking.
+pub fn route_candidate_input(
+    input: &CandidateInput,
+    delivery_order: &[String],
+    caps: &DeliveryCapabilities,
+    source_plugin_type: &str,
+) -> (DeliveryRoute, usize) {
+    let row = candidate_input_to_resource_row(input);
+    route_candidate_delivery(&row, delivery_order, caps, source_plugin_type)
+}
+
+/// Standalone PT torrent file selection plan computed from wanted units via Stage 2C
+/// `build_download_episode_plan` (for Stage 3D `execute_subscription_dispatch` & PT orchestration).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtFileSelectionPlan {
+    pub selected_file_indexes: Vec<i64>,
+    pub unselected_file_indexes: Vec<i64>,
+    pub matched_wanted_ids: Vec<i64>,
+    pub split_package_detected: bool,
+    pub selected_by_wanted_id: HashMap<i64, Vec<i64>>,
+}
+
+/// Select the exact PT/BT torrent file indexes corresponding to pending wanted units
+/// so season packs only download needed episodes (skipping extras, samples, and already-owned episodes).
+pub fn select_pt_torrent_files_for_wanted(
+    media: &MediaItemRow,
+    seasons: &[MediaSeasonRow],
+    pending_units: &[SubscriptionWantedItemRow],
+    files: &[PtTorrentFile],
+) -> Result<PtFileSelectionPlan> {
+    let mut season_eps = HashMap::new();
+    for s in seasons {
+        if s.season_number > 0 && s.episode_count > 0 {
+            season_eps.insert(s.season_number as i32, s.episode_count as i32);
+        }
+    }
+    let plan_files: Vec<EpisodePlanFileInput> = files
+        .iter()
+        .map(|f| EpisodePlanFileInput {
+            index: f.index,
+            path: f.name.clone(),
+            size: f.size,
+        })
+        .collect();
+    let plan = build_download_episode_plan(&EpisodePlanBuildInput {
+        plan_key: format!("pt_select:tmdb:{}", media.tmdb_id),
+        subscription_id: pending_units.first().map(|u| u.subscription_id),
+        attempt_id: None,
+        pipeline_job_id: None,
+        tmdb_id: media.tmdb_id,
+        media_type: media.kind.clone(),
+        media_title: media.title.clone(),
+        season_hint: pending_units
+            .first()
+            .map(|u| u.season_number as i32)
+            .unwrap_or(0),
+        season_episodes: season_eps,
+        library_season_offset: 0,
+        library_episode_offset: 0,
+        files: plan_files,
+    })?;
+
+    let mut pending_by_coord: HashMap<(i64, i64), &SubscriptionWantedItemRow> = HashMap::new();
+    for u in pending_units {
+        pending_by_coord.insert((u.season_number, u.episode_number), u);
+    }
+
+    let mut selected_set: HashSet<i64> = HashSet::new();
+    let mut selected_by_wanted_id: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut matched_wanted_set: HashSet<i64> = HashSet::new();
+
+    for row in &plan.items {
+        if !row.selected {
+            continue;
+        }
+        let coord = if media.kind.eq_ignore_ascii_case("movie") {
+            (0, 0)
+        } else {
+            (row.canonical_season, row.canonical_episode)
+        };
+        if let Some(u) = pending_by_coord.get(&coord) {
+            selected_set.insert(row.file_index);
+            matched_wanted_set.insert(u.id);
+            selected_by_wanted_id
+                .entry(u.id)
+                .or_default()
+                .push(row.file_index);
+        }
+    }
+
+    let mut selected_file_indexes: Vec<i64> = selected_set.iter().copied().collect();
+    selected_file_indexes.sort_unstable();
+    let mut unselected_file_indexes: Vec<i64> = files
+        .iter()
+        .map(|f| f.index)
+        .filter(|idx| !selected_set.contains(idx))
+        .collect();
+    unselected_file_indexes.sort_unstable();
+    unselected_file_indexes.dedup();
+    let mut matched_wanted_ids: Vec<i64> = matched_wanted_set.into_iter().collect();
+    matched_wanted_ids.sort_unstable();
+    for v in selected_by_wanted_id.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+
+    Ok(PtFileSelectionPlan {
+        selected_file_indexes,
+        unselected_file_indexes,
+        matched_wanted_ids,
+        split_package_detected: plan.split_package_detected,
+        selected_by_wanted_id,
+    })
+}
+
 /// Strictly routes a candidate honoring Cloud-First `delivery_order` while enforcing hard link safety:
+/// - Named 115 accounts (`"115-vip"`, `"115-main"`, `"open115"`, etc.) are canonicalized to `"115"`.
 /// - Quark / 123 / Alipan / Baidu share links are NEVER routed to 115 offline or qB/TR!
-/// - Arbitrary `other_https` links are NEVER routed to 115 offline!
+/// - Arbitrary `other_https` links are NEVER routed to 115 offline or BT downloaders!
 /// - Private PT torrents are NEVER routed to 115 offline!
 pub fn route_candidate_delivery(
     cand: &ResourceCandidateRow,
@@ -270,40 +717,38 @@ pub fn route_candidate_delivery(
     }
 
     let url = cand.download_url.trim();
-    let link_kind = classify_resource_link(url, &cand.source_kind);
-    let storage_prov = caps.storage_provider.trim().to_ascii_lowercase();
-    let cand_prov = cand.provider.trim().to_ascii_lowercase();
+    let sk = cand.source_kind.trim().to_ascii_lowercase();
+    let link_kind = classify_resource_link(url, &sk);
+    let storage_prov = caps.canonical_provider();
+    let cand_prov = normalize_storage_provider(&cand.provider);
+    let hexpool_sha1 = extract_hexpool_sha1(cand);
+    let is_hexpool_cand = matches!(sk.as_str(), "hexpool" | "hexpool_rapid") && hexpool_sha1.is_some();
     let is_private_pt = source_plugin_type.trim().eq_ignore_ascii_case("pt")
-        || cand.source_kind.trim().eq_ignore_ascii_case("pt")
+        || sk == "pt"
         || is_private_pt_url(url);
 
-    // Hard block: third-party cloud share links (Quark/123/Aliyun/Baidu) must NEVER leak to 115 offline or qB/TR!
-    if is_third_party_cloud_share(link_kind) {
-        let share_prov = link_kind.cloud_provider().unwrap_or("");
-        if !caps.supports_share_transfer
-            || (!storage_prov.is_empty() && storage_prov != share_prov)
-        {
-            return (
-                DeliveryRoute::Blocked {
-                    reason: format!(
-                        "unsupported_third_party_cloud_share:{}:target_storage={}",
-                        link_kind.as_str(),
-                        storage_prov
-                    ),
-                },
-                usize::MAX,
-            );
-        }
+    // Hard block: cloud share links whose provider does not match the target storage (or when
+    // share transfer is unsupported) MUST NEVER leak to 115 offline or qB/TR!
+    if let Some(share_prov) = link_kind.cloud_provider()
+        && (!caps.supports_share_transfer
+            || (!storage_prov.is_empty() && storage_prov != share_prov))
+    {
+        return (
+            DeliveryRoute::Blocked {
+                reason: format!(
+                    "unsupported_cloud_share:{}:target_storage={}",
+                    link_kind.as_str(),
+                    storage_prov
+                ),
+            },
+            usize::MAX,
+        );
     }
 
-    // Hard block: arbitrary HTTP/HTTPS links cannot be blindly sent to 115 offline or BT downloader.
+    // Hard block: arbitrary HTTP/HTTPS links MUST NEVER be sent to 115 offline or BT downloaders.
     if link_kind == ResourceLinkKind::OtherHttps
-        && !matches!(
-            cand.source_kind.trim().to_ascii_lowercase().as_str(),
-            "hexpool" | "hexpool_rapid"
-        )
+        && !is_hexpool_cand
         && cand.ed2k.trim().is_empty()
-        && cand.info_hash.trim().is_empty()
     {
         return (
             DeliveryRoute::Blocked {
@@ -329,40 +774,41 @@ pub fn route_candidate_delivery(
     for (rank, step) in order.iter().enumerate() {
         match step.trim().to_ascii_lowercase().as_str() {
             "hexpool_rapid" => {
-                let sk = cand.source_kind.trim().to_ascii_lowercase();
-                if (sk != "hexpool" && sk != "hexpool_rapid") || cand.sha1.trim().is_empty() {
+                if !is_hexpool_cand || !caps.supports_hexpool_rapid {
                     continue;
                 }
-                if !caps.supports_hexpool_rapid {
-                    continue;
-                }
-                if !storage_prov.is_empty() && !cand_prov.is_empty() && storage_prov != cand_prov {
+                // HexPool targets 115 rapid transfers; accept `"hexpool"`/`"hexpool_rapid"`/`""` as `"115"`.
+                let effective_hp_prov = if cand_prov.is_empty()
+                    || cand_prov == "hexpool"
+                    || cand_prov == "hexpool_rapid"
+                {
+                    "115"
+                } else {
+                    cand_prov.as_str()
+                };
+                if !storage_prov.is_empty() && storage_prov != effective_hp_prov {
                     continue;
                 }
                 return (DeliveryRoute::HexpoolRapid, rank * 2);
             }
             "cloud_share" => {
-                let Some(share_prov) = link_kind.cloud_provider().or_else(|| {
-                    if cand.source_kind.trim().eq_ignore_ascii_case("cloud_share")
+                let Some(share_prov) = link_kind.cloud_provider().or(
+                    if matches!(sk.as_str(), "cloud_share" | "115_share" | "dian115")
                         && cand.requires_unlock
                     {
-                        if cand_prov.is_empty() {
-                            None
-                        } else {
-                            Some(match cand_prov.as_str() {
-                                "115" => "115",
-                                "quark" => "quark",
-                                "123" => "123",
-                                "aliyun" | "alipan" => "aliyun",
-                                "baidu" => "baidu",
-                                _ => "",
-                            })
+                        match cand_prov.as_str() {
+                            "115" => Some("115"),
+                            "quark" => Some("quark"),
+                            "123" => Some("123"),
+                            "aliyun" => Some("aliyun"),
+                            "baidu" => Some("baidu"),
+                            "" if matches!(sk.as_str(), "115_share" | "dian115") => Some("115"),
+                            _ => None,
                         }
-                        .filter(|s| !s.is_empty())
                     } else {
                         None
-                    }
-                }) else {
+                    },
+                ) else {
                     continue;
                 };
                 if !caps.supports_share_transfer {
@@ -390,7 +836,10 @@ pub fn route_candidate_delivery(
                 );
             }
             "cloud_offline" => {
-                if !caps.supports_offline_download || is_private_pt || is_third_party_cloud_share(link_kind) {
+                if !caps.supports_offline_download
+                    || is_private_pt
+                    || link_kind.cloud_provider().is_some()
+                {
                     continue;
                 }
                 let offline_url = match link_kind {
@@ -398,7 +847,10 @@ pub fn route_candidate_delivery(
                         if !url.is_empty() {
                             url.to_owned()
                         } else if !cand.info_hash.trim().is_empty() {
-                            format!("magnet:?xt=urn:btih:{}", cand.info_hash.trim().to_ascii_lowercase())
+                            format!(
+                                "magnet:?xt=urn:btih:{}",
+                                cand.info_hash.trim().to_ascii_lowercase()
+                            )
                         } else {
                             continue;
                         }
@@ -424,6 +876,14 @@ pub fn route_candidate_delivery(
                             continue;
                         }
                     }
+                    ResourceLinkKind::OtherHttps => {
+                        // NEVER send an arbitrary HTTP(S) URL to cloud offline; only allow explicit ed2k.
+                        if !cand.ed2k.trim().is_empty() {
+                            cand.ed2k.trim().to_owned()
+                        } else {
+                            continue;
+                        }
+                    }
                     _ => {
                         if !cand.ed2k.trim().is_empty() {
                             cand.ed2k.trim().to_owned()
@@ -440,7 +900,7 @@ pub fn route_candidate_delivery(
                 return (DeliveryRoute::CloudOffline { offline_url }, eff_rank);
             }
             "pt_upload" => {
-                if !caps.has_downloader || is_third_party_cloud_share(link_kind) {
+                if !caps.has_downloader || link_kind.cloud_provider().is_some() {
                     continue;
                 }
                 if !matches!(link_kind, ResourceLinkKind::Torrent | ResourceLinkKind::Magnet) {
@@ -4218,5 +4678,284 @@ mod tests {
         let pending_dels = store.list_pending_deletions(10).await.unwrap();
         assert_eq!(pending_dels.len(), 1);
         assert_eq!(pending_dels[0].remote_file_id, "fid-old-s02e01");
+    }
+
+    #[test]
+    fn named_115_accounts_external_shares_other_https_hexpool_custom_order_and_pt_selection() {
+        // 1. Canonical provider normalization for named 115 accounts & third-party accounts
+        for name in [
+            "115",
+            "115-vip",
+            "115-main",
+            "115_pro",
+            "main-115",
+            "115vip",
+            "vip115",
+            "p115-home",
+            "open115-prod",
+            "115open",
+            "115pan",
+        ] {
+            assert_eq!(
+                normalize_storage_provider(name),
+                "115",
+                "expected {name} to normalize to 115"
+            );
+            assert!(is_115_storage_provider(name));
+        }
+        assert_eq!(normalize_storage_provider("quark-1"), "quark");
+        assert!(!is_115_storage_provider("quark-1"));
+        assert_eq!(normalize_storage_provider("123pan-main"), "123");
+        assert!(!is_115_storage_provider("123pan-main"));
+        assert_eq!(normalize_storage_provider("alipan-vip"), "aliyun");
+        assert_eq!(normalize_storage_provider("baidu-1"), "baidu");
+        assert_eq!(normalize_storage_provider("server-1150"), "server-1150");
+        assert!(!is_115_storage_provider("server-1150"));
+
+        // 2. Named 115 account `"115-vip"` (even passed directly as storage_provider OR via for_storage)
+        let caps_vip = DeliveryCapabilities {
+            storage_provider: "115-vip".into(),
+            storage_id: "115-vip".into(),
+            ..Default::default()
+        };
+        let caps_custom_115 = DeliveryCapabilities::for_storage("my-vip-drive", Some("115"));
+        assert_eq!(caps_custom_115.canonical_provider(), "115");
+        assert_eq!(caps_custom_115.effective_storage_id(), "my-vip-drive");
+
+        let default_order = effective_delivery_order(&[], &[]);
+
+        let p115_share = ResourceCandidateRow {
+            id: 10,
+            fingerprint: "fp-115-share".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            download_url: "https://115cdn.com/s/sw_vip001?password=1234".into(),
+            ..Default::default()
+        };
+        let hexpool_cand = ResourceCandidateRow {
+            id: 11,
+            fingerprint: "hexpool:ABCDEF0123456789ABCDEF0123456789ABCDEF01".into(),
+            source_kind: "hexpool".into(),
+            provider: "hexpool".into(),
+            sha1: "ABCDEF0123456789ABCDEF0123456789ABCDEF01".into(),
+            ..Default::default()
+        };
+        let pt_cand = ResourceCandidateRow {
+            id: 12,
+            fingerprint: "fp-pt".into(),
+            source_kind: "torrent".into(),
+            download_url: "https://pt.example.com/download.php?id=5&passkey=secret".into(),
+            info_hash: "1111111111111111111111111111111111111111".into(),
+            ..Default::default()
+        };
+
+        // Both `"115-vip"` and custom-named 115 driver route 115 share & hexpool_rapid cleanly!
+        for caps in [&caps_vip, &caps_custom_115] {
+            let (r_share, rank_share) =
+                route_candidate_delivery(&p115_share, &default_order, caps, "pansou");
+            assert_eq!(
+                r_share,
+                DeliveryRoute::CloudShare {
+                    provider: "115".into()
+                }
+            );
+            let (r_hp, rank_hp) =
+                route_candidate_delivery(&hexpool_cand, &default_order, caps, "hexpool");
+            assert_eq!(r_hp, DeliveryRoute::HexpoolRapid);
+            assert!(rank_share < rank_hp);
+
+            // External non-115 shares MUST be blocked on named 115 accounts!
+            for ext_url in [
+                "https://pan.quark.cn/s/quark999",
+                "https://www.123865.cn/s/pan123",
+                "https://www.alipan.com/s/ali123",
+                "https://pan.baidu.com/s/1bd999",
+            ] {
+                let ext = ResourceCandidateRow {
+                    fingerprint: format!("fp-{ext_url}"),
+                    source_kind: "cloud_share".into(),
+                    download_url: ext_url.into(),
+                    ..Default::default()
+                };
+                let (r_ext, _) = route_candidate_delivery(&ext, &default_order, caps, "pansou");
+                assert!(
+                    matches!(r_ext, DeliveryRoute::Blocked { .. }),
+                    "expected {ext_url} blocked on {}, got {r_ext:?}",
+                    caps.effective_storage_id()
+                );
+            }
+
+            // OtherHttps links (even with stray info_hash or xunlei/uc share URLs) MUST be blocked!
+            for other_url in [
+                "https://example.com/article/12345",
+                "https://pan.xunlei.com/s/xunlei123",
+                "https://drive.uc.cn/s/uc123",
+                "https://cloud.189.cn/t/189abc",
+            ] {
+                let other = ResourceCandidateRow {
+                    fingerprint: format!("fp-{other_url}"),
+                    source_kind: "tg".into(),
+                    download_url: other_url.into(),
+                    info_hash: "2222222222222222222222222222222222222222".into(),
+                    ..Default::default()
+                };
+                let (r_other, _) = route_candidate_delivery(&other, &default_order, caps, "tg");
+                assert!(
+                    matches!(r_other, DeliveryRoute::Blocked { .. }),
+                    "expected OtherHttps {other_url} blocked, got {r_other:?}"
+                );
+            }
+        }
+
+        // 3. Quark storage allows Quark shares, blocks 115 shares and hexpool_rapid!
+        let caps_quark = DeliveryCapabilities::for_storage("quark-1", None);
+        let quark_cand = ResourceCandidateRow {
+            fingerprint: "fp-q".into(),
+            source_kind: "cloud_share".into(),
+            download_url: "https://pan.quark.cn/s/quarkok".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            route_candidate_delivery(&quark_cand, &default_order, &caps_quark, "pansou").0,
+            DeliveryRoute::CloudShare {
+                provider: "quark".into()
+            }
+        );
+        assert!(matches!(
+            route_candidate_delivery(&p115_share, &default_order, &caps_quark, "pansou").0,
+            DeliveryRoute::Blocked { .. }
+        ));
+        assert!(matches!(
+            route_candidate_delivery(&hexpool_cand, &default_order, &caps_quark, "hexpool").0,
+            DeliveryRoute::Blocked { .. }
+        ));
+
+        // 4. Custom `delivery_order`: hexpool_rapid before cloud_share, and pt_upload first
+        let order_hp_first: Vec<String> = vec![
+            "hexpool_rapid".into(),
+            "cloud_share".into(),
+            "cloud_offline".into(),
+            "pt_upload".into(),
+        ];
+        let ranked_hp = rank_cloud_first_candidates(
+            &[
+                (p115_share.clone(), 95.0, "pansou".into()),
+                (hexpool_cand.clone(), 70.0, "hexpool".into()),
+                (pt_cand.clone(), 99.0, "pt".into()),
+            ],
+            &order_hp_first,
+            &caps_vip,
+        );
+        assert_eq!(ranked_hp[0].route, DeliveryRoute::HexpoolRapid);
+        assert_eq!(ranked_hp[1].route.method_name(), "cloud_share");
+        assert_eq!(ranked_hp[2].route.method_name(), "pt_upload");
+
+        let order_pt_first: Vec<String> = vec!["pt_upload".into(), "cloud_share".into()];
+        let ranked_pt = rank_cloud_first_candidates(
+            &[
+                (p115_share.clone(), 95.0, "pansou".into()),
+                (pt_cand.clone(), 50.0, "pt".into()),
+            ],
+            &order_pt_first,
+            &caps_vip,
+        );
+        assert_eq!(ranked_pt[0].route.method_name(), "pt_upload");
+        assert_eq!(ranked_pt[1].route.method_name(), "cloud_share");
+
+        // 5. CandidateInput bridge (`route_candidate_input`) handles hexpool:<sha1> cleanly
+        let hp_input = CandidateInput {
+            fingerprint: "hexpool:deadbeef0123456789deadbeef0123456789abcd".into(),
+            source_kind: "hexpool".into(),
+            title: "Severance.S02E01.2160p.WEB-DL.HEVC.中字.mkv".into(),
+            download_url: String::new(),
+            receive_code: String::new(),
+            size_bytes: 4_000_000_000,
+            seeders: None,
+            hit_and_run: None,
+            download_factor: None,
+        };
+        let (r_hp_in, _) = route_candidate_input(&hp_input, &order_hp_first, &caps_vip, "hexpool");
+        assert_eq!(r_hp_in, DeliveryRoute::HexpoolRapid);
+
+        // 6. Standalone PT file selection helper picks ONLY pending wanted episodes
+        let media = MediaItemRow {
+            id: 1,
+            kind: "tv".into(),
+            tmdb_id: 95396,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: "Severance".into(),
+            original_title: "Severance".into(),
+            year: 2022,
+            status: "Returning Series".into(),
+            release_date: "2022-02-18".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let seasons = vec![MediaSeasonRow {
+            season_number: 1,
+            episode_count: 4,
+            ..Default::default()
+        }];
+        let mk_wanted = |id: i64, ep: i64| SubscriptionWantedItemRow {
+            id,
+            subscription_id: 7,
+            media_item_id: 1,
+            kind: "tv".into(),
+            season_number: 1,
+            episode_number: ep,
+            in_scope: true,
+            air_date: String::new(),
+            status: "wanted".into(),
+            search_attempts: 0,
+            current_file_path: String::new(),
+            current_storage_id: String::new(),
+            active_info_hash: String::new(),
+            emby_synced: false,
+            grabbed_at: None,
+            fulfilled_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let pending_units = vec![mk_wanted(202, 2), mk_wanted(204, 4)];
+        let files = vec![
+            PtTorrentFile {
+                index: 0,
+                name: "Severance.S01/Severance.S01E01.2160p.mkv".into(),
+                size: 3_000_000_000,
+                ..Default::default()
+            },
+            PtTorrentFile {
+                index: 1,
+                name: "Severance.S01/Severance.S01E02.2160p.mkv".into(),
+                size: 3_000_000_000,
+                ..Default::default()
+            },
+            PtTorrentFile {
+                index: 2,
+                name: "Severance.S01/Severance.S01E03.2160p.mkv".into(),
+                size: 3_000_000_000,
+                ..Default::default()
+            },
+            PtTorrentFile {
+                index: 3,
+                name: "Severance.S01/Severance.S01E04.2160p.mkv".into(),
+                size: 3_000_000_000,
+                ..Default::default()
+            },
+            PtTorrentFile {
+                index: 4,
+                name: "Severance.S01/Severance.Trailer.mkv".into(),
+                size: 100_000_000,
+                ..Default::default()
+            },
+        ];
+        let sel = select_pt_torrent_files_for_wanted(&media, &seasons, &pending_units, &files)
+            .unwrap();
+        assert_eq!(sel.selected_file_indexes, vec![1, 3]);
+        assert_eq!(sel.unselected_file_indexes, vec![0, 2, 4]);
+        assert_eq!(sel.matched_wanted_ids, vec![202, 204]);
     }
 }

@@ -149,6 +149,30 @@ fn first_non_empty_env(keys: &[&str]) -> Option<String> {
     None
 }
 
+/// Resolve the rotating log file path aligned with Go's default `/data/log/server.log`:
+/// 1. Explicit `HEXGATE_LOG_FILE` (set to `"none"` / `"off"` / `"stdout"` / `"-"` to disable file logging)
+/// 2. Explicit `HEXGATE_LOG_DIR` or legacy `CADDY_LOG_DIR` -> `<dir>/server.log`
+/// 3. Default `<data_dir>/log/server.log` (`/data/log/server.log` when `/data` exists, else `./data/log/server.log`)
+fn resolve_log_file_path(
+    log_file_env: Option<&str>,
+    log_dir_env: Option<&str>,
+    data_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(raw_file) = log_file_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(
+            raw_file.to_ascii_lowercase().as_str(),
+            "none" | "off" | "stdout" | "-"
+        ) {
+            return None;
+        }
+        return Some(PathBuf::from(raw_file));
+    }
+    if let Some(raw_dir) = log_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(raw_dir).join("server.log"));
+    }
+    Some(data_dir.join("log").join("server.log"))
+}
+
 fn init_logging() -> Option<String> {
     let level = first_non_empty_env(&["RUST_LOG", "HEXGATE_LOG_LEVEL"])
         .unwrap_or_else(|| "info".to_owned());
@@ -163,11 +187,11 @@ fn init_logging() -> Option<String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_LOG_MAX_BACKUPS);
 
-    let log_file_path: Option<PathBuf> = first_non_empty_env(&["HEXGATE_LOG_FILE"])
-        .map(PathBuf::from)
-        .or_else(|| {
-            first_non_empty_env(&["HEXGATE_LOG_DIR"]).map(|d| PathBuf::from(d).join("hexgate.log"))
-        });
+    let data_dir = default_data_dir();
+    let log_file_env = first_non_empty_env(&["HEXGATE_LOG_FILE"]);
+    let log_dir_env = first_non_empty_env(&["HEXGATE_LOG_DIR", "CADDY_LOG_DIR"]);
+    let log_file_path =
+        resolve_log_file_path(log_file_env.as_deref(), log_dir_env.as_deref(), &data_dir);
 
     let mut file_init_warning: Option<String> = None;
     let rotating = log_file_path.and_then(|p| {
@@ -263,4 +287,33 @@ async fn main() -> anyhow::Result<()> {
     );
 
     hexgate_server::run_server(config_path, db_path).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_log_file_path_matches_go_data_log_server_log_and_preserves_env_overrides() {
+        assert_eq!(
+            resolve_log_file_path(None, None, Path::new("/data")),
+            Some(PathBuf::from("/data/log/server.log"))
+        );
+        assert_eq!(
+            resolve_log_file_path(None, Some("/var/log/hexgate"), Path::new("/data")),
+            Some(PathBuf::from("/var/log/hexgate/server.log"))
+        );
+        assert_eq!(
+            resolve_log_file_path(
+                Some("/custom/app.log"),
+                Some("/var/log/hexgate"),
+                Path::new("/data")
+            ),
+            Some(PathBuf::from("/custom/app.log"))
+        );
+        assert_eq!(
+            resolve_log_file_path(Some("stdout"), Some("/var/log/hexgate"), Path::new("/data")),
+            None
+        );
+    }
 }

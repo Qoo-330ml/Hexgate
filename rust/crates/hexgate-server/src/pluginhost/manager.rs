@@ -3,13 +3,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{
+    Child as StdChild, ChildStdin as StdChildStdin, Command as StdCommand, Stdio,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use hexgate_core::{HexError, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt as _;
@@ -37,6 +39,11 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const HEALTH_READY_DEADLINE: Duration = Duration::from_secs(8);
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(3);
 const PROBE_STOP_GRACE_PERIOD: Duration = Duration::from_millis(1500);
+const RESTART_FAILURE_BASE_BACKOFF: Duration = Duration::from_millis(200);
+const RESTART_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(10);
+const RESTART_RAPID_CRASH_WINDOW: Duration = Duration::from_secs(30);
+const RESTART_RAPID_CRASH_THRESHOLD: u32 = 5;
+const RESTART_RAPID_CRASH_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Canonicalizes a plugin identifier (trimmed ASCII lowercase).
 pub fn normalize_plugin_id(raw: &str) -> String {
@@ -93,6 +100,28 @@ pub struct PluginHostConfig {
     pub builtin_ids: HashSet<String>,
 }
 
+/// Resolves the default plugin state directory matching Go `<data_dir>/plugins/state`
+/// (`<install_root>/state`), while respecting `HEXGATE_PLUGIN_STATE_DIR` and safely reusing a
+/// legacy `<data_dir>/plugin-state` directory ONLY when it already exists and the canonical
+/// `<install_root>/state` directory does not yet exist.
+pub fn resolve_default_plugin_state_dir(
+    data_dir: &Path,
+    install_root: &Path,
+    env_override: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(p) = env_override
+        && !p.as_os_str().is_empty()
+    {
+        return p;
+    }
+    let preferred = install_root.join("state");
+    let legacy = data_dir.join("plugin-state");
+    if !preferred.exists() && legacy.exists() {
+        return legacy;
+    }
+    preferred
+}
+
 impl PluginHostConfig {
     /// Constructs default paths rooted inside `data_dir`, respecting `HEXGATE_PLUGIN_INSTALL_DIR`,
     /// `HEXGATE_PLUGIN_DIR`, `HEXGATE_PLUGIN_RUN_DIR`, and `HEXGATE_PLUGIN_STATE_DIR`.
@@ -102,8 +131,11 @@ impl PluginHostConfig {
             .unwrap_or_else(|| data_dir.join("plugins"));
         let run_dir = env_path("HEXGATE_PLUGIN_RUN_DIR")
             .unwrap_or_else(|| data_dir.join("run"));
-        let state_dir = env_path("HEXGATE_PLUGIN_STATE_DIR")
-            .unwrap_or_else(|| data_dir.join("plugin-state"));
+        let state_dir = resolve_default_plugin_state_dir(
+            &data_dir,
+            &install_root,
+            env_path("HEXGATE_PLUGIN_STATE_DIR"),
+        );
         let tmp_dir = data_dir.join(".tmp");
 
         let mut extra_plugin_dirs = Vec::new();
@@ -175,8 +207,50 @@ pub struct ExternalPluginSnapshot {
 }
 
 struct ManagedChild {
+    child: StdChild,
+    stdin: Option<StdChildStdin>,
+}
+
+impl ManagedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct ProbeChild {
     child: Child,
     stdin: Option<ChildStdin>,
+}
+
+#[derive(Debug, Clone)]
+struct RestartGuardState {
+    consecutive_failures: u32,
+    rapid_crashes: u32,
+    window_started_at: Instant,
+    next_allowed_at: Option<Instant>,
+    last_started_at: Option<Instant>,
+}
+
+impl RestartGuardState {
+    fn new(now: Instant) -> Self {
+        Self {
+            consecutive_failures: 0,
+            rapid_crashes: 0,
+            window_started_at: now,
+            next_allowed_at: None,
+            last_started_at: None,
+        }
+    }
 }
 
 struct RunningPlugin {
@@ -191,10 +265,20 @@ struct RunningPlugin {
     manifest: Value,
     client: Arc<UdsPluginClient>,
     owned_socket: bool,
-    process: Arc<AsyncMutex<Option<ManagedChild>>>,
+    process: Arc<SyncMutex<Option<ManagedChild>>>,
 }
 
 impl RunningPlugin {
+    /// Returns `true` if the managed child process is still running (or this is an externally
+    /// attached socket without a managed child). Returns `false` if the child has exited/crashed.
+    fn is_process_alive(&self) -> bool {
+        let mut guard = self.process.lock();
+        match guard.as_mut() {
+            Some(managed) => matches!(managed.try_wait(), Ok(None)),
+            None => true,
+        }
+    }
+
     fn snapshot(&self) -> ExternalPluginSnapshot {
         ExternalPluginSnapshot {
             id: self.id.clone(),
@@ -217,6 +301,7 @@ pub struct PluginHostManager {
     config: PluginHostConfig,
     running: RwLock<HashMap<String, RunningPlugin>>,
     start_locks: DashMap<String, Arc<AsyncMutex<()>>>,
+    crashed_plugins: DashMap<String, RestartGuardState>,
 }
 
 impl std::fmt::Debug for PluginHostManager {
@@ -236,6 +321,7 @@ impl PluginHostManager {
             config,
             running: RwLock::new(HashMap::new()),
             start_locks: DashMap::new(),
+            crashed_plugins: DashMap::new(),
         }
     }
 
@@ -418,7 +504,7 @@ impl PluginHostManager {
             manifest,
             client,
             owned_socket: false,
-            process: Arc::new(AsyncMutex::new(None)),
+            process: Arc::new(SyncMutex::new(None)),
         };
         let snap = entry.snapshot();
         {
@@ -439,6 +525,28 @@ impl PluginHostManager {
         }
     }
 
+    /// Kills a managed plugin child process directly without updating `running` (used in tests
+    /// to simulate an unexpected external UDS plugin crash).
+    #[cfg(test)]
+    pub(crate) fn kill_child_for_test(&self, plugin_id: &str) -> bool {
+        let id = normalize_plugin_id(plugin_id);
+        let proc_mutex = self
+            .running
+            .read()
+            .get(&id)
+            .map(|p| p.process.clone());
+        let Some(proc_mutex) = proc_mutex else {
+            return false;
+        };
+        let mut guard = proc_mutex.lock();
+        if let Some(managed) = guard.as_mut() {
+            let _ = managed.child.kill();
+            let _ = managed.child.wait();
+            return true;
+        }
+        false
+    }
+
     /// Starts a single discovered external plugin binary by ID.
     pub async fn start_plugin(&self, id: &str) -> Result<ExternalPluginSnapshot> {
         let id = normalize_plugin_id(id);
@@ -448,29 +556,28 @@ impl PluginHostManager {
 
         let lock = self.start_lock_for(&id);
         let _guard = lock.lock().await;
+        self.start_plugin_locked(&id).await
+    }
 
+    async fn start_plugin_locked(&self, id: &str) -> Result<ExternalPluginSnapshot> {
         // Return existing live plugin if already running.
-        let existing_proc = {
+        let existing_dead = {
             let map = self.running.read();
-            map.get(&id).map(|p| (p.process.clone(), p.snapshot()))
-        };
-        if let Some((proc_mutex, snap)) = existing_proc {
-            let mut proc_guard = proc_mutex.lock().await;
-            let alive = match proc_guard.as_mut() {
-                Some(managed) => matches!(managed.child.try_wait(), Ok(None)),
-                None => true, // externally attached socket
-            };
-            if alive {
-                return Ok(snap);
+            if let Some(entry) = map.get(id) {
+                if entry.is_process_alive() {
+                    return Ok(entry.snapshot());
+                }
+                true
+            } else {
+                false
             }
-            drop(proc_guard);
-            let mut map = self.running.write();
-            map.remove(&id);
-            let _ = self.write_sockets_file_locked(&map);
+        };
+        if existing_dead {
+            self.teardown_dead_entry(id);
         }
 
         let slots = self.discover_binary_slots();
-        let slot = slots.get(&id).ok_or_else(|| {
+        let slot = slots.get(id).ok_or_else(|| {
             HexError::NotFound(format!(
                 "未找到插件二进制: hexgate-{{driver,source,downloader}}-{id}"
             ))
@@ -479,7 +586,7 @@ impl PluginHostManager {
         std::fs::create_dir_all(&self.config.run_dir)?;
         let run_dir_canon =
             std::fs::canonicalize(&self.config.run_dir).unwrap_or_else(|_| self.config.run_dir.clone());
-        let plugin_state_dir = self.config.state_dir.join(&id);
+        let plugin_state_dir = self.config.state_dir.join(id);
         std::fs::create_dir_all(&plugin_state_dir)?;
 
         let socket_path = run_dir_canon.join(format!("{id}.sock"));
@@ -489,7 +596,7 @@ impl PluginHostManager {
         let stdout_cfg = open_log_stdio(&log_path);
         let stderr_cfg = open_log_stdio(&log_path);
 
-        let mut cmd = Command::new(&slot.active_path);
+        let mut cmd = StdCommand::new(&slot.active_path);
         cmd.arg("-socket")
             .arg(&socket_path)
             .arg("-state-dir")
@@ -498,8 +605,7 @@ impl PluginHostManager {
             .env(PLUGIN_MAGIC_ENV, PLUGIN_MAGIC_VALUE)
             .stdin(Stdio::piped())
             .stdout(stdout_cfg)
-            .stderr(stderr_cfg)
-            .kill_on_drop(true);
+            .stderr(stderr_cfg);
 
         let mut child = cmd.spawn().map_err(|e| {
             HexError::Other(format!(
@@ -510,7 +616,13 @@ impl PluginHostManager {
         let stdin = child.stdin.take();
 
         let client = Arc::new(UdsPluginClient::new(&socket_path)?);
-        let health = match wait_plugin_ready(&client, &mut child, HEALTH_READY_DEADLINE).await {
+        let health = match wait_plugin_ready_with_poll(
+            &client,
+            || child.try_wait(),
+            HEALTH_READY_DEADLINE,
+        )
+        .await
+        {
             Ok(h) => h,
             Err(e) => {
                 terminate_child(ManagedChild { child, stdin }, STOP_GRACE_PERIOD).await;
@@ -550,7 +662,7 @@ impl PluginHostManager {
 
         let boot_id = Uuid::new_v4().to_string();
         let running_entry = RunningPlugin {
-            id: id.clone(),
+            id: id.to_owned(),
             category,
             binary_path: slot.active_path.clone(),
             socket_path: socket_path.clone(),
@@ -561,13 +673,13 @@ impl PluginHostManager {
             manifest,
             client,
             owned_socket: true,
-            process: Arc::new(AsyncMutex::new(Some(ManagedChild { child, stdin }))),
+            process: Arc::new(SyncMutex::new(Some(ManagedChild { child, stdin }))),
         };
         let snapshot = running_entry.snapshot();
 
         {
             let mut map = self.running.write();
-            map.insert(id.clone(), running_entry);
+            map.insert(id.to_owned(), running_entry);
             if let Err(e) = self.write_sockets_file_locked(&map) {
                 warn!(plugin_id = %id, error = %e, "failed to persist plugin_sockets.json");
             }
@@ -580,6 +692,125 @@ impl PluginHostManager {
             "external vfs.v1 plugin started"
         );
         Ok(snapshot)
+    }
+
+    fn teardown_dead_entry(&self, id: &str) {
+        let removed = {
+            let mut map = self.running.write();
+            let entry = map.remove(id);
+            let _ = self.write_sockets_file_locked(&map);
+            entry
+        };
+        if let Some(entry) = removed {
+            let _ = entry.process.lock().take();
+            if entry.owned_socket && !entry.socket_path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&entry.socket_path);
+            }
+        }
+    }
+
+    fn check_restart_backoff(&self, id: &str) -> Result<()> {
+        let now = Instant::now();
+        if let Some(guard) = self.crashed_plugins.get(id)
+            && let Some(next_at) = guard.next_allowed_at
+            && now < next_at
+        {
+            let remain_ms = next_at.saturating_duration_since(now).as_millis();
+            return Err(HexError::Network(format!(
+                "外部插件 '{id}' 刚发生崩溃重启失败，退避冷却中（剩余 {remain_ms}ms）"
+            )));
+        }
+        Ok(())
+    }
+
+    fn record_restart_success(&self, id: &str) {
+        let now = Instant::now();
+        let mut entry = self
+            .crashed_plugins
+            .entry(id.to_owned())
+            .or_insert_with(|| RestartGuardState::new(now));
+        entry.consecutive_failures = 0;
+        if now.saturating_duration_since(entry.window_started_at) > RESTART_RAPID_CRASH_WINDOW {
+            entry.window_started_at = now;
+            entry.rapid_crashes = 0;
+        }
+        entry.last_started_at = Some(now);
+        entry.next_allowed_at = None;
+    }
+
+    fn record_restart_failure(&self, id: &str) {
+        let now = Instant::now();
+        let mut entry = self
+            .crashed_plugins
+            .entry(id.to_owned())
+            .or_insert_with(|| RestartGuardState::new(now));
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = (entry.consecutive_failures.saturating_sub(1)).min(6);
+        let backoff = RESTART_FAILURE_BASE_BACKOFF
+            .saturating_mul(1u32 << shift)
+            .min(RESTART_FAILURE_MAX_BACKOFF);
+        entry.next_allowed_at = Some(now + backoff);
+    }
+
+    fn note_unexpected_exit(&self, id: &str) {
+        let now = Instant::now();
+        let mut entry = self
+            .crashed_plugins
+            .entry(id.to_owned())
+            .or_insert_with(|| RestartGuardState::new(now));
+        if now.saturating_duration_since(entry.window_started_at) > RESTART_RAPID_CRASH_WINDOW {
+            entry.window_started_at = now;
+            entry.rapid_crashes = 0;
+        }
+        if let Some(started) = entry.last_started_at
+            && now.saturating_duration_since(started) <= RESTART_RAPID_CRASH_WINDOW
+        {
+            entry.rapid_crashes = entry.rapid_crashes.saturating_add(1);
+            if entry.rapid_crashes >= RESTART_RAPID_CRASH_THRESHOLD {
+                entry.next_allowed_at = Some(now + RESTART_RAPID_CRASH_COOLDOWN);
+            }
+        }
+    }
+
+    async fn restart_crashed_plugin(&self, id: &str) -> Result<(Arc<UdsPluginClient>, String)> {
+        let lock = self.start_lock_for(id);
+        let _guard = lock.lock().await;
+
+        // Re-check under per-plugin start lock: another caller may have already respawned it.
+        {
+            let map = self.running.read();
+            if let Some(entry) = map.get(id)
+                && entry.is_process_alive()
+            {
+                return Ok((entry.client.clone(), entry.boot_id.clone()));
+            }
+        }
+
+        // Tear down dead handle if still present in `running`.
+        let had_running = self.running.read().contains_key(id);
+        if had_running {
+            self.teardown_dead_entry(id);
+            self.note_unexpected_exit(id);
+        }
+
+        self.check_restart_backoff(id)?;
+
+        warn!(plugin_id = %id, "detected exited external UDS plugin process; attempting automatic restart");
+        match self.start_plugin_locked(id).await {
+            Ok(_snap) => {
+                self.record_restart_success(id);
+                let map = self.running.read();
+                let entry = map.get(id).ok_or_else(|| {
+                    HexError::Network(format!("外部插件 '{id}' 重启后未就绪"))
+                })?;
+                Ok((entry.client.clone(), entry.boot_id.clone()))
+            }
+            Err(err) => {
+                self.record_restart_failure(id);
+                warn!(plugin_id = %id, error = %err, "automatic restart of crashed UDS plugin failed");
+                Err(err)
+            }
+        }
     }
 
     /// Starts all discovered external plugin binaries. Fault-tolerant: logs a warning and
@@ -614,9 +845,10 @@ impl PluginHostManager {
             let _ = self.write_sockets_file_locked(&map);
             entry
         };
+        self.crashed_plugins.remove(&id);
 
         if let Some(entry) = removed {
-            let managed = entry.process.lock().await.take();
+            let managed = entry.process.lock().take();
             if let Some(child) = managed {
                 terminate_child(child, STOP_GRACE_PERIOD).await;
             }
@@ -710,7 +942,12 @@ impl PluginHostManager {
 
         let client = UdsPluginClient::new(&sock_path)?;
         let probe_res = async {
-            let health = wait_plugin_ready(&client, &mut child, HEALTH_READY_DEADLINE).await?;
+            let health = wait_plugin_ready_with_poll(
+                &client,
+                || child.try_wait(),
+                HEALTH_READY_DEADLINE,
+            )
+            .await?;
             if !health.api_version.trim().is_empty()
                 && health.api_version.trim() != VFS_API_VERSION
             {
@@ -777,7 +1014,7 @@ impl PluginHostManager {
         }
         .await;
 
-        terminate_child(ManagedChild { child, stdin }, PROBE_STOP_GRACE_PERIOD).await;
+        terminate_probe_child(ProbeChild { child, stdin }, PROBE_STOP_GRACE_PERIOD).await;
         let stderr_tail = match stderr_handle {
             Some(handle) => handle.await.unwrap_or_default(),
             None => String::new(),
@@ -811,13 +1048,82 @@ impl PluginHostManager {
         self.running.read().get(&id).map(RunningPlugin::snapshot)
     }
 
+    /// Returns `(client, boot_id)` for an active external plugin, asynchronously detecting
+    /// exited/crashed managed processes via `child.try_wait()` and automatically respawning
+    /// with retry/backoff protection (1:1 with Go `Manager.EnsureClientWithBootID`).
+    pub async fn ensure_client(&self, plugin_id: &str) -> Result<(Arc<UdsPluginClient>, String)> {
+        let id = normalize_plugin_id(plugin_id);
+        if id.is_empty() {
+            return Err(HexError::InvalidInput("插件 ID 不能为空".into()));
+        }
+
+        let state = {
+            let map = self.running.read();
+            match map.get(&id) {
+                Some(entry) if entry.is_process_alive() => {
+                    return Ok((entry.client.clone(), entry.boot_id.clone()));
+                }
+                Some(_) => Some(true),
+                None => None,
+            }
+        };
+
+        if state == Some(true) || self.crashed_plugins.contains_key(&id) {
+            return self.restart_crashed_plugin(&id).await;
+        }
+
+        Err(HexError::Network(format!("外部插件 '{id}' 当前未运行")))
+    }
+
     /// Returns `(client, boot_id)` for a currently running external plugin.
+    /// Checks `child.try_wait()` on managed processes; if the child has exited/crashed, tears
+    /// down the dead handle and automatically respawns it (with retry/backoff guard) before
+    /// returning a fresh client.
     pub fn get_client(&self, plugin_id: &str) -> Option<(Arc<UdsPluginClient>, String)> {
         let id = normalize_plugin_id(plugin_id);
-        self.running
-            .read()
-            .get(&id)
-            .map(|p| (p.client.clone(), p.boot_id.clone()))
+        if id.is_empty() {
+            return None;
+        }
+
+        let needs_restart = {
+            let map = self.running.read();
+            match map.get(&id) {
+                Some(entry) if entry.is_process_alive() => {
+                    return Some((entry.client.clone(), entry.boot_id.clone()));
+                }
+                Some(_) => true,
+                None => self.crashed_plugins.contains_key(&id),
+            }
+        };
+
+        if !needs_restart {
+            return None;
+        }
+
+        self.restart_crashed_plugin_sync(&id).ok()
+    }
+
+    fn restart_crashed_plugin_sync(&self, id: &str) -> Result<(Arc<UdsPluginClient>, String)> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| handle.block_on(self.restart_crashed_plugin(id)));
+        }
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            HexError::Other(format!("创建插件重启临时运行时失败: {e}"))
+                        })?;
+                    rt.block_on(self.restart_crashed_plugin(id))
+                })
+                .join()
+                .map_err(|_| HexError::Other(format!("插件 '{id}' 自动重启线程异常终止")))?
+        })
     }
 
     /// Reports whether an external plugin process or socket is currently active for `plugin_id`.
@@ -978,14 +1284,17 @@ impl PluginHostManager {
 // Process & Filesystem Utilities
 // ============================================================================
 
-async fn wait_plugin_ready(
+async fn wait_plugin_ready_with_poll<F>(
     client: &UdsPluginClient,
-    child: &mut Child,
+    mut try_wait_fn: F,
     deadline_dur: Duration,
-) -> Result<PluginHealth> {
+) -> Result<PluginHealth>
+where
+    F: FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+{
     let deadline = Instant::now() + deadline_dur;
     loop {
-        match child.try_wait() {
+        match try_wait_fn() {
             Ok(Some(status)) => {
                 return Err(HexError::Network(format!(
                     "插件进程已提前退出 (status={status})"
@@ -1019,11 +1328,33 @@ async fn terminate_child(mut managed: ManagedChild, grace: Duration) {
 
     // 2. Send SIGTERM on Unix.
     #[cfg(unix)]
+    send_sigterm(managed.child.id());
+
+    // 3. Poll up to grace period, then SIGKILL if still running.
+    let deadline = Instant::now() + grace;
+    loop {
+        match managed.child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = managed.child.kill();
+                    let _ = managed.child.wait();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+async fn terminate_probe_child(mut managed: ProbeChild, grace: Duration) {
+    drop(managed.stdin.take());
+
+    #[cfg(unix)]
     if let Some(pid) = managed.child.id() {
         send_sigterm(pid);
     }
 
-    // 3. Wait up to grace period, then SIGKILL if still running.
     if tokio::time::timeout(grace, managed.child.wait())
         .await
         .is_err()
@@ -1374,5 +1705,98 @@ srv.serve_forever()
         mgr.stop_all().await;
         assert!(!mgr.is_external_running("demoext"));
         assert!(!PathBuf::from(&snap2.socket_path).exists());
+    }
+
+    #[test]
+    fn default_plugin_state_dir_aligns_with_go_and_reuses_existing_legacy_only() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let install_root = data_dir.join("plugins");
+
+        // 1. Fresh data_dir -> Go-aligned <data_dir>/plugins/state
+        let resolved_fresh = resolve_default_plugin_state_dir(&data_dir, &install_root, None);
+        assert_eq!(resolved_fresh, data_dir.join("plugins").join("state"));
+
+        // 2. Explicit env override always wins
+        let custom = dir.path().join("custom-state");
+        let resolved_env =
+            resolve_default_plugin_state_dir(&data_dir, &install_root, Some(custom.clone()));
+        assert_eq!(resolved_env, custom);
+
+        // 3. Legacy <data_dir>/plugin-state exists while <data_dir>/plugins/state does NOT -> reuse legacy
+        let legacy = data_dir.join("plugin-state");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let resolved_legacy = resolve_default_plugin_state_dir(&data_dir, &install_root, None);
+        assert_eq!(resolved_legacy, legacy);
+
+        // 4. Once <data_dir>/plugins/state exists alongside legacy -> canonical Go path wins
+        let canonical = install_root.join("state");
+        std::fs::create_dir_all(&canonical).unwrap();
+        let resolved_both = resolve_default_plugin_state_dir(&data_dir, &install_root, None);
+        assert_eq!(resolved_both, canonical);
+    }
+
+    #[tokio::test]
+    async fn crashed_uds_plugin_is_detected_by_get_client_and_ensure_client_and_restarted() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let drivers_dir = data_dir.join("plugins/drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let bin_path = drivers_dir.join("hexgate-driver-crashdemo");
+        write_mock_vfs_plugin_script(&bin_path, "crashdemo", "storage", "1.0.0");
+
+        let cfg = PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugins/state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: HashSet::new(),
+        };
+        let mgr = PluginHostManager::new(cfg);
+
+        // Start plugin and confirm live client
+        let snap1 = mgr.start_plugin("crashdemo").await.expect("start plugin");
+        let (client1, boot1) = mgr.get_client("crashdemo").expect("initial live client");
+        assert_eq!(boot1, snap1.boot_id);
+        assert_eq!(client1.health().await.unwrap().status, "ok");
+
+        // 1. Simulate unexpected crash -> sync get_client() detects exited child & auto-respawns
+        assert!(mgr.kill_child_for_test("crashdemo"));
+        let (client2, boot2) = mgr
+            .get_client("crashdemo")
+            .expect("get_client should detect crash and auto-restart");
+        assert_ne!(boot2, boot1, "respawned plugin must issue a fresh boot_id");
+        assert_eq!(client2.health().await.unwrap().status, "ok");
+
+        // 2. Simulate second crash -> async ensure_client() also detects & auto-respawns
+        assert!(mgr.kill_child_for_test("crashdemo"));
+        let (client3, boot3) = mgr
+            .ensure_client("crashdemo")
+            .await
+            .expect("ensure_client should detect crash and auto-restart");
+        assert_ne!(boot3, boot2);
+        assert_eq!(client3.health().await.unwrap().status, "ok");
+
+        // 3. Replace binary with an immediately exiting script -> backoff guard triggers after failure
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+        assert!(mgr.kill_child_for_test("crashdemo"));
+        let err1 = mgr.ensure_client("crashdemo").await.unwrap_err();
+        assert!(
+            err1.to_string().contains("提前退出") || err1.to_string().contains("就绪检查失败"),
+            "unexpected first failure error: {err1}"
+        );
+        let err2 = mgr.ensure_client("crashdemo").await.unwrap_err();
+        assert!(
+            err2.to_string().contains("退避冷却中"),
+            "second immediate retry must hit backoff guard: {err2}"
+        );
+
+        mgr.stop_all().await;
     }
 }

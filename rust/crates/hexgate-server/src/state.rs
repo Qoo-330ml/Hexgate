@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use hexgate_core::budget::AccountBudgetRegistry;
 use hexgate_core::config::{
-    compute_config_revision_bytes, NotificationChannelConfig, PluginInstanceConfig,
+    compute_config_revision_bytes, NotificationChannelConfig, OpenPlatformAccount,
+    PluginInstanceConfig,
 };
 use hexgate_core::hexlog::{
     parse_hexlog_payload, HexLogEvent, HexLogFact, HEXLOG_SCHEMA_VERSION,
@@ -25,9 +26,9 @@ use hexgate_db::{
     Database, LogBatcher, Store, SystemLogEntry, SystemLogHook, BINDING_GENERATION_GLOBAL_SCOPE,
 };
 use hexgate_drivers::{
-    AlipanConfig, AlipanDriver, Cloud189Config, Cloud189Driver, DriverRegistry, DualDriver115,
-    GuangyaConfig, GuangyaDriver, LocalFsDriver, OpenListConfig, OpenListDriver, Pan123Config,
-    Pan123Driver, WebDavConfig, WebDavDriver,
+    AlipanConfig, AlipanDriver, Cloud189Config, Cloud189Driver, DriverRegistry,
+    Dual115RoutingPolicy, DualDriver115, GuangyaConfig, GuangyaDriver, LocalFsDriver,
+    OpenListConfig, OpenListDriver, Pan123Config, Pan123Driver, WebDavConfig, WebDavDriver,
 };
 use hexgate_organizer::{
     new_shared_inbox_cache, DoubanClient, InboxScanCache, OrganizeRunOptions, OrganizerEngine,
@@ -66,6 +67,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::auth::{EmbyTokenCacheEntry, PublicRateLimiter};
 use crate::pluginhost::{
@@ -103,6 +105,84 @@ pub struct ManualOfflineTrackEntry {
     pub strm_task_index: i64,
 }
 
+/// Preserved media identity hint registered when dispatching a torrent to a local BT downloader
+/// (1:1 with Go `downloadCompleteOrganizer.RegisterHint` alongside `manual_offline_tracker`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownloaderMediaHintEntry {
+    pub tmdb_id: i64,
+    pub media_type: String,
+    pub canonical_title: String,
+    pub original_title: String,
+    pub media_year: i64,
+    pub season_number: Option<i64>,
+    pub origin: String,
+    pub recorded_at: i64,
+}
+
+/// Single file result inside an async HexPool receive batch task (1:1 with Go `hexpool.ReceiveResult`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HexPoolReceiveTaskResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existed: bool,
+    /// `"rapid"` | `"existed"` | `"failed"`
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub remote_dir: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub holder_alias: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_message: String,
+}
+
+/// Async HexPool batch receive task status snapshot (1:1 with Go `hexpool.ReceiveTaskStatus`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HexPoolReceiveTaskStatus {
+    pub task_id: String,
+    pub running: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    #[serde(default)]
+    pub results: Vec<HexPoolReceiveTaskResult>,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+/// Runtime telemetry for HexPool pool resource counts, sync status, and WebSocket tunnel state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HexPoolSyncTelemetry {
+    #[serde(default)]
+    pub sync_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_total_resources: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_online_resources: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_sync_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_summary: Option<Value>,
+    #[serde(default)]
+    pub ws_connected: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ws_last_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_connected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_last_event_at: Option<String>,
+}
+
 /// Pending OAuth2 PKCE state for third-party cloud storage plugin authorization flows.
 #[derive(Debug, Clone)]
 pub struct PluginOAuthPendingState {
@@ -115,6 +195,9 @@ pub struct PluginOAuthPendingState {
 
 /// Cached enabled custom PT adapter entry `(AdapterPackage, settings_map)`.
 pub type CustomPtAdapterEntry = (AdapterPackage, BTreeMap<String, String>);
+
+/// Resolved custom PT adapter `(adapter_id, AdapterPackage, settings_map)`.
+pub type ResolvedCustomPtAdapter = (String, AdapterPackage, BTreeMap<String, String>);
 
 /// In-memory cache of enabled custom PT site adapters (`adapter_id -> (AdapterPackage, settings)`).
 pub type CustomPtAdaptersCache = Arc<RwLock<HashMap<String, CustomPtAdapterEntry>>>;
@@ -577,6 +660,11 @@ pub struct AppState {
     pub plugin_host: Arc<PluginHostManager>,
     pub plugin_installer: Arc<PluginInstaller>,
     pub custom_pt_adapters_cache: CustomPtAdaptersCache,
+    // Wave 15+16 Stage 2B additive runtimes (subscription search-now, downloader media hints, HexPool tasks/telemetry)
+    pub searching_subscription_ids: Arc<DashSet<i64>>,
+    pub downloader_media_hints: Arc<DashMap<String, DownloaderMediaHintEntry>>,
+    pub hexpool_receive_tasks: Arc<DashMap<String, HexPoolReceiveTaskStatus>>,
+    pub hexpool_sync_telemetry: Arc<RwLock<HexPoolSyncTelemetry>>,
     // Internal runtime caches & shared HTTP clients
     pub(crate) emby_token_cache: Arc<DashMap<String, EmbyTokenCacheEntry>>,
     pub(crate) emby_source_cache: Arc<DashMap<String, (String, Instant)>>,
@@ -592,7 +680,7 @@ pub struct AppState {
     config_save_lock: Arc<Mutex<()>>,
     debounced_events: Arc<DashMap<String, Value>>,
     qr_pan_client: Arc<RwLock<(String, Option<Pan115Client>)>>,
-    open_anon_client: Open115Client,
+    open_anon_client: Arc<RwLock<(String, Open115Client)>>,
     jwt_secret: Arc<RwLock<String>>,
     strm_sign_secret: Arc<RwLock<String>>,
 }
@@ -1741,7 +1829,21 @@ impl AppState {
         let upload = UploadQueue::new(store.clone(), events.clone(), cfg.upload.concurrency.max(1))
             .with_runtime_registry(runtime_tasks.clone());
         let subscription = SubscriptionEngine::new(store.clone());
-        let open_anon_client = Open115Client::new("", "")?;
+        let initial_proxy_str = cfg.system.proxy.trim().to_owned();
+        let initial_proxy_opt = (!initial_proxy_str.is_empty()).then_some(initial_proxy_str.as_str());
+        let initial_open_qps = if cfg.cookies.qps > 0.0 {
+            cfg.cookies.qps
+        } else {
+            1.0
+        };
+        let open_anon_client_inner = Open115Client::new_with_proxy("", "", initial_proxy_opt)
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "invalid system.proxy for open_anon_client; falling back to direct");
+                Open115Client::new("", "").expect("default Open115Client")
+            })
+            .with_pacer_registry(pool115.pacers(), "open:anon", initial_open_qps)
+            .with_budget(budgets.clone(), "open:anon");
+        let open_anon_client = Arc::new(RwLock::new((initial_proxy_str, open_anon_client_inner)));
 
         // P0 #2: Disable automatic gzip decompression on reverse-proxy & CDN streaming clients so
         // compressed upstream bodies pass through transparently without Content-Length corruption.
@@ -2030,6 +2132,10 @@ impl AppState {
             plugin_host,
             plugin_installer,
             custom_pt_adapters_cache: Arc::new(RwLock::new(HashMap::new())),
+            searching_subscription_ids: Arc::new(DashSet::new()),
+            downloader_media_hints: Arc::new(DashMap::new()),
+            hexpool_receive_tasks: Arc::new(DashMap::new()),
+            hexpool_sync_telemetry: Arc::new(RwLock::new(HexPoolSyncTelemetry::default())),
             emby_token_cache: Arc::new(DashMap::new()),
             emby_source_cache: Arc::new(DashMap::new()),
             emby_item_user_cache: Arc::new(DashMap::new()),
@@ -2230,6 +2336,101 @@ impl AppState {
             .map(|s| parse_settings_json_map(&s))
             .unwrap_or_default();
         Some((pkg, settings))
+    }
+
+    /// Strictly resolve an enabled custom PT adapter checking `custom_adapter_id` FIRST, then
+    /// falling back to `site_id` only when `custom_adapter_id` is empty. Fast-fails with an
+    /// explicit error if the requested adapter is missing (Go `sources/pt/main.go` parity).
+    pub fn require_custom_pt_adapter(
+        &self,
+        custom_adapter_id: Option<&str>,
+        site_id: &str,
+    ) -> Result<ResolvedCustomPtAdapter> {
+        let target_id = custom_adapter_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| site_id.trim());
+        if target_id.is_empty() {
+            return Err(HexError::InvalidInput(
+                "custom_script 驱动需要指定 site_id 或 custom_adapter_id".into(),
+            ));
+        }
+        let normalized = target_id.to_ascii_lowercase();
+        let Some((pkg, settings)) = self.load_custom_pt_adapter(&normalized) else {
+            return Err(HexError::NotFound(format!(
+                "未找到已启用的自定义脚本适配包 {normalized:?}（请先在「自定义脚本适配」导入并启用）"
+            )));
+        };
+        Ok((normalized, pkg, settings))
+    }
+
+    /// Resolve custom PT adapter configuration for a PT plugin instance:
+    /// - Checks `extra["custom_adapter_id"]` FIRST before `extra["site_id"]` / `inst.id`.
+    /// - Honors inline `extra["custom_adapter_json"]` (failing fast if malformed).
+    /// - If `driver == "custom_script"` OR `extra["custom_adapter_id"]` is explicitly set and the
+    ///   adapter is missing from cache/disk, returns an explicit error instead of silently
+    ///   fabricating an empty stub adapter.
+    /// - Returns `Ok(None)` when the instance uses a standard built-in PT driver.
+    pub fn resolve_custom_pt_adapter_for_instance(
+        &self,
+        inst: &PluginInstanceConfig,
+    ) -> Result<Option<ResolvedCustomPtAdapter>> {
+        let explicit_adapter_id = yaml_extra_str(inst, "custom_adapter_id");
+        let site_id = {
+            let s = yaml_extra_str(inst, "site_id");
+            if !s.is_empty() {
+                s
+            } else if !inst.id.trim().is_empty() {
+                inst.id.trim().to_owned()
+            } else {
+                inst.name.trim().to_owned()
+            }
+        };
+        let driver_hint = yaml_extra_str(inst, "driver");
+        let inline_json = yaml_extra_str(inst, "custom_adapter_json");
+
+        let lookup_id = if !explicit_adapter_id.is_empty() {
+            explicit_adapter_id.clone()
+        } else {
+            site_id.clone()
+        };
+        let cached = if !lookup_id.is_empty() {
+            self.load_custom_pt_adapter(&lookup_id)
+        } else {
+            None
+        };
+
+        let explicit_custom_requested = !explicit_adapter_id.is_empty()
+            || driver_hint.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT)
+            || !inline_json.is_empty();
+
+        if !explicit_custom_requested {
+            if driver_hint.trim().is_empty()
+                && let Some((pkg, settings)) = cached
+            {
+                return Ok(Some((lookup_id.to_ascii_lowercase(), pkg, settings)));
+            }
+            return Ok(None);
+        }
+
+        if !inline_json.is_empty() {
+            let pkg = parse_package_json(inline_json.as_bytes()).map_err(|e| {
+                HexError::InvalidInput(format!("解析自定义脚本适配包 custom_adapter_json 失败: {e}"))
+            })?;
+            let settings = cached.map(|(_, s)| s).unwrap_or_default();
+            let resolved_id = if !lookup_id.is_empty() {
+                lookup_id.to_ascii_lowercase()
+            } else {
+                pkg.id.trim().to_ascii_lowercase()
+            };
+            return Ok(Some((resolved_id, pkg, settings)));
+        }
+
+        let (resolved_id, pkg, settings) = self.require_custom_pt_adapter(
+            (!explicit_adapter_id.is_empty()).then_some(explicit_adapter_id.as_str()),
+            &site_id,
+        )?;
+        Ok(Some((resolved_id, pkg, settings)))
     }
 
     /// Deterministic SHA-256 hex digest of a TG plugin instance configuration + global proxy so
@@ -2656,7 +2857,8 @@ impl AppState {
     }
 
     /// Build an `Open115TokenRefreshHook` that atomically persists rotated Open115 OAuth2 tokens
-    /// back into `config.yaml` (matching `open_platform.accounts` slot + legacy `open_115` map).
+    /// back into `config.yaml` strictly to the matching account slot (Go `account115open.go:75-78`
+    /// parity: NEVER falls back to another enabled account when `account_name` does not match).
     pub fn make_open115_token_refresh_hook(
         &self,
         account_name: Option<String>,
@@ -2673,29 +2875,48 @@ impl AppState {
             let mut updated = false;
             let now_ts = chrono::Utc::now().timestamp();
 
-            let target_idx = account_name
+            let requested_name = account_name
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|name| {
-                    next_cfg
-                        .open_platform
-                        .accounts
-                        .iter()
-                        .position(|a| a.name.trim().eq_ignore_ascii_case(name))
-                })
-                .or_else(|| {
-                    next_cfg
-                        .open_platform
-                        .accounts
-                        .iter()
-                        .position(|a| a.enabled)
-                })
-                .or_else(|| (!next_cfg.open_platform.accounts.is_empty()).then_some(0));
+                .filter(|s| !s.is_empty());
 
-            if let Some(idx) = target_idx
-                && let Some(acc) = next_cfg.open_platform.accounts.get_mut(idx)
-            {
+            let target_idx = if let Some(name) = requested_name {
+                // Exact match first, then case-insensitive name match; NEVER fall back to another account.
+                next_cfg
+                    .open_platform
+                    .accounts
+                    .iter()
+                    .position(|a| a.name.trim() == name)
+                    .or_else(|| {
+                        next_cfg
+                            .open_platform
+                            .accounts
+                            .iter()
+                            .position(|a| a.name.trim().eq_ignore_ascii_case(name))
+                    })
+            } else {
+                // Unnamed refresh: match strictly by existing refresh_token (Go account115open.go:79).
+                let rt = snap.refresh_token.trim();
+                (!rt.is_empty())
+                    .then(|| {
+                        next_cfg
+                            .open_platform
+                            .accounts
+                            .iter()
+                            .position(|a| a.refresh_token.trim() == rt)
+                    })
+                    .flatten()
+            };
+
+            let Some(idx) = target_idx else {
+                warn!(
+                    account_name = ?requested_name,
+                    "Open115 token refresh persistence skipped: no matching account in open_platform.accounts"
+                );
+                return;
+            };
+
+            if let Some(acc) = next_cfg.open_platform.accounts.get_mut(idx) {
                 if !snap.access_token.trim().is_empty() && acc.access_token != snap.access_token {
                     acc.access_token = snap.access_token.clone();
                     updated = true;
@@ -2716,8 +2937,12 @@ impl AppState {
                 }
             }
 
-            // Also keep legacy top-level `open_115` YAML mapping synchronized if present
-            if let Some(serde_yaml_ng::Value::Mapping(map)) = next_cfg.extra.get_mut("open_115") {
+            // Keep legacy top-level `open_115` YAML mapping synchronized only when the primary/sole
+            // account matched, so multi-account refreshes never overwrite another account's slot.
+            let sync_legacy = idx == 0 || next_cfg.open_platform.accounts.len() == 1;
+            if sync_legacy
+                && let Some(serde_yaml_ng::Value::Mapping(map)) = next_cfg.extra.get_mut("open_115")
+            {
                 if !snap.access_token.trim().is_empty() {
                     map.insert(
                         serde_yaml_ng::Value::String("access_token".into()),
@@ -3500,8 +3725,9 @@ impl AppState {
             }
         }
 
-        // Keep STRM generator system host & playback guards / metadata clients synchronized
+        // Keep STRM generator system host, plugin installer live proxy, playback guards & metadata clients synchronized
         self.strm.set_system_host(cfg.system.host.clone());
+        self.plugin_installer.set_default_proxy_url(proxy.clone());
         self.read_slot_guard.set_max_slots(cfg.cookies.max_read_slots);
         self.services.playbackstate.configure_detail_preheat(
             cfg.emby.detail_preheat_enabled,
@@ -3520,31 +3746,33 @@ impl AppState {
         self.downloaders.clear();
         self.plugin_stream_modes.clear();
 
-        // 2. Register 115 storage driver: assemble DualDriver115 when Open Platform account + Cookie exist
+        // 2. Register 115 storage driver: assemble DualDriver115 with strict cross-UID isolation (P1-06).
+        // Default to Dual115RoutingPolicy::CookieOnly unless an enabled Open115 account is explicitly
+        // UID-matched (`matches_cookie_driver`) with the primary Cookie driver.
         if let Some(primary) = self.pool115.primary_driver() {
-            let open_client_opt = cfg
+            let enabled_open_clients: Vec<Arc<Open115Client>> = cfg
                 .open_platform
                 .accounts
                 .iter()
-                .find(|a| {
+                .filter(|a| {
                     a.enabled
                         && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
                 })
-                .and_then(|acc| {
-                    let hook = self.make_open115_token_refresh_hook(
-                        (!acc.name.trim().is_empty()).then(|| acc.name.clone()),
-                    );
-                    Open115Client::new(&acc.access_token, &acc.refresh_token)
-                        .ok()
-                        .map(|c| {
-                            Arc::new(
-                                c.with_client_id(&cfg.open_platform.client_id)
-                                    .with_token_refresh_hook(hook),
-                            )
-                        })
-                });
-            if let Some(open_client) = open_client_opt {
-                let dual = DualDriver115::new(primary, Some(open_client));
+                .filter_map(|acc| self.build_open115_client(acc, &cfg).ok().map(Arc::new))
+                .collect();
+
+            if let Some(matched_open) = enabled_open_clients
+                .iter()
+                .find(|c| c.matches_cookie_driver(&primary))
+                .cloned()
+            {
+                let dual = DualDriver115::new(primary, Some(matched_open))
+                    .with_policy(Dual115RoutingPolicy::PreferOpenForReads);
+                self.drivers.register("115", Arc::new(dual));
+            } else if let Some(first_open) = enabled_open_clients.into_iter().next() {
+                let dual = DualDriver115::new(primary, Some(first_open))
+                    .with_policy(Dual115RoutingPolicy::CookieOnly)
+                    .with_allow_fallback(false);
                 self.drivers.register("115", Arc::new(dual));
             } else {
                 self.drivers.register("115", primary);
@@ -3558,7 +3786,7 @@ impl AppState {
         }
 
         // 4. Register all enabled plugin instances (external UDS overrides/extensions + built-ins)
-        let state_dir = self.data_dir().join("plugins").join("state");
+        let state_dir = self.plugin_host.state_dir().to_path_buf();
         let mut active_tg_ids = HashSet::new();
         for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
             self.register_plugin_instance(inst, &state_dir, proxy.as_deref(), &mut active_tg_ids);
@@ -3975,85 +4203,95 @@ impl AppState {
                     let s = extra_str("site_id");
                     if !s.is_empty() { s } else { id.to_owned() }
                 };
-                let cached_custom = self.load_custom_pt_adapter(&site_id);
-                let resolved_driver =
-                    if driver_hint.trim().is_empty() && cached_custom.is_some() {
-                        DRIVER_CUSTOM_SCRIPT.to_owned()
-                    } else {
-                        driver_hint.clone()
-                    };
-                let cfg = PtSourceConfig {
-                    id: id.to_owned(),
-                    site_id: site_id.clone(),
-                    driver: resolved_driver.clone(),
-                    base_url: inst.base_url.clone(),
-                    api_url: extra_str("api_url"),
-                    token: token.clone(),
-                    passkey: extra_str("passkey"),
-                    rss_url: extra_str("rss_url"),
-                    feed_mode: extra_str("feed_mode"),
-                    auto_confirm_announcement: extra_bool("auto_confirm_announcement", true),
-                    user_agent: extra_str("user_agent"),
-                    proxy_url: effective_proxy,
-                    insecure_tls: inst.insecure_tls,
-                    state_dir: Some(state_dir.to_path_buf()),
-                    site_config_yaml: extra_str("site_config_yaml"),
-                };
-                let built_pt = if resolved_driver.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT) {
-                    let inline_json = extra_str("custom_adapter_json");
-                    let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
-                        match parse_package_json(inline_json.as_bytes()) {
-                            Ok(pkg) => {
-                                let cached_settings =
-                                    cached_custom.map(|(_, s)| s).unwrap_or_default();
-                                (Some(pkg), cached_settings)
-                            }
+                match self.resolve_custom_pt_adapter_for_instance(inst) {
+                    Ok(Some((_adapter_id, custom_pkg, custom_settings))) => {
+                        let cfg = PtSourceConfig {
+                            id: id.to_owned(),
+                            site_id: site_id.clone(),
+                            driver: DRIVER_CUSTOM_SCRIPT.to_owned(),
+                            base_url: inst.base_url.clone(),
+                            api_url: extra_str("api_url"),
+                            token: token.clone(),
+                            passkey: extra_str("passkey"),
+                            rss_url: extra_str("rss_url"),
+                            feed_mode: extra_str("feed_mode"),
+                            auto_confirm_announcement: extra_bool(
+                                "auto_confirm_announcement",
+                                true,
+                            ),
+                            user_agent: extra_str("user_agent"),
+                            proxy_url: effective_proxy,
+                            insecure_tls: inst.insecure_tls,
+                            state_dir: Some(state_dir.to_path_buf()),
+                            site_config_yaml: extra_str("site_config_yaml"),
+                        };
+                        match PtSource::from_config_with_custom_adapter(
+                            cfg,
+                            Some(custom_pkg),
+                            custom_settings,
+                            extra_str("authorization"),
+                        ) {
+                            Ok(src) => Some(Arc::new(src)),
                             Err(e) => {
                                 warn!(
                                     id,
-                                    site_id = %site_id,
                                     error = %e,
-                                    "failed to parse inline custom_adapter_json; falling back to stored adapter"
+                                    "failed to initialize custom_script PtSource"
                                 );
-                                match cached_custom {
-                                    Some((pkg, settings)) => (Some(pkg), settings),
-                                    None => (None, BTreeMap::new()),
-                                }
+                                None
                             }
                         }
-                    } else {
-                        match cached_custom {
-                            Some((pkg, settings)) => (Some(pkg), settings),
-                            None => (None, BTreeMap::new()),
-                        }
-                    };
-                    PtSource::from_config_with_custom_adapter(
-                        cfg,
-                        custom_pkg,
-                        custom_settings,
-                        extra_str("authorization"),
-                    )
-                } else {
-                    PtSource::from_config(cfg)
-                };
-                match built_pt {
-                    Ok(src) => Some(Arc::new(src)),
+                    }
                     Err(e) => {
-                        if !inst.base_url.trim().is_empty() {
-                            warn!(
-                                id,
-                                error = %e,
-                                "PtSource::from_config failed; falling back to legacy PtTorznabSource"
-                            );
-                            Some(Arc::new(PtTorznabSource::new(
-                                id,
-                                &inst.base_url,
-                                token,
-                                extra_str("cookie"),
-                            )))
-                        } else {
-                            warn!(id, error = %e, "failed to initialize PtSource from_config");
-                            None
+                        warn!(
+                            id,
+                            site_id = %site_id,
+                            error = %e,
+                            "custom PT adapter resolution failed; refusing to fabricate empty stub"
+                        );
+                        None
+                    }
+                    Ok(None) => {
+                        let cfg = PtSourceConfig {
+                            id: id.to_owned(),
+                            site_id: site_id.clone(),
+                            driver: driver_hint.clone(),
+                            base_url: inst.base_url.clone(),
+                            api_url: extra_str("api_url"),
+                            token: token.clone(),
+                            passkey: extra_str("passkey"),
+                            rss_url: extra_str("rss_url"),
+                            feed_mode: extra_str("feed_mode"),
+                            auto_confirm_announcement: extra_bool(
+                                "auto_confirm_announcement",
+                                true,
+                            ),
+                            user_agent: extra_str("user_agent"),
+                            proxy_url: effective_proxy,
+                            insecure_tls: inst.insecure_tls,
+                            state_dir: Some(state_dir.to_path_buf()),
+                            site_config_yaml: extra_str("site_config_yaml"),
+                        };
+                        match PtSource::from_config(cfg) {
+                            Ok(src) => Some(Arc::new(src)),
+                            Err(e) => {
+                                if !inst.base_url.trim().is_empty() {
+                                    warn!(
+                                        id,
+                                        error = %e,
+                                        "PtSource::from_config failed; falling back to legacy PtTorznabSource"
+                                    );
+                                    Some(Arc::new(PtTorznabSource::new(
+                                        id,
+                                        &inst.base_url,
+                                        token,
+                                        extra_str("cookie"),
+                                    )))
+                                } else {
+                                    warn!(id, error = %e, "failed to initialize PtSource from_config");
+                                    None
+                                }
+                            }
                         }
                     }
                 }
@@ -4216,9 +4454,388 @@ impl AppState {
         Ok(built)
     }
 
-    /// Reuse the shared anonymous `Open115Client` HTTP pool for OpenAPI QR & authorize flows.
+    /// Build a fully-wired `Open115Client` for `acc` with live proxy, expiry metadata,
+    /// shared QPS pacer registry, daily budget enforcement, known `user_id`, custom endpoint
+    /// overrides, and strict account-matched token refresh persistence hook (P1-06).
+    pub fn build_open115_client(
+        &self,
+        acc: &OpenPlatformAccount,
+        cfg: &HexgateConfig,
+    ) -> Result<Open115Client> {
+        let extra_str = |key: &str| -> String {
+            acc.extra
+                .get(key)
+                .and_then(|v| match v {
+                    serde_yaml_ng::Value::String(s) => Some(s.trim().to_owned()),
+                    serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+        };
+
+        let effective_proxy = {
+            let p = extra_str("proxy_url");
+            if !p.is_empty() {
+                Some(p)
+            } else {
+                let p2 = extra_str("proxy");
+                if !p2.is_empty() {
+                    Some(p2)
+                } else {
+                    let g = cfg.system.proxy.trim();
+                    (!g.is_empty()).then(|| g.to_owned())
+                }
+            }
+        };
+
+        let known_uid = ["user_id", "uid", "open_uid"]
+            .into_iter()
+            .map(extra_str)
+            .find(|s| !s.is_empty() && s.parse::<i64>().is_ok_and(|n| n > 0));
+
+        let quota_key = if let Some(ref uid) = known_uid {
+            format!("uid:{uid}")
+        } else if !acc.name.trim().is_empty() {
+            format!("open:{}", acc.name.trim())
+        } else {
+            format!("open:{}", cfg.open_platform.client_id.trim())
+        };
+
+        let effective_qps = ["api_qps", "qps"]
+            .into_iter()
+            .filter_map(|k| {
+                acc.extra.get(k).and_then(|v| match v {
+                    serde_yaml_ng::Value::Number(n) => n.as_f64(),
+                    serde_yaml_ng::Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                })
+            })
+            .find(|&q| q > 0.0)
+            .unwrap_or(if cfg.cookies.qps > 0.0 { cfg.cookies.qps } else { 1.0 });
+
+        let acc_budget = acc
+            .extra
+            .get("daily_budget")
+            .and_then(|v| match v {
+                serde_yaml_ng::Value::Number(n) => n.as_u64(),
+                serde_yaml_ng::Value::String(s) => s.trim().parse::<u64>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let eff_budget = if acc_budget > 0 {
+            acc_budget
+        } else {
+            cfg.cookies.daily_budget
+        };
+
+        let hook = self.make_open115_token_refresh_hook(
+            (!acc.name.trim().is_empty()).then(|| acc.name.clone()),
+        );
+        let mut client = Open115Client::new_with_proxy(
+            &acc.access_token,
+            &acc.refresh_token,
+            effective_proxy.as_deref(),
+        )?
+        .with_client_id(&cfg.open_platform.client_id)
+        .with_expiry(acc.expires_in, acc.token_obtained_at)
+        .with_token_refresh_hook(hook);
+
+        if !acc.name.trim().is_empty() {
+            client = client.with_account_name(&acc.name);
+        }
+        if let Some(uid) = known_uid {
+            client = client.with_user_id(uid);
+        }
+
+        client = client
+            .with_pacer_registry(self.pool115.pacers(), &quota_key, effective_qps)
+            .with_budget(self.budgets.clone(), &quota_key);
+        if eff_budget > 0 {
+            self.budgets.set_daily_budget(&quota_key, eff_budget);
+        }
+
+        let cfg_extra_str = |k: &str| -> String {
+            cfg.open_platform
+                .extra
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let api_base = cfg_extra_str("api_base");
+        let auth_base = cfg_extra_str("auth_base");
+        let qr_base = cfg_extra_str("qrcode_base");
+        if !api_base.is_empty() || !auth_base.is_empty() || !qr_base.is_empty() {
+            let eff_api = if api_base.is_empty() {
+                hexgate_p115::open_api::OPEN_API_BASE.to_owned()
+            } else {
+                api_base
+            };
+            let eff_auth = if auth_base.is_empty() {
+                hexgate_p115::open_api::OPEN_PASSPORT_BASE.to_owned()
+            } else {
+                auth_base
+            };
+            let eff_qr = if qr_base.is_empty() {
+                hexgate_p115::open_api::OPEN_QRCODE_BASE.to_owned()
+            } else {
+                qr_base
+            };
+            client = client.with_base_urls(eff_api, eff_auth, eff_qr);
+        }
+
+        Ok(client)
+    }
+
+    /// Reuse the shared anonymous `Open115Client` HTTP pool for OpenAPI QR & authorize flows,
+    /// rebuilding transparently when `system.proxy` changes and wiring shared pacer & budget.
     pub fn open_anon_client(&self) -> Open115Client {
-        self.open_anon_client.clone()
+        let (proxy, qps) = {
+            let cfg = self.config.read();
+            let q = if cfg.cookies.qps > 0.0 {
+                cfg.cookies.qps
+            } else {
+                1.0
+            };
+            (cfg.system.proxy.trim().to_owned(), q)
+        };
+        {
+            let guard = self.open_anon_client.read();
+            if guard.0 == proxy {
+                return guard.1.clone();
+            }
+        }
+        let proxy_opt = (!proxy.is_empty()).then_some(proxy.as_str());
+        let rebuilt = Open115Client::new_with_proxy("", "", proxy_opt)
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "invalid system.proxy for open_anon_client; falling back to direct");
+                Open115Client::new("", "").expect("default Open115Client")
+            })
+            .with_pacer_registry(self.pool115.pacers(), "open:anon", qps)
+            .with_budget(self.budgets.clone(), "open:anon");
+        let mut guard = self.open_anon_client.write();
+        *guard = (proxy, rebuilt.clone());
+        rebuilt
+    }
+
+    // =========================================================================
+    // Wave 15+16 Stage 2B Additive Helpers for Stage 3 (P1-22, P1-25, P2-13)
+    // =========================================================================
+
+    /// Atomically mark a subscription ID as actively searching (returns `true` if newly marked,
+    /// `false` if already running). 1:1 with Go `tryMarkSubscriptionSearching`.
+    pub fn begin_subscription_search(&self, id: i64) -> bool {
+        self.searching_subscription_ids.insert(id)
+    }
+
+    /// Clear the active-searching mark for a subscription ID. 1:1 with Go `unmarkSubscriptionSearching`.
+    pub fn finish_subscription_search(&self, id: i64) {
+        self.searching_subscription_ids.remove(&id);
+    }
+
+    /// Check whether a subscription ID currently has an active search in flight.
+    pub fn is_subscription_searching(&self, id: i64) -> bool {
+        self.searching_subscription_ids.contains(&id)
+    }
+
+    /// Return a deterministically sorted list of currently searching subscription IDs.
+    pub fn searching_subscription_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .searching_subscription_ids
+            .iter()
+            .map(|e| *e.key())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn normalize_downloader_hint_key(downloader_id: &str, info_hash: &str) -> Option<String> {
+        let dl = downloader_id.trim().to_ascii_lowercase();
+        let hash = info_hash.trim().to_ascii_lowercase();
+        if dl.is_empty() || hash.is_empty() {
+            return None;
+        }
+        Some(format!("{dl}:{hash}"))
+    }
+
+    /// Register a preserved media identity hint for a torrent dispatched to a local BT downloader
+    /// (keyed by `<downloader_id_lower>:<info_hash_lower>`, 1:1 with Go `RegisterHint`).
+    pub fn register_downloader_media_hint(
+        &self,
+        downloader_id: &str,
+        info_hash: &str,
+        mut entry: DownloaderMediaHintEntry,
+    ) -> bool {
+        let Some(key) = Self::normalize_downloader_hint_key(downloader_id, info_hash) else {
+            return false;
+        };
+        if entry.recorded_at <= 0 {
+            entry.recorded_at = chrono::Utc::now().timestamp();
+        }
+        self.downloader_media_hints.insert(key, entry);
+        true
+    }
+
+    /// Pop and return the preserved media hint for `(downloader_id, info_hash)`, if present.
+    pub fn take_downloader_media_hint(
+        &self,
+        downloader_id: &str,
+        info_hash: &str,
+    ) -> Option<DownloaderMediaHintEntry> {
+        let key = Self::normalize_downloader_hint_key(downloader_id, info_hash)?;
+        self.downloader_media_hints.remove(&key).map(|(_, v)| v)
+    }
+
+    /// Report whether a preserved media hint is currently registered for `(downloader_id, info_hash)`.
+    pub fn has_downloader_media_hint(&self, downloader_id: &str, info_hash: &str) -> bool {
+        let Some(key) = Self::normalize_downloader_hint_key(downloader_id, info_hash) else {
+            return false;
+        };
+        self.downloader_media_hints.contains_key(&key)
+    }
+
+    /// Prune expired media hints older than `max_age_secs` that are NOT in `live_keys`
+    /// (preserving slow active torrents, 1:1 with Go `downloadCompleteOrganizer.prune`).
+    pub fn prune_downloader_media_hints(
+        &self,
+        live_keys: &HashSet<String>,
+        max_age_secs: i64,
+    ) -> usize {
+        let now = chrono::Utc::now().timestamp();
+        let cutoff = now.saturating_sub(max_age_secs.max(0));
+        let stale: Vec<String> = self
+            .downloader_media_hints
+            .iter()
+            .filter(|e| !live_keys.contains(e.key()) && e.value().recorded_at < cutoff)
+            .map(|e| e.key().clone())
+            .collect();
+        let mut removed = 0usize;
+        for key in stale {
+            if self.downloader_media_hints.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Create and register a new async HexPool batch receive task (`hp_rx_<12hex>`), evicting
+    /// finished tasks when the table reaches 100 entries (1:1 with Go `StartReceiveBatch`).
+    pub fn create_hexpool_receive_task(&self, total: usize) -> HexPoolReceiveTaskStatus {
+        if self.hexpool_receive_tasks.len() >= 100 {
+            let finished_keys: Vec<String> = self
+                .hexpool_receive_tasks
+                .iter()
+                .filter(|e| !e.value().running)
+                .map(|e| e.key().clone())
+                .collect();
+            for key in finished_keys {
+                if self.hexpool_receive_tasks.len() < 80 {
+                    break;
+                }
+                self.hexpool_receive_tasks.remove(&key);
+            }
+        }
+        let short = &Uuid::new_v4().simple().to_string()[..12];
+        let task_id = format!("hp_rx_{short}");
+        let status = HexPoolReceiveTaskStatus {
+            task_id: task_id.clone(),
+            running: true,
+            total,
+            completed: 0,
+            succeeded: 0,
+            failed: 0,
+            results: Vec::with_capacity(total.min(64)),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            ended_at: None,
+        };
+        self.hexpool_receive_tasks.insert(task_id, status.clone());
+        status
+    }
+
+    /// Append a per-item result to an in-flight HexPool batch receive task.
+    pub fn record_hexpool_receive_task_item(
+        &self,
+        task_id: &str,
+        result: HexPoolReceiveTaskResult,
+    ) {
+        if let Some(mut entry) = self.hexpool_receive_tasks.get_mut(task_id) {
+            entry.completed = entry.completed.saturating_add(1);
+            if result.ok {
+                entry.succeeded = entry.succeeded.saturating_add(1);
+            } else {
+                entry.failed = entry.failed.saturating_add(1);
+            }
+            entry.results.push(result);
+        }
+    }
+
+    /// Mark an async HexPool batch receive task completed.
+    pub fn finish_hexpool_receive_task(&self, task_id: &str) {
+        if let Some(mut entry) = self.hexpool_receive_tasks.get_mut(task_id) {
+            entry.running = false;
+            entry.ended_at = Some(chrono::Utc::now().to_rfc3339());
+        }
+    }
+
+    /// Return a cloned snapshot of an async HexPool receive task by ID.
+    pub fn get_hexpool_receive_task(&self, task_id: &str) -> Option<HexPoolReceiveTaskStatus> {
+        self.hexpool_receive_tasks
+            .get(task_id.trim())
+            .map(|e| e.value().clone())
+    }
+
+    /// Return a cloned snapshot of live HexPool sync/pool/WS telemetry.
+    pub fn hexpool_telemetry_snapshot(&self) -> HexPoolSyncTelemetry {
+        self.hexpool_sync_telemetry.read().clone()
+    }
+
+    /// Toggle the `sync_running` indicator on HexPool sync telemetry.
+    pub fn set_hexpool_sync_running(&self, running: bool) {
+        self.hexpool_sync_telemetry.write().sync_running = running;
+    }
+
+    /// Record completion of a HexPool sync cycle (`last_sync_at`, `last_sync_error`, `last_sync_summary`).
+    pub fn record_hexpool_sync_result(&self, error: Option<&str>, summary: Option<Value>) {
+        let mut t = self.hexpool_sync_telemetry.write();
+        t.sync_running = false;
+        t.last_sync_at = Some(chrono::Utc::now().to_rfc3339());
+        t.last_sync_error = error.map(str::trim).unwrap_or_default().to_owned();
+        if let Some(sum) = summary {
+            t.last_sync_summary = Some(sum);
+        }
+    }
+
+    /// Update cached HexPool pool-wide resource counts (`pool_total_resources`, `pool_online_resources`).
+    pub fn set_hexpool_pool_counts(
+        &self,
+        total_resources: Option<i64>,
+        online_resources: Option<i64>,
+    ) {
+        let mut t = self.hexpool_sync_telemetry.write();
+        t.pool_total_resources = total_resources;
+        t.pool_online_resources = online_resources;
+    }
+
+    /// Record a HexPool WebSocket connection state transition and optional error.
+    pub fn record_hexpool_ws_status(&self, connected: bool, last_error: Option<&str>) {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut t = self.hexpool_sync_telemetry.write();
+        t.ws_connected = connected;
+        t.ws_last_event_at = Some(now.clone());
+        if connected {
+            t.ws_connected_at = Some(now);
+            t.ws_last_error.clear();
+        } else if let Some(err) = last_error {
+            t.ws_last_error = err.trim().to_owned();
+        }
+    }
+
+    /// Touch `ws_last_event_at` whenever a HexPool WebSocket frame/challenge is observed.
+    pub fn record_hexpool_ws_event(&self) {
+        self.hexpool_sync_telemetry.write().ws_last_event_at =
+            Some(chrono::Utc::now().to_rfc3339());
     }
 }
 
@@ -4851,5 +5468,444 @@ mod tests {
 
         state.shutdown_runtime_plugins().await;
         assert!(state.plugin_host.list_running_plugins().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave15_p0_4_open115_refresh_hook_never_overwrites_other_enabled_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
+
+        let mut cfg = state.config.read().clone();
+        cfg.open_platform.accounts = vec![
+            OpenPlatformAccount {
+                name: "acc-alpha".into(),
+                enabled: true,
+                access_token: "alpha-at-orig".into(),
+                refresh_token: "alpha-rt-orig".into(),
+                ..Default::default()
+            },
+            OpenPlatformAccount {
+                name: "acc-beta".into(),
+                enabled: true,
+                access_token: "beta-at-orig".into(),
+                refresh_token: "beta-rt-orig".into(),
+                ..Default::default()
+            },
+        ];
+        state.save_config_locked(cfg).unwrap();
+
+        // 1. Unmatched account_name MUST NOT touch either enabled account or persist to disk!
+        let unmatched_hook =
+            state.make_open115_token_refresh_hook(Some("deleted-or-unknown-acc".into()));
+        unmatched_hook(&Open115TokenSnapshot {
+            access_token: "hijacked-at".into(),
+            refresh_token: "hijacked-rt".into(),
+            expires_at: chrono::Utc::now().timestamp() + 7200,
+        });
+        {
+            let cfg = state.config.read();
+            assert_eq!(cfg.open_platform.accounts[0].access_token, "alpha-at-orig");
+            assert_eq!(cfg.open_platform.accounts[0].refresh_token, "alpha-rt-orig");
+            assert_eq!(cfg.open_platform.accounts[1].access_token, "beta-at-orig");
+            assert_eq!(cfg.open_platform.accounts[1].refresh_token, "beta-rt-orig");
+        }
+        let disk_after_unmatched = HexgateConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(
+            disk_after_unmatched.open_platform.accounts[0].access_token,
+            "alpha-at-orig"
+        );
+        assert_eq!(
+            disk_after_unmatched.open_platform.accounts[1].access_token,
+            "beta-at-orig"
+        );
+
+        // 2. Unnamed hook with unmatched refresh_token also leaves all accounts untouched!
+        let unnamed_hook = state.make_open115_token_refresh_hook(None);
+        unnamed_hook(&Open115TokenSnapshot {
+            access_token: "hijacked-at-2".into(),
+            refresh_token: "unrelated-rt".into(),
+            expires_at: chrono::Utc::now().timestamp() + 7200,
+        });
+        assert_eq!(
+            state.config.read().open_platform.accounts[0].access_token,
+            "alpha-at-orig"
+        );
+        assert_eq!(
+            state.config.read().open_platform.accounts[1].access_token,
+            "beta-at-orig"
+        );
+
+        // 3. Matched account_name updates ONLY the matched slot, leaving sibling enabled account intact!
+        let beta_hook = state.make_open115_token_refresh_hook(Some("acc-beta".into()));
+        beta_hook(&Open115TokenSnapshot {
+            access_token: "beta-at-new".into(),
+            refresh_token: "beta-rt-new".into(),
+            expires_at: chrono::Utc::now().timestamp() + 7200,
+        });
+        let disk_after_beta = HexgateConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(
+            disk_after_beta.open_platform.accounts[0].access_token,
+            "alpha-at-orig"
+        );
+        assert_eq!(
+            disk_after_beta.open_platform.accounts[0].refresh_token,
+            "alpha-rt-orig"
+        );
+        assert_eq!(
+            disk_after_beta.open_platform.accounts[1].access_token,
+            "beta-at-new"
+        );
+        assert_eq!(
+            disk_after_beta.open_platform.accounts[1].refresh_token,
+            "beta-rt-new"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave15_p1_06_open115_full_wiring_and_dual_driver_uid_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let obtained_at = chrono::Utc::now().timestamp();
+        let expires_in = 7200i64;
+        let mut open_acc = OpenPlatformAccount {
+            name: "open-u1".into(),
+            enabled: true,
+            access_token: "tok-u1".into(),
+            refresh_token: "rt-u1".into(),
+            expires_in,
+            token_obtained_at: obtained_at,
+            ..Default::default()
+        };
+        open_acc
+            .extra
+            .insert("user_id".into(), serde_yaml_ng::Value::String("12345".into()));
+        open_acc
+            .extra
+            .insert("daily_budget".into(), serde_yaml_ng::Value::Number(1.into()));
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "http://127.0.0.1:7890".into();
+            cfg.cookies.qps = 50.0;
+            cfg.open_platform.extra.insert(
+                "api_base".into(),
+                serde_yaml_ng::Value::String("http://127.0.0.1:1".into()),
+            );
+            cfg.open_platform.extra.insert(
+                "auth_base".into(),
+                serde_yaml_ng::Value::String("http://127.0.0.1:1".into()),
+            );
+            cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "cookie-main".into(),
+                enabled: true,
+                cookie: "UID=12345_A1_1; CID=test; SEID=test".into(),
+                ..Default::default()
+            }];
+            cfg.open_platform.accounts = vec![open_acc.clone()];
+        }
+
+        // 1. Verify build_open115_client wires expiry, user_id, quota_key, budget, and proxy
+        let cfg_snap = state.config_snapshot();
+        let built = state.build_open115_client(&open_acc, &cfg_snap).unwrap();
+        assert_eq!(built.cached_user_id().as_deref(), Some("12345"));
+        assert_eq!(built.quota_key(), "uid:12345");
+        assert_eq!(
+            built.token_snapshot().expires_at,
+            obtained_at + expires_in,
+            "with_expiry must propagate expires_in + token_obtained_at"
+        );
+        // Verify daily_budget=1 was registered onto shared AccountBudgetRegistry under uid:12345
+        // and blocks Background Open115 calls (list_files) once exhausted!
+        state
+            .budgets
+            .acquire("uid:12345", hexgate_core::RequestPriority::Foreground)
+            .unwrap();
+        let err = built.list_files("0", 0, 10).await.unwrap_err();
+        assert!(
+            matches!(err, HexError::DailyBudgetExceeded { .. }),
+            "Open115Client must enforce shared AccountBudgetRegistry daily budget, got: {err:?}"
+        );
+
+        // 2. Verify invalid proxy fails cleanly inside build_open115_client (proves proxy is wired)
+        let mut bad_proxy_acc = open_acc.clone();
+        bad_proxy_acc.extra.insert(
+            "proxy".into(),
+            serde_yaml_ng::Value::String("://not-a-valid-proxy".into()),
+        );
+        assert!(state.build_open115_client(&bad_proxy_acc, &cfg_snap).is_err());
+
+        // 3. Verify sync_runtime_from_config registers 115 driver cleanly for both mismatched
+        //    (CookieOnly fail-closed) and matched Open115 accounts, and syncs installer live proxy
+        state.sync_runtime_from_config().unwrap();
+        assert!(state.drivers.get("115").is_some());
+        assert_eq!(
+            state.plugin_installer.default_proxy_url().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // Mismatched UID Open115 account still registers 115 cleanly (CookieOnly policy)
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy.clear();
+            cfg.open_platform.accounts[0]
+                .extra
+                .insert("user_id".into(), serde_yaml_ng::Value::String("99999".into()));
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert!(state.drivers.get("115").is_some());
+        assert!(state.plugin_installer.default_proxy_url().is_none());
+        let primary = state.pool115.primary_driver().unwrap();
+        let mismatched = state
+            .build_open115_client(&state.config.read().open_platform.accounts[0], &state.config_snapshot())
+            .unwrap();
+        assert!(!mismatched.matches_cookie_driver(&primary));
+    }
+
+    #[tokio::test]
+    async fn wave15_p1_31_custom_pt_adapter_checks_custom_adapter_id_first_and_fails_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let pkg_json = json!({
+            "format_version": 1,
+            "id": "real_adapter",
+            "name": "Real Custom Adapter",
+            "version": "1.0.0",
+            "domains": ["pt.real.example"],
+            "operations": ["latest", "search"],
+            "script": "function latest(ctx, input) { return []; } function search(ctx, input) { return []; }"
+        })
+        .to_string();
+        state
+            .store
+            .upsert_custom_pt_adapter(&hexgate_db::CustomPtAdapterRow {
+                id: "real_adapter".into(),
+                name: "Real Custom Adapter".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                enabled: true,
+                package_json: pkg_json,
+                previous_package_json: String::new(),
+                previous_version: String::new(),
+                settings_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .set_custom_pt_adapter_enabled("real_adapter", true)
+            .await
+            .unwrap();
+        state.sync_custom_pt_adapters_runtime().await.unwrap();
+
+        // 1. extra["custom_adapter_id"] is checked FIRST even when site_id differs
+        let inst_with_custom_id = PluginInstanceConfig {
+            id: "pt_alias_1".into(),
+            plugin_type: "pt".into(),
+            name: "PT Alias".into(),
+            enabled: true,
+            extra: [
+                (
+                    "site_id".into(),
+                    serde_yaml_ng::Value::String("unrelated_site_id".into()),
+                ),
+                (
+                    "custom_adapter_id".into(),
+                    serde_yaml_ng::Value::String("real_adapter".into()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let resolved = state
+            .resolve_custom_pt_adapter_for_instance(&inst_with_custom_id)
+            .expect("custom_adapter_id should resolve")
+            .expect("should return Some adapter");
+        assert_eq!(resolved.0, "real_adapter");
+        assert_eq!(resolved.1.id, "real_adapter");
+
+        // 2. Explicit missing custom_adapter_id MUST fast-fail (NOT fall back to site_id or stub!)
+        let inst_missing_custom_id = PluginInstanceConfig {
+            id: "pt_missing_1".into(),
+            plugin_type: "pt".into(),
+            name: "PT Missing".into(),
+            base_url: "https://pt.missing.example".into(),
+            enabled: true,
+            extra: [
+                (
+                    "site_id".into(),
+                    serde_yaml_ng::Value::String("real_adapter".into()),
+                ),
+                (
+                    "custom_adapter_id".into(),
+                    serde_yaml_ng::Value::String("does_not_exist".into()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let err = state
+            .resolve_custom_pt_adapter_for_instance(&inst_missing_custom_id)
+            .unwrap_err();
+        assert!(matches!(err, HexError::NotFound(_)), "got: {err:?}");
+
+        // 3. driver == "custom_script" with missing adapter ALSO fast-fails and does NOT register
+        //    an empty stub or legacy PtTorznabSource even when base_url is set!
+        let inst_missing_driver = PluginInstanceConfig {
+            id: "pt_missing_driver".into(),
+            plugin_type: "pt".into(),
+            name: "PT Missing Driver".into(),
+            base_url: "https://pt.stub.example".into(),
+            enabled: true,
+            extra: [
+                (
+                    "site_id".into(),
+                    serde_yaml_ng::Value::String("absent_pkg".into()),
+                ),
+                (
+                    "driver".into(),
+                    serde_yaml_ng::Value::String(DRIVER_CUSTOM_SCRIPT.into()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            state.resolve_custom_pt_adapter_for_instance(&inst_missing_driver),
+            Err(HexError::NotFound(_))
+        ));
+
+        state.config.write().plugins.instances = vec![
+            inst_with_custom_id,
+            inst_missing_custom_id,
+            inst_missing_driver,
+        ];
+        state.sync_runtime_from_config().unwrap();
+        assert!(
+            state.sources.contains_key("pt_alias_1"),
+            "valid custom_adapter_id instance must register"
+        );
+        assert!(
+            !state.sources.contains_key("pt_missing_1"),
+            "missing custom_adapter_id MUST NOT register stub or Torznab fallback"
+        );
+        assert!(
+            !state.sources.contains_key("pt_missing_driver"),
+            "missing custom_script adapter MUST NOT register stub or Torznab fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave15_stage2b_additive_subscription_hint_and_hexpool_state_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. P1-22: searching_subscription_ids
+        assert!(state.begin_subscription_search(42));
+        assert!(!state.begin_subscription_search(42));
+        assert!(state.begin_subscription_search(7));
+        assert!(state.is_subscription_searching(42));
+        assert_eq!(state.searching_subscription_ids(), vec![7, 42]);
+        state.finish_subscription_search(42);
+        assert!(!state.is_subscription_searching(42));
+        assert_eq!(state.searching_subscription_ids(), vec![7]);
+
+        // 2. P1-25: downloader_media_hints
+        let old_ts = chrono::Utc::now().timestamp() - 3600;
+        assert!(state.register_downloader_media_hint(
+            "QB-Main",
+            "AABBCC112233",
+            DownloaderMediaHintEntry {
+                tmdb_id: 693134,
+                media_type: "movie".into(),
+                canonical_title: "Dune: Part Two".into(),
+                recorded_at: old_ts,
+                ..Default::default()
+            }
+        ));
+        assert!(state.register_downloader_media_hint(
+            "QB-Main",
+            "DEADBE000001",
+            DownloaderMediaHintEntry {
+                tmdb_id: 100,
+                media_type: "tv".into(),
+                canonical_title: "Active Slow Torrent".into(),
+                recorded_at: old_ts,
+                ..Default::default()
+            }
+        ));
+        assert!(state.has_downloader_media_hint("qb-main", "aabbcc112233"));
+
+        let live: HashSet<String> = ["qb-main:deadbe000001".to_owned()].into_iter().collect();
+        // Prune removes stale non-live entry but preserves active live key even when old
+        assert_eq!(state.prune_downloader_media_hints(&live, 600), 1);
+        assert!(!state.has_downloader_media_hint("qb-main", "aabbcc112233"));
+        let popped = state
+            .take_downloader_media_hint("qb-main", "deadbe000001")
+            .expect("live hint must survive prune");
+        assert_eq!(popped.tmdb_id, 100);
+        assert!(!state.has_downloader_media_hint("qb-main", "deadbe000001"));
+
+        // 3. P2-13: hexpool_receive_tasks & hexpool_sync_telemetry
+        let task = state.create_hexpool_receive_task(2);
+        assert!(task.task_id.starts_with("hp_rx_"));
+        assert!(task.running);
+        state.record_hexpool_receive_task_item(
+            &task.task_id,
+            HexPoolReceiveTaskResult {
+                ok: true,
+                method: "rapid".into(),
+                file_name: "movie.mkv".into(),
+                ..Default::default()
+            },
+        );
+        state.record_hexpool_receive_task_item(
+            &task.task_id,
+            HexPoolReceiveTaskResult {
+                ok: false,
+                method: "failed".into(),
+                file_name: "missing.mkv".into(),
+                error_code: "NO_ONLINE_HOLDER".into(),
+                ..Default::default()
+            },
+        );
+        state.finish_hexpool_receive_task(&task.task_id);
+        let snap = state.get_hexpool_receive_task(&task.task_id).unwrap();
+        assert!(!snap.running);
+        assert_eq!(snap.completed, 2);
+        assert_eq!(snap.succeeded, 1);
+        assert_eq!(snap.failed, 1);
+        assert!(snap.ended_at.is_some());
+
+        state.set_hexpool_sync_running(true);
+        state.set_hexpool_pool_counts(Some(500), Some(420));
+        state.record_hexpool_ws_status(true, None);
+        state.record_hexpool_sync_result(None, Some(json!({ "upserted": 12 })));
+        let tele = state.hexpool_telemetry_snapshot();
+        assert!(!tele.sync_running);
+        assert_eq!(tele.pool_total_resources, Some(500));
+        assert_eq!(tele.pool_online_resources, Some(420));
+        assert!(tele.last_sync_at.is_some());
+        assert!(tele.last_sync_error.is_empty());
+        assert!(tele.ws_connected);
+        assert!(tele.ws_connected_at.is_some());
+        assert!(tele.ws_last_event_at.is_some());
     }
 }

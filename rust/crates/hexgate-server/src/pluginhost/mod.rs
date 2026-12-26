@@ -31,7 +31,8 @@ pub use installer::{
     PLUGIN_PACKAGE_SCHEMA_V1, PLUGIN_REGISTRY_SCHEMA_V1,
 };
 pub use manager::{
-    category_subdir_and_prefix, is_valid_plugin_id, normalize_plugin_id, validate_category,
-    BinarySlot, ExternalPluginSnapshot, PluginHostConfig, PluginHostManager, ProbedPluginInfo,
-    BINARY_PREFIX_DOWNLOADER, BINARY_PREFIX_DRIVER, BINARY_PREFIX_SOURCE, PLUGIN_BINARY_PREFIXES,
+    category_subdir_and_prefix, is_valid_plugin_id, normalize_plugin_id,
+    resolve_default_plugin_state_dir, validate_category, BinarySlot, ExternalPluginSnapshot,
+    PluginHostConfig, PluginHostManager, ProbedPluginInfo, BINARY_PREFIX_DOWNLOADER,
+    BINARY_PREFIX_DRIVER, BINARY_PREFIX_SOURCE, PLUGIN_BINARY_PREFIXES,
 };

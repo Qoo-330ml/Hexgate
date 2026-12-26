@@ -1169,6 +1169,28 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(browsed.as_array().unwrap().len(), 1);
 
+        let valid_pkg_v1 = serde_json::json!({
+            "format_version": 1,
+            "id": "custom-pt-1",
+            "name": "DemoPT",
+            "version": "1.0.0",
+            "description": "demo adapter v1",
+            "domains": ["demo.example.test"],
+            "operations": ["search"],
+            "script": "function search() { return []; }"
+        })
+        .to_string();
+        let valid_pkg_v2 = serde_json::json!({
+            "format_version": 1,
+            "id": "custom-pt-1",
+            "name": "DemoPT",
+            "version": "1.1.0",
+            "description": "demo adapter",
+            "domains": ["demo.example.test"],
+            "operations": ["search"],
+            "script": "function search() { return []; }"
+        })
+        .to_string();
         let (st, _) = send_json(
             &app,
             "POST",
@@ -1180,8 +1202,8 @@ mod tests {
                 "version": "1.1.0",
                 "description": "demo adapter",
                 "enabled": true,
-                "package_json": "{\"version\":2}",
-                "previous_package_json": "{\"version\":1}",
+                "package_json": valid_pkg_v2,
+                "previous_package_json": valid_pkg_v1,
                 "previous_version": "1.0.0",
                 "settings_json": "{}",
                 "created_at": "",
@@ -1944,7 +1966,9 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(disp["delivered_count"], 0);
-        assert_eq!(disp["failed_count"], 1);
+        // P1-18: with no downloader configured, route_candidate_delivery rejects the PT
+        // candidate during planning so it never leaks into a 115 offline attempt.
+        assert_eq!(disp["failed_count"], 0);
         assert!(state.store.list_episode_claims(10).await.unwrap().is_empty());
 
         // 7. Background media pipeline consumer processes queued jobs

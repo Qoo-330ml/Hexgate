@@ -366,7 +366,8 @@ pub struct MediaPipelineJobRow {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+#[serde(default)]
 pub struct DownloadEpisodePlanRow {
     pub id: i64,
     pub plan_key: String,
@@ -1169,4 +1170,59 @@ pub struct CleanupReport {
     pub failed_tables: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_episode_plan_row_deserializes_minimal_frontend_episode_plan_item() {
+        let minimal_json = r#"{
+            "file_index": 2,
+            "file_path": "/Show/Season 1/Show.S01E03.1080p.mkv",
+            "file_size": 1073741824,
+            "source_season": 1,
+            "source_episode": 3,
+            "library_season": 1,
+            "library_episode": 3,
+            "canonical_season": 1,
+            "canonical_episode": 3,
+            "selected": true,
+            "content_kind": "episode",
+            "episode_part_num": 1,
+            "variant_label": "1080p",
+            "air_date": "2026-01-15",
+            "archive_target": "season"
+        }"#;
+
+        let row: DownloadEpisodePlanRow = serde_json::from_str(minimal_json)
+            .expect("partial frontend EpisodePlanItem JSON must deserialize cleanly");
+        assert_eq!(row.id, 0);
+        assert_eq!(row.plan_key, "");
+        assert_eq!(row.subscription_id, None);
+        assert_eq!(row.attempt_id, None);
+        assert_eq!(row.pipeline_job_id, None);
+        assert_eq!(row.organizer_record_id, None);
+        assert_eq!(row.tmdb_id, 0);
+        assert_eq!(row.media_type, "");
+        assert_eq!(row.media_title, "");
+        assert_eq!(row.file_index, 2);
+        assert_eq!(row.file_path, "/Show/Season 1/Show.S01E03.1080p.mkv");
+        assert_eq!(row.file_size, 1_073_741_824);
+        assert_eq!(row.source_season, 1);
+        assert_eq!(row.source_episode, 3);
+        assert_eq!(row.library_season, 1);
+        assert_eq!(row.library_episode, 3);
+        assert_eq!(row.canonical_season, 1);
+        assert_eq!(row.canonical_episode, 3);
+        assert!(row.selected);
+        assert_eq!(row.organize_status, "");
+        assert_eq!(row.target_path, "");
+        assert!(!row.split_package_detected);
+        assert_eq!(row.split_package_reason, "");
+        assert_eq!(row.note, "");
+        assert_eq!(row.created_at, "");
+        assert_eq!(row.updated_at, "");
+    }
 }

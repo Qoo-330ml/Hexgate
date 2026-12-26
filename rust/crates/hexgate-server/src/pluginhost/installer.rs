@@ -20,6 +20,7 @@ use chrono::Utc;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt as _;
 use hexgate_core::{HexError, Result};
+use parking_lot::RwLock;
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -538,7 +539,7 @@ fn resolve_relative_artifact_url(base_url: &str, target: &str) -> Result<String>
 pub struct PluginInstaller {
     manager: Arc<PluginHostManager>,
     install_lock: AsyncMutex<()>,
-    default_proxy_url: Option<String>,
+    default_proxy_url: RwLock<Option<String>>,
 }
 
 impl PluginInstaller {
@@ -546,15 +547,26 @@ impl PluginInstaller {
         Self {
             manager,
             install_lock: AsyncMutex::new(()),
-            default_proxy_url: None,
+            default_proxy_url: RwLock::new(None),
         }
     }
 
-    pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
-        self.default_proxy_url = proxy_url
+    pub fn with_proxy_url(self, proxy_url: Option<String>) -> Self {
+        self.set_default_proxy_url(proxy_url);
+        self
+    }
+
+    /// Dynamically updates the default live proxy URL (e.g., when `config.system.proxy` is reloaded).
+    pub fn set_default_proxy_url(&self, proxy_url: Option<String>) {
+        let normalized = proxy_url
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        self
+        *self.default_proxy_url.write() = normalized;
+    }
+
+    /// Returns the currently configured live default proxy URL, if any.
+    pub fn default_proxy_url(&self) -> Option<String> {
+        self.default_proxy_url.read().clone()
     }
 
     pub fn manager(&self) -> &Arc<PluginHostManager> {
@@ -622,15 +634,16 @@ impl PluginInstaller {
         timeout: Duration,
     ) -> Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder().timeout(timeout);
-        let chosen_proxy = if use_proxy {
+        let chosen_proxy: Option<String> = if use_proxy {
             override_proxy_url
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or(self.default_proxy_url.as_deref())
+                .map(str::to_owned)
+                .or_else(|| self.default_proxy_url.read().clone())
         } else {
             None
         };
-        if let Some(proxy_str) = chosen_proxy {
+        if let Some(proxy_str) = chosen_proxy.as_deref() {
             match proxy_str.to_ascii_lowercase().as_str() {
                 "direct" | "none" | "off" => {
                     builder = builder.no_proxy();
@@ -1336,12 +1349,26 @@ impl PluginInstaller {
         })
     }
 
-    /// Checks a `manifest_url`-installed plugin for a newer remote release.
+    /// Checks a `manifest_url`-installed plugin for a newer remote release using the live
+    /// default proxy when `use_proxy` is true.
     pub async fn check_update(
         &self,
         id: &str,
         auth_header: Option<&str>,
         use_proxy: bool,
+    ) -> Result<CheckUpdateResult> {
+        self.check_update_with_proxy(id, auth_header, use_proxy, None)
+            .await
+    }
+
+    /// Checks a `manifest_url`-installed plugin for a newer remote release, honoring an explicit
+    /// live `proxy_url` override (falling back to the installer's live `default_proxy_url`).
+    pub async fn check_update_with_proxy(
+        &self,
+        id: &str,
+        auth_header: Option<&str>,
+        use_proxy: bool,
+        proxy_url: Option<&str>,
     ) -> Result<CheckUpdateResult> {
         let plugin_id = normalize_plugin_id(id);
         let meta = self.load_installed_metadata();
@@ -1361,7 +1388,7 @@ impl PluginInstaller {
                 url: rec.source_url.clone(),
                 auth_header: auth_header.map(str::to_owned),
                 use_proxy,
-                proxy_url: None,
+                proxy_url: proxy_url.map(str::to_owned),
             })
             .await?;
 
@@ -1400,12 +1427,26 @@ impl PluginInstaller {
         })
     }
 
-    /// Upgrades a `manifest_url`-installed plugin in place.
+    /// Upgrades a `manifest_url`-installed plugin in place using the live default proxy when
+    /// `use_proxy` is true.
     pub async fn upgrade_from_manifest(
         &self,
         id: &str,
         auth_header: Option<&str>,
         use_proxy: bool,
+    ) -> std::result::Result<InstallResult, InstallError> {
+        self.upgrade_from_manifest_with_proxy(id, auth_header, use_proxy, None)
+            .await
+    }
+
+    /// Upgrades a `manifest_url`-installed plugin in place, honoring an explicit live `proxy_url`
+    /// override on both manifest inspection and artifact download.
+    pub async fn upgrade_from_manifest_with_proxy(
+        &self,
+        id: &str,
+        auth_header: Option<&str>,
+        use_proxy: bool,
+        proxy_url: Option<&str>,
     ) -> std::result::Result<InstallResult, InstallError> {
         let plugin_id = normalize_plugin_id(id);
         let meta = self.load_installed_metadata();
@@ -1426,7 +1467,7 @@ impl PluginInstaller {
             sha256: None,
             auth_header: auth_header.map(str::to_owned),
             use_proxy,
-            proxy_url: None,
+            proxy_url: proxy_url.map(str::to_owned),
             allow_overwrite: true,
         })
         .await
@@ -2308,5 +2349,138 @@ mod tests {
         assert_eq!(art_res.content_length, 5);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_update_and_upgrade_honor_live_proxy_override_and_default_proxy_updates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = external_tempdir();
+        let installer = make_installer(dir.path(), &[]);
+        let plat = host_platform();
+
+        // Spawn a lightweight HTTP forward proxy server that serves the manifest & artifact URLs
+        // ONLY when traffic arrives through the proxy (using a non-routable hostname!).
+        let proxy_manifest_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_artifact_hits = Arc::new(AtomicUsize::new(0));
+        let mh = proxy_manifest_hits.clone();
+        let ah = proxy_artifact_hits.clone();
+        let plat_for_proxy = plat.clone();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_url = format!("http://{proxy_addr}");
+
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let mh = mh.clone();
+                let ah = ah.clone();
+                let p = plat_for_proxy.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, content_type, body) = if first_line.contains("/manifest.json") {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        let manifest = json!({
+                            "schema": "hexgate.plugin.v1",
+                            "id": "proxydemo",
+                            "category": "storage",
+                            "display_name": "Proxy Demo",
+                            "version": "2.0.0",
+                            "api_version": "vfs.v1",
+                            "released_at": "2026-12-26T00:00:00Z",
+                            "artifacts": {
+                                p: {
+                                    "url": "http://plugin-proxy-test.invalid/pkg/hexgate-driver-proxydemo.bin",
+                                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                                }
+                            }
+                        })
+                        .to_string();
+                        ("200 OK", "application/json", manifest.into_bytes())
+                    } else if first_line.contains("/pkg/hexgate-driver-proxydemo.bin") {
+                        ah.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "application/octet-stream",
+                            b"fake-payload-for-sha-mismatch".to_vec(),
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        // Seed installed.json with a manifest_url pointing to the non-routable test host
+        let mut meta = InstalledMetadataFile::default();
+        meta.plugins.insert(
+            "proxydemo".into(),
+            InstalledPluginRecord {
+                id: "proxydemo".into(),
+                category: "storage".into(),
+                display_name: "Proxy Demo".into(),
+                version: "1.0.0".into(),
+                api_version: "vfs.v1".into(),
+                binary_name: "hexgate-driver-proxydemo".into(),
+                binary_path: dir
+                    .path()
+                    .join("plugins/drivers/hexgate-driver-proxydemo")
+                    .to_string_lossy()
+                    .into_owned(),
+                sha256: "abc".into(),
+                size: 10,
+                install_method: "manifest_url".into(),
+                source_url: "http://plugin-proxy-test.invalid/manifest.json".into(),
+                installed_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            },
+        );
+        installer.save_installed_metadata(meta).unwrap();
+
+        // 1. check_update_with_proxy honors explicit live proxy_url override
+        let chk = installer
+            .check_update_with_proxy("proxydemo", None, true, Some(&proxy_url))
+            .await
+            .expect("check_update_with_proxy via live proxy");
+        assert!(chk.has_update);
+        assert_eq!(chk.current_version, "1.0.0");
+        assert_eq!(chk.latest_version, "2.0.0");
+        assert!(chk.platform_ok);
+        assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 1);
+
+        // 2. upgrade_from_manifest_with_proxy routes BOTH manifest AND artifact fetch through live proxy
+        let upg_err = installer
+            .upgrade_from_manifest_with_proxy("proxydemo", None, true, Some(&proxy_url))
+            .await
+            .unwrap_err();
+        // Fails at SHA-256 verification AFTER downloading the artifact through the proxy!
+        assert!(
+            matches!(upg_err, InstallError::Hex(HexError::InvalidInput(ref m)) if m.contains("SHA-256")),
+            "expected SHA-256 error after proxied artifact download, got: {upg_err:?}"
+        );
+        assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy_artifact_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Updating installer's live default_proxy_url makes legacy check_update(..., true) use it too
+        installer.set_default_proxy_url(Some(proxy_url.clone()));
+        assert_eq!(installer.default_proxy_url().as_deref(), Some(proxy_url.as_str()));
+        let chk2 = installer
+            .check_update("proxydemo", None, true)
+            .await
+            .expect("check_update via updated live default_proxy_url");
+        assert!(chk2.has_update);
+        assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 3);
+
+        proxy_task.abort();
     }
 }

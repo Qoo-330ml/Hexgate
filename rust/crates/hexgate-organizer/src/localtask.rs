@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::confidence::{assess_match_confidence, CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED};
 use crate::douban::DoubanClient;
 use crate::engine::{ManualReorganizeRequest, ReorganizeResult};
-use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY};
+use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING};
 use crate::metadata::MetadataScraper;
 use crate::naming::{
     category_dest_path, format_episode_filename_with_fields, format_extra_filename_with_fields,
@@ -384,28 +384,47 @@ impl LocalOrganizer {
         // never stamped with the locked TMDB identity.
         let mut active_snapshot_id = 0i64;
         let mut snapshot_boundary_entries: Vec<String> = Vec::new();
-        if let Some(h) = hint
-            && h.snapshot_id > 0
-        {
-            let snap = self
-                .store
-                .get_share_transfer_snapshot(h.snapshot_id)
-                .await?
-                .ok_or_else(|| {
-                    HexError::NotFound(format!(
-                        "加载本地流水线快照 #{} 失败: 快照不存在",
-                        h.snapshot_id
-                    ))
-                })?;
-            if h.pipeline_job_id > 0 && snap.pipeline_job_id != h.pipeline_job_id {
+        let norm_src_root = normalize_local_match_path(&src_root.to_string_lossy());
+        let has_explicit_local_path_scope = norm_only_paths.as_ref().is_some_and(|paths| {
+            !paths.is_empty() && paths.iter().all(|p| p != "/" && p != &norm_src_root)
+        });
+        let has_explicit_local_id_scope =
+            norm_only_ids.as_ref().is_some_and(|ids| !ids.is_empty());
+        let has_explicit_local_scope =
+            has_explicit_local_path_scope || has_explicit_local_id_scope;
+
+        if let Some(h) = hint {
+            if h.snapshot_id > 0 {
+                let snap = self
+                    .store
+                    .get_share_transfer_snapshot(h.snapshot_id)
+                    .await?
+                    .ok_or_else(|| {
+                        HexError::InvalidInput(format!(
+                            "{MEDIA_ERROR_IDENTITY}: {MEDIA_ERROR_SNAPSHOT_MISSING}: 加载本地流水线快照 #{} 失败: 快照不存在",
+                            h.snapshot_id
+                        ))
+                    })?;
+                if h.pipeline_job_id > 0 && snap.pipeline_job_id != h.pipeline_job_id {
+                    return Err(HexError::InvalidInput(format!(
+                        "{MEDIA_ERROR_IDENTITY}: 快照 {} 未绑定到媒体流水线任务 {}",
+                        snap.id, h.pipeline_job_id
+                    )));
+                }
+                snapshot_boundary_entries =
+                    extract_snapshot_boundary_entries(&snap.top_level_json, &snap.files_json)?;
+                if snapshot_boundary_entries.is_empty() {
+                    return Err(HexError::InvalidInput(format!(
+                        "{MEDIA_ERROR_IDENTITY}: {MEDIA_ERROR_SNAPSHOT_MISSING}: 本地流水线快照 #{} 缺少有效文件范围，已阻止全目录扫描",
+                        snap.id
+                    )));
+                }
+                active_snapshot_id = snap.id;
+            } else if h.effective_context().is_locked() && !has_explicit_local_scope {
                 return Err(HexError::InvalidInput(format!(
-                    "{MEDIA_ERROR_IDENTITY}: 快照 {} 未绑定到媒体流水线任务 {}",
-                    snap.id, h.pipeline_job_id
+                    "{MEDIA_ERROR_IDENTITY}: {MEDIA_ERROR_SNAPSHOT_MISSING}: 锁定身份本地流水线缺少资源快照或明确目标范围，已阻止全目录扫描"
                 )));
             }
-            snapshot_boundary_entries =
-                extract_snapshot_boundary_entries(&snap.top_level_json, &snap.files_json)?;
-            active_snapshot_id = snap.id;
         }
 
         if is_local_cancelled(cancel_ref) {
@@ -2183,6 +2202,61 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains(MEDIA_ERROR_IDENTITY));
+
+        // Locked local run with snapshot_id == 0 and no explicit scope MUST be rejected safely
+        let zero_snap_hint = MediaHint {
+            snapshot_id: 0,
+            pipeline_job_id: 42,
+            context: LockedMediaContext::locked("tv", 95396, "Severance").with_season(1),
+            ..Default::default()
+        };
+        let err_zero = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                Some(&zero_snap_hint),
+                &LocalOrganizerOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_zero.to_string().contains(MEDIA_ERROR_SNAPSHOT_MISSING));
+        assert!(unrelated_movie.exists());
+
+        // Snapshot with empty top_level_json MUST also be rejected safely
+        let empty_snap_id = store
+            .create_share_transfer_snapshot(&hexgate_db::ShareTransferSnapshotRow {
+                pipeline_job_id: 43,
+                share_code: "local-empty".into(),
+                save_path: src_dir.to_string_lossy().into_owned(),
+                task_index: 0,
+                top_level_json: "[]".into(),
+                files_json: "[]".into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let empty_snap_hint = MediaHint {
+            snapshot_id: empty_snap_id,
+            pipeline_job_id: 43,
+            context: LockedMediaContext::locked("tv", 95396, "Severance").with_season(1),
+            ..Default::default()
+        };
+        let err_empty = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                Some(&empty_snap_hint),
+                &LocalOrganizerOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_empty.to_string().contains(MEDIA_ERROR_SNAPSHOT_MISSING));
+        assert!(unrelated_movie.exists());
 
         // Valid snapshot hint restricts scope strictly to `ShowA` (never touches `ShowA_Other` or `OtherMovie`)
         let ok_hint = MediaHint {

@@ -20,8 +20,9 @@ use crate::identity::{
     prepare_media_identity, CandidateIdentityInput, IdentityTwin, MediaIdentity,
 };
 use crate::orchestrator::{
-    classify_resource_link, is_third_party_cloud_share, load_wanted_selection_state,
-    save_wanted_selection_state,
+    classify_resource_link, effective_delivery_order, load_wanted_selection_state,
+    normalize_storage_provider, route_candidate_input, save_wanted_selection_state,
+    DeliveryCapabilities, DeliveryRoute, ResourceLinkKind,
 };
 use crate::ruleset::{
     evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id,
@@ -490,6 +491,15 @@ pub struct CandidateEvalOptions {
     /// Optional explicit clock override for deterministic tests.
     #[serde(default)]
     pub now: Option<DateTime<Utc>>,
+    /// Optional explicit delivery channel order override (e.g. `["hexpool_rapid", "cloud_share", "cloud_offline", "pt_upload"]`).
+    #[serde(default)]
+    pub delivery_order: Vec<String>,
+    /// Optional explicit delivery capabilities (resolved from concrete storage driver + downloaders).
+    #[serde(default)]
+    pub delivery_capabilities: Option<DeliveryCapabilities>,
+    /// Optional explicit canonical storage provider override (e.g. `"115"` for custom-named 115 drivers).
+    #[serde(default)]
+    pub target_storage_provider: Option<String>,
 }
 
 fn default_upgrade_min_delta() -> i32 {
@@ -517,6 +527,8 @@ pub struct UnitCandidateDecision {
     pub locked_series_key: String,
     pub smart_state: Option<WantedSelectionState>,
     pub wash_target: Option<WashTargetInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_route: Option<DeliveryRoute>,
     pub reason: String,
 }
 
@@ -1577,22 +1589,39 @@ impl SubscriptionEngine {
             .collect();
 
         let now = Utc::now();
-        let target_is_115 = sub.target_storage_id.trim().is_empty()
-            || sub.target_storage_id.to_ascii_lowercase().contains("115");
+        let caps = DeliveryCapabilities::for_storage(&sub.target_storage_id, None);
+        let eff_order = effective_delivery_order(
+            bound_rule_set
+                .as_ref()
+                .map(|rs| rs.spec.delivery_order.as_slice())
+                .unwrap_or(&[]),
+            &[],
+        );
 
         struct ValidatedCandidate {
             scored: ScoredCandidate,
             matched_coords: HashSet<(i64, i64)>,
-            is_cloud: bool,
+            tier_rank: usize,
         }
 
         let mut validated = Vec::new();
         for c in candidates {
-            // Strict link safety: block unsupported third-party cloud shares on 115 target storage.
             let link_kind = classify_resource_link(&c.download_url, &c.source_kind);
-            if target_is_115 && is_third_party_cloud_share(link_kind) {
-                continue;
-            }
+            let sk_lower = c.source_kind.trim().to_ascii_lowercase();
+            let tier_rank = if !c.download_url.trim().is_empty()
+                || matches!(sk_lower.as_str(), "hexpool" | "hexpool_rapid")
+            {
+                let (route, rank) = route_candidate_input(c, &eff_order, &caps, &sk_lower);
+                if !route.is_usable() {
+                    continue;
+                }
+                rank
+            } else {
+                if link_kind == ResourceLinkKind::OtherHttps {
+                    continue;
+                }
+                fallback_delivery_rank_for_source_kind(&sk_lower, &eff_order)
+            };
 
             let cand_in = CandidateIdentityInput::from(c);
             let parsed = parse_candidate(&cand_in);
@@ -1627,21 +1656,17 @@ impl SubscriptionEngine {
                 .map(|w| (w.season_number, w.episode_number))
                 .collect();
             let scored = score_candidate(c, pref);
-            let is_cloud = matches!(
-                c.source_kind.trim().to_ascii_lowercase().as_str(),
-                "hexpool" | "hexpool_rapid" | "115_share" | "cloud_share" | "pansou" | "dian115" | "tg"
-            );
             validated.push(ValidatedCandidate {
                 scored,
                 matched_coords: coords,
-                is_cloud,
+                tier_rank,
             });
         }
 
-        // Cloud-First ordering, then descending quality score.
+        // Delivery-order (Cloud-First) ranking, then descending quality score.
         validated.sort_by(|a, b| {
-            b.is_cloud
-                .cmp(&a.is_cloud)
+            a.tier_rank
+                .cmp(&b.tier_rank)
                 .then_with(|| b.scored.score.cmp(&a.scored.score))
         });
 
@@ -1813,15 +1838,29 @@ impl SubscriptionEngine {
             return Ok(report);
         }
 
-        let target_is_115 = sub.target_storage_id.trim().is_empty()
-            || sub.target_storage_id.to_ascii_lowercase().contains("115");
+        let caps = opts.delivery_capabilities.clone().unwrap_or_else(|| {
+            let explicit_prov = opts
+                .target_storage_provider
+                .as_deref()
+                .map(normalize_storage_provider)
+                .filter(|s| !s.is_empty());
+            DeliveryCapabilities::for_storage(&sub.target_storage_id, explicit_prov.as_deref())
+        });
+        let eff_order = effective_delivery_order(
+            &opts.delivery_order,
+            bound_rule_set
+                .as_ref()
+                .map(|rs| rs.spec.delivery_order.as_slice())
+                .unwrap_or(&[]),
+        );
 
         struct EvalCand {
             cand_in: CandidateIdentityInput,
             parsed: crate::identity::ParsedCandidate,
             scored: ScoredCandidate,
             matched_unit_ids: HashSet<i64>,
-            is_cloud: bool,
+            tier_rank: usize,
+            delivery_route: Option<DeliveryRoute>,
             is_watchable: bool,
         }
 
@@ -1831,9 +1870,24 @@ impl SubscriptionEngine {
                 continue;
             }
             let link_kind = classify_resource_link(&c.download_url, &c.source_kind);
-            if target_is_115 && is_third_party_cloud_share(link_kind) {
-                continue;
-            }
+            let sk_lower = c.source_kind.trim().to_ascii_lowercase();
+            let (tier_rank, delivery_route) = if !c.download_url.trim().is_empty()
+                || matches!(sk_lower.as_str(), "hexpool" | "hexpool_rapid")
+            {
+                let (route, rank) = route_candidate_input(c, &eff_order, &caps, &sk_lower);
+                if !route.is_usable() {
+                    continue;
+                }
+                (rank, Some(route))
+            } else {
+                if link_kind == ResourceLinkKind::OtherHttps {
+                    continue;
+                }
+                (
+                    fallback_delivery_rank_for_source_kind(&sk_lower, &eff_order),
+                    None,
+                )
+            };
             let cand_in = CandidateIdentityInput::from(c);
             let parsed = parse_candidate(&cand_in);
             let id_match = match_prepared_identity(&prepared, &cand_in, &parsed);
@@ -1865,16 +1919,6 @@ impl SubscriptionEngine {
             }
             let matched_unit_ids: HashSet<i64> = matched.iter().map(|u| u.id).collect();
             let scored = score_candidate(c, &opts.pref);
-            let is_cloud = matches!(
-                c.source_kind.trim().to_ascii_lowercase().as_str(),
-                "hexpool"
-                    | "hexpool_rapid"
-                    | "115_share"
-                    | "cloud_share"
-                    | "pansou"
-                    | "dian115"
-                    | "tg"
-            );
             let is_watchable =
                 watchable(&prepared.media, &parsed, &smart_policy.watchable_languages);
             evaluated.push(EvalCand {
@@ -1882,15 +1926,16 @@ impl SubscriptionEngine {
                 parsed,
                 scored,
                 matched_unit_ids,
-                is_cloud,
+                tier_rank,
+                delivery_route,
                 is_watchable,
             });
         }
 
-        // Cloud-First ordering, then descending score.
+        // Strict delivery_order (Cloud-First) ranking, then descending score.
         evaluated.sort_by(|a, b| {
-            b.is_cloud
-                .cmp(&a.is_cloud)
+            a.tier_rank
+                .cmp(&b.tier_rank)
                 .then_with(|| b.scored.score.cmp(&a.scored.score))
         });
 
@@ -1911,6 +1956,7 @@ impl SubscriptionEngine {
                     locked_series_key: String::new(),
                     smart_state: None,
                     wash_target: None,
+                    delivery_route: None,
                     reason: "无符合 L1 身份与规则集的候选源".into(),
                 });
                 continue;
@@ -1968,6 +2014,8 @@ impl SubscriptionEngine {
                                 .unwrap_or_default(),
                             smart_state: decision.state,
                             wash_target: None,
+                            delivery_route: best_watchable
+                                .and_then(|e| e.delivery_route.clone()),
                             reason,
                         });
                     }
@@ -1996,6 +2044,7 @@ impl SubscriptionEngine {
                             locked_series_key: String::new(),
                             smart_state: decision.state,
                             wash_target: None,
+                            delivery_route: None,
                             reason,
                         });
                     }
@@ -2012,6 +2061,7 @@ impl SubscriptionEngine {
                                 locked_series_key: series_key(&best.parsed),
                                 smart_state: None,
                                 wash_target: None,
+                                delivery_route: best.delivery_route.clone(),
                                 reason: "智能选源放行投递".into(),
                             });
                         } else {
@@ -2025,6 +2075,7 @@ impl SubscriptionEngine {
                                 locked_series_key: String::new(),
                                 smart_state: None,
                                 wash_target: None,
+                                delivery_route: None,
                                 reason: "无可用可看候选源".into(),
                             });
                         }
@@ -2043,6 +2094,7 @@ impl SubscriptionEngine {
                     locked_series_key: series_key(&best.parsed),
                     smart_state: None,
                     wash_target: None,
+                    delivery_route: best.delivery_route.clone(),
                     reason: "规则集/手动模式匹配放行".into(),
                 });
             }
@@ -2151,6 +2203,7 @@ impl SubscriptionEngine {
                     locked_series_key: series_key(&best.parsed),
                     smart_state: None,
                     wash_target: Some(wash_target),
+                    delivery_route: best.delivery_route.clone(),
                     reason: wash_reason,
                 });
             }
@@ -2158,6 +2211,21 @@ impl SubscriptionEngine {
 
         Ok(report)
     }
+}
+
+fn fallback_delivery_rank_for_source_kind(sk_lower: &str, order: &[String]) -> usize {
+    let channel = match sk_lower {
+        "hexpool" | "hexpool_rapid" => "hexpool_rapid",
+        "115_share" | "cloud_share" | "pansou" | "dian115" | "tg" => "cloud_share",
+        "magnet" | "ed2k" => "cloud_offline",
+        "torrent" | "pt" => "pt_upload",
+        _ => "cloud_share",
+    };
+    order
+        .iter()
+        .position(|s| s.trim().eq_ignore_ascii_case(channel))
+        .map(|idx| idx * 2)
+        .unwrap_or(order.len() * 2 + 1)
 }
 
 fn compute_pending_hints(
@@ -2880,5 +2948,153 @@ mod tests {
         let m_rep_imdb = engine.reconcile_subscription(m_sub_imdb, None).await.unwrap();
         assert_eq!(m_rep_imdb.emby_fulfilled, 1);
         assert_eq!(m_rep_imdb.new_status, "completed");
+    }
+
+    #[tokio::test]
+    async fn engine_handles_named_115_accounts_blocks_other_https_and_honors_custom_delivery_order() {
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = SubscriptionEngine::new(db.store().clone());
+
+        let movie = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 693134,
+            imdb_id: "tt15239678".into(),
+            douban_id: String::new(),
+            title: "沙丘2".into(),
+            original_title: "Dune: Part Two".into(),
+            year: 2024,
+            status: "Released".into(),
+            release_date: "2024-03-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let sub_vip = engine
+            .subscribe_media(&movie, &[], "115-vip")
+            .await
+            .unwrap();
+
+        // 1. Named 115 account `"115-vip"` MUST reject third-party shares AND OtherHttps links!
+        let unsafe_cands = vec![
+            CandidateInput {
+                fingerprint: "fp-quark".into(),
+                source_kind: "cloud_share".into(),
+                title: "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.中字.mkv".into(),
+                download_url: "https://pan.quark.cn/s/quark001".into(),
+                receive_code: String::new(),
+                size_bytes: 15_000_000_000,
+                seeders: None,
+                hit_and_run: None,
+                download_factor: None,
+            },
+            CandidateInput {
+                fingerprint: "fp-other-https".into(),
+                source_kind: "tg".into(),
+                title: "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.中字.mkv".into(),
+                download_url: "https://example.com/posts/dune-part-two".into(),
+                receive_code: String::new(),
+                size_bytes: 15_000_000_000,
+                seeders: None,
+                hit_and_run: None,
+                download_factor: None,
+            },
+            CandidateInput {
+                fingerprint: "fp-xunlei".into(),
+                source_kind: "pansou".into(),
+                title: "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.中字.mkv".into(),
+                download_url: "https://pan.xunlei.com/s/xunlei001".into(),
+                receive_code: String::new(),
+                size_bytes: 15_000_000_000,
+                seeders: None,
+                hit_and_run: None,
+                download_factor: None,
+            },
+        ];
+        let rep_blocked = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_vip,
+                &unsafe_cands,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_blocked.dispatch_count, 0);
+        assert_eq!(rep_blocked.decisions[0].action, UnitEvalAction::NoMatch);
+
+        // 2. Custom `delivery_order` preferring `hexpool_rapid` over `cloud_share` on `"115-vip"`
+        let share_cand = CandidateInput {
+            fingerprint: "fp-115-share".into(),
+            source_kind: "115_share".into(),
+            title: "Dune.Part.Two.2024.2160p.REMUX.DV.HEVC.中字.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_dune_vip?password=1234".into(),
+            receive_code: "1234".into(),
+            size_bytes: 45_000_000_000,
+            seeders: None,
+            hit_and_run: None,
+            download_factor: None,
+        };
+        let hp_cand = CandidateInput {
+            fingerprint: "hexpool:0123456789ABCDEF0123456789ABCDEF01234567".into(),
+            source_kind: "hexpool".into(),
+            title: "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.中字.mkv".into(),
+            download_url: String::new(),
+            receive_code: String::new(),
+            size_bytes: 18_000_000_000,
+            seeders: None,
+            hit_and_run: None,
+            download_factor: None,
+        };
+
+        let rep_hp_first = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_vip,
+                &[share_cand.clone(), hp_cand.clone()],
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    delivery_order: vec!["hexpool_rapid".into(), "cloud_share".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_hp_first.dispatch_count, 1);
+        assert_eq!(
+            rep_hp_first.decisions[0]
+                .selected_candidate
+                .as_ref()
+                .unwrap()
+                .input
+                .fingerprint,
+            hp_cand.fingerprint
+        );
+        assert_eq!(
+            rep_hp_first.decisions[0].delivery_route,
+            Some(DeliveryRoute::HexpoolRapid)
+        );
+
+        // Default order (`cloud_share` before `hexpool_rapid`) picks 115 share on `"115-vip"`
+        let rep_default = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_vip,
+                &[share_cand, hp_cand],
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_default.dispatch_count, 1);
+        assert_eq!(
+            rep_default.decisions[0].delivery_route,
+            Some(DeliveryRoute::CloudShare {
+                provider: "115".into()
+            })
+        );
     }
 }

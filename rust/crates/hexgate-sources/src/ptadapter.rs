@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use boa_engine::error::{EngineError, PanicError, RuntimeLimitError};
-use boa_engine::object::builtins::JsArray;
+use boa_engine::object::builtins::{JsArray, JsDate};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
@@ -1034,15 +1034,9 @@ fn collect_matching_html_paths(
         None => (doc.tree.root(), None, Vec::new()),
     };
 
-    // Iterative pre-order DFS to preserve exact document order without risking stack overflow.
-    let mut stack = Vec::new();
-    let first_children: Vec<_> = start_node.children().enumerate().collect();
-    for (idx, child) in first_children.into_iter().rev() {
-        let mut p = Vec::with_capacity(base_path.len() + 1);
-        p.extend_from_slice(&base_path);
-        p.push(idx);
-        stack.push((child, p));
-    }
+    // Iterative pre-order DFS starting at `start_node` itself to match Go `cascadia.Selector.MatchAll(n)`
+    // (which tests `n` first, then recursively tests all descendants in document order).
+    let mut stack = vec![(start_node, base_path)];
 
     while let Some((node, path)) = stack.pop() {
         if let Some(el) = scraper::ElementRef::wrap(node)
@@ -1320,6 +1314,16 @@ fn js_value_to_json_inner(
         JsVariant::Object(obj) => {
             if obj.is_callable() {
                 return Ok(None);
+            }
+            if let Ok(js_date) = JsDate::from_object(obj.clone()) {
+                let ms = js_date.get_time(ctx)?.as_number().unwrap_or(f64::NAN);
+                if !ms.is_finite() {
+                    return Ok(Some(Value::Null));
+                }
+                let iso = js_date.to_iso_string(ctx)?;
+                return Ok(Some(Value::String(
+                    iso.to_string(ctx)?.to_std_string_escaped(),
+                )));
             }
             if !seen.insert(obj.clone()) {
                 return Err(JsNativeError::typ()
@@ -3464,5 +3468,106 @@ function latest(ctx) {
         assert_eq!(items[0].torrent_id, "55");
         assert_eq!(items[0].title, "Declarative.2026");
         assert!(items[0].free);
+    }
+
+    #[tokio::test]
+    async fn p2_11_js_date_serializes_to_rfc3339_and_html_node_select_matches_self() {
+        let seen_post_body = Arc::new(Mutex::new(String::new()));
+        let post_clone = Arc::clone(&seen_post_body);
+        let base_url = spawn_mock_http(move |method, path, _hdrs, body| {
+            if method == "POST" && path == "/echo" {
+                *post_clone.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
+                return (200, vec![], b"{}".to_vec());
+            }
+            (200, vec![], b"ok".to_vec())
+        })
+        .await;
+
+        // 1. JS `Date` objects serialize to RFC3339 strings (and Invalid Date -> null) across
+        //    returned items, `json_stringify`, and `http_post` bodies.
+        let pkg_date = AdapterPackage {
+            format_version: 1,
+            id: "date-parity".into(),
+            name: "Date Parity".into(),
+            domains: vec!["127.0.0.1".into()],
+            operations: vec!["latest".into()],
+            script: r#"
+function latest(ctx) {
+  var dt = new Date("2026-01-02T03:04:05.123Z");
+  var exact = new Date("2026-06-15T12:00:00Z");
+  var invalid = new Date("not-a-date");
+  var jsonStr = json_stringify({ at: exact, bad: invalid });
+  http_post(absolute_url("/echo"), { sent_at: dt, bad: invalid }, { auth: "none" });
+  return [{
+    torrent_id: "date-1",
+    title: jsonStr,
+    publish_time: dt
+  }];
+}
+"#
+            .into(),
+            ..Default::default()
+        };
+        let opts = RuntimeOptions {
+            base_url,
+            timeout: Duration::from_secs(5),
+            allow_http_local_ports: true,
+            ..Default::default()
+        };
+
+        let items = execute_items(&pkg_date, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].publish_time, "2026-01-02T03:04:05.123Z");
+        let parsed_pub = chrono::DateTime::parse_from_rfc3339(&items[0].publish_time).unwrap();
+        assert_eq!(parsed_pub.timestamp_millis(), 1_767_323_045_123);
+
+        let stringified: Value = serde_json::from_str(&items[0].title).unwrap();
+        assert_eq!(stringified["at"], "2026-06-15T12:00:00.000Z");
+        assert!(stringified["bad"].is_null());
+
+        let posted: Value = serde_json::from_str(&seen_post_body.lock().unwrap()).unwrap();
+        assert_eq!(posted["sent_at"], "2026-01-02T03:04:05.123Z");
+        assert!(posted["bad"].is_null());
+
+        // 2. `node.select(selector)` matches Go `cascadia.Selector.MatchAll(n)`: checks the node
+        //    itself first, then all descendants in document order.
+        let pkg_select = AdapterPackage {
+            format_version: 1,
+            id: "html-self-select".into(),
+            name: "HTML Self Select".into(),
+            domains: vec!["127.0.0.1".into()],
+            operations: vec!["latest".into()],
+            script: r#"
+function latest(ctx) {
+  var html = '<div class="box" id="outer"><span class="box" id="inner">inner-txt</span><a class="lnk" href="/dl/7">link-txt</a></div>';
+  var outer = html_select(html, "div#outer")[0];
+
+  var selfOnly = outer.select("div.box");
+  var selfAndDesc = outer.select(".box");
+  var descOnly = outer.select("a.lnk");
+  var chainedSelf = selfAndDesc[1].select("span#inner");
+
+  return [{
+    torrent_id: String(selfOnly.length) + ":" + selfOnly[0].attrs.id,
+    title: selfAndDesc.map(function (n) { return n.attrs.id; }).join(","),
+    subtitle: descOnly.length + ":" + descOnly[0].text,
+    category: chainedSelf.length + ":" + chainedSelf[0].text
+  }];
+}
+"#
+            .into(),
+            ..Default::default()
+        };
+
+        let sel_items = execute_items(&pkg_select, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap();
+        assert_eq!(sel_items.len(), 1);
+        assert_eq!(sel_items[0].torrent_id, "1:outer");
+        assert_eq!(sel_items[0].title, "outer,inner");
+        assert_eq!(sel_items[0].subtitle, "1:link-txt");
+        assert_eq!(sel_items[0].category, "1:inner-txt");
     }
 }

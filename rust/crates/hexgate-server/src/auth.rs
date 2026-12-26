@@ -6,8 +6,8 @@
 //!   with local `emby_user_accounts` / `emby_user_ban_states` expiry & ban enforcement.
 
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::SaltString;
@@ -18,11 +18,12 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::Json;
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use hexgate_core::trusted_proxy::{parse_trusted_proxy_prefixes, resolve_client_ip};
+use hexgate_core::trusted_proxy::{parse_trusted_proxy_prefixes, resolve_client_ip, IpPrefix};
 use hexgate_core::HexgateConfig;
 use hexgate_db::is_timestamp_due;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use parking_lot::Mutex;
 use rand::rngs::OsRng;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -602,7 +603,7 @@ pub fn extract_emby_token(headers: &HeaderMap, query: Option<&str>) -> Option<St
     None
 }
 
-/// Extract an Emby `UserId` / `uid` hint from query parameters or Emby Authorization headers.
+/// Extract an Emby `UserId` / `uid` / `luxPlaybackUserId` hint from query parameters or Emby headers.
 pub fn extract_emby_user_id(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
     if let Some(uid) = extract_query_param_ci(query, &["uid", "userid", "user_id"]) {
         return Some(uid);
@@ -616,6 +617,18 @@ pub fn extract_emby_user_id(headers: &HeaderMap, query: Option<&str>) -> Option<
             && let Some(uid) = emby_auth_param_from_header(v, "UserId")
         {
             return Some(uid);
+        }
+    }
+    if let Some(uid) = extract_query_param_ci(query, &["luxplaybackuserid"]) {
+        return Some(uid);
+    }
+    if let Some(v) = headers
+        .get("x-lux-playback-user-id")
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
         }
     }
     None
@@ -1262,16 +1275,280 @@ fn is_private_non_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_docker_bridge_private_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            (a == 172 && (16..=31).contains(&b))
-                || a == 10
-                || (a == 192 && b == 168)
-        }
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+const LOCAL_NETWORK_TOPOLOGY_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Default)]
+struct LocalNetworkTopology {
+    in_container: bool,
+    local_addrs: Vec<IpAddr>,
+    local_prefixes: Vec<IpPrefix>,
+    container_bridges: Vec<IpPrefix>,
+    default_gateways: Vec<IpAddr>,
+}
+
+fn is_container_bridge_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
     }
+    ["docker", "br-", "podman", "cni", "nerdctl", "lxcbr"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn prefix_from_addr_and_mask(addr: IpAddr, mask: IpAddr) -> Option<IpPrefix> {
+    match (addr.to_canonical(), mask.to_canonical()) {
+        (IpAddr::V4(ip), IpAddr::V4(m)) => {
+            let bits = u32::from(m);
+            let ones = bits.leading_ones() as u8;
+            let expected = if ones == 0 { 0u32 } else { !0u32 << (32 - ones) };
+            if bits != expected {
+                return None;
+            }
+            IpPrefix::parse(&format!("{ip}/{ones}")).ok()
+        }
+        (IpAddr::V6(ip), IpAddr::V6(m)) => {
+            let bits = u128::from(m);
+            let ones = bits.leading_ones() as u8;
+            let expected = if ones == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - ones)
+            };
+            if bits != expected {
+                return None;
+            }
+            IpPrefix::parse(&format!("{ip}/{ones}")).ok()
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn enumerate_up_interface_addrs() -> Vec<(String, IpAddr, Option<IpPrefix>)> {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    #[cfg(target_os = "linux")]
+    mod sys {
+        pub const AF_INET: u16 = 2;
+        pub const AF_INET6: u16 = 10;
+        pub const IFF_UP: u32 = 0x1;
+
+        #[repr(C)]
+        pub struct SockAddr {
+            pub sa_family: u16,
+            pub sa_data: [u8; 14],
+        }
+
+        #[repr(C)]
+        pub struct SockAddrIn {
+            pub sin_family: u16,
+            pub sin_port: u16,
+            pub sin_addr: [u8; 4],
+            pub sin_zero: [u8; 8],
+        }
+
+        #[repr(C)]
+        pub struct SockAddrIn6 {
+            pub sin6_family: u16,
+            pub sin6_port: u16,
+            pub sin6_flowinfo: u32,
+            pub sin6_addr: [u8; 16],
+            pub sin6_scope_id: u32,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod sys {
+        pub const AF_INET: u8 = 2;
+        pub const AF_INET6: u8 = 30;
+        pub const IFF_UP: u32 = 0x1;
+
+        #[repr(C)]
+        pub struct SockAddr {
+            pub sa_len: u8,
+            pub sa_family: u8,
+            pub sa_data: [u8; 14],
+        }
+
+        #[repr(C)]
+        pub struct SockAddrIn {
+            pub sin_len: u8,
+            pub sin_family: u8,
+            pub sin_port: u16,
+            pub sin_addr: [u8; 4],
+            pub sin_zero: [u8; 8],
+        }
+
+        #[repr(C)]
+        pub struct SockAddrIn6 {
+            pub sin6_len: u8,
+            pub sin6_family: u8,
+            pub sin6_port: u16,
+            pub sin6_flowinfo: u32,
+            pub sin6_addr: [u8; 16],
+            pub sin6_scope_id: u32,
+        }
+    }
+
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *const c_char,
+        ifa_flags: u32,
+        ifa_addr: *const sys::SockAddr,
+        ifa_netmask: *const sys::SockAddr,
+        ifa_ifu: *const c_void,
+        ifa_data: *const c_void,
+    }
+
+    unsafe extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> c_int;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn decode_sockaddr(ptr: *const sys::SockAddr, expected_family: Option<u16>) -> Option<IpAddr> {
+        if ptr.is_null() {
+            return None;
+        }
+        let sa = unsafe { std::ptr::read_unaligned(ptr) };
+        let family = if sa.sa_family == 0 {
+            expected_family.unwrap_or(0)
+        } else {
+            sa.sa_family
+        };
+        match family {
+            sys::AF_INET => {
+                let sin = unsafe { std::ptr::read_unaligned(ptr.cast::<sys::SockAddrIn>()) };
+                Some(IpAddr::V4(Ipv4Addr::from(sin.sin_addr)))
+            }
+            sys::AF_INET6 => {
+                let sin6 = unsafe { std::ptr::read_unaligned(ptr.cast::<sys::SockAddrIn6>()) };
+                Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr)).to_canonical())
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn decode_sockaddr(ptr: *const sys::SockAddr, expected_family: Option<u8>) -> Option<IpAddr> {
+        if ptr.is_null() {
+            return None;
+        }
+        let len_and_fam = unsafe { std::ptr::read_unaligned(ptr.cast::<[u8; 2]>()) };
+        let sa_len = len_and_fam[0] as usize;
+        let family = if len_and_fam[1] == 0 {
+            expected_family.unwrap_or(0)
+        } else {
+            len_and_fam[1]
+        };
+        match family {
+            sys::AF_INET => {
+                // BSD/macOS netmasks can be compact (sa_len < 16); zero-pad trailing bytes safely.
+                let mut buf = [0u8; std::mem::size_of::<sys::SockAddrIn>()];
+                let copy_len = if sa_len == 0 { buf.len() } else { sa_len.min(buf.len()) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), buf.as_mut_ptr(), copy_len);
+                }
+                let octets = [buf[4], buf[5], buf[6], buf[7]];
+                Some(IpAddr::V4(Ipv4Addr::from(octets)))
+            }
+            sys::AF_INET6 => {
+                let mut buf = [0u8; std::mem::size_of::<sys::SockAddrIn6>()];
+                let copy_len = if sa_len == 0 { buf.len() } else { sa_len.min(buf.len()) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), buf.as_mut_ptr(), copy_len);
+                }
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&buf[8..24]);
+                Some(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical())
+            }
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut head: *mut IfAddrs = std::ptr::null_mut();
+    if unsafe { getifaddrs(&mut head) } != 0 || head.is_null() {
+        return out;
+    }
+
+    let mut cur = head;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if (ifa.ifa_flags & sys::IFF_UP) != 0 && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null()
+        {
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
+            if let Some(addr) = unsafe { decode_sockaddr(ifa.ifa_addr, None) } {
+                let expected_fam = match addr {
+                    IpAddr::V4(_) => Some(sys::AF_INET),
+                    IpAddr::V6(_) => Some(sys::AF_INET6),
+                };
+                let prefix = unsafe { decode_sockaddr(ifa.ifa_netmask, expected_fam) }
+                    .and_then(|mask| prefix_from_addr_and_mask(addr, mask));
+                out.push((name, addr, prefix));
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+
+    unsafe { freeifaddrs(head) };
+    out
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn enumerate_up_interface_addrs() -> Vec<(String, IpAddr, Option<IpPrefix>)> {
+    Vec::new()
+}
+
+fn probe_local_network_topology() -> LocalNetworkTopology {
+    let mut topo = LocalNetworkTopology {
+        in_container: is_running_in_container(),
+        ..Default::default()
+    };
+    for (name, raw_addr, maybe_prefix) in enumerate_up_interface_addrs() {
+        let addr = raw_addr.to_canonical();
+        if !topo.local_addrs.contains(&addr) {
+            topo.local_addrs.push(addr);
+        }
+        let is_bridge = is_container_bridge_interface_name(&name);
+        if let Some(pfx) = maybe_prefix {
+            if !topo.local_prefixes.contains(&pfx) {
+                topo.local_prefixes.push(pfx);
+            }
+            if is_bridge
+                && is_private_non_loopback_ip(addr)
+                && !topo.container_bridges.contains(&pfx)
+            {
+                topo.container_bridges.push(pfx);
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/proc/net/route") {
+        topo.default_gateways = parse_proc_net_route_default_gateways(&raw);
+    }
+    topo
+}
+
+fn get_local_network_topology() -> LocalNetworkTopology {
+    static CACHE: OnceLock<Mutex<Option<(LocalNetworkTopology, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    {
+        let guard = cache.lock();
+        if let Some((ref snap, until)) = *guard
+            && now < until
+        {
+            return snap.clone();
+        }
+    }
+    let fresh = probe_local_network_topology();
+    let mut guard = cache.lock();
+    *guard = Some((fresh.clone(), now + LOCAL_NETWORK_TOPOLOGY_CACHE_TTL));
+    fresh
 }
 
 fn is_running_in_container() -> bool {
@@ -1302,7 +1579,7 @@ fn parse_proc_net_route_default_gateways(raw: &str) -> Vec<IpAddr> {
             continue;
         }
         let b = gw_val.to_ne_bytes();
-        let addr = IpAddr::V4(std::net::Ipv4Addr::from(b));
+        let addr = IpAddr::V4(Ipv4Addr::from(b));
         if !out.contains(&addr) {
             out.push(addr);
         }
@@ -1310,12 +1587,64 @@ fn parse_proc_net_route_default_gateways(raw: &str) -> Vec<IpAddr> {
     out
 }
 
+/// Match Go `isDirectContainerBridgeHairpin` (`plugins/redir302_auth.go:223-253`):
+/// - Scenario 1: Hexgate runs in a container bridge network (e.g., Docker default/compose bridge),
+///   host Emby/Lux hits hostIP:2083 via hairpin NAT so peer IP becomes the container default gateway.
+///   Guard: peer IP must be both a default gateway AND inside `topo.local_prefixes`, and `emby.url`
+///   must resolve to a private non-loopback IP OUTSIDE `topo.local_prefixes` — strictly rejecting
+///   `network_mode: host` and `macvlan` where a LAN router gateway shares `local_prefixes` with Emby!
+/// - Scenario 2: Hexgate runs on host network while Emby/Lux runs in a same-host container bridge
+///   (`docker*`, `br-*`, `podman*`, `cni*`, `nerdctl*`, `lxcbr*`).
+///   Guard: peer IP MUST fall within a real local container bridge interface subnet (`container_bridges`),
+///   and `emby.url` must point to loopback or a local interface IP (`local_addrs`) — NEVER trusting
+///   arbitrary RFC1918/ULA LAN clients!
+fn is_direct_container_bridge_hairpin(
+    remote_ip: IpAddr,
+    resolved_emby_ips: &[IpAddr],
+    topo: &LocalNetworkTopology,
+) -> bool {
+    let remote = remote_ip.to_canonical();
+    if !is_private_non_loopback_ip(remote) || resolved_emby_ips.is_empty() {
+        return false;
+    }
+
+    // Scenario 1: Container bridge gateway hairpin NAT (excludes network_mode: host & macvlan!)
+    if topo.in_container
+        && topo
+            .default_gateways
+            .iter()
+            .any(|gw| gw.to_canonical() == remote)
+        && topo.local_prefixes.iter().any(|pfx| pfx.contains(remote))
+    {
+        for srv in resolved_emby_ips {
+            let srv_c = srv.to_canonical();
+            if is_private_non_loopback_ip(srv_c)
+                && !topo.local_prefixes.iter().any(|pfx| pfx.contains(srv_c))
+            {
+                return true;
+            }
+        }
+    }
+
+    // Scenario 2: Host-network Hexgate receiving traffic from a same-host container bridge subnet
+    if topo.container_bridges.iter().any(|pfx| pfx.contains(remote)) {
+        for srv in resolved_emby_ips {
+            let srv_c = srv.to_canonical();
+            if srv_c.is_loopback()
+                || topo.local_addrs.iter().any(|a| a.to_canonical() == srv_c)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn is_direct_emby_server_ip_match(
     peer_ip: IpAddr,
-    emby_hosts: &[String],
     resolved_emby_ips: &[IpAddr],
-    in_container: bool,
-    default_gateways: &[IpAddr],
+    topo: &LocalNetworkTopology,
 ) -> bool {
     let canonical = peer_ip.to_canonical();
     if canonical.is_loopback() {
@@ -1327,37 +1656,13 @@ fn is_direct_emby_server_ip_match(
     {
         return true;
     }
-    if !is_private_non_loopback_ip(canonical) {
-        return false;
-    }
-    // Docker container bridge hairpin scenario 1: Hexgate inside container bridge, host Emby hits
-    // hostIP:2083 via hairpin NAT so peer IP becomes the container default gateway (e.g. 172.17.0.1).
-    if in_container
-        && default_gateways
-            .iter()
-            .any(|gw| gw.to_canonical() == canonical)
-        && resolved_emby_ips
-            .iter()
-            .any(|srv| is_private_non_loopback_ip(*srv))
-    {
-        return true;
-    }
-    // Docker bridge hairpin scenario 2: Emby configured on localhost / host.docker.internal /
-    // loopback or private Docker bridge host, while peer arrives from Docker bridge RFC1918 subnet.
-    let emby_points_local_or_docker_host = emby_hosts.iter().any(|h| {
-        let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
-        low == "localhost"
-            || low == "host.docker.internal"
-            || low == "gateway.docker.internal"
-            || low.ends_with(".localhost")
-    }) || resolved_emby_ips.iter().any(|ip| ip.to_canonical().is_loopback());
-    emby_points_local_or_docker_host && is_docker_bridge_private_ip(canonical)
+    is_direct_container_bridge_hairpin(canonical, resolved_emby_ips, topo)
 }
 
-/// Match Go `isDirectEmbyServerRequest` (P0 #3): returns `true` when the request has NO
+/// Match Go `isDirectEmbyServerRequest` (P0 #3 / P1-01): returns `true` when the request has NO
 /// `X-Forwarded-For` and NO `X-Real-Ip` headers AND the TCP peer IP is loopback, matches a
-/// 60-second cached DNS resolution of a configured Emby server host, or matches Docker bridge
-/// hairpin NAT for the configured Emby server.
+/// 60-second cached DNS resolution of a configured Emby server host, or matches verified Docker
+/// container bridge hairpin topology (never blindly trusting LAN private IPs or host-mode routers).
 pub async fn is_direct_emby_server_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -1399,7 +1704,6 @@ pub async fn is_direct_emby_server_request(
         return false;
     }
 
-    let mut hosts = Vec::new();
     let mut resolved_ips: Vec<IpAddr> = Vec::new();
     let now = Instant::now();
 
@@ -1411,7 +1715,6 @@ pub async fn is_direct_emby_server_request(
             continue;
         };
         let host_clean = host.trim_matches(['[', ']']);
-        hosts.push(host_clean.to_owned());
         if let Ok(ip) = host_clean.parse::<IpAddr>() {
             let c = ip.to_canonical();
             if !resolved_ips.contains(&c) {
@@ -1434,7 +1737,7 @@ pub async fn is_direct_emby_server_request(
             tokio::net::lookup_host((host_clean, 80)),
         )
         .await;
-        let (addrs, ttl) = match lookup {
+        let (mut addrs, ttl) = match lookup {
             Ok(Ok(iter)) => {
                 let mut list = Vec::new();
                 for sa in iter {
@@ -1447,6 +1750,9 @@ pub async fn is_direct_emby_server_request(
             }
             _ => (Vec::new(), EMBY_HOST_DNS_ERROR_TTL),
         };
+        if addrs.is_empty() && host_clean.eq_ignore_ascii_case("localhost") {
+            addrs.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
         if state.emby_host_dns_cache.len() >= 256 {
             state.emby_host_dns_cache.retain(|_, (_, exp)| now < *exp);
         }
@@ -1460,22 +1766,8 @@ pub async fn is_direct_emby_server_request(
             .insert(host_clean.to_owned(), (addrs, now + ttl));
     }
 
-    let in_container = is_running_in_container();
-    let default_gateways = if in_container {
-        std::fs::read_to_string("/proc/net/route")
-            .map(|raw| parse_proc_net_route_default_gateways(&raw))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    is_direct_emby_server_ip_match(
-        canonical,
-        &hosts,
-        &resolved_ips,
-        in_container,
-        &default_gateways,
-    )
+    let topo = get_local_network_topology();
+    is_direct_emby_server_ip_match(canonical, &resolved_ips, &topo)
 }
 
 fn is_playback_auth_compat_open(cfg: &HexgateConfig) -> bool {
@@ -1709,6 +2001,7 @@ pub async fn verify_playback_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     #[test]
     fn go_jwt_without_sub_or_iat_decodes_cleanly() {
@@ -1810,65 +2103,220 @@ mod tests {
     }
 
     #[test]
-    fn direct_emby_server_ip_matching_handles_loopback_dns_and_docker_hairpin() {
-        // Loopback IPv4, IPv6, and IPv4-mapped IPv6 always match
+    fn direct_emby_server_ip_matching_handles_loopback_dns_bridge_and_host_hairpin() {
+        let empty_topo = LocalNetworkTopology::default();
+
+        // 1. Loopback IPv4, IPv6, and IPv4-mapped IPv6 always match
         assert!(is_direct_emby_server_ip_match(
             "127.0.0.1".parse().unwrap(),
             &[],
-            &[],
-            false,
-            &[]
+            &empty_topo
         ));
         assert!(is_direct_emby_server_ip_match(
             "::1".parse().unwrap(),
             &[],
-            &[],
-            false,
-            &[]
+            &empty_topo
         ));
         assert!(is_direct_emby_server_ip_match(
             "::ffff:127.0.0.1".parse().unwrap(),
             &[],
-            &[],
-            false,
-            &[]
+            &empty_topo
         ));
 
-        // Matches resolved Emby server IP
-        let emby_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        // 2. Matches exact resolved Emby server IP; rejects unrelated LAN private IPs
+        let emby_ip: IpAddr = "192.168.10.50".parse().unwrap();
         assert!(is_direct_emby_server_ip_match(
             emby_ip,
-            &["emby.lan".into()],
             &[emby_ip],
-            false,
-            &[]
+            &empty_topo
         ));
-        // Unrelated LAN client rejected
         assert!(!is_direct_emby_server_ip_match(
-            "192.168.1.99".parse().unwrap(),
-            &["emby.lan".into()],
+            "192.168.10.99".parse().unwrap(),
             &[emby_ip],
-            false,
-            &[]
+            &empty_topo
         ));
 
-        // Container hairpin NAT via default gateway when Emby is private non-loopback
-        let gw: IpAddr = "172.17.0.1".parse().unwrap();
+        // 3. P1-01: LAN private RFC1918 & ULA IPs MUST be rejected even when Emby is 127.0.0.1
+        let host_with_docker0 = LocalNetworkTopology {
+            in_container: false,
+            local_addrs: vec![
+                "192.168.1.10".parse().unwrap(),
+                "172.17.0.1".parse().unwrap(),
+            ],
+            local_prefixes: vec![
+                IpPrefix::parse("192.168.1.0/24").unwrap(),
+                IpPrefix::parse("172.17.0.0/16").unwrap(),
+            ],
+            container_bridges: vec![IpPrefix::parse("172.17.0.0/16").unwrap()],
+            default_gateways: vec!["192.168.1.1".parse().unwrap()],
+        };
+        assert!(
+            !is_direct_emby_server_ip_match(
+                "192.168.1.99".parse().unwrap(),
+                &["127.0.0.1".parse().unwrap()],
+                &host_with_docker0
+            ),
+            "LAN private IP must NOT bypass playback auth when Emby is loopback"
+        );
+        assert!(
+            !is_direct_emby_server_ip_match(
+                "10.0.0.55".parse().unwrap(),
+                &["127.0.0.1".parse().unwrap()],
+                &host_with_docker0
+            ),
+            "unrelated RFC1918 10/8 IP must NOT bypass playback auth"
+        );
+        assert!(
+            !is_direct_emby_server_ip_match(
+                "fd00::1234".parse().unwrap(),
+                &["127.0.0.1".parse().unwrap()],
+                &host_with_docker0
+            ),
+            "ULA IPv6 client must NOT bypass playback auth"
+        );
+        // Same-host container on real docker0 bridge subnet IS accepted when Emby is loopback or local host IP
         assert!(is_direct_emby_server_ip_match(
-            gw,
-            &["192.168.1.50".into()],
-            &[emby_ip],
-            true,
-            &[gw]
+            "172.17.0.3".parse().unwrap(),
+            &["127.0.0.1".parse().unwrap()],
+            &host_with_docker0
+        ));
+        assert!(is_direct_emby_server_ip_match(
+            "172.17.0.3".parse().unwrap(),
+            &["192.168.1.10".parse().unwrap()],
+            &host_with_docker0
         ));
 
-        // Docker bridge peer when Emby points at host.docker.internal
+        // 4. Docker bridge container hairpin NAT via default gateway when Emby is outside container subnet
+        let docker_bridge_topo = LocalNetworkTopology {
+            in_container: true,
+            local_addrs: vec!["172.17.0.8".parse().unwrap()],
+            local_prefixes: vec![IpPrefix::parse("172.17.0.0/16").unwrap()],
+            container_bridges: vec![],
+            default_gateways: vec!["172.17.0.1".parse().unwrap()],
+        };
         assert!(is_direct_emby_server_ip_match(
-            "172.18.0.2".parse().unwrap(),
-            &["host.docker.internal".into()],
-            &[],
-            false,
-            &[]
+            "172.17.0.1".parse().unwrap(),
+            &[emby_ip],
+            &docker_bridge_topo
         ));
+        // Public Emby IP must NOT enable container gateway hairpin
+        assert!(!is_direct_emby_server_ip_match(
+            "172.17.0.1".parse().unwrap(),
+            &["203.0.113.50".parse().unwrap()],
+            &docker_bridge_topo
+        ));
+
+        // 5. P1-01: `network_mode: host` hairpin protection — LAN router gateway MUST be rejected!
+        let host_network_container_topo = LocalNetworkTopology {
+            in_container: true,
+            local_addrs: vec![
+                "192.168.10.50".parse().unwrap(),
+                "172.31.0.1".parse().unwrap(),
+            ],
+            local_prefixes: vec![
+                IpPrefix::parse("192.168.10.0/24").unwrap(),
+                IpPrefix::parse("172.31.0.0/16").unwrap(),
+            ],
+            container_bridges: vec![IpPrefix::parse("172.31.0.0/16").unwrap()],
+            default_gateways: vec!["192.168.10.1".parse().unwrap()],
+        };
+        assert!(
+            !is_direct_emby_server_ip_match(
+                "192.168.10.1".parse().unwrap(),
+                &[emby_ip],
+                &host_network_container_topo
+            ),
+            "network_mode: host MUST reject LAN router gateway 192.168.10.1"
+        );
+        assert!(
+            !is_direct_emby_server_ip_match(
+                "192.168.10.100".parse().unwrap(),
+                &[emby_ip],
+                &host_network_container_topo
+            ),
+            "network_mode: host MUST reject LAN client 192.168.10.100"
+        );
+        assert!(
+            is_direct_emby_server_ip_match(
+                "172.31.0.3".parse().unwrap(),
+                &[emby_ip],
+                &host_network_container_topo
+            ),
+            "network_mode: host should allow same-host container on local br-* bridge 172.31.0.0/16"
+        );
+
+        // 6. macvlan container MUST also reject LAN router gateway
+        let macvlan_topo = LocalNetworkTopology {
+            in_container: true,
+            local_addrs: vec!["192.168.10.55".parse().unwrap()],
+            local_prefixes: vec![IpPrefix::parse("192.168.10.0/24").unwrap()],
+            container_bridges: vec![],
+            default_gateways: vec!["192.168.10.1".parse().unwrap()],
+        };
+        assert!(!is_direct_emby_server_ip_match(
+            "192.168.10.1".parse().unwrap(),
+            &[emby_ip],
+            &macvlan_topo
+        ));
+        assert!(is_direct_emby_server_ip_match(
+            emby_ip,
+            &[emby_ip],
+            &macvlan_topo
+        ));
+
+        // 7. Container bridge interface naming & host probe sanity
+        assert!(is_container_bridge_interface_name("docker0"));
+        assert!(is_container_bridge_interface_name("br-a1b2c3d4"));
+        assert!(is_container_bridge_interface_name("podman0"));
+        assert!(is_container_bridge_interface_name("cni0"));
+        assert!(!is_container_bridge_interface_name("eth0"));
+        assert!(!is_container_bridge_interface_name("en0"));
+        let probed = probe_local_network_topology();
+        assert!(
+            probed.local_addrs.iter().any(|ip| ip.is_loopback()),
+            "probe_local_network_topology should detect at least loopback address"
+        );
+    }
+
+    #[test]
+    fn extract_emby_user_id_supports_lux_playback_user_id_with_go_precedence() {
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_emby_user_id(
+                &empty,
+                Some("MediaSourceId=pc1&luxPlaybackUserId=lux-u-9&api_key=luxpb_tok")
+            )
+            .as_deref(),
+            Some("lux-u-9")
+        );
+        // Explicit UserId takes precedence over luxPlaybackUserId (matches Go firstNonEmptyString)
+        assert_eq!(
+            extract_emby_user_id(
+                &empty,
+                Some("UserId=emby-u-1&luxPlaybackUserId=lux-u-9")
+            )
+            .as_deref(),
+            Some("emby-u-1")
+        );
+        // Authorization header UserId also takes precedence over luxPlaybackUserId
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-emby-authorization",
+            HeaderValue::from_static("MediaBrowser Client=\"Lux\", UserId=\"hdr-u-2\""),
+        );
+        assert_eq!(
+            extract_emby_user_id(&hdrs, Some("luxPlaybackUserId=lux-u-9")).as_deref(),
+            Some("hdr-u-2")
+        );
+        // Optional x-lux-playback-user-id header fallback
+        let mut lux_hdrs = HeaderMap::new();
+        lux_hdrs.insert(
+            "x-lux-playback-user-id",
+            HeaderValue::from_static("lux-hdr-3"),
+        );
+        assert_eq!(
+            extract_emby_user_id(&lux_hdrs, Some("api_key=luxpb_tok")).as_deref(),
+            Some("lux-hdr-3")
+        );
     }
 }

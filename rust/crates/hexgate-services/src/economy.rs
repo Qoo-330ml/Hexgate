@@ -30,6 +30,8 @@ use uuid::Uuid;
 use crate::emby_client::EmbyHttpClient;
 
 pub const ECONOMY_SETTINGS_KEY: &str = "economy_settings_v2";
+pub const DEFAULT_POINTS_PER_YUAN: i64 = 10;
+pub const DEFAULT_MAX_POINTS_DISCOUNT_PCT: i64 = 25;
 pub const BAN_REASON_EXPIRED_GRACE: &str = "expired_grace_exhausted";
 pub const ERR_ALREADY_CHECKED_IN: &str = "今日已签到，明天再来吧";
 
@@ -118,7 +120,7 @@ fn default_true() -> bool {
     true
 }
 fn default_points_per_yuan() -> i64 {
-    10
+    DEFAULT_POINTS_PER_YUAN
 }
 fn default_checkin_min() -> i64 {
     5
@@ -160,7 +162,7 @@ fn default_unban_buffer_days() -> i64 {
     3
 }
 fn default_max_discount_pct() -> i64 {
-    25
+    DEFAULT_MAX_POINTS_DISCOUNT_PCT
 }
 fn default_redpacket_fee_pct() -> i64 {
     5
@@ -179,7 +181,7 @@ impl Default for EconomySettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            points_per_yuan: 10,
+            points_per_yuan: DEFAULT_POINTS_PER_YUAN,
             checkin_base_min: 5,
             checkin_base_max: 10,
             checkin_streak_7_bonus: 20,
@@ -194,7 +196,7 @@ impl Default for EconomySettings {
             grace_warn_day: 25,
             unban_cost: 150,
             unban_buffer_days: 3,
-            max_points_discount_pct: 25,
+            max_points_discount_pct: DEFAULT_MAX_POINTS_DISCOUNT_PCT,
             user_redpacket_enabled: true,
             user_redpacket_fee_pct: 5,
             invite_code_cost: 200,
@@ -207,7 +209,7 @@ impl Default for EconomySettings {
 impl EconomySettings {
     pub fn normalize(&mut self) {
         if self.points_per_yuan < 1 {
-            self.points_per_yuan = 10;
+            self.points_per_yuan = DEFAULT_POINTS_PER_YUAN;
         }
         self.points_per_yuan = self.points_per_yuan.min(1000);
         self.checkin_base_min = self.checkin_base_min.max(0);
@@ -751,70 +753,12 @@ impl EconomyService {
     ) -> Result<PointsDiscountQuote> {
         let cfg = self.get_economy_settings().await?;
         let bal = self.get_user_balance(user_id).await?;
-
-        let mut q = PointsDiscountQuote {
-            enabled: cfg.enabled && cfg.max_points_discount_pct > 0,
-            user_balance: bal,
-            points_per_yuan: cfg.points_per_yuan,
-            max_discount_pct: cfg.max_points_discount_pct,
-            max_usable_points: 0,
-            max_discount_cents: 0,
-            applied_points: 0,
-            discount_cents: 0,
+        Ok(calculate_points_discount(
+            &cfg,
             original_amount_cents,
-            final_amount_cents: original_amount_cents,
-            estimated_cashback: 0,
-        };
-
-        if q.enabled && original_amount_cents > 1 && bal > 0 {
-            let mut max_disc = (i128::from(original_amount_cents)
-                * i128::from(cfg.max_points_discount_pct))
-                / 100;
-            if max_disc >= i128::from(original_amount_cents) {
-                max_disc = i128::from(original_amount_cents - 1);
-            }
-            if max_disc > 0 {
-                let rate = i128::from(cfg.points_per_yuan.max(1));
-                let max_pts_by_cap = (max_disc * rate) / 100;
-                let mut max_usable = i128::from(bal).min(max_pts_by_cap);
-                let mut max_disc_exact = (max_usable * 100) / rate;
-                if max_disc_exact > 0 {
-                    max_usable = (max_disc_exact * rate + 99) / 100;
-                    if max_usable > i128::from(bal) {
-                        max_usable = i128::from(bal);
-                        max_disc_exact = (max_usable * 100) / rate;
-                    }
-                } else {
-                    max_usable = 0;
-                }
-                q.max_usable_points = max_usable.min(i128::from(i64::MAX)) as i64;
-                q.max_discount_cents = max_disc_exact.min(i128::from(i64::MAX)) as i64;
-
-                if requested_points > 0 && max_usable > 0 {
-                    let mut use_pts = i128::from(requested_points).min(max_usable);
-                    let mut disc = (use_pts * 100) / rate;
-                    if disc > 0 {
-                        use_pts = (disc * rate + 99) / 100;
-                        if use_pts > max_usable {
-                            use_pts = max_usable;
-                            disc = (use_pts * 100) / rate;
-                        }
-                        q.applied_points = use_pts.min(i128::from(i64::MAX)) as i64;
-                        q.discount_cents = disc.min(i128::from(i64::MAX)) as i64;
-                        q.final_amount_cents = (original_amount_cents - q.discount_cents).max(1);
-                    }
-                }
-            }
-        }
-
-        if cfg.enabled && cfg.cashback_rate_pct > 0 && q.final_amount_cents > 0 {
-            let cb = (i128::from(q.final_amount_cents)
-                * i128::from(cfg.points_per_yuan)
-                * i128::from(cfg.cashback_rate_pct))
-                / 10_000;
-            q.estimated_cashback = cb.min(i128::from(i64::MAX)) as i64;
-        }
-        Ok(q)
+            requested_points,
+            Some(bal),
+        ))
     }
 
     // -------------------------------------------------------------------------
@@ -3543,8 +3487,15 @@ impl EconomyService {
         &self,
         cfg: &EconomySettings,
     ) -> Result<GracePassSummary> {
-        let now_local = Local::now();
-        let now_utc = Utc::now();
+        self.run_grace_and_expiry_pass_at(cfg, Local::now()).await
+    }
+
+    pub async fn run_grace_and_expiry_pass_at(
+        &self,
+        cfg: &EconomySettings,
+        now_local: DateTime<Local>,
+    ) -> Result<GracePassSummary> {
+        let now_utc = now_local.with_timezone(&Utc);
         let now_iso = now_utc.to_rfc3339();
         let today = local_date_string(now_local);
         let today_start_utc = local_day_start_utc(now_local);
@@ -3582,10 +3533,11 @@ impl EconomyService {
                 let Some(exp_dt) = hexgate_db::parse_compat_timestamp(&expires_at) else {
                     continue;
                 };
-                if exp_dt >= today_start_utc && exp_dt > now_utc {
-                    continue;
-                }
-                if exp_dt > now_utc {
+                // Match Go `internal/economy/grace.go` & `EmbyUserAccountExpired`:
+                // only accounts strictly before local today start (`expires_at < todayStart`)
+                // enter grace deduction; an expiry on today's local date (including exact
+                // `todayStart`) is still valid through today.
+                if exp_dt >= today_start_utc {
                     continue;
                 }
                 if banned_set.contains(&uid) {
@@ -4158,6 +4110,92 @@ fn normalize_coupon_code(raw: &str) -> String {
     }
 }
 
+/// Single source of truth for points discount calculation (Go `economy.QuotePointsDiscount`
+/// parity), shared by economy preview (`quote_points_discount`), payment preview
+/// (`preview_discount`), and payment checkout (`create_order`).
+///
+/// - When `cfg.enabled == false` or `cfg.max_points_discount_pct <= 0`, zero discount is applied.
+/// - Guarantees `final_amount_cents >= 1` and `discount_cents <= original * max_discount_pct / 100`.
+/// - When `user_balance` is `Some(bal)`, caps usable points by `bal` (authenticated preview and
+///   checkout); when `None` (anonymous product preview), caps only by the policy percentage limit.
+pub fn calculate_points_discount(
+    cfg: &EconomySettings,
+    original_amount_cents: i64,
+    requested_points: i64,
+    user_balance: Option<i64>,
+) -> PointsDiscountQuote {
+    let bal = user_balance.unwrap_or(0);
+    let mut q = PointsDiscountQuote {
+        enabled: cfg.enabled && cfg.max_points_discount_pct > 0,
+        user_balance: bal,
+        points_per_yuan: cfg.points_per_yuan,
+        max_discount_pct: cfg.max_points_discount_pct,
+        max_usable_points: 0,
+        max_discount_cents: 0,
+        applied_points: 0,
+        discount_cents: 0,
+        original_amount_cents,
+        final_amount_cents: original_amount_cents,
+        estimated_cashback: 0,
+    };
+
+    let has_balance = user_balance.is_none_or(|b| b > 0);
+    if q.enabled && original_amount_cents > 1 && has_balance {
+        let mut max_disc = (i128::from(original_amount_cents)
+            * i128::from(cfg.max_points_discount_pct))
+            / 100;
+        if max_disc >= i128::from(original_amount_cents) {
+            max_disc = i128::from(original_amount_cents - 1);
+        }
+        if max_disc > 0 {
+            let rate = i128::from(cfg.points_per_yuan.max(1));
+            let max_pts_by_cap = (max_disc * rate) / 100;
+            let mut max_usable = match user_balance {
+                Some(b) => i128::from(b).min(max_pts_by_cap),
+                None => max_pts_by_cap,
+            };
+            let mut max_disc_exact = (max_usable * 100) / rate;
+            if max_disc_exact > 0 {
+                max_usable = (max_disc_exact * rate + 99) / 100;
+                if let Some(b) = user_balance
+                    && max_usable > i128::from(b)
+                {
+                    max_usable = i128::from(b);
+                    max_disc_exact = (max_usable * 100) / rate;
+                }
+            } else {
+                max_usable = 0;
+            }
+            q.max_usable_points = max_usable.min(i128::from(i64::MAX)) as i64;
+            q.max_discount_cents = max_disc_exact.min(i128::from(i64::MAX)) as i64;
+
+            if requested_points > 0 && max_usable > 0 {
+                let mut use_pts = i128::from(requested_points).min(max_usable);
+                let mut disc = (use_pts * 100) / rate;
+                if disc > 0 {
+                    use_pts = (disc * rate + 99) / 100;
+                    if use_pts > max_usable {
+                        use_pts = max_usable;
+                        disc = (use_pts * 100) / rate;
+                    }
+                    q.applied_points = use_pts.min(i128::from(i64::MAX)) as i64;
+                    q.discount_cents = disc.min(i128::from(i64::MAX)) as i64;
+                    q.final_amount_cents = (original_amount_cents - q.discount_cents).max(1);
+                }
+            }
+        }
+    }
+
+    if cfg.enabled && cfg.cashback_rate_pct > 0 && q.final_amount_cents > 0 {
+        let cb = (i128::from(q.final_amount_cents)
+            * i128::from(cfg.points_per_yuan)
+            * i128::from(cfg.cashback_rate_pct))
+            / 10_000;
+        q.estimated_cashback = cb.min(i128::from(i64::MAX)) as i64;
+    }
+    q
+}
+
 fn local_date_string(dt: DateTime<Local>) -> String {
     dt.format("%Y-%m-%d").to_string()
 }
@@ -4169,4 +4207,96 @@ fn local_day_start_utc(dt: DateTime<Local>) -> DateTime<Utc> {
         .earliest()
         .map(|d| d.with_timezone(&Utc))
         .unwrap_or_else(|| dt.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use hexgate_db::Database;
+
+    #[tokio::test]
+    async fn p2_12_grace_period_boundary_strictly_requires_expires_at_before_today_start() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+
+        // Pin `now_local` to 14:30:00 local time so `today_start` is strictly earlier than `now`.
+        let naive_now = NaiveDate::from_ymd_opt(2026, 12, 26)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap();
+        let now_local = Local.from_local_datetime(&naive_now).earliest().unwrap();
+        let today_start_utc = local_day_start_utc(now_local);
+
+        let before_today_start = (today_start_utc - ChronoDuration::seconds(1)).to_rfc3339();
+        let exact_today_start = today_start_utc.to_rfc3339();
+        let earlier_today = (today_start_utc + ChronoDuration::hours(2)).to_rfc3339();
+
+        for (uid, uname, exp) in [
+            ("u-before", "before", &before_today_start),
+            ("u-exact", "exact", &exact_today_start),
+            ("u-same-day", "sameday", &earlier_today),
+        ] {
+            eco.ensure_user_account(uid, uname).await.unwrap();
+            sqlx::query(
+                "UPDATE emby_user_accounts SET enabled = 1, never_expires = 0, granules = 100, expires_at = ? WHERE emby_user_id = ?",
+            )
+            .bind(exp)
+            .bind(uid)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+
+        let cfg = EconomySettings::default();
+        let sum = eco
+            .run_grace_and_expiry_pass_at(&cfg, now_local)
+            .await
+            .unwrap();
+
+        // Only `u-before` (expires_at < todayStart) may be deducted!
+        assert_eq!(sum.expired_scanned, 1);
+        assert_eq!(sum.grace_deducted, 1);
+        assert_eq!(sum.auto_banned, 0);
+
+        let before_acct = eco.ensure_user_account("u-before", "before").await.unwrap();
+        let before_grace_days: i64 = sqlx::query_scalar(
+            "SELECT grace_deducted_days FROM emby_user_accounts WHERE emby_user_id = 'u-before'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(before_acct.granules, 100 - cfg.daily_grace_cost);
+        assert_eq!(before_grace_days, 1);
+
+        let exact_acct = eco.ensure_user_account("u-exact", "exact").await.unwrap();
+        let exact_grace_days: i64 = sqlx::query_scalar(
+            "SELECT grace_deducted_days FROM emby_user_accounts WHERE emby_user_id = 'u-exact'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            exact_acct.granules, 100,
+            "expires_at == todayStart must NOT trigger grace deduction"
+        );
+        assert_eq!(exact_grace_days, 0);
+
+        let same_day_acct = eco
+            .ensure_user_account("u-same-day", "sameday")
+            .await
+            .unwrap();
+        let same_day_grace_days: i64 = sqlx::query_scalar(
+            "SELECT grace_deducted_days FROM emby_user_accounts WHERE emby_user_id = 'u-same-day'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            same_day_acct.granules, 100,
+            "expires_at earlier on today's local date (>= todayStart) must NOT trigger grace deduction"
+        );
+        assert_eq!(same_day_grace_days, 0);
+    }
 }

@@ -41,6 +41,17 @@ pub fn is_completed_upload_status(status: &str) -> bool {
     )
 }
 
+/// Returns `true` when an `upload_records` row is eligible for manual retry
+/// (aligned with Go `internal/server/upload.go:167-170`):
+/// only `"failed"` records, or `"skipped"` records caused by `"远程目录不存在"`.
+pub fn is_retryable_upload_record(status: &str, message: &str) -> bool {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "failed" => true,
+        "skipped" => message.trim().contains("远程目录不存在"),
+        _ => false,
+    }
+}
+
 /// Effective remote filename conflict resolution mode for an upload task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -460,6 +471,86 @@ impl UploadRunOptions {
     }
 }
 
+/// Optional task & post-upload policy context for [`UploadQueue::retry_record_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct UploadRetryOptions {
+    /// Zero-based index of the matching upload task in `config.upload.tasks`.
+    pub task_index: Option<usize>,
+    /// Optional matching [`UploadTaskConfig`] providing `delete_after_upload`, `local_dir`,
+    /// `remote_dir`, `generate_strm`, `strm_task_index`, and `rapid_upload` settings.
+    pub task_config: Option<UploadTaskConfig>,
+    /// Explicit override for deleting the local source file after a successful retry.
+    pub delete_after_upload: Option<bool>,
+    /// Explicit local root directory boundary for pruning empty parent dirs after deletion.
+    pub local_root: Option<PathBuf>,
+    /// Explicit override for [`PostUploadEvent::generate_strm`].
+    pub generate_strm: Option<bool>,
+    /// Explicit override for [`PostUploadEvent::strm_task_index`] (`-1` = auto-match).
+    pub strm_task_index: Option<i64>,
+}
+
+impl UploadRetryOptions {
+    /// Build retry options directly from the matching `(task_index, UploadTaskConfig)` entry.
+    pub fn from_task(task_index: usize, task: UploadTaskConfig) -> Self {
+        Self {
+            task_index: Some(task_index),
+            task_config: Some(task),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_task_index(mut self, task_index: usize) -> Self {
+        self.task_index = Some(task_index);
+        self
+    }
+
+    pub fn with_delete_after_upload(mut self, delete: bool) -> Self {
+        self.delete_after_upload = Some(delete);
+        self
+    }
+
+    pub fn with_local_root(mut self, local_root: impl Into<PathBuf>) -> Self {
+        self.local_root = Some(local_root.into());
+        self
+    }
+
+    pub fn with_generate_strm(mut self, generate_strm: bool) -> Self {
+        self.generate_strm = Some(generate_strm);
+        self
+    }
+
+    pub fn with_strm_task_index(mut self, strm_task_index: i64) -> Self {
+        self.strm_task_index = Some(strm_task_index);
+        self
+    }
+}
+
+struct RetryRecordGuard {
+    record_id: i64,
+    active: Arc<Mutex<HashSet<i64>>>,
+}
+
+impl RetryRecordGuard {
+    fn try_acquire(active: &Arc<Mutex<HashSet<i64>>>, record_id: i64) -> Option<Self> {
+        let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.insert(record_id) {
+            Some(Self {
+                record_id,
+                active: active.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for RetryRecordGuard {
+    fn drop(&mut self) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.record_id);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RemoteFileEntry {
     id: String,
@@ -823,6 +914,7 @@ pub struct UploadQueue {
     deferred_by_task: Arc<Mutex<HashMap<String, Vec<DeferredRapidItem>>>>,
     progress_by_task: Arc<Mutex<HashMap<usize, UploadTaskProgress>>>,
     running_tasks: Arc<Mutex<HashSet<usize>>>,
+    retrying_records: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl UploadQueue {
@@ -841,6 +933,7 @@ impl UploadQueue {
             deferred_by_task: Arc::new(Mutex::new(HashMap::new())),
             progress_by_task: Arc::new(Mutex::new(HashMap::new())),
             running_tasks: Arc::new(Mutex::new(HashSet::new())),
+            retrying_records: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -2386,28 +2479,106 @@ impl UploadQueue {
         Ok(result)
     }
 
-    /// Retry a previously failed `upload_records` entry by ID.
+    /// Retry a previously failed `upload_records` entry by ID with default options.
+    ///
+    /// Enforces Go-parity status guard (rejects completed/active/uploading records),
+    /// concurrent-retry guard, and invokes registered [`PostUploadHook`]s on success.
+    /// Call [`Self::retry_record_with_options`] when the matching [`UploadTaskConfig`] is known
+    /// so `delete_after_upload`, `task_index`, `generate_strm`, and `strm_task_index` are applied.
     pub async fn retry_record(
         &self,
         driver: Arc<dyn StorageDriver>,
         record_id: i64,
+    ) -> Result<UploadJobResult> {
+        self.retry_record_with_options(driver, record_id, UploadRetryOptions::default())
+            .await
+    }
+
+    /// Retry a previously failed `upload_records` entry with full Go-parity task options:
+    /// - Status guard (rejects `uploaded`/`completed`/`uploading`/`pending`/other non-retryable rows)
+    /// - Active task & per-record concurrent retry guard
+    /// - Optional rapid-upload probe fallback to normal upload
+    /// - `delete_after_upload` unchanged-file verification + empty parent directory pruning
+    /// - Local manifest update (when `task_config.local_dir` is set)
+    /// - `"upload.completed"` event broadcast + [`PostUploadHook`] invocation (STRM/Emby refresh)
+    pub async fn retry_record_with_options(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        record_id: i64,
+        opts: UploadRetryOptions,
     ) -> Result<UploadJobResult> {
         let rec = self
             .store
             .get_upload_record(record_id)
             .await?
             .ok_or_else(|| HexError::NotFound(format!("upload record {record_id} not found")))?;
+
+        if !is_retryable_upload_record(&rec.status, &rec.message) {
+            return Err(HexError::InvalidInput(format!(
+                "只有失败记录或远程目录不存在的跳过记录可以重试（当前状态: {}）",
+                rec.status
+            )));
+        }
+
+        if let Some(task_idx) = opts.task_index
+            && self.is_task_running(task_idx)
+        {
+            let task_label = opts
+                .task_config
+                .as_ref()
+                .map(|t| t.name.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(rec.task_name.as_str());
+            return Err(HexError::InvalidInput(format!(
+                "任务 {task_label} 正在运行中，请稍后再重试"
+            )));
+        }
+
+        let _retry_guard =
+            RetryRecordGuard::try_acquire(&self.retrying_records, record_id).ok_or_else(|| {
+                HexError::InvalidInput(format!("上传记录 #{record_id} 正在重试中"))
+            })?;
+
         let local_path = PathBuf::from(&rec.file_path);
-        if !local_path.exists() {
-            let msg = format!("local file no longer exists: {}", local_path.display());
+        let meta = match fs::metadata(&local_path).await {
+            Ok(m) => m,
+            Err(_) => {
+                let msg = format!("local file no longer exists: {}", local_path.display());
+                let _ = self
+                    .store
+                    .update_upload_record_status(record_id, "failed", "", "", &msg)
+                    .await;
+                return Err(HexError::NotFound(msg));
+            }
+        };
+        if meta.is_dir() {
+            let msg = format!("本地路径不是文件: {}", local_path.display());
             let _ = self
                 .store
                 .update_upload_record_status(record_id, "failed", "", "", &msg)
                 .await;
-            return Err(HexError::NotFound(msg));
+            return Err(HexError::InvalidInput(msg));
         }
 
-        let hashes = compute_file_hashes_streaming(&local_path).await?;
+        let initial_len = meta.len();
+        let initial_mtime = meta.modified().ok();
+        let mtime_nanos = metadata_mtime_unix_nanos(&meta);
+
+        let _ = self
+            .store
+            .update_upload_record_status(record_id, "uploading", "", "", "retrying")
+            .await;
+
+        let hashes = match compute_file_hashes_streaming(&local_path).await {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = self
+                    .store
+                    .update_upload_record_status(record_id, "failed", "", "", &e.to_string())
+                    .await;
+                return Err(e);
+            }
+        };
         let remote_norm = normalize_cloud_path(&rec.remote_path);
         let remote_dir_path = Path::new(&remote_norm)
             .parent()
@@ -2424,18 +2595,62 @@ impl UploadQueue {
         };
 
         let mut dir_cache = HashMap::new();
-        let (remote_dir_id, _) =
-            ensure_remote_dir(&driver, &mut dir_cache, &remote_dir_path).await?;
+        let (remote_dir_id, _) = match ensure_remote_dir(&driver, &mut dir_cache, &remote_dir_path)
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = self
+                    .store
+                    .update_upload_record_status(record_id, "failed", "", "", &e.to_string())
+                    .await;
+                return Err(e);
+            }
+        };
         let _permit = self
             .semaphore
             .acquire()
             .await
             .map_err(|_| HexError::Other("upload semaphore closed".into()))?;
 
-        match driver
-            .upload_file(&local_path, &remote_dir_id, &file_name)
-            .await
-        {
+        let active_prober = self.current_rapid_prober();
+        let rapid_enabled = opts
+            .task_config
+            .as_ref()
+            .is_none_or(is_task_rapid_enabled)
+            && active_prober
+                .as_ref()
+                .is_some_and(|p| p.supports_driver(driver.as_ref()));
+        let rapid_only = opts.task_config.as_ref().is_some_and(is_task_rapid_only);
+
+        let upload_res = if rapid_enabled && let Some(ref prober) = active_prober {
+            match prober
+                .try_rapid_upload_for_driver(
+                    driver.as_ref(),
+                    &local_path,
+                    &remote_dir_id,
+                    &file_name,
+                    &hashes.sha1,
+                    &hashes.ed2k_link,
+                )
+                .await
+            {
+                Ok(Some(out)) => Ok(out),
+                Ok(None) if rapid_only => Err(HexError::InvalidInput("仅秒传未命中".into())),
+                Ok(None) => {
+                    driver
+                        .upload_file(&local_path, &remote_dir_id, &file_name)
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            driver
+                .upload_file(&local_path, &remote_dir_id, &file_name)
+                .await
+        };
+
+        match upload_res {
             Ok(outcome) => {
                 let upload_type = if outcome.rapid { "rapid" } else { "normal" };
                 let final_sha1 = if outcome.sha1.trim().is_empty() {
@@ -2443,6 +2658,8 @@ impl UploadQueue {
                 } else {
                     outcome.sha1.clone()
                 };
+                let pick_code = outcome.pick_code.clone().unwrap_or_default();
+
                 self.store
                     .update_upload_record_status(
                         record_id,
@@ -2452,16 +2669,138 @@ impl UploadQueue {
                         "retried ok",
                     )
                     .await?;
-                Ok(UploadJobResult {
+
+                let effective_task_name = opts
+                    .task_config
+                    .as_ref()
+                    .map(|t| t.name.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| rec.task_name.clone());
+                let effective_remote_base = opts
+                    .task_config
+                    .as_ref()
+                    .map(|t| t.remote_dir.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_cloud_path)
+                    .unwrap_or_else(|| remote_dir_path.clone());
+
+                if let Some(ref task_cfg) = opts.task_config
+                    && !task_cfg.local_dir.trim().is_empty()
+                {
+                    let local_root = PathBuf::from(task_cfg.local_dir.trim());
+                    let rel_path = local_path
+                        .strip_prefix(&local_root)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| file_name.clone());
+                    let driver_key = effective_driver_key(task_cfg, driver.as_ref());
+                    let manifest = UploadManifestStore::load(&local_root);
+                    manifest.remember_entry(
+                        &effective_task_name,
+                        &driver_key,
+                        &effective_remote_base,
+                        &rel_path,
+                        outcome.file_size,
+                        mtime_nanos,
+                        &final_sha1,
+                        &hashes.ed2k_link,
+                        &pick_code,
+                        "uploaded",
+                    );
+                    manifest.save_atomic();
+                }
+
+                self.events.publish(
+                    "upload.completed",
+                    serde_json::json!({
+                        "task_name": effective_task_name,
+                        "file_name": file_name,
+                        "remote_path": remote_norm,
+                        "rapid": outcome.rapid,
+                        "size_bytes": outcome.file_size as u64,
+                        "retried": true,
+                    }),
+                );
+
+                let should_delete_local = opts
+                    .delete_after_upload
+                    .or_else(|| opts.task_config.as_ref().map(|t| t.delete_after_upload))
+                    .unwrap_or(false);
+                let deleted_local = if should_delete_local {
+                    let local_root = opts
+                        .local_root
+                        .clone()
+                        .or_else(|| {
+                            opts.task_config
+                                .as_ref()
+                                .map(|t| t.local_dir.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from)
+                        })
+                        .unwrap_or_else(|| {
+                            local_path
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| PathBuf::from("/"))
+                        });
+                    match safe_delete_unchanged_and_prune(
+                        &local_path,
+                        &local_root,
+                        initial_len,
+                        initial_mtime,
+                    )
+                    .await
+                    {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!(
+                                path = %local_path.display(),
+                                error = %e,
+                                "delete after retry upload skipped/failed"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+
+                let result = UploadJobResult {
                     local_path: rec.file_path,
                     remote_path: rec.remote_path,
                     file_size: outcome.file_size,
                     rapid: outcome.rapid,
                     skipped_existing: false,
-                    deleted_local: false,
+                    deleted_local,
                     sha1: final_sha1,
                     ed2k: hashes.ed2k_link,
-                })
+                };
+
+                let hooks = self.current_post_hooks();
+                if !hooks.is_empty() {
+                    let generate_strm = opts
+                        .generate_strm
+                        .or_else(|| opts.task_config.as_ref().map(|t| t.generate_strm))
+                        .unwrap_or(true);
+                    let strm_task_index = opts
+                        .strm_task_index
+                        .or_else(|| opts.task_config.as_ref().map(|t| t.strm_task_index))
+                        .unwrap_or(-1);
+                    let event = PostUploadEvent {
+                        task_index: opts.task_index.unwrap_or(0),
+                        task_name: effective_task_name,
+                        driver_name: driver.account_name().to_owned(),
+                        remote_dir: effective_remote_base,
+                        uploaded_files: vec![result.clone()],
+                        generate_strm,
+                        strm_task_index,
+                    };
+                    for hook in hooks {
+                        hook.on_upload_completed(event.clone()).await;
+                    }
+                }
+
+                Ok(result)
             }
             Err(e) => {
                 let _ = self
@@ -4075,5 +4414,182 @@ mod tests {
         let shifted = queue.task_progress(1).expect("task 2 shifted to index 1");
         assert_eq!(shifted.task_index, 1);
         assert_eq!(shifted.task_name, "auto-strm-task");
+    }
+
+    #[tokio::test]
+    async fn retry_record_enforces_status_guard_deletes_local_source_and_fires_post_hook() {
+        struct CaptureHook {
+            events: Arc<Mutex<Vec<PostUploadEvent>>>,
+        }
+
+        #[async_trait]
+        impl PostUploadHook for CaptureHook {
+            async fn on_upload_completed(&self, event: PostUploadEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let hook_events = Arc::new(Mutex::new(Vec::new()));
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2)
+            .with_post_upload_hook(Arc::new(CaptureHook {
+                events: hook_events.clone(),
+            }));
+        let driver = Arc::new(MockUploadDriver::new());
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Status guard rejects non-retryable records (`uploaded`, `completed`, `uploading`, `pending`, unrelated `skipped`)
+        for (status, msg) in [
+            ("uploaded", ""),
+            ("completed", ""),
+            ("uploading", "in progress"),
+            ("pending", "queued"),
+            ("skipped", "远程已存在"),
+        ] {
+            let f = tmp.path().join(format!("{status}.mkv"));
+            tokio::fs::write(&f, b"non-retryable").await.unwrap();
+            let rec_id = db
+                .store()
+                .insert_upload_record(&UploadRecordRow {
+                    id: 0,
+                    task_name: "movies".into(),
+                    driver_name: "mock115".into(),
+                    binding_generation: 1,
+                    file_name: format!("{status}.mkv"),
+                    file_path: f.to_string_lossy().into_owned(),
+                    remote_path: format!("/Uploads/{status}.mkv"),
+                    file_size: 13,
+                    sha1: String::new(),
+                    ed2k: String::new(),
+                    status: status.into(),
+                    upload_type: String::new(),
+                    message: msg.into(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+
+            let err = queue
+                .retry_record(driver.clone(), rec_id)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("只有失败记录"),
+                "status={status} should be rejected, got: {err}"
+            );
+            assert!(f.exists(), "rejected retry must never delete local file");
+        }
+        assert_eq!(driver.uploads.load(Ordering::SeqCst), 0);
+        assert!(hook_events.lock().unwrap().is_empty());
+
+        // 2. Skipped with "远程目录不存在" IS retryable and invokes PostUploadHook via plain retry_record
+        let skipped_dir_file = tmp.path().join("missing_dir_retry.mkv");
+        tokio::fs::write(&skipped_dir_file, b"retry-skipped-dir")
+            .await
+            .unwrap();
+        let skipped_rec_id = db
+            .store()
+            .insert_upload_record(&UploadRecordRow {
+                id: 0,
+                task_name: "movies".into(),
+                driver_name: "mock115".into(),
+                binding_generation: 1,
+                file_name: "missing_dir_retry.mkv".into(),
+                file_path: skipped_dir_file.to_string_lossy().into_owned(),
+                remote_path: "/Uploads/Sub/missing_dir_retry.mkv".into(),
+                file_size: 17,
+                sha1: String::new(),
+                ed2k: String::new(),
+                status: "skipped".into(),
+                upload_type: String::new(),
+                message: "远程目录不存在".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let res_skipped = queue
+            .retry_record(driver.clone(), skipped_rec_id)
+            .await
+            .unwrap();
+        assert!(!res_skipped.deleted_local);
+        assert!(skipped_dir_file.exists());
+        assert_eq!(hook_events.lock().unwrap().len(), 1);
+        assert_eq!(hook_events.lock().unwrap()[0].task_name, "movies");
+        assert_eq!(hook_events.lock().unwrap()[0].remote_dir, "/Uploads/Sub");
+        assert!(hook_events.lock().unwrap()[0].generate_strm);
+
+        // Retrying the now-uploaded record a second time MUST be rejected by status guard
+        let err_twice = queue
+            .retry_record(driver.clone(), skipped_rec_id)
+            .await
+            .unwrap_err();
+        assert!(err_twice.to_string().contains("只有失败记录"));
+
+        // 3. Failed record with `UploadRetryOptions::from_task` honors `delete_after_upload`,
+        //    prunes empty subdir inside `local_dir` (preserving `local_dir`), and fires PostUploadHook
+        let local_root = tmp.path().join("upload_root");
+        let nested_dir = local_root.join("ShowA").join("Season 1");
+        tokio::fs::create_dir_all(&nested_dir).await.unwrap();
+        let del_file = nested_dir.join("ep01.mkv");
+        tokio::fs::write(&del_file, b"delete-after-retry-payload")
+            .await
+            .unwrap();
+
+        let failed_rec_id = db
+            .store()
+            .insert_upload_record(&UploadRecordRow {
+                id: 0,
+                task_name: "tv-upload".into(),
+                driver_name: "mock115".into(),
+                binding_generation: 1,
+                file_name: "ep01.mkv".into(),
+                file_path: del_file.to_string_lossy().into_owned(),
+                remote_path: "/TV/ShowA/Season 1/ep01.mkv".into(),
+                file_size: 26,
+                sha1: String::new(),
+                ed2k: String::new(),
+                status: "failed".into(),
+                upload_type: String::new(),
+                message: "timeout".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let task_cfg = UploadTaskConfig {
+            name: "tv-upload".into(),
+            local_dir: local_root.to_string_lossy().into_owned(),
+            remote_dir: "/TV".into(),
+            delete_after_upload: true,
+            generate_strm: true,
+            strm_task_index: 3,
+            ..Default::default()
+        };
+        let res_del = queue
+            .retry_record_with_options(
+                driver.clone(),
+                failed_rec_id,
+                UploadRetryOptions::from_task(2, task_cfg),
+            )
+            .await
+            .unwrap();
+        assert!(res_del.deleted_local);
+        assert!(!del_file.exists(), "local source file must be deleted on retry success");
+        assert!(!nested_dir.exists(), "empty subdir inside local_root must be pruned");
+        assert!(local_root.exists(), "local_root itself must never be removed");
+
+        let events = hook_events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].task_index, 2);
+        assert_eq!(events[1].task_name, "tv-upload");
+        assert_eq!(events[1].driver_name, "mock115");
+        assert_eq!(events[1].remote_dir, "/TV");
+        assert!(events[1].generate_strm);
+        assert_eq!(events[1].strm_task_index, 3);
+        assert_eq!(events[1].uploaded_files.len(), 1);
+        assert!(events[1].uploaded_files[0].deleted_local);
     }
 }
