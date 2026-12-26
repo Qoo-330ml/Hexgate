@@ -689,7 +689,7 @@ impl StrmGenerator {
                 .get_binding_generation_high_water()
                 .await
                 .unwrap_or(effective_gen);
-            let gen_changed = binding_generation <= 0 && latest_gen > effective_gen;
+            let gen_changed = latest_gen > effective_gen;
 
             if is_shared_dir || gen_changed {
                 let existing_strms =
@@ -771,23 +771,36 @@ impl StrmGenerator {
         }
 
         let processed = (report.strm_written + report.strm_unchanged) as i64;
-        let baseline_key = opts
-            .baseline_task_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(task.name.trim());
         let account_key = opts
             .account_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| driver.account_name());
+        let baseline_key = opts
+            .baseline_task_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let name = task.name.trim();
+                if name.is_empty() {
+                    crate::incremental::scoped_baseline_task_key_for_task(
+                        account_key,
+                        "",
+                        &root_path,
+                        &output_dir_str,
+                    )
+                } else {
+                    name.to_owned()
+                }
+            });
 
         if !baseline_key.is_empty() && !opts.is_cancelled() {
             let now_ts = chrono::Utc::now().timestamp();
             let snapshot = BaselineSnapshot {
-                task_key: baseline_key.to_owned(),
+                task_key: baseline_key,
                 root_path: root_path.clone(),
                 root_dir_id: root_dir.id.clone(),
                 cursor: now_ts.to_string(),
@@ -3447,5 +3460,137 @@ mod tests {
             .await
             .unwrap();
         assert!(!removed_again);
+    }
+
+    #[tokio::test]
+    async fn mid_run_binding_generation_fence_skips_orphan_deletion_even_when_explicit_gen_positive()
+    {
+        struct GenerationBumpingDriver {
+            store: Store,
+            files: Vec<VfsFile>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for GenerationBumpingDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115-main"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: "100".into(),
+                    name: "Media".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                // Simulate a mid-run 115 account rebind bumping global binding generation 1 -> 2
+                let (new_gen, bumped) = self
+                    .store
+                    .ensure_and_check_binding_generation("115:main", "fp_v2", "/Media", "rebind")
+                    .await?;
+                assert!(bumped);
+                assert!(new_gen > 1);
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("1".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        // Seed initial binding generation = 1
+        let (init_gen, _) = store
+            .ensure_and_check_binding_generation("115:main", "fp_v1", "/Media", "init")
+            .await
+            .unwrap();
+        assert_eq!(init_gen, 1);
+
+        let generator = StrmGenerator::new(store.clone(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+
+        let orphan = tmp.path().join("Movies/ExistingLibraryMovie.strm");
+        tokio::fs::create_dir_all(orphan.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&orphan, "http://127.0.0.1:2083/strm/api/302?pickcode=old")
+            .await
+            .unwrap();
+
+        let driver = Arc::new(GenerationBumpingDriver {
+            store: store.clone(),
+            files: vec![VfsFile {
+                id: "fid_new_1".into(),
+                parent_id: "100".into(),
+                name: "NewAccountMovie.mkv".into(),
+                path: "/Media/Movies/NewAccountMovie.mkv".into(),
+                size: 1024,
+                is_dir: false,
+                pick_code: "pc_new".into(),
+                ..Default::default()
+            }],
+        });
+
+        let global = StrmConfig::default();
+        let task = StrmTaskConfig {
+            name: "movies-gen-fence".into(),
+            path: "/Media".into(),
+            output_dir: tmp.path().to_string_lossy().into_owned(),
+            clean_orphans: true,
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Call with EXPLICIT binding_generation = 1 (>= 1, production manual & scheduled path)
+        let rep = generator
+            .run_task(driver, &global, &task, 1)
+            .await
+            .unwrap();
+        assert!(
+            rep.orphan_guard_triggered,
+            "mid-run generation bump must trigger orphan guard even when binding_generation >= 1"
+        );
+        assert_eq!(
+            rep.orphans_deleted, 0,
+            "must NOT delete orphans after mid-run generation change"
+        );
+        assert!(
+            orphan.exists(),
+            "existing orphan .strm file must be preserved when generation fence triggers"
+        );
     }
 }

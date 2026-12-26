@@ -1540,9 +1540,9 @@ impl StorageDriver for GuangyaDriver {
     }
 
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
-        for (fid, new_name) in renames {
-            let clean = validate_entry_name(new_name)?;
-            let resolved_id = self.normalize_dir_id(fid).await?;
+        for (fid, new_name) in crate::dual115::sort_rename_keys_deepest_first(renames) {
+            let clean = validate_entry_name(&new_name)?;
+            let resolved_id = self.normalize_dir_id(&fid).await?;
             self.api_post(
                 "/userres/v1/file/rename",
                 json!({ "fileId": resolved_id, "newName": clean }),

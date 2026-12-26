@@ -68,6 +68,8 @@ const DEFAULT_USER_AGENT: &str =
 const RESOURCE_KEY_MASK: [u8; 4] = [55, 161, 92, 233];
 const DEFAULT_MAX_UNLOCKS_PER_MIN: usize = 4;
 const HARD_MAX_UNLOCKS_PER_MIN: usize = 6;
+const DEFAULT_MIN_INTERVAL_SEC: f64 = 2.5;
+const MIN_INTERVAL_FLOOR_SEC: f64 = 1.0;
 const DEFAULT_RISK_COOLDOWN_SECS: u64 = 60;
 const DEFAULT_DETAIL_CACHE_TTL_SECS: u64 = 30;
 const DEFAULT_ENTITLEMENTS_TTL_SECS: u64 = 60;
@@ -1162,10 +1164,12 @@ pub struct Dian115Client {
     store: Arc<Dian115StateStore>,
     solver: Option<TurnstileSolverClient>,
     turnstile_timeout: Duration,
+    min_interval: Duration,
     max_unlocks_per_min: usize,
     auth: Mutex<BrowserSessionState>,
     handshake_lock: AsyncMutex<()>,
     login_lock: AsyncMutex<()>,
+    request_pacer: AsyncMutex<Option<Instant>>,
     rate: Mutex<RateState>,
     entitlements: Mutex<EntitlementsState>,
     detail_cache: Mutex<HashMap<String, (PortalResourceDetailResponse, Instant)>>,
@@ -1183,6 +1187,7 @@ impl Dian115Client {
         store: Arc<Dian115StateStore>,
         solver: Option<TurnstileSolverClient>,
         turnstile_timeout: Duration,
+        min_interval: Duration,
         max_unlocks_per_min: usize,
     ) -> Self {
         let mut tok = extract_portal_token(&raw_token);
@@ -1197,6 +1202,7 @@ impl Dian115Client {
             store,
             solver,
             turnstile_timeout,
+            min_interval,
             max_unlocks_per_min: max_unlocks_per_min.clamp(1, HARD_MAX_UNLOCKS_PER_MIN),
             auth: Mutex::new(BrowserSessionState {
                 portal_token: tok,
@@ -1210,6 +1216,7 @@ impl Dian115Client {
             }),
             handshake_lock: AsyncMutex::new(()),
             login_lock: AsyncMutex::new(()),
+            request_pacer: AsyncMutex::new(None),
             rate: Mutex::new(RateState {
                 unlock_timestamps: Vec::new(),
                 risk_cooldown_until: None,
@@ -1224,6 +1231,38 @@ impl Dian115Client {
             detail_cache: Mutex::new(HashMap::new()),
             policy_cache: Mutex::new(None),
         }
+    }
+
+    pub fn min_interval(&self) -> Duration {
+        self.min_interval
+    }
+
+    async fn wait_request_slot(&self) -> Result<()> {
+        if self.in_risk_cooldown() {
+            return Err(HexError::RateLimited("颠影处于风控冷却期".into()));
+        }
+        if self.min_interval.is_zero() {
+            return Ok(());
+        }
+        let mut last_slot = self.request_pacer.lock().await;
+        let now = Instant::now();
+        if let Some(prev) = *last_slot {
+            let jitter_max_ms = (self.min_interval.as_millis() as u64) / 5;
+            let jitter = if jitter_max_ms > 0 {
+                Duration::from_millis(OsRng.next_u64() % (jitter_max_ms + 1))
+            } else {
+                Duration::ZERO
+            };
+            let target = prev + self.min_interval + jitter;
+            if target > now {
+                tokio::time::sleep(target - now).await;
+            }
+        }
+        if self.in_risk_cooldown() {
+            return Err(HexError::RateLimited("颠影处于风控冷却期".into()));
+        }
+        *last_slot = Some(Instant::now());
+        Ok(())
     }
 
     pub fn has_auth_material(&self) -> bool {
@@ -1641,6 +1680,7 @@ impl Dian115Client {
 
         loop {
             self.ensure_browser_session().await?;
+            self.wait_request_slot().await?;
             let (tok, proof, browser_cookie, sk, offset_ms, include_query) = {
                 let a = self.auth.lock().unwrap();
                 (
@@ -2400,6 +2440,8 @@ pub struct Dian115Config {
     pub include_offline: bool,
     #[serde(default = "default_signin_mode")]
     pub signin_mode: String,
+    #[serde(default = "default_min_interval_sec")]
+    pub min_interval_sec: f64,
     #[serde(default = "default_max_unlocks_min")]
     pub max_unlocks_per_min: usize,
     #[serde(default)]
@@ -2427,6 +2469,9 @@ fn default_true() -> bool {
 fn default_signin_mode() -> String {
     "normal".into()
 }
+fn default_min_interval_sec() -> f64 {
+    DEFAULT_MIN_INTERVAL_SEC
+}
 fn default_max_unlocks_min() -> usize {
     DEFAULT_MAX_UNLOCKS_PER_MIN
 }
@@ -2453,6 +2498,7 @@ impl Default for Dian115Config {
             daily_unlock_reserve: 0,
             include_offline: true,
             signin_mode: default_signin_mode(),
+            min_interval_sec: default_min_interval_sec(),
             max_unlocks_per_min: default_max_unlocks_min(),
             state_dir: None,
         }
@@ -2495,6 +2541,13 @@ impl Dian115Config {
             match inst.extra.get(key) {
                 Some(serde_yaml_ng::Value::Number(n)) => n.as_i64().unwrap_or(default),
                 Some(serde_yaml_ng::Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
+                _ => default,
+            }
+        };
+        let yaml_f64 = |key: &str, default: f64| -> f64 {
+            match inst.extra.get(key) {
+                Some(serde_yaml_ng::Value::Number(n)) => n.as_f64().unwrap_or(default),
+                Some(serde_yaml_ng::Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
                 _ => default,
             }
         };
@@ -2591,6 +2644,14 @@ impl Dian115Config {
                     default_signin_mode()
                 } else {
                     m
+                }
+            },
+            min_interval_sec: {
+                let raw = yaml_f64("min_interval_sec", DEFAULT_MIN_INTERVAL_SEC);
+                if raw.is_finite() {
+                    raw.max(MIN_INTERVAL_FLOOR_SEC)
+                } else {
+                    DEFAULT_MIN_INTERVAL_SEC
                 }
             },
             max_unlocks_per_min: yaml_i64("max_unlocks_per_min", default_max_unlocks_min() as i64)
@@ -2777,6 +2838,7 @@ impl Dian115Source {
                 store.clone(),
                 None,
                 Duration::from_secs(DEFAULT_TURNSTILE_TIMEOUT_SECS),
+                Duration::from_secs_f64(DEFAULT_MIN_INTERVAL_SEC),
                 DEFAULT_MAX_UNLOCKS_PER_MIN,
             ));
             vec![Dian115Account {
@@ -2832,6 +2894,11 @@ impl Dian115Source {
             TurnstileSolverClient::new(&cfg.turnstile_solver_url, &cfg.turnstile_solver_key)
         });
         let turnstile_timeout = Duration::from_secs(cfg.turnstile_timeout_sec.clamp(15, 120));
+        let min_interval = if cfg.min_interval_sec.is_finite() && cfg.min_interval_sec > 0.0 {
+            Duration::from_secs_f64(cfg.min_interval_sec)
+        } else {
+            Duration::ZERO
+        };
 
         let mut specs = Vec::new();
         let mut seen = HashSet::new();
@@ -2892,6 +2959,7 @@ impl Dian115Source {
                 store.clone(),
                 solver.clone(),
                 turnstile_timeout,
+                min_interval,
                 cfg.max_unlocks_per_min,
             ));
             accounts.push(Dian115Account {
@@ -2981,10 +3049,11 @@ impl Dian115Source {
         if filter.is_empty() || filter.eq_ignore_ascii_case("all") {
             return Ok(self.accounts.iter().collect());
         }
-        if let Some(acc) = self.accounts.iter().find(|a| {
+        if let Some((_, acc)) = self.accounts.iter().enumerate().find(|(idx, a)| {
             a.key.eq_ignore_ascii_case(filter)
                 || (!a.email.is_empty() && a.email.eq_ignore_ascii_case(filter))
                 || (!a.label.is_empty() && a.label.eq_ignore_ascii_case(filter))
+                || (idx + 1).to_string() == filter
         }) {
             return Ok(vec![acc]);
         }
@@ -3042,14 +3111,19 @@ impl Dian115Source {
     ) -> std::result::Result<&'a Dian115Account, Vec<String>> {
         let mut candidates: Vec<(&Dian115Account, i32, i32, bool)> = Vec::new();
         let mut reasons = Vec::new();
+        let pref_want = preferred.map(str::trim).filter(|s| !s.is_empty());
+        let mut matched_pref = false;
 
-        for acc in &self.accounts {
-            if let Some(pref) = preferred
-                && !pref.trim().is_empty()
-                && !acc.key.eq_ignore_ascii_case(pref.trim())
-                && !acc.email.eq_ignore_ascii_case(pref.trim())
-            {
-                continue;
+        for (idx, acc) in self.accounts.iter().enumerate() {
+            if let Some(want) = pref_want {
+                let is_match = acc.key.eq_ignore_ascii_case(want)
+                    || (!acc.email.is_empty() && acc.email.eq_ignore_ascii_case(want))
+                    || (!acc.label.is_empty() && acc.label.eq_ignore_ascii_case(want))
+                    || (idx + 1).to_string() == want;
+                if !is_match {
+                    continue;
+                }
+                matched_pref = true;
             }
             if excluded.contains(&acc.key) {
                 continue;
@@ -3095,12 +3169,22 @@ impl Dian115Source {
             }
             let store_used = self.store.account_today_unlocks(&acc.key);
             let used = if has_quota {
-                store_used.max(quota_used)
+                if is_big_package {
+                    quota_used
+                } else {
+                    store_used.max(quota_used)
+                }
             } else {
                 store_used
             };
             let solvent = pts.is_none_or(|p| cost <= 0 || p >= cost);
             candidates.push((acc, used, eff_rem, solvent));
+        }
+
+        if let Some(want) = pref_want
+            && !matched_pref
+        {
+            reasons.push(format!("未找到指定账号 {want:?}"));
         }
 
         if candidates.is_empty() {
@@ -3594,37 +3678,167 @@ impl Dian115Source {
                 })
             }
             "account_info" | "account_status" => {
-                let mut total_points = 0;
-                let mut entries = Vec::new();
-                for acc in &self.accounts {
-                    match acc.client.get_me().await {
+                let accounts = self.select_accounts(params)?;
+                let mut raw_results: Vec<(&Dian115Account, Result<PortalMeResponse>)> =
+                    Vec::with_capacity(accounts.len());
+                for acc in &accounts {
+                    let res = acc.client.get_me().await;
+                    raw_results.push((acc, res));
+                }
+
+                let ok_count = raw_results.iter().filter(|(_, r)| r.is_ok()).count();
+                if ok_count == 0 {
+                    if raw_results.len() == 1 {
+                        return Err(raw_results.into_iter().next().unwrap().1.unwrap_err());
+                    }
+                    let first_err = raw_results
+                        .into_iter()
+                        .find_map(|(_, r)| r.err())
+                        .map(|e| e.to_string())
+                        .unwrap_or_default();
+                    return Err(HexError::upstream(format!(
+                        "所有颠影账号查询失败: {first_err}"
+                    )));
+                }
+
+                let mut total_points = 0i32;
+                let mut total_unlocks = 0i32;
+                let mut total_unlock_rem = 0i32;
+                let mut total_unlock_limit = 0i32;
+                let mut has_unlimited_unlock = false;
+                let mut total_bp_rem = 0i32;
+                let mut total_bp_limit = 0i32;
+                let mut has_unlimited_bp = false;
+                let mut has_any_entitlements = false;
+                let mut first_ok: Option<(&Dian115Account, PortalMeResponse)> = None;
+                let mut entries = Vec::with_capacity(raw_results.len());
+
+                for (acc, res) in raw_results {
+                    let mut item = json!({
+                        "account_key": acc.key,
+                        "account_label": acc.label,
+                        "email": acc.email,
+                        "is_primary": acc.is_primary,
+                        "auth_mode": acc.client.auth_mode_label(),
+                        "today_unlocks": self.store.account_today_unlocks(&acc.key),
+                    });
+                    match res {
                         Ok(me) => {
                             total_points += me.user.points;
-                            let ent = acc.client.get_entitlements(false).await.ok();
-                            entries.push(json!({
-                                "account_key": acc.key,
-                                "ok": true,
-                                "user": me.user,
-                                "unlock_count": me.unlock_count,
-                                "entitlements": ent,
-                                "today_unlocks": self.store.account_today_unlocks(&acc.key),
-                            }));
+                            total_unlocks += me.unlock_count;
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("ok".into(), json!(true));
+                                obj.insert("user_id".into(), json!(me.user.id));
+                                obj.insert("username".into(), json!(me.user.username));
+                                obj.insert("nickname".into(), json!(me.user.nickname));
+                                obj.insert("points".into(), json!(me.user.points));
+                                obj.insert("vip".into(), json!(me.user.vip));
+                                obj.insert("vip_until".into(), json!(me.user.vip_until));
+                                obj.insert(
+                                    "consecutive_signin".into(),
+                                    json!(me.user.consecutive_signin),
+                                );
+                                obj.insert("unlock_count".into(), json!(me.unlock_count));
+                                obj.insert("user".into(), json!(&me.user));
+                            }
+                            if let Ok(ent) = acc.client.get_entitlements(false).await {
+                                has_any_entitlements = true;
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert("entitlements".into(), ent.to_flat_json());
+                                }
+                                if ent.benefits.unlock_daily < 0 {
+                                    has_unlimited_unlock = true;
+                                } else {
+                                    total_unlock_limit += ent.benefits.unlock_daily;
+                                    if ent.remaining.unlock_daily > 0 {
+                                        total_unlock_rem += ent.remaining.unlock_daily;
+                                    }
+                                }
+                                if ent.benefits.big_package_daily < 0 {
+                                    has_unlimited_bp = true;
+                                } else {
+                                    total_bp_limit += ent.benefits.big_package_daily;
+                                    if ent.remaining.big_package_daily > 0 {
+                                        total_bp_rem += ent.remaining.big_package_daily;
+                                    }
+                                }
+                            }
+                            if first_ok.is_none() {
+                                first_ok = Some((acc, me));
+                            }
                         }
                         Err(e) => {
-                            entries.push(json!({ "account_key": acc.key, "ok": false, "error": e.to_string() }));
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("ok".into(), json!(false));
+                                obj.insert("error".into(), json!(e.to_string()));
+                            }
                         }
                     }
+                    entries.push(item);
+                }
+
+                let (first_acc, first_me) = first_ok.unwrap();
+                let (last_checkin_date, last_checkin_result) =
+                    self.store.get_checkin_state(&first_acc.key);
+                let quota_msg = if has_any_entitlements {
+                    let u_text = if has_unlimited_unlock {
+                        "不限".to_owned()
+                    } else {
+                        format!("{total_unlock_rem}/{total_unlock_limit}")
+                    };
+                    let bp_text = if has_unlimited_bp {
+                        "不限".to_owned()
+                    } else {
+                        format!("{total_bp_rem}/{total_bp_limit}")
+                    };
+                    format!(" · 今日解锁余 {u_text} · 大包余 {bp_text}")
+                } else {
+                    String::new()
+                };
+                let message = if accounts.len() > 1 {
+                    format!(
+                        "{ok_count}/{} 个账号可用，总积分 {total_points}{quota_msg}",
+                        accounts.len()
+                    )
+                } else {
+                    format!(
+                        "当前积分 {}（连续签到 {} 天）{quota_msg}",
+                        first_me.user.points, first_me.user.consecutive_signin
+                    )
+                };
+                let mut data = json!({
+                    "user_id": first_me.user.id,
+                    "username": first_me.user.username,
+                    "nickname": first_me.user.nickname,
+                    "points": total_points,
+                    "vip": first_me.user.vip,
+                    "vip_until": first_me.user.vip_until,
+                    "consecutive_signin": first_me.user.consecutive_signin,
+                    "unlock_count": total_unlocks,
+                    "cached_unlocked_count": self.store.unlocked_count(),
+                    "today_spent_points": self.store.today_spent(),
+                    "daily_point_budget": self.daily_point_budget,
+                    "daily_unlock_reserve": self.daily_unlock_reserve,
+                    "auto_unlock_paid": self.auto_unlock_paid,
+                    "last_checkin_date": last_checkin_date,
+                    "last_checkin_result": last_checkin_result,
+                    "account_count": accounts.len(),
+                    "accounts": entries,
+                });
+                if has_any_entitlements
+                    && let Some(obj) = data.as_object_mut()
+                {
+                    obj.insert("total_unlock_remaining".into(), json!(total_unlock_rem));
+                    obj.insert("total_unlock_limit".into(), json!(total_unlock_limit));
+                    obj.insert("has_unlimited_unlock".into(), json!(has_unlimited_unlock));
+                    obj.insert("total_big_package_remaining".into(), json!(total_bp_rem));
+                    obj.insert("total_big_package_limit".into(), json!(total_bp_limit));
+                    obj.insert("has_unlimited_big_package".into(), json!(has_unlimited_bp));
                 }
                 Ok(SourceActionResponse {
                     ok: true,
-                    message: format!("总积分 {total_points}（{} 个账号）", self.accounts.len()),
-                    data: json!({
-                        "points": total_points,
-                        "today_spent_points": self.store.today_spent(),
-                        "daily_point_budget": self.daily_point_budget,
-                        "cached_unlocked_count": self.store.unlocked_count(),
-                        "accounts": entries,
-                    }),
+                    message,
+                    data,
                 })
             }
             "entitlements" => {
@@ -4128,16 +4342,103 @@ impl Dian115Source {
                 })
             }
             "relogin" => {
-                let mut ok_n = 0;
-                for acc in &self.accounts {
-                    if acc.client.relogin().await.is_ok() {
-                        ok_n += 1;
+                let accounts = self.select_accounts(params)?;
+                let mut results: Vec<(&Dian115Account, Result<PortalMeResponse>)> =
+                    Vec::with_capacity(accounts.len());
+                for acc in &accounts {
+                    let res = match acc.client.relogin().await {
+                        Ok(()) => acc.client.get_me().await,
+                        Err(e) => Err(e),
+                    };
+                    results.push((acc, res));
+                }
+
+                let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+                if ok_count == 0 {
+                    if results.len() == 1 {
+                        return Err(results.into_iter().next().unwrap().1.unwrap_err());
+                    }
+                    let first_err = results
+                        .into_iter()
+                        .find_map(|(_, r)| r.err())
+                        .map(|e| e.to_string())
+                        .unwrap_or_default();
+                    return Err(HexError::upstream(format!(
+                        "所有颠影账号重新登录失败: {first_err}"
+                    )));
+                }
+
+                let mut total_points = 0i32;
+                let mut first_ok: Option<(&Dian115Account, PortalMeResponse)> = None;
+                let mut account_data = Vec::with_capacity(results.len());
+                for (acc, res) in results {
+                    match res {
+                        Ok(me) => {
+                            total_points += me.user.points;
+                            account_data.push(json!({
+                                "account_key": acc.key,
+                                "account_label": acc.label,
+                                "email": acc.email,
+                                "ok": true,
+                                "user_id": me.user.id,
+                                "username": me.user.username,
+                                "nickname": me.user.nickname,
+                                "points": me.user.points,
+                                "auth_mode": acc.client.auth_mode_label(),
+                            }));
+                            if first_ok.is_none() {
+                                first_ok = Some((acc, me));
+                            }
+                        }
+                        Err(e) => {
+                            account_data.push(json!({
+                                "account_key": acc.key,
+                                "account_label": acc.label,
+                                "email": acc.email,
+                                "ok": false,
+                                "error": e.to_string(),
+                            }));
+                        }
                     }
                 }
+
+                let (first_acc, first_me) = first_ok.unwrap();
+                let uid_fallback = format!("UID {}", first_me.user.id);
+                let user_label =
+                    first_non_empty(&[&first_me.user.nickname, &first_me.user.username, &uid_fallback]);
+                let failed = accounts.len().saturating_sub(ok_count);
+                let message = if accounts.len() == 1 {
+                    format!(
+                        "已重新登录颠影：{user_label}（当前积分 {}）",
+                        first_me.user.points
+                    )
+                } else if failed > 0 {
+                    format!(
+                        "已重新登录 {ok_count}/{} 个颠影账号（失败 {failed} 个）：{} 等（总积分 {total_points}）",
+                        accounts.len(),
+                        first_non_empty(&[&first_acc.label, &user_label])
+                    )
+                } else {
+                    format!(
+                        "已重新登录 {ok_count}/{} 个颠影账号：{} 等（总积分 {total_points}）",
+                        accounts.len(),
+                        first_non_empty(&[&first_acc.label, &user_label])
+                    )
+                };
+
                 Ok(SourceActionResponse {
-                    ok: ok_n > 0,
-                    message: format!("已重新登录 {ok_n}/{} 个颠影账号", self.accounts.len()),
-                    data: json!({ "relogged": ok_n }),
+                    ok: true,
+                    message,
+                    data: json!({
+                        "user_id": first_me.user.id,
+                        "username": first_me.user.username,
+                        "nickname": first_me.user.nickname,
+                        "points": total_points,
+                        "auth_mode": first_acc.client.auth_mode_label(),
+                        "relogged": ok_count,
+                        "account_count": accounts.len(),
+                        "accounts": account_data,
+                    }),
                 })
             }
             "test_turnstile" => {
@@ -4459,33 +4760,7 @@ impl ResourceSource for Dian115Source {
         Ok(resp
             .items
             .into_iter()
-            .map(|it| {
-                let dl_or_ext = if !it.download_url.is_empty() {
-                    it.download_url.clone()
-                } else {
-                    it.external_id.clone()
-                };
-                CandidateInput {
-                    fingerprint: make_fingerprint("dian115", &dl_or_ext),
-                    source_instance_id: self.id.clone(),
-                    source_kind: "dian115".into(),
-                    provider: it.provider,
-                    category: it.category,
-                    external_id: it.external_id,
-                    title: it.title,
-                    subtitle: it.subtitle,
-                    tmdb_id: it.tmdb_id,
-                    imdb_id: it.imdb_id,
-                    douban_id: it.douban_id,
-                    download_url: it.download_url,
-                    receive_code: it.receive_code,
-                    ed2k: it.ed2k,
-                    info_hash: it.info_hash,
-                    files_hint: it.files_hint,
-                    size_bytes: it.size_bytes,
-                    ..Default::default()
-                }
-            })
+            .map(|it| it.into_candidate_input_for(&self.id, "dian115"))
             .collect())
     }
 
@@ -4638,6 +4913,7 @@ fn is_direct_115_cloud_url(raw: &str) -> bool {
 }
 
 fn extract_dian115_share_id_from_url(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
     let path = if let Ok(u) = reqwest::Url::parse(raw) {
         u.path().to_owned()
     } else if raw.starts_with('/') {
@@ -4646,12 +4922,22 @@ fn extract_dian115_share_id_from_url(raw: &str) -> Option<i64> {
         return None;
     };
     let rest = path.strip_prefix("/s/")?;
-    rest.split('/')
-        .next()?
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v > 0)
+    let seg = rest.split('/').next()?.trim();
+    if seg.is_empty() {
+        return None;
+    }
+    if let Ok(id) = seg.parse::<i64>()
+        && id > 0
+    {
+        return Some(id);
+    }
+    let decoded = decode_resource_key(seg).ok()?;
+    let parts: Vec<&str> = decoded.split('|').collect();
+    if parts.len() >= 4 && parts[0] == "1" && parts[1].eq_ignore_ascii_case("share") {
+        parts[3].trim().parse::<i64>().ok().filter(|&v| v > 0)
+    } else {
+        None
+    }
 }
 
 fn extract_dian115_resource_key_from_url(raw: &str) -> Option<String> {
@@ -5301,6 +5587,7 @@ mod tests {
             id: "d-e2e".into(),
             base_url: format!("http://{addr}"),
             token: "tok-123".into(),
+            min_interval_sec: 0.0,
             ..Default::default()
         })
         .unwrap();
@@ -5602,6 +5889,7 @@ extra:
                 password: String::new(),
                 token: "tok-a2".into(),
             }],
+            min_interval_sec: 0.0,
             ..Default::default()
         })
         .unwrap();
@@ -5917,6 +6205,7 @@ extra:
                 password: String::new(),
                 token: "tok-b2".into(),
             }],
+            min_interval_sec: 0.0,
             ..Default::default()
         })
         .unwrap();
@@ -5977,6 +6266,470 @@ extra:
         assert!(
             src.known_shares.lock().unwrap().contains_key(&9901),
             "collection_detail must backfill remember_shares"
+        );
+
+        srv.abort();
+    }
+
+    #[test]
+    fn extract_dian115_share_id_roundtrips_xor_share_page_path() {
+        let path = share_page_path(123456);
+        assert_eq!(extract_dian115_share_id_from_url(&path), Some(123456));
+        assert_eq!(
+            extract_dian115_share_id_from_url(&format!("https://m.dian115.com{path}?from=search")),
+            Some(123456)
+        );
+        assert_eq!(
+            extract_dian115_share_id_from_url("https://m.dian115.com/s/5566"),
+            Some(5566)
+        );
+        // Non-share resource key under /s/ must not parse as share ID
+        let tmdb_key = encode_resource_key("tmdb", "movie", 999, 0);
+        assert_eq!(
+            extract_dian115_share_id_from_url(&format!("/s/{tmdb_key}")),
+            None
+        );
+    }
+
+    #[test]
+    fn min_interval_sec_config_defaults_and_clamps_and_select_account_for_unlock_rules() {
+        // 1. Default min_interval_sec = 2.5, floor clamp = 1.0, custom preserved
+        let inst_default: PluginInstanceConfig = serde_yaml_ng::from_str(
+            r#"
+id: d-int-default
+type: dian115
+name: Default
+token: tok1
+"#,
+        )
+        .unwrap();
+        let cfg_def = Dian115Config::from_plugin_instance(&inst_default, None, None).unwrap();
+        assert!((cfg_def.min_interval_sec - 2.5).abs() < 1e-6);
+
+        let inst_low: PluginInstanceConfig = serde_yaml_ng::from_str(
+            r#"
+id: d-int-low
+type: dian115
+name: Low
+token: tok1
+extra:
+  min_interval_sec: 0.2
+"#,
+        )
+        .unwrap();
+        let cfg_low = Dian115Config::from_plugin_instance(&inst_low, None, None).unwrap();
+        assert!((cfg_low.min_interval_sec - 1.0).abs() < 1e-6);
+
+        let inst_custom: PluginInstanceConfig = serde_yaml_ng::from_str(
+            r#"
+id: d-int-custom
+type: dian115
+name: Custom
+token: tok1
+extra:
+  min_interval_sec: 3.5
+"#,
+        )
+        .unwrap();
+        let cfg_custom = Dian115Config::from_plugin_instance(&inst_custom, None, None).unwrap();
+        assert!((cfg_custom.min_interval_sec - 3.5).abs() < 1e-6);
+
+        // 2. select_account_for_unlock: big_package uses quota_used directly (not store_used.max(quota_used)),
+        //    and preferred matches label & 1-based index.
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "d-sel-test".into(),
+            token: "tok-1".into(),
+            accounts: vec![Dian115AccountSpec {
+                email: "second@example.com".into(),
+                password: String::new(),
+                token: "tok-2".into(),
+            }],
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let today = shanghai_date_key();
+        // Account 0: 10 regular unlocks in local store, 0 big_package unlocks used
+        for sid in 1..=10_i64 {
+            src.store.save_unlocked(UnlockedShareRecord {
+                share_id: sid,
+                account: src.accounts[0].key.clone(),
+                url: format!("https://115cdn.com/s/sw3test{sid}"),
+                ..Default::default()
+            });
+        }
+        assert_eq!(src.store.account_today_unlocks(&src.accounts[0].key), 10);
+        assert_eq!(src.accounts[0].client.min_interval(), Duration::ZERO);
+        {
+            let mut es = src.accounts[0].client.entitlements.lock().unwrap();
+            es.cached = Some(PortalEntitlements {
+                benefits: PortalEntitlementsQuota {
+                    unlock_daily: 20,
+                    big_package_daily: 5,
+                    api_daily: 1000,
+                    api_minute: 60,
+                },
+                usage: PortalEntitlementsUsage {
+                    date: today.clone(),
+                    unlocks: 10,
+                    big_package_unlocks: 0,
+                    api_calls: 0,
+                },
+                remaining: PortalEntitlementsQuota {
+                    unlock_daily: 10,
+                    big_package_daily: 5,
+                    api_daily: 1000,
+                    api_minute: 60,
+                },
+                ..Default::default()
+            });
+            es.cached_at = Some(Instant::now());
+        }
+        // Account 1: 0 regular unlocks in local store, 2 big_package unlocks used
+        {
+            let mut es = src.accounts[1].client.entitlements.lock().unwrap();
+            es.cached = Some(PortalEntitlements {
+                benefits: PortalEntitlementsQuota {
+                    unlock_daily: 20,
+                    big_package_daily: 5,
+                    api_daily: 1000,
+                    api_minute: 60,
+                },
+                usage: PortalEntitlementsUsage {
+                    date: today,
+                    unlocks: 0,
+                    big_package_unlocks: 2,
+                    api_calls: 0,
+                },
+                remaining: PortalEntitlementsQuota {
+                    unlock_daily: 20,
+                    big_package_daily: 3,
+                    api_daily: 1000,
+                    api_minute: 60,
+                },
+                ..Default::default()
+            });
+            es.cached_at = Some(Instant::now());
+        }
+
+        // For big_package unlock: account 0 (0 bp used) MUST beat account 1 (2 bp used) despite store_used=10!
+        let picked_bp = src
+            .select_account_for_unlock(0, false, true, false, &HashSet::new(), None)
+            .unwrap();
+        assert_eq!(picked_bp.key, src.accounts[0].key);
+
+        // Preferred matching by label ("主账号") and 1-based index ("2")
+        let picked_label = src
+            .select_account_for_unlock(0, false, false, false, &HashSet::new(), Some("主账号"))
+            .unwrap();
+        assert_eq!(picked_label.key, "primary");
+
+        let picked_idx = src
+            .select_account_for_unlock(0, false, false, false, &HashSet::new(), Some("2"))
+            .unwrap();
+        assert_eq!(picked_idx.key, "second@example.com");
+
+        let missing =
+            src.select_account_for_unlock(0, false, false, false, &HashSet::new(), Some("99"));
+        assert!(missing.is_err());
+    }
+
+    #[tokio::test]
+    async fn dian115_search_relogin_account_info_and_request_pacing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut cl: Option<usize> = None;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            for line in String::from_utf8_lossy(&data[..pos]).lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    cl = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if let Some(c) = cl {
+                                if data.len() >= hend + c {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&data);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/");
+                    let is_acc2 = req.contains("tok-p2") || req.contains("p2@example.com");
+
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "code": "ok", "proof": "proof-w19", "ttl": 300 }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "server_time_ms": Utc::now().timestamp_millis(),
+                                "ttl": 600
+                            })
+                            .to_string(),
+                            "Set-Cookie: __Host-portal_browser=bsid-w19; Path=/\r\n",
+                        )
+                    } else if path == "/api/portal/auth/policy" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "turnstile_enabled": false }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/login" {
+                        if is_acc2 {
+                            (
+                                "HTTP/1.1 401 Unauthorized",
+                                json!({ "code": "invalid_credentials", "msg": "bad password" })
+                                    .to_string(),
+                                "",
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({ "code": "ok", "token": "tok-p1-fresh" }).to_string(),
+                                "Set-Cookie: __Host-portal_token=tok-p1-fresh; Path=/\r\n",
+                            )
+                        }
+                    } else if path == "/api/portal/me" {
+                        let pts = if is_acc2 { 200 } else { 150 };
+                        let uid = if is_acc2 { 22 } else { 11 };
+                        let uname = if is_acc2 { "user2" } else { "user1" };
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "user": {
+                                    "id": uid,
+                                    "username": uname,
+                                    "nickname": format!("Nick-{uname}"),
+                                    "points": pts,
+                                    "vip": true,
+                                    "consecutive_signin": 5
+                                },
+                                "unlock_count": 3
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/me/entitlements" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "entitlements": {
+                                    "membership": "member",
+                                    "growth": { "level": 2, "name": "Lv2" },
+                                    "benefits": { "unlock_daily": 20, "big_package_daily": 4, "api_daily": 1000, "api_minute": 60 },
+                                    "usage": { "unlocks": 5, "big_package_unlocks": 1, "api_calls": 10 },
+                                    "remaining": { "unlock_daily": 15, "big_package_daily": 3, "api_daily": 990 }
+                                }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/search" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "items": [{
+                                    "id": 700,
+                                    "media_type": "movie",
+                                    "tmdb_id": 438631,
+                                    "title": "Dune Part Two",
+                                    "year": 2024
+                                }]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "resource": {
+                                    "id": 700,
+                                    "media_type": "movie",
+                                    "tmdb_id": 438631,
+                                    "title": "Dune Part Two"
+                                },
+                                "shares": [
+                                    {
+                                        "id": 7001,
+                                        "resource_id": 700,
+                                        "status": "active",
+                                        "share_kind": "115",
+                                        "unlock_cost": 15,
+                                        "is_unlocked": false,
+                                        "created_at": "2025-04-01T12:00:00Z"
+                                    },
+                                    {
+                                        "id": 7002,
+                                        "resource_id": 700,
+                                        "status": "active",
+                                        "share_kind": "offline",
+                                        "offline_type": "magnet",
+                                        "unlock_cost": 0,
+                                        "is_unlocked": true,
+                                        "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                                        "created_at": "2025-04-02T12:00:00Z"
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else {
+                        ("HTTP/1.1 200 OK", json!({ "code": "ok" }).to_string(), "")
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-w19".into(),
+            base_url: format!("http://{addr}"),
+            email: "p1@example.com".into(),
+            password: "pw1".into(),
+            token: "tok-p1".into(),
+            accounts: vec![Dian115AccountSpec {
+                email: "p2@example.com".into(),
+                password: "pw2".into(),
+                token: "tok-p2".into(),
+            }],
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Dian115Source::search preserves source_kind, requires_unlock, unlock_cost, unlocked, external_id, published_at
+        let cands = src
+            .search(&SearchQuery {
+                keyword: "Dune".into(),
+                tmdb_id: Some(438631),
+                media_type: "movie".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cands.len(), 2);
+        let c1 = cands.iter().find(|c| c.external_id == "dian115:7001:700").unwrap();
+        assert_eq!(c1.source_instance_id, "dian-w19");
+        assert_eq!(c1.source_kind, "cloud_share");
+        assert!(c1.requires_unlock);
+        assert_eq!(c1.unlock_cost, 15);
+        assert!(!c1.unlocked);
+        assert!(!c1.published_at.is_empty());
+
+        let c2 = cands.iter().find(|c| c.external_id == "dian115:7002:700").unwrap();
+        assert_eq!(c2.source_kind, "magnet");
+        assert!(!c2.requires_unlock);
+        assert_eq!(c2.unlock_cost, 0);
+        assert!(c2.unlocked);
+        assert!(!c2.published_at.is_empty());
+
+        // 2. account_info honors account filter, flattens fields, uses to_flat_json(), and computes pool totals
+        let ai_all = src
+            .execute_action("account_info", &json!({}))
+            .await
+            .unwrap();
+        assert!(ai_all.ok);
+        assert_eq!(ai_all.data["points"], json!(350));
+        assert_eq!(ai_all.data["user_id"], json!(11));
+        assert_eq!(ai_all.data["username"], json!("user1"));
+        assert_eq!(ai_all.data["nickname"], json!("Nick-user1"));
+        assert_eq!(ai_all.data["vip"], json!(true));
+        assert_eq!(ai_all.data["total_unlock_remaining"], json!(30));
+        assert_eq!(ai_all.data["total_big_package_remaining"], json!(6));
+        assert_eq!(
+            ai_all.data["accounts"][0]["entitlements"]["unlock_daily_remaining"],
+            json!(15)
+        );
+
+        let ai_one = src
+            .execute_action("account_info", &json!({ "account": "2" }))
+            .await
+            .unwrap();
+        assert_eq!(ai_one.data["account_count"], json!(1));
+        assert_eq!(ai_one.data["points"], json!(200));
+        assert_eq!(ai_one.data["username"], json!("user2"));
+
+        // 3. relogin honors account filter, verifies get_me, returns per-account errors, and fails when all fail
+        let rl_fail = src
+            .execute_action("relogin", &json!({ "account": "p2@example.com" }))
+            .await;
+        assert!(rl_fail.is_err(), "relogin must propagate error for failing target account");
+
+        let rl_all = src.execute_action("relogin", &json!({})).await.unwrap();
+        assert!(rl_all.ok);
+        assert_eq!(rl_all.data["relogged"], json!(1));
+        assert_eq!(rl_all.data["account_count"], json!(2));
+        let rl_accs = rl_all.data["accounts"].as_array().unwrap();
+        assert_eq!(rl_accs[0]["ok"], json!(true));
+        assert_eq!(rl_accs[0]["points"], json!(150));
+        assert_eq!(rl_accs[1]["ok"], json!(false));
+        assert!(rl_accs[1]["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 4. Real per-account request pacing enforces min_interval between consecutive signed requests
+        let paced_src = Dian115Source::from_config(Dian115Config {
+            id: "dian-paced".into(),
+            base_url: format!("http://{addr}"),
+            email: "p1@example.com".into(),
+            token: "tok-p1".into(),
+            min_interval_sec: 0.08,
+            ..Default::default()
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        paced_src.accounts[0].client.get_me().await.unwrap();
+        paced_src.accounts[0].client.get_me().await.unwrap();
+        paced_src.accounts[0].client.get_me().await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected >=150ms pacing across 3 requests with 80ms interval, got {elapsed:?}"
         );
 
         srv.abort();

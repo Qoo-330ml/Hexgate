@@ -49,7 +49,8 @@ use hexgate_core::{
 use hexgate_db::{
     binding_scope_for_strm_task, parse_compat_timestamp, MediaItemRow, MediaPipelineJobRow,
     MediaSeasonRow, OrganizerRecordRow, PendingDeletionRow, RemoteFileCacheRow,
-    ResourceCandidateRow, ShareTransferSnapshotRow, SubscriptionRow, SubscriptionWantedItemRow,
+    ResourceCandidateRow, ShareTransferSnapshotRow, SubscriptionActivityRow, SubscriptionRow,
+    SubscriptionWantedItemRow,
 };
 use hexgate_organizer::{
     normalized_media_type, plan_direct_targets, DirectTargetInput, LocalOrganizer,
@@ -65,9 +66,9 @@ use hexgate_p115::{
 use hexgate_services::notification::build_coalesced_arrival_messages;
 use hexgate_services::{
     cookiesync, normalize_storage_id, ArrivalCoalescer, ArrivalItem, BackfillRunOutcome,
-    BrowseQuery, EmbyHttpClient, EmbyItemDetail, HexPoolGatewayClient, HexPoolScanReport,
-    HexPoolStmCandidate, HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
-    MediaSegmentBackfillWorker, NotificationMessage, RichNotificationMessage, SegmentItemMeta,
+    BrowseQuery, HexPoolGatewayClient, HexPoolScanReport, HexPoolStmCandidate,
+    HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
+    MediaSegmentBackfillWorker, NotificationMessage, RichNotificationMessage,
 };
 use hexgate_sources::{
     dian115_scheduled_actions, fetch_pt_rss_feed, ptcatalog::DRIVER_CUSTOM_SCRIPT,
@@ -75,20 +76,24 @@ use hexgate_sources::{
     SearchQuery, SourceActionResponse, SourceItem,
 };
 use hexgate_strm::{
-    load_baseline_snapshot_with_meta, resolve_account_key, resolve_effective_task_for_driver,
-    resolve_strm_output_path, scoped_baseline_task_key, AccountSyncTarget, EmbyStrmWatcher,
-    EmbyStrmWatcherConfig, StrmRunOptions, StrmRunReport,
+    load_baseline_snapshot_with_meta, normalize_baseline_output_dir, resolve_account_key,
+    resolve_effective_task_for_driver, resolve_strm_output_path, scoped_baseline_task_key,
+    scoped_baseline_task_key_for_task, AccountSyncTarget, EmbyStrmWatcher, EmbyStrmWatcherConfig,
+    LoadedBaseline, StrmRunOptions, StrmRunReport,
 };
 use hexgate_subscription::orchestrator::DEFAULT_STUCK_DELIVERY_MINS;
 use hexgate_subscription::{
-    effective_delivery_order, extract_115_share_code, has_active_part_followup_window,
-    load_wanted_selection_state, normalize_title, parse_candidate, resolution_rank,
-    schedule_next_search_at, sync_schedule_obligations, CandidateIdentityInput, CandidateInput,
-    LandingCheckResult, MediaIdentityMeta, OfflinePoller, OfflineTaskState, OfflineTaskStatus,
-    PartFollowupOptions, PinnedShareWatcher, PipelineJobInspection, PostDeliveryOrchestrator,
-    PtDeliveryBackend, PtStageUploadOutcome, PtStageUploadRequest, PtTorrentFile, PtTorrentStatus,
-    QualityPreference, ShareCacheManager, ShareFileEntry, ShareListFetchStatus, ShareListFetcher,
-    ShareTransferBackend, ShareTransferOutcome, ShareTransferRequest, WashCleanupBackend,
+    effective_delivery_order, extract_115_share_code, format_part_list_label,
+    has_active_part_followup_window, has_part_num, is_locked_dian115_reference, load_rule_set_by_id,
+    load_wanted_selection_state, merge_unique_parts, normalize_title, parse_candidate,
+    resolution_rank, rule_upgrade_cutoff_reached, save_wanted_selection_state,
+    schedule_next_search_at, source_tier_rank, sync_schedule_obligations, target_met,
+    CandidateIdentityInput, CandidateInput, LandingCheckResult, MediaIdentityMeta, OfflinePoller,
+    OfflineTaskState, OfflineTaskStatus, PartFollowupOptions, PartFollowupPlan, PinnedShareWatcher,
+    PipelineJobInspection, PostDeliveryOrchestrator, PtDeliveryBackend, PtStageUploadOutcome,
+    PtStageUploadRequest, PtTorrentFile, PtTorrentStatus, QualityPreference, ShareCacheManager,
+    ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
+    ShareTransferOutcome, ShareTransferRequest, SmartPolicy, WashCleanupBackend,
     WashDeletionRequest,
 };
 use hexgate_upload::{
@@ -97,11 +102,13 @@ use hexgate_upload::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::routes::organizer_sub::execute_subscription_dispatch;
+use crate::routes::organizer_sub::{
+    execute_subscription_dispatch, execute_subscription_dispatch_with_options,
+};
 use crate::state::{AppState, ManualOfflineTrackEntry, SchedulerBridge};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1401,6 +1408,39 @@ fn resolve_storage_driver(
         .or_else(|| state.pool115.primary_driver().map(|d| d as Arc<dyn StorageDriver>))
 }
 
+fn upload_task_cron_expr(task: &UploadTaskConfig) -> Option<&str> {
+    if !task.enabled {
+        return None;
+    }
+    task.extra
+        .get("cron_expr")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn collect_due_upload_task_indexes<Tz: chrono::TimeZone>(
+    tasks: &[UploadTaskConfig],
+    tracker: &mut CronFireTracker,
+    now: &DateTime<Tz>,
+) -> Vec<usize> {
+    let mut due = Vec::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        let Some(cron_expr) = upload_task_cron_expr(task) else {
+            continue;
+        };
+        let Ok(sched) = CronSchedule::parse(cron_expr) else {
+            warn!(task = %task.name, cron = %cron_expr, "invalid upload task cron expression");
+            continue;
+        };
+        let key = format!("upload:{idx}:{}", task.name);
+        if tracker.should_fire(&key, &sched, now) {
+            due.push(idx);
+        }
+    }
+    due
+}
+
 async fn run_cron_scheduler_loop(
     state: AppState,
     mut cancel_rx: watch::Receiver<bool>,
@@ -1528,6 +1568,20 @@ async fn run_cron_scheduler_loop(
                             task.clone(),
                             cfg.clone(),
                             arrival_coalescer.clone(),
+                            Some(registry.clone()),
+                        );
+                    }
+                }
+
+                // 2a. Scheduled Upload tasks (`cfg.upload.tasks` with `extra["cron_expr"]`)
+                for idx in
+                    collect_due_upload_task_indexes(&cfg.upload.tasks, &mut tracker, &now_local)
+                {
+                    if let Some(task) = cfg.upload.tasks.get(idx).cloned() {
+                        spawn_scheduled_upload_task(
+                            state.clone(),
+                            idx,
+                            task,
                             Some(registry.clone()),
                         );
                     }
@@ -1730,6 +1784,25 @@ fn resolve_strm_account_key(
     resolve_account_key("", driver)
 }
 
+fn baseline_matches_task_paths(
+    loaded: &LoadedBaseline,
+    expected_root_path: &str,
+    expected_output_dir: &str,
+) -> bool {
+    let loaded_root_raw = loaded.snapshot.root_path.trim();
+    if loaded_root_raw.is_empty() {
+        return false;
+    }
+    let loaded_root = normalize_cloud_path(loaded_root_raw);
+    let expected_root = normalize_cloud_path(expected_root_path);
+    if loaded_root != expected_root {
+        return false;
+    }
+    let loaded_out = normalize_baseline_output_dir(&loaded.output_dir);
+    let expected_out = normalize_baseline_output_dir(expected_output_dir);
+    loaded_out == expected_out
+}
+
 /// Execute one scheduled STRM task run:
 /// - When `!force_full` and a fresh, generation-matching incremental baseline exists on a 115 driver,
 ///   runs incremental STRM sync via `IncrementalSyncer::poll_and_sync_account` (0 full-tree scans).
@@ -1766,7 +1839,13 @@ pub(crate) async fn execute_scheduled_strm_task(
     state.strm.set_system_host(eff_system_host.clone());
 
     let account_key = resolve_strm_account_key(state, &effective_task, driver.as_ref());
-    let scoped_key = scoped_baseline_task_key(&account_key, &effective_task.name);
+    let effective_output_dir = effective_strm_output_dir(&effective_task, strm_cfg);
+    let scoped_key = scoped_baseline_task_key_for_task(
+        &account_key,
+        &effective_task.name,
+        &effective_task.path,
+        &effective_output_dir,
+    );
 
     let task_force_full = force_full
         || effective_task
@@ -1775,21 +1854,55 @@ pub(crate) async fn execute_scheduled_strm_task(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-    // P0 #7.3: Prefer incremental STRM sync when a fresh, generation-matching baseline exists.
+    // P0 #7.3 + D2-P1-2: Prefer incremental STRM sync only when a fresh, generation-matching,
+    // path-matching (`root_path` + `output_dir`) baseline exists.
     if !task_force_full && matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
         let now_unix = Utc::now().timestamp();
+        let trimmed_name = effective_task.name.trim();
+        let allow_legacy_name_fallback = !trimmed_name.is_empty()
+            && strm_cfg
+                .tasks
+                .iter()
+                .filter(|t| t.name.trim().eq_ignore_ascii_case(trimmed_name))
+                .count()
+                <= 1;
         let baseline_opt = match load_baseline_snapshot_with_meta(&state.store, &scoped_key).await {
-            Ok(Some(b)) => Some(b),
-            _ => load_baseline_snapshot_with_meta(&state.store, &effective_task.name)
-                .await
-                .ok()
-                .flatten()
-                .filter(|b| {
-                    let stored = b.account_key.trim();
-                    stored.is_empty()
-                        || stored.eq_ignore_ascii_case(&account_key)
-                        || stored.eq_ignore_ascii_case(driver.account_name())
-                }),
+            Ok(Some(b))
+                if baseline_matches_task_paths(&b, &effective_task.path, &effective_output_dir) =>
+            {
+                Some(b)
+            }
+            _ if allow_legacy_name_fallback => {
+                let legacy_scoped = scoped_baseline_task_key(&account_key, trimmed_name);
+                match load_baseline_snapshot_with_meta(&state.store, &legacy_scoped).await {
+                    Ok(Some(b))
+                        if baseline_matches_task_paths(
+                            &b,
+                            &effective_task.path,
+                            &effective_output_dir,
+                        ) =>
+                    {
+                        Some(b)
+                    }
+                    _ => load_baseline_snapshot_with_meta(&state.store, trimmed_name)
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|b| {
+                            let stored = b.account_key.trim();
+                            let acct_ok = stored.is_empty()
+                                || stored.eq_ignore_ascii_case(&account_key)
+                                || stored.eq_ignore_ascii_case(driver.account_name());
+                            acct_ok
+                                && baseline_matches_task_paths(
+                                    b,
+                                    &effective_task.path,
+                                    &effective_output_dir,
+                                )
+                        }),
+                }
+            }
+            _ => None,
         };
 
         if let Some(loaded) = baseline_opt {
@@ -4310,10 +4423,11 @@ fn is_path_excluded_by_strm_tasks(
     false
 }
 
-/// Post-STRM HexPool incremental ingest hook (Audit 7.3 & 10.8):
+/// Post-STRM HexPool incremental ingest hook (Audit 7.3 & 10.8, D5-P1-1):
 /// whenever scheduled full, incremental life-event, or targeted STRM produces non-empty
 /// `added_entries` or `removed_paths`, convert into `HexPoolStmCandidate`s and call
-/// `state.services.hexpool.ingest_strm_changes(&candidates, &removed_paths)` when auto-sync is enabled.
+/// `state.services.hexpool.ingest_strm_changes(&candidates, &removed_paths)` whenever
+/// `cfg.hexpool.enabled` is true (matching Go `internal/hexpool/manager.go` & `strm_ingest.go`).
 pub(crate) async fn sync_hexpool_from_strm_reports(
     state: &AppState,
     reports: &[StrmRunReport],
@@ -4322,7 +4436,7 @@ pub(crate) async fn sync_hexpool_from_strm_reports(
         let cfg = state.config.read();
         (cfg.hexpool.clone(), cfg.strm.tasks.clone())
     };
-    if !hp_cfg.enabled || !hp_cfg.auto_sync {
+    if !hp_cfg.enabled {
         return None;
     }
 
@@ -5965,18 +6079,38 @@ async fn run_incremental_life_events_loop(
     }
 }
 
-/// Execute a stabilized watched upload batch (P1-14):
-/// - Passes the real resolved `task_index` via `UploadRunOptions::with_task_index`
-///   (never `UploadRunOptions::default()` which overwrites task `#0`'s progress!).
-/// - Resolves the storage driver using `task.effective_driver_name()` so legacy `cookie_name`
-///   and named 115 accounts are honored.
-/// - Relies on `ServerPostUploadHook` (attached to `state.upload`) for targeted STRM + Emby/Lux
-///   refresh so notifications and STRM writes never fire twice.
-pub(crate) async fn handle_watched_upload_batch(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchedUploadOutcome {
+    Uploaded,
+    Busy,
+    SkippedOrFailed,
+}
+
+fn is_upload_task_busy_error(err: &HexError) -> bool {
+    matches!(err, HexError::InvalidInput(msg) if msg.contains("正在运行中"))
+}
+
+fn merge_deferred_upload_batch(
+    deferred: &mut BTreeMap<usize, WatchTriggerBatch>,
+    mut batch: WatchTriggerBatch,
+) {
+    if let Some(existing) = deferred.get_mut(&batch.task_index) {
+        let mut merged: BTreeSet<PathBuf> = existing.paths.iter().cloned().collect();
+        merged.extend(batch.paths.drain(..));
+        existing.paths = merged.into_iter().collect();
+        existing.task_name = batch.task_name;
+        existing.generate_strm = batch.generate_strm;
+        existing.strm_task_index = batch.strm_task_index;
+    } else {
+        deferred.insert(batch.task_index, batch);
+    }
+}
+
+async fn handle_watched_upload_batch_inner(
     state: &AppState,
     batch: &WatchTriggerBatch,
     coalescer: Option<&ArrivalCoalescer>,
-) -> bool {
+) -> WatchedUploadOutcome {
     let task_opt: Option<(usize, UploadTaskConfig)> = {
         let cfg = state.config.read();
         if let Some(t) = cfg.upload.tasks.get(batch.task_index)
@@ -5999,10 +6133,13 @@ pub(crate) async fn handle_watched_upload_batch(
         }
     };
     let Some((resolved_task_index, task)) = task_opt else {
-        return false;
+        return WatchedUploadOutcome::SkippedOrFailed;
     };
     if !task.enabled {
-        return false;
+        return WatchedUploadOutcome::SkippedOrFailed;
+    }
+    if state.upload.is_task_running(resolved_task_index) {
+        return WatchedUploadOutcome::Busy;
     }
     let driver_name = task.effective_driver_name();
     let Some(driver) = resolve_storage_driver(state, driver_name, "115") else {
@@ -6011,7 +6148,7 @@ pub(crate) async fn handle_watched_upload_batch(
             driver = %driver_name,
             "upload watcher triggered but no storage driver active"
         );
-        return false;
+        return WatchedUploadOutcome::SkippedOrFailed;
     };
 
     let run_opts = UploadRunOptions::default().with_task_index(resolved_task_index);
@@ -6058,16 +6195,44 @@ pub(crate) async fn handle_watched_upload_batch(
                 {
                     c.add(&arrivals);
                 }
-                true
+                WatchedUploadOutcome::Uploaded
             } else {
-                false
+                WatchedUploadOutcome::SkippedOrFailed
             }
+        }
+        Err(e) if is_upload_task_busy_error(&e) => {
+            info!(
+                task_index = resolved_task_index,
+                task = %task.name,
+                paths = batch.paths.len(),
+                "upload task became busy concurrently; requeuing watched batch"
+            );
+            WatchedUploadOutcome::Busy
         }
         Err(e) => {
             warn!(task = %task.name, error = %e, "watched upload batch failed");
-            false
+            WatchedUploadOutcome::SkippedOrFailed
         }
     }
+}
+
+/// Execute a stabilized watched upload batch (P1-14):
+/// - Passes the real resolved `task_index` via `UploadRunOptions::with_task_index`
+///   (never `UploadRunOptions::default()` which overwrites task `#0`'s progress!).
+/// - Resolves the storage driver using `task.effective_driver_name()` so legacy `cookie_name`
+///   and named 115 accounts are honored.
+/// - Relies on `ServerPostUploadHook` (attached to `state.upload`) for targeted STRM + Emby/Lux
+///   refresh so notifications and STRM writes never fire twice.
+#[cfg(test)]
+pub(crate) async fn handle_watched_upload_batch(
+    state: &AppState,
+    batch: &WatchTriggerBatch,
+    coalescer: Option<&ArrivalCoalescer>,
+) -> bool {
+    matches!(
+        handle_watched_upload_batch_inner(state, batch, coalescer).await,
+        WatchedUploadOutcome::Uploaded
+    )
 }
 
 fn start_upload_watcher(
@@ -6078,21 +6243,100 @@ fn start_upload_watcher(
     let tasks = state.config.read().upload.tasks.clone();
     let st = state.clone();
     let coalescer = arrival_coalescer.clone();
-    match UploadWatcherController::start_with_handler(
-        tasks,
-        UploadWatcherConfig::default(),
-        move |batch| {
-            let st = st.clone();
-            let coalescer = coalescer.clone();
-            async move {
-                let _ = handle_watched_upload_batch(&st, &batch, Some(&coalescer)).await;
-            }
-        },
-    ) {
-        Ok(controller) => {
+    match UploadWatcherController::start(tasks, UploadWatcherConfig::default()) {
+        Ok((controller, mut rx)) => {
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(controller);
             }
+            tokio::spawn(async move {
+                let mut deferred: BTreeMap<usize, WatchTriggerBatch> = BTreeMap::new();
+                let mut in_flight: HashSet<usize> = HashSet::new();
+                let (done_tx, mut done_rx) = mpsc::unbounded_channel::<usize>();
+                let (requeue_tx, mut requeue_rx) = mpsc::unbounded_channel::<WatchTriggerBatch>();
+                let mut retry_tick = tokio::time::interval(Duration::from_millis(150));
+                retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                let dispatch_batch = |batch: WatchTriggerBatch,
+                                      deferred: &mut BTreeMap<usize, WatchTriggerBatch>,
+                                      in_flight: &mut HashSet<usize>| {
+                    let task_index = batch.task_index;
+                    if in_flight.contains(&task_index) || st.upload.is_task_running(task_index) {
+                        info!(
+                            task_index,
+                            task = %batch.task_name,
+                            paths = batch.paths.len(),
+                            "upload task is busy; requeuing watched batch until running task completes"
+                        );
+                        merge_deferred_upload_batch(deferred, batch);
+                        return;
+                    }
+                    in_flight.insert(task_index);
+                    let st_c = st.clone();
+                    let coalescer_c = coalescer.clone();
+                    let done_tx_c = done_tx.clone();
+                    let requeue_tx_c = requeue_tx.clone();
+                    tokio::spawn(async move {
+                        match handle_watched_upload_batch_inner(&st_c, &batch, Some(&coalescer_c))
+                            .await
+                        {
+                            WatchedUploadOutcome::Busy => {
+                                let _ = requeue_tx_c.send(batch);
+                            }
+                            WatchedUploadOutcome::Uploaded
+                            | WatchedUploadOutcome::SkippedOrFailed => {
+                                let _ = done_tx_c.send(task_index);
+                            }
+                        }
+                    });
+                };
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(requeued) = requeue_rx.recv() => {
+                            in_flight.remove(&requeued.task_index);
+                            merge_deferred_upload_batch(&mut deferred, requeued);
+                        }
+                        Some(finished_idx) = done_rx.recv() => {
+                            in_flight.remove(&finished_idx);
+                            if let Some(next_batch) = deferred.remove(&finished_idx) {
+                                dispatch_batch(next_batch, &mut deferred, &mut in_flight);
+                            }
+                        }
+                        maybe_batch = rx.recv() => {
+                            let Some(batch) = maybe_batch else {
+                                break;
+                            };
+                            if deferred.contains_key(&batch.task_index) {
+                                let idx = batch.task_index;
+                                merge_deferred_upload_batch(&mut deferred, batch);
+                                if !in_flight.contains(&idx)
+                                    && !st.upload.is_task_running(idx)
+                                    && let Some(ready) = deferred.remove(&idx)
+                                {
+                                    dispatch_batch(ready, &mut deferred, &mut in_flight);
+                                }
+                            } else {
+                                dispatch_batch(batch, &mut deferred, &mut in_flight);
+                            }
+                        }
+                        _ = retry_tick.tick() => {
+                            let ready_indices: Vec<usize> = deferred
+                                .keys()
+                                .copied()
+                                .filter(|&idx| {
+                                    !in_flight.contains(&idx) && !st.upload.is_task_running(idx)
+                                })
+                                .collect();
+                            for idx in ready_indices {
+                                if let Some(ready) = deferred.remove(&idx) {
+                                    dispatch_batch(ready, &mut deferred, &mut in_flight);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
         }
         Err(e) => {
             warn!(error = %e, "failed to start UploadWatcherController");
@@ -6897,6 +7141,110 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 let _ = dl.set_file_selection(&hash, &selected).await;
             }
             Ok(hash)
+        })
+    }
+
+    fn inspect_trial_torrent_files<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        downloader_id: &'life1 str,
+        candidate: &'life2 ResourceCandidateRow,
+    ) -> BoxFuture<'async_trait, Result<Vec<PtTorrentFile>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let state = self.state.clone();
+        let downloader_id = downloader_id.to_owned();
+        let info_hash = candidate.info_hash.trim().to_owned();
+        let download_url = candidate.download_url.trim().to_owned();
+
+        Box::pin(async move {
+            if !info_hash.is_empty()
+                && let Some(dl) = resolve_downloader(&state, &downloader_id)
+                && let Ok(Some(task)) = dl.get_task_detail(&info_hash, true, false, false).await
+                && !task.files.is_empty()
+            {
+                return Ok(task
+                    .files
+                    .into_iter()
+                    .map(|f| PtTorrentFile {
+                        index: f.index as i64,
+                        name: f.name,
+                        size: f.size,
+                        selected: f.selected,
+                        progress: f.progress,
+                    })
+                    .collect());
+            }
+
+            let lower = download_url.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                let proxy = {
+                    let p = state.config.read().system.proxy.trim().to_owned();
+                    (!p.is_empty()).then_some(p)
+                };
+                let client = build_pt_rss_http_client(proxy.as_deref(), false);
+                if let Ok(resp) = client
+                    .get(&download_url)
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await
+                    && resp.status().is_success()
+                    && let Ok(bytes) = resp.bytes().await
+                    && bytes.len() <= hexgate_sources::bencode::MAX_TORRENT_BYTES
+                    && let Ok(meta) = hexgate_sources::bencode::parse_torrent_metadata(&bytes)
+                    && !meta.files.is_empty()
+                {
+                    return Ok(meta
+                        .files
+                        .into_iter()
+                        .map(|f| PtTorrentFile {
+                            index: f.index as i64,
+                            name: f.path,
+                            size: f.size,
+                            selected: true,
+                            progress: 0.0,
+                        })
+                        .collect());
+                }
+            }
+
+            Ok(Vec::new())
+        })
+    }
+
+    fn apply_trial_file_selection<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        downloader_id: &'life1 str,
+        info_hash: &'life2 str,
+        selected_files: &'life3 [i64],
+    ) -> BoxFuture<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        let state = self.state.clone();
+        let downloader_id = downloader_id.to_owned();
+        let info_hash = info_hash.trim().to_owned();
+        let selected: Vec<usize> = selected_files
+            .iter()
+            .filter_map(|&i| usize::try_from(i).ok())
+            .collect();
+
+        Box::pin(async move {
+            if info_hash.is_empty() || selected.is_empty() {
+                return Ok(());
+            }
+            let dl = resolve_downloader(&state, &downloader_id).ok_or_else(|| {
+                HexError::NotFound(format!("downloader not found: {downloader_id}"))
+            })?;
+            let _ = dl.set_file_selection(&info_hash, &selected).await?;
+            Ok(())
         })
     }
 
@@ -8020,6 +8368,7 @@ pub(crate) async fn search_hexpool_candidates_for_media(
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         };
         let parsed = parse_candidate(&CandidateIdentityInput {
             source_kind: "hexpool_rapid".into(),
@@ -8183,7 +8532,11 @@ fn source_item_to_candidate_row(
     let published_at = (item.published_at > 0)
         .then(|| DateTime::from_timestamp(item.published_at, 0).map(|dt| dt.to_rfc3339()))
         .flatten();
-    let requires_unlock = item.requires_unlock && dl_url.is_empty();
+    let requires_unlock = (item.requires_unlock
+        && (dl_url.is_empty() || is_locked_dian115_reference(&dl_url)))
+        || (!item.unlocked
+            && (is_locked_dian115_reference(&dl_url)
+                || is_locked_dian115_reference(&item.external_id)));
     let unlock_cost = if requires_unlock && !item.unlocked {
         item.unlock_cost
     } else {
@@ -8290,6 +8643,10 @@ fn candidate_input_to_persisted_row(
     } else {
         source_id.trim().to_owned()
     };
+    let requires_unlock = cand.requires_unlock
+        || is_locked_dian115_reference(&dl_url)
+        || is_locked_dian115_reference(&cand.external_id);
+    let unlock_cost = i64::from(cand.unlock_cost);
     ResourceCandidateRow {
         id: 0,
         fingerprint: fp,
@@ -8315,8 +8672,8 @@ fn candidate_input_to_persisted_row(
         leechers: None,
         download_factor: cand.download_factor,
         hit_and_run: cand.hit_and_run,
-        requires_unlock: false,
-        unlock_cost: 0,
+        requires_unlock,
+        unlock_cost,
         published_at: (!cand.published_at.trim().is_empty())
             .then(|| cand.published_at.trim().to_owned()),
         observed_at: now_iso.clone(),
@@ -8360,13 +8717,38 @@ async fn advance_wanted_search_backoff(
     next_search_map: &HashMap<i64, Option<DateTime<Utc>>>,
     did_active_search: bool,
     pt_rss_controlled: bool,
+    earliest_wait_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) {
     let now_iso = now.to_rfc3339();
+    let global_wait = earliest_wait_until.filter(|&wu| wu > now);
     for w in still_pending {
         let existing_next = next_search_map.get(&w.id).copied().flatten();
         let unit_due = existing_next.is_none_or(|t| t <= now);
-        if !did_active_search && !unit_due {
+        let sel = load_wanted_selection_state(&state.store, w.id)
+            .await
+            .ok()
+            .flatten();
+        let unit_wait = sel
+            .as_ref()
+            .and_then(|s| s.wait_until)
+            .filter(|&wu| wu > now);
+        let effective_wait = match (unit_wait, global_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let is_smart_waiting = matches!(w.status.as_str(), "waiting" | "awaiting_subtitles");
+        let smart_target = if is_smart_waiting {
+            let base = now + ChronoDuration::minutes(30);
+            Some(effective_wait.map_or(base, |wu| base.min(wu)))
+        } else {
+            effective_wait
+        };
+        let needs_wait_clamp = smart_target
+            .is_some_and(|target| existing_next.is_none_or(|cur| cur > target));
+        if !did_active_search && !unit_due && !needs_wait_clamp {
             continue;
         }
         let next_attempts = if did_active_search && unit_due {
@@ -8374,7 +8756,11 @@ async fn advance_wanted_search_backoff(
         } else {
             w.search_attempts
         };
-        let mut next_at = if pt_rss_controlled {
+        let mut next_at = if is_smart_waiting {
+            // Smart-waiting / awaiting_subtitles units wake at min(now + 30m, wait_until) (Go pipeline.go:2204-2207).
+            let base = now + ChronoDuration::minutes(30);
+            effective_wait.map_or(base, |wu| base.min(wu))
+        } else if pt_rss_controlled {
             now + ChronoDuration::hours(24)
         } else {
             let backoff_mins = next_attempts.clamp(1, 6) * 30;
@@ -8388,6 +8774,12 @@ async fn advance_wanted_search_backoff(
         ) && sched > next_at
         {
             next_at = sched;
+        }
+        // Never push `next_search_at` past an active nearer `wait_until` deadline (Go pipeline.go:1104-1107).
+        if let Some(wu) = effective_wait
+            && wu < next_at
+        {
+            next_at = wu;
         }
         let next_iso = next_at.to_rfc3339();
         let _ = sqlx::query(
@@ -8410,30 +8802,267 @@ async fn subscription_has_pending_upgrade_demand(
     if !sub.upgrade_enabled {
         return false;
     }
-    let fulfilled: Vec<&SubscriptionWantedItemRow> =
-        wanted.iter().filter(|w| w.status == "fulfilled").collect();
+    let fulfilled: Vec<&SubscriptionWantedItemRow> = wanted
+        .iter()
+        .filter(|w| w.in_scope && w.status == "fulfilled")
+        .collect();
     if fulfilled.is_empty() {
         return false;
     }
+
+    let mut eligible_states = Vec::new();
     for w in fulfilled {
         let sel = load_wanted_selection_state(&state.store, w.id)
             .await
             .ok()
             .flatten()
             .unwrap_or_default();
-        if sel.upgrade_pending {
+        if sel.upgrade_pending || sel.phase.eq_ignore_ascii_case("locked") {
             continue;
         }
-        // Fulfilled unit with no quality snapshot or below 2160p remains eligible for upgrade check.
-        let at_top = sel
-            .current_quality
-            .as_ref()
-            .is_some_and(|q| resolution_rank(&q.resolution) >= 4);
+        eligible_states.push(sel);
+    }
+    if eligible_states.is_empty() {
+        return false;
+    }
+
+    // Rule mode: honor the bound rule set's `upgrade_enabled`, `spec`, and `upgrade_ladder` cutoff.
+    if sub.selection_mode.eq_ignore_ascii_case("rule")
+        && let Some(rs_id) = sub.rule_set_id
+        && rs_id > 0
+        && let Ok(Some(rs)) = load_rule_set_by_id(&state.store, rs_id).await
+    {
+        if !rs.upgrade_enabled {
+            return false;
+        }
+        return eligible_states.iter().any(|sel| {
+            sel.current_quality
+                .as_ref()
+                .is_none_or(|q| !rule_upgrade_cutoff_reached(q, &rs.spec, &rs.upgrade_ladder))
+        });
+    }
+
+    // Smart mode with an explicit per-subscription SmartPolicy override: honor its target resolution/source.
+    if sub.selection_mode.eq_ignore_ascii_case("smart")
+        && let Ok(Some(pref_row)) = state
+            .store
+            .get_user_preference("sub_smart_memory", &sub.id.to_string())
+            .await
+        && let Ok(policy) = serde_json::from_str::<SmartPolicy>(&pref_row.value_json)
+    {
+        if !policy.allow_upgrade {
+            return false;
+        }
+        return eligible_states.iter().any(|sel| {
+            sel.current_quality
+                .as_ref()
+                .is_none_or(|q| !target_met(&q.resolution, &q.source_tier, &policy))
+        });
+    }
+
+    // Default/auto mode (D3-P2-3): require BOTH top resolution (2160p) AND top source tier (REMUX)
+    // before concluding no upgrade demand remains, so 2160p WEB-DL -> 2160p BluRay/REMUX stays alive.
+    for sel in &eligible_states {
+        let at_top = sel.current_quality.as_ref().is_some_and(|q| {
+            resolution_rank(&q.resolution) >= 4 && source_tier_rank(&q.source_tier) >= 5
+        });
         if !at_top {
             return true;
         }
     }
     false
+}
+
+async fn subscription_has_active_part_followup(
+    state: &AppState,
+    wanted: &[SubscriptionWantedItemRow],
+    now: DateTime<Utc>,
+) -> bool {
+    for w in wanted {
+        if !w.in_scope || w.status != "fulfilled" {
+            continue;
+        }
+        if let Ok(Some(sel)) = load_wanted_selection_state(&state.store, w.id).await
+            && has_active_part_followup_window(&w.status, Some(&sel), now)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Dispatch detected variety / multi-part follow-up plans (`Part1/2/3/上/中/下`) by staging each
+/// fulfilled unit into `part_followup` mode and routing the missing-part candidate through
+/// `execute_subscription_dispatch_with_options`, rolling back cleanly on failure (D3-P2-1).
+pub(crate) async fn dispatch_part_followup_plans_for_subscription(
+    state: &AppState,
+    sub_id: i64,
+    media: &MediaItemRow,
+    plans: &[PartFollowupPlan],
+    candidates: &[CandidateInput],
+    pref: &QualityPreference,
+    now: DateTime<Utc>,
+) -> usize {
+    if plans.is_empty() {
+        return 0;
+    }
+
+    let mut cand_by_fp: HashMap<String, CandidateInput> = HashMap::new();
+    for c in candidates {
+        if !c.fingerprint.trim().is_empty() {
+            cand_by_fp
+                .entry(c.fingerprint.trim().to_owned())
+                .or_insert_with(|| c.clone());
+        }
+    }
+
+    let missing_any_fp = plans
+        .iter()
+        .any(|p| !cand_by_fp.contains_key(p.candidate_fingerprint.trim()));
+    if missing_any_fp
+        && let Ok(rows) = state
+            .store
+            .list_candidates_for_media(
+                &hexgate_db::MediaCandidateFilter {
+                    tmdb_id: media.tmdb_id,
+                    imdb_id: media.imdb_id.clone(),
+                    douban_id: media.douban_id.clone(),
+                    titles: vec![media.title.clone(), media.original_title.clone()],
+                    now_iso: Some(now.to_rfc3339()),
+                },
+                200,
+            )
+            .await
+    {
+        for row in rows {
+            if !row.fingerprint.trim().is_empty() {
+                cand_by_fp
+                    .entry(row.fingerprint.trim().to_owned())
+                    .or_insert_with(|| CandidateInput::from(&row));
+            }
+        }
+    }
+
+    let mut total_dispatched = 0usize;
+    let mut active_wanted_ids = HashSet::new();
+
+    for plan in plans {
+        if !active_wanted_ids.insert(plan.wanted_id) {
+            continue;
+        }
+        let Some(cand) = cand_by_fp.get(plan.candidate_fingerprint.trim()) else {
+            continue;
+        };
+        let Ok(wanted_rows) = state.store.list_wanted_items(sub_id).await else {
+            continue;
+        };
+        let Some(mut w) = wanted_rows.into_iter().find(|r| r.id == plan.wanted_id) else {
+            continue;
+        };
+        if !w.in_scope || w.status != "fulfilled" {
+            continue;
+        }
+        let prev_sel = load_wanted_selection_state(&state.store, w.id)
+            .await
+            .ok()
+            .flatten();
+        if !has_active_part_followup_window(&w.status, prev_sel.as_ref(), now) {
+            continue;
+        }
+        if prev_sel
+            .as_ref()
+            .is_some_and(|s| has_part_num(&s.fulfilled_parts, plan.missing_part_num))
+        {
+            continue;
+        }
+
+        let mut staged_sel = prev_sel.clone().unwrap_or_default();
+        let existing_parts = merge_unique_parts(&staged_sel.fulfilled_parts, &plan.fulfilled_parts);
+        staged_sel.phase = "part_followup".into();
+        staged_sel.reason = format!(
+            "同集分片追更：补抓 Part{}（已有 {}）",
+            plan.missing_part_num,
+            format_part_list_label(&existing_parts)
+        );
+        staged_sel.fulfilled_parts = existing_parts;
+        staged_sel.active_part_nums = vec![plan.missing_part_num];
+        staged_sel.part_followup_pending = true;
+
+        if save_wanted_selection_state(&state.store, w.id, Some(&staged_sel))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let prev_updated = w.updated_at.clone();
+        w.status = "wanted".into();
+        w.updated_at = now.to_rfc3339();
+        if state.store.upsert_wanted_item(&w).await.is_err() {
+            let _ = save_wanted_selection_state(&state.store, w.id, prev_sel.as_ref()).await;
+            continue;
+        }
+
+        let scope_key = format!("tmdb:{}:s{}", media.tmdb_id, w.season_number);
+        let _ = state
+            .store
+            .release_episode_claim(&scope_key, w.episode_number)
+            .await;
+
+        match execute_subscription_dispatch_with_options(
+            state,
+            sub_id,
+            media.tmdb_id,
+            std::slice::from_ref(cand),
+            pref,
+            Some(w.id),
+            true,
+        )
+        .await
+        {
+            Ok(outcome) if outcome.delivered_count > 0 => {
+                total_dispatched += outcome.delivered_count;
+                let summary = format!(
+                    "发现同集缺失分片（Part{}），已自动启动分片追更（{} 单元）: {}",
+                    plan.missing_part_num, outcome.delivered_count, plan.candidate_title
+                );
+                let _ = state
+                    .store
+                    .record_subscription_activity(&SubscriptionActivityRow {
+                        subscription_id: sub_id,
+                        wanted_item_id: Some(w.id),
+                        event_type: "episode_part_followup_dispatched".into(),
+                        summary: summary.clone(),
+                        ..Default::default()
+                    })
+                    .await;
+                state.emit_topic_event(
+                    "subscriptions",
+                    json!({
+                        "subscription_id": sub_id,
+                        "part_followup_dispatched": outcome.delivered_count,
+                        "missing_part_num": plan.missing_part_num,
+                    }),
+                );
+            }
+            res => {
+                if let Err(e) = res {
+                    warn!(
+                        subscription_id = sub_id,
+                        wanted_id = w.id,
+                        missing_part = plan.missing_part_num,
+                        error = %e,
+                        "multi-part follow-up dispatch failed; rolling back fulfilled unit"
+                    );
+                }
+                w.status = "fulfilled".into();
+                w.updated_at = prev_updated;
+                let _ = state.store.upsert_wanted_item(&w).await;
+                let _ = save_wanted_selection_state(&state.store, w.id, prev_sel.as_ref()).await;
+            }
+        }
+    }
+
+    total_dispatched
 }
 
 /// Periodic active subscription sweep (P1-19):
@@ -8575,26 +9204,6 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
             );
         }
 
-        // Check variety/multi-part follow-up plans for already-fulfilled units with open windows.
-        if let Ok(plans) = watcher
-            .scan_part_followup_for_subscription(sub.id, &[], &part_opts, now)
-            .await
-            && !plans.is_empty()
-        {
-            debug!(
-                subscription_id = sub.id,
-                part_plans = plans.len(),
-                "subscription sweep detected pending multi-part follow-up candidates"
-            );
-            state.emit_topic_event(
-                "subscriptions",
-                json!({
-                    "subscription_id": sub.id,
-                    "part_followup_plans": plans.len(),
-                }),
-            );
-        }
-
         let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await else {
             continue;
         };
@@ -8628,7 +9237,8 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
             .unwrap_or_default();
         let has_upgrade_demand =
             subscription_has_pending_upgrade_demand(state, &sub, &wanted).await;
-        if gaps.is_empty() && !has_upgrade_demand {
+        let has_part_followup = subscription_has_active_part_followup(state, &wanted, now).await;
+        if gaps.is_empty() && !has_upgrade_demand && !has_part_followup {
             continue;
         }
 
@@ -8652,7 +9262,7 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
                 .iter()
                 .filter_map(|g| (g.season_number > 0).then_some(g.season_number as i32))
                 .collect();
-            if set.is_empty() && has_upgrade_demand {
+            if set.is_empty() && (has_upgrade_demand || has_part_followup) {
                 for w in wanted.iter().filter(|w| w.status == "fulfilled" && w.season_number > 0) {
                     set.insert(w.season_number as i32);
                 }
@@ -8825,6 +9435,32 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
             }
         }
 
+        // D3-P2-1: Scan & dispatch variety/multi-part follow-up plans (`Part1/2/3/上/中/下`)
+        // using both newly persisted candidates and stored DB candidates.
+        if has_part_followup
+            && let Ok(plans) = watcher
+                .scan_part_followup_for_subscription(sub.id, &[], &part_opts, now)
+                .await
+            && !plans.is_empty()
+        {
+            debug!(
+                subscription_id = sub.id,
+                part_plans = plans.len(),
+                "subscription sweep dispatching multi-part follow-up candidates"
+            );
+            let pf_delivered = dispatch_part_followup_plans_for_subscription(
+                state,
+                sub.id,
+                &media,
+                &plans,
+                &candidates,
+                &pref,
+                now,
+            )
+            .await;
+            total_delivered += pf_delivered;
+        }
+
         // Advance search_attempts & next_search_at backoff for remaining pending wanted units
         // (matching Go `pipeline.go:1062-1120`) so `initial_then_rss` won't re-hit PT sites!
         let still_pending: Vec<SubscriptionWantedItemRow> = state
@@ -8850,6 +9486,7 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
                 &next_search_map,
                 did_active,
                 pt_rss_controlled,
+                None,
                 now,
             )
             .await;
@@ -9320,14 +9957,19 @@ async fn run_pinned_share_watch_sweep(state: &AppState) {
                     .scan_part_followup_for_subscription(rep.subscription_id, &[], &part_opts, now)
                     .await
                     && !plans.is_empty()
+                    && let Ok(Some(sub)) = state.store.get_subscription(rep.subscription_id).await
+                    && let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await
                 {
-                    state.emit_topic_event(
-                        "subscriptions",
-                        json!({
-                            "subscription_id": rep.subscription_id,
-                            "part_followup_plans": plans.len(),
-                        }),
-                    );
+                    let _ = dispatch_part_followup_plans_for_subscription(
+                        state,
+                        rep.subscription_id,
+                        &media,
+                        &plans,
+                        &[],
+                        &QualityPreference::default(),
+                        now,
+                    )
+                    .await;
                 }
             }
         }
@@ -10006,6 +10648,25 @@ async fn match_and_dispatch_feed_items_to_subscriptions(
                     "passive feed subscription dispatch failed"
                 );
             }
+        }
+        let now_pf = Utc::now();
+        let watcher = PinnedShareWatcher::new(state.store.clone());
+        let part_opts = PartFollowupOptions::default();
+        if let Ok(plans) = watcher
+            .scan_part_followup_for_subscription(sub.id, &[], &part_opts, now_pf)
+            .await
+            && !plans.is_empty()
+        {
+            total_dispatched += dispatch_part_followup_plans_for_subscription(
+                state,
+                sub.id,
+                &media,
+                &plans,
+                &matched,
+                &pref,
+                now_pf,
+            )
+            .await;
         }
     }
     (matched_subs, total_dispatched)
@@ -11045,10 +11706,10 @@ async fn lookup_cached_pickcode_for_deletion(
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Drain due rows from `segment_backfill_queue`, resolving missing episode external IDs via
-/// `MediaSegmentsService::resolve_episode_external_ids` (including parent Series `ProviderIds`
-/// lookup!), fetching IntroDB/TODB segments respecting circuit-breaker cooldowns, and updating
-/// queue status cleanly (Audit 5.9 & 6.14).
+/// Drain due rows from `segment_backfill_queue` by syncing current Emby & segment configs onto
+/// `state.services.segments` and delegating directly to `MediaSegmentBackfillWorker::drain_once`
+/// (ensuring parent Series ProviderIds enrichment, runtime hydration, and circuit breakers run
+/// identically for both manual triggers and the 60s periodic scheduler; D1-P1-1).
 pub(crate) async fn run_segment_backfill_pass(
     state: &AppState,
     max_jobs: usize,
@@ -11084,174 +11745,9 @@ pub(crate) async fn run_segment_backfill_pass(
             .update_config(seg_cfg.clone(), proxy.as_deref());
     }
 
-    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
-    let mut outcomes = Vec::new();
-
-    for _ in 0..max_jobs.max(1) {
-        let Some(job) = state.store.claim_next_segment_backfill().await? else {
-            break;
-        };
-
-        let parsed_tvdb = job
-            .series_key
-            .trim()
-            .strip_prefix("tvdb:")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        let mut meta = SegmentItemMeta {
-            item_id: job.item_id.clone(),
-            item_type: "Episode".into(),
-            series_id: job.series_id.clone(),
-            series_key: job.series_key.clone(),
-            series_name: job.series_name.clone(),
-            episode_name: job.episode_name.clone(),
-            imdb_id: job.imdb_id.clone(),
-            tmdb_id: job.tmdb_id,
-            tvdb_id: parsed_tvdb,
-            season_number: job.season_number,
-            episode_number: job.episode_number,
-            run_time_ms: 0,
-        };
-
-        let is_manual_recheck = job.reason.eq_ignore_ascii_case("manual_recheck");
-        let needs_external_enrichment = is_manual_recheck
-            || !meta.can_fetch_external()
-            || meta.imdb_id.trim().is_empty()
-            || meta.tmdb_id <= 0
-            || meta.season_number <= 0
-            || meta.episode_number <= 0;
-
-        if needs_external_enrichment && let Some(ref emby) = emby_client {
-            let mut ep_detail_opt = emby.get_item_detail(&meta.item_id).await.ok().flatten();
-            if ep_detail_opt.is_none() && !meta.series_id.trim().is_empty() {
-                let mut pids = HashMap::new();
-                if !meta.imdb_id.trim().is_empty() {
-                    pids.insert("Imdb".to_owned(), meta.imdb_id.trim().to_owned());
-                }
-                if meta.tmdb_id > 0 {
-                    pids.insert("Tmdb".to_owned(), meta.tmdb_id.to_string());
-                }
-                if meta.tvdb_id > 0 {
-                    pids.insert("Tvdb".to_owned(), meta.tvdb_id.to_string());
-                }
-                ep_detail_opt = Some(EmbyItemDetail {
-                    id: meta.item_id.clone(),
-                    name: meta.episode_name.clone(),
-                    item_type: "Episode".into(),
-                    series_id: meta.series_id.clone(),
-                    series_name: meta.series_name.clone(),
-                    parent_index_number: meta.season_number,
-                    index_number: meta.episode_number,
-                    provider_ids: pids,
-                    ..Default::default()
-                });
-            }
-
-            if let Some(mut ep_detail) = ep_detail_opt {
-                if ep_detail.series_id.trim().is_empty() && !meta.series_id.trim().is_empty() {
-                    ep_detail.series_id = meta.series_id.clone();
-                }
-                if meta.series_id.is_empty() && !ep_detail.series_id.is_empty() {
-                    meta.series_id = ep_detail.series_id.clone();
-                }
-                if meta.series_name.is_empty() && !ep_detail.series_name.is_empty() {
-                    meta.series_name = ep_detail.series_name.clone();
-                }
-                if meta.episode_name.is_empty() && !ep_detail.name.is_empty() {
-                    meta.episode_name = ep_detail.name.clone();
-                }
-                if (is_manual_recheck || meta.season_number <= 0)
-                    && ep_detail.parent_index_number > 0
-                {
-                    meta.season_number = ep_detail.parent_index_number;
-                }
-                if (is_manual_recheck || meta.episode_number <= 0) && ep_detail.index_number > 0 {
-                    meta.episode_number = ep_detail.index_number;
-                }
-                if ep_detail.run_time_ticks > 0 {
-                    meta.run_time_ms = ep_detail.run_time_ticks / 10_000;
-                }
-
-                // Resolve episode + parent Series ProviderIds via MediaSegmentsService::resolve_episode_external_ids!
-                if let Ok(resolved_ids) = state
-                    .services
-                    .segments
-                    .resolve_episode_external_ids(&ep_detail)
-                    .await
-                {
-                    if (is_manual_recheck || meta.imdb_id.trim().is_empty())
-                        && !resolved_ids.imdb_id.is_empty()
-                    {
-                        meta.imdb_id = resolved_ids.imdb_id;
-                    }
-                    if (is_manual_recheck || meta.tmdb_id <= 0) && resolved_ids.tmdb_id > 0 {
-                        meta.tmdb_id = resolved_ids.tmdb_id;
-                    }
-                    if (is_manual_recheck || meta.tvdb_id <= 0) && resolved_ids.tvdb_id > 0 {
-                        meta.tvdb_id = resolved_ids.tvdb_id;
-                    }
-                    meta.series_key = meta.canonical_series_key();
-                }
-            }
-        }
-
-        if !meta.can_fetch_external() {
-            state
-                .store
-                .complete_segment_backfill(&job.item_id, "done", "insufficient external ids", None)
-                .await?;
-            outcomes.push(BackfillRunOutcome {
-                item_id: job.item_id,
-                status: "done".into(),
-                saved_segments: 0,
-                wrote_missing: false,
-                error: "insufficient external ids".into(),
-            });
-            continue;
-        }
-
-        let res = state.services.segments.fetch_episode_segments(&meta).await;
-        let (saved, wrote_missing) = state
-            .services
-            .segments
-            .persist_fetch_result(&meta, &res)
-            .await?;
-
-        if saved || wrote_missing {
-            state
-                .store
-                .complete_segment_backfill(&job.item_id, "done", "", None)
-                .await?;
-            outcomes.push(BackfillRunOutcome {
-                item_id: job.item_id,
-                status: "done".into(),
-                saved_segments: res.segments.len(),
-                wrote_missing,
-                error: String::new(),
-            });
-            continue;
-        }
-
-        let err_msg = res
-            .transient_error
-            .unwrap_or_else(|| "all segment sources skipped (circuit open)".into());
-        let backoff_secs = (120i64 * job.attempts.max(1) * job.attempts.max(1)).min(6 * 3600);
-        let next_retry = (Utc::now() + ChronoDuration::seconds(backoff_secs)).to_rfc3339();
-        let next_status = if job.attempts >= 5 { "failed" } else { "pending" };
-        state
-            .store
-            .complete_segment_backfill(&job.item_id, next_status, &err_msg, Some(&next_retry))
-            .await?;
-        outcomes.push(BackfillRunOutcome {
-            item_id: job.item_id,
-            status: next_status.into(),
-            saved_segments: 0,
-            wrote_missing: false,
-            error: err_msg,
-        });
-    }
-
-    Ok(outcomes)
+    MediaSegmentBackfillWorker::new(state.services.segments.clone())
+        .drain_once(max_jobs)
+        .await
 }
 
 async fn run_emby_and_maintenance_loop(
@@ -11541,12 +12037,10 @@ async fn run_economy_and_payment_loop(
                 // 2. PaymentReconciler periodic pass (query-before-expire, lost callback recovery, failed grant retries)
                 let (pay_enabled, interval_secs) = {
                     let cfg = state.config.read();
-                    let secs = if cfg.payment.query_interval_seconds > 0 {
-                        cfg.payment.query_interval_seconds.clamp(15, 3600)
-                    } else {
-                        cfg.payment.xorpay.effective_query_interval_seconds()
-                    };
-                    (cfg.payment.enabled, secs)
+                    (
+                        cfg.payment.enabled,
+                        cfg.payment.effective_query_interval_seconds(),
+                    )
                 };
                 if last_reconcile.elapsed() >= Duration::from_secs(interval_secs) {
                     last_reconcile = Instant::now();
@@ -16046,6 +16540,7 @@ mod tests {
             seeders: Some(25),
             hit_and_run: Some(false),
             download_factor: Some(0.0),
+            ..Default::default()
         };
         let persisted =
             candidate_input_to_persisted_row("pt-mteam", "pt", &media, &rich_cand, Utc::now());
@@ -16313,5 +16808,1166 @@ mod tests {
                 .is_none(),
             "excluded STRM task report must not be ingested into HexPool"
         );
+    }
+
+    // =========================================================================
+    // Wave 19 Stage 3B Regression Tests
+    // =========================================================================
+
+    #[tokio::test]
+    async fn d1_p1_1_segment_backfill_pass_overwrites_episode_ids_with_parent_series_ids() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_base = format!("http://{addr}");
+        let series_fetches = Arc::new(AtomicUsize::new(0));
+        let introdb_series_hits = Arc::new(AtomicUsize::new(0));
+        let introdb_ep_hits = Arc::new(AtomicUsize::new(0));
+        let sf_srv = series_fetches.clone();
+        let is_srv = introdb_series_hits.clone();
+        let ie_srv = introdb_ep_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let sf = sf_srv.clone();
+                let is_h = is_srv.clone();
+                let ie_h = ie_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = if path.contains("Ids=ep-201") {
+                        (
+                            "200 OK",
+                            json!({
+                                "Items": [{
+                                    "Id": "ep-201",
+                                    "Name": "Episode 1",
+                                    "Type": "Episode",
+                                    "SeriesId": "series-88",
+                                    "SeriesName": "Severance",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 1,
+                                    "RunTimeTicks": 33_000_000_000_i64,
+                                    "ProviderIds": {
+                                        "Imdb": "tt9999999",
+                                        "Tmdb": "888888"
+                                    }
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if path.contains("Ids=series-88") {
+                        sf.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "Items": [{
+                                    "Id": "series-88",
+                                    "Name": "Severance",
+                                    "Type": "Series",
+                                    "ProviderIds": {
+                                        "Imdb": "tt11280740",
+                                        "Tmdb": "95396"
+                                    }
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/segments?") && path.contains("imdb_id=tt11280740") {
+                        is_h.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "intro": {
+                                    "start_sec": 12.0,
+                                    "end_sec": 92.0,
+                                    "confidence": 0.95
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/segments?") && path.contains("imdb_id=tt9999999") {
+                        ie_h.fetch_add(1, Ordering::SeqCst);
+                        ("404 Not Found", "{}".to_owned())
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = mock_base.clone();
+            cfg.emby.api_key = "test-emby-key".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.introdb_enabled = true;
+            cfg.emby.media_segments.introdb_base_url = mock_base;
+            cfg.emby.media_segments.todb_enabled = false;
+        }
+
+        let now_iso = Utc::now().to_rfc3339();
+        state
+            .store
+            .enqueue_segment_backfill(
+                &hexgate_db::SegmentBackfillQueueRow {
+                    item_id: "ep-201".into(),
+                    series_id: "series-88".into(),
+                    series_key: "tmdb:888888".into(),
+                    series_name: "Severance".into(),
+                    episode_name: "Episode 1".into(),
+                    // Non-empty episode-level IDs on normal playback_miss must STILL resolve parent Series IDs!
+                    imdb_id: "tt9999999".into(),
+                    tmdb_id: 888888,
+                    season_number: 1,
+                    episode_number: 1,
+                    reason: "playback_miss".into(),
+                    priority: 10,
+                    status: "pending".into(),
+                    attempts: 0,
+                    next_retry_at: now_iso.clone(),
+                    last_error: String::new(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let outcomes = run_segment_backfill_pass(&state, 5).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].status, "done");
+        assert_eq!(outcomes[0].saved_segments, 1);
+        assert!(series_fetches.load(Ordering::SeqCst) >= 1);
+        assert_eq!(introdb_series_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            introdb_ep_hits.load(Ordering::SeqCst),
+            0,
+            "episode-level IMDb ID must be overwritten by parent Series ID before external fetch"
+        );
+        let segs = state.store.get_media_segments("ep-201").await.unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].imdb_id, "tt11280740");
+        assert_eq!(segs[0].tmdb_id, 95396);
+    }
+
+    #[tokio::test]
+    async fn d2_p1_2_scheduled_strm_baseline_scoped_by_root_path_and_output_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_a = dir.path().join("strm_a");
+        let out_b = dir.path().join("strm_b");
+        std::fs::create_dir_all(&out_a).unwrap();
+        std::fs::create_dir_all(&out_b).unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let mock_driver = Arc::new(
+            InMemoryCloudDriver::new(vec![
+                VfsFile {
+                    id: "f_m1".into(),
+                    parent_id: "d_movies".into(),
+                    name: "Dune.2021.mkv".into(),
+                    path: "/Movies/Dune.2021.mkv".into(),
+                    size: 1000,
+                    is_dir: false,
+                    pick_code: "pc_dune".into(),
+                    sha1: "SHA1DUNE".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_t1".into(),
+                    parent_id: "d_tv".into(),
+                    name: "Severance.S01E01.mkv".into(),
+                    path: "/TV/Severance.S01E01.mkv".into(),
+                    size: 1000,
+                    is_dir: false,
+                    pick_code: "pc_sev".into(),
+                    sha1: "SHA1SEV".into(),
+                    ..Default::default()
+                },
+            ])
+            .with_dir("/Movies", "d_movies")
+            .with_dir("/TV", "d_tv"),
+        );
+        state.drivers.register("115", mock_driver.clone());
+
+        let mut task = StrmTaskConfig {
+            name: "Shared".into(),
+            path: "/Movies".into(),
+            output_dir: out_a.to_string_lossy().into_owned(),
+            storage_name: "115".into(),
+            storage_type: "115".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut strm_cfg = StrmConfig {
+            tasks: vec![task.clone()],
+            ..Default::default()
+        };
+        let (_tx, rx) = watch::channel(false);
+
+        // 1. Initial run writes baseline scoped to ("/Movies", out_a).
+        let (rep1, used_inc1) = execute_scheduled_strm_task(
+            &state,
+            0,
+            &task,
+            &strm_cfg,
+            "127.0.0.1",
+            false,
+            rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!used_inc1);
+        assert_eq!(rep1.strm_written, 1);
+        assert_eq!(mock_driver.full_tree_scans.load(Ordering::SeqCst), 1);
+
+        // 2. Editing output_dir (keeping same task name!) MUST NOT reuse out_a baseline.
+        task.output_dir = out_b.to_string_lossy().into_owned();
+        strm_cfg.tasks = vec![task.clone()];
+        let (rep2, used_inc2) = execute_scheduled_strm_task(
+            &state,
+            0,
+            &task,
+            &strm_cfg,
+            "127.0.0.1",
+            false,
+            rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !used_inc2,
+            "edited output_dir must invalidate previous baseline and trigger full scan"
+        );
+        assert_eq!(rep2.strm_written, 1);
+        assert_eq!(mock_driver.full_tree_scans.load(Ordering::SeqCst), 2);
+        assert!(out_b.join("Dune.2021.strm").exists());
+
+        // 3. Editing root_path (keeping same task name & output_dir!) MUST NOT reuse /Movies baseline.
+        task.path = "/TV".into();
+        strm_cfg.tasks = vec![task.clone()];
+        let (rep3, used_inc3) = execute_scheduled_strm_task(
+            &state,
+            0,
+            &task,
+            &strm_cfg,
+            "127.0.0.1",
+            false,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !used_inc3,
+            "edited root_path must invalidate previous baseline and trigger full scan"
+        );
+        assert_eq!(rep3.strm_written, 1);
+        assert_eq!(mock_driver.full_tree_scans.load(Ordering::SeqCst), 3);
+        assert!(out_b.join("Severance.S01E01.strm").exists());
+    }
+
+    #[test]
+    fn d2_p1_3_deferred_upload_batches_merge_without_dropping_paths() {
+        let mut deferred: BTreeMap<usize, WatchTriggerBatch> = BTreeMap::new();
+        merge_deferred_upload_batch(
+            &mut deferred,
+            WatchTriggerBatch {
+                task_index: 0,
+                task_name: "Inbox".into(),
+                generate_strm: true,
+                strm_task_index: -1,
+                paths: vec![PathBuf::from("/inbox/a.mkv"), PathBuf::from("/inbox/b.mkv")],
+            },
+        );
+        merge_deferred_upload_batch(
+            &mut deferred,
+            WatchTriggerBatch {
+                task_index: 0,
+                task_name: "Inbox".into(),
+                generate_strm: true,
+                strm_task_index: -1,
+                paths: vec![PathBuf::from("/inbox/b.mkv"), PathBuf::from("/inbox/c.mkv")],
+            },
+        );
+        let merged = deferred.get(&0).unwrap();
+        assert_eq!(
+            merged.paths,
+            vec![
+                PathBuf::from("/inbox/a.mkv"),
+                PathBuf::from("/inbox/b.mkv"),
+                PathBuf::from("/inbox/c.mkv"),
+            ]
+        );
+        assert!(is_upload_task_busy_error(&HexError::InvalidInput(
+            "上传任务 #0 正在运行中".into()
+        )));
+        assert!(!is_upload_task_busy_error(&HexError::InvalidInput(
+            "unrelated error".into()
+        )));
+    }
+
+    #[test]
+    fn d2_p2_3_upload_task_cron_expr_evaluated_and_deduped_per_minute() {
+        let mut due_task = UploadTaskConfig {
+            name: "Nightly Upload".into(),
+            enabled: true,
+            watch: false,
+            ..Default::default()
+        };
+        due_task.extra.insert(
+            "cron_expr".into(),
+            serde_yaml_ng::Value::String("30 2 * * *".into()),
+        );
+
+        let mut disabled_task = UploadTaskConfig {
+            name: "Disabled Upload".into(),
+            enabled: false,
+            watch: false,
+            ..Default::default()
+        };
+        disabled_task.extra.insert(
+            "cron_expr".into(),
+            serde_yaml_ng::Value::String("30 2 * * *".into()),
+        );
+
+        let watch_only_task = UploadTaskConfig {
+            name: "Watch Only".into(),
+            enabled: true,
+            watch: true,
+            ..Default::default()
+        };
+
+        let mut bad_cron_task = UploadTaskConfig {
+            name: "Bad Cron".into(),
+            enabled: true,
+            watch: false,
+            ..Default::default()
+        };
+        bad_cron_task.extra.insert(
+            "cron_expr".into(),
+            serde_yaml_ng::Value::String("not-a-cron".into()),
+        );
+
+        let tasks = vec![due_task, disabled_task, watch_only_task, bad_cron_task];
+        let mut tracker = CronFireTracker::new();
+        let t_match = Utc.with_ymd_and_hms(2026, 6, 15, 2, 30, 5).unwrap();
+        let t_same_min = Utc.with_ymd_and_hms(2026, 6, 15, 2, 30, 45).unwrap();
+        let t_next_min = Utc.with_ymd_and_hms(2026, 6, 15, 2, 31, 0).unwrap();
+
+        assert_eq!(
+            collect_due_upload_task_indexes(&tasks, &mut tracker, &t_match),
+            vec![0]
+        );
+        assert!(
+            collect_due_upload_task_indexes(&tasks, &mut tracker, &t_same_min).is_empty(),
+            "same minute bucket must deduplicate upload cron trigger"
+        );
+        assert!(
+            collect_due_upload_task_indexes(&tasks, &mut tracker, &t_next_min).is_empty(),
+            "non-matching minute must not fire"
+        );
+    }
+
+    #[tokio::test]
+    async fn d3_p1_7_server_pt_delivery_backend_inspects_and_applies_trial_file_selection() {
+        type SelectedCalls = Arc<Mutex<Vec<(String, Vec<usize>)>>>;
+        struct TrialMockDl {
+            selected_calls: SelectedCalls,
+        }
+        #[async_trait]
+        impl DownloaderClient for TrialMockDl {
+            fn id(&self) -> &str {
+                "qb-trial"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> Result<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(Vec::new())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn pause(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn delete(&self, _hashes: &[String], _delete_files: bool) -> Result<()> {
+                Ok(())
+            }
+            async fn get_task_detail(
+                &self,
+                hash: &str,
+                _include_files: bool,
+                _include_trackers: bool,
+                _include_peers: bool,
+            ) -> Result<Option<hexgate_sources::DownloaderTask>> {
+                if hash.eq_ignore_ascii_case("hash_existing_1") {
+                    Ok(Some(hexgate_sources::DownloaderTask {
+                        hash: hash.to_owned(),
+                        info_hash: hash.to_owned(),
+                        name: "SeasonPack".into(),
+                        files: vec![
+                            hexgate_sources::DownloaderFile {
+                                index: 0,
+                                name: "Show.S01E01.mkv".into(),
+                                size: 1_000_000,
+                                selected: true,
+                                ..Default::default()
+                            },
+                            hexgate_sources::DownloaderFile {
+                                index: 1,
+                                name: "Show.S01E02.mkv".into(),
+                                size: 1_000_000,
+                                selected: true,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            async fn set_file_selection(
+                &self,
+                hash: &str,
+                selected_indices: &[usize],
+            ) -> Result<bool> {
+                self.selected_calls
+                    .lock()
+                    .unwrap()
+                    .push((hash.to_owned(), selected_indices.to_vec()));
+                Ok(true)
+            }
+        }
+
+        // Spin up a tiny HTTP server serving a valid bencode .torrent for HTTP inspection fallback
+        let (torrent_bytes, _probe_hash) = hexgate_sources::bencode::build_probe_torrent(
+            "TrialPack",
+            16 * 1024,
+            &[
+                hexgate_sources::bencode::ProbeTorrentFile {
+                    name: "Show.S02E01.1080p.mkv".into(),
+                    payload: vec![1u8; 16 * 1024],
+                },
+                hexgate_sources::bencode::ProbeTorrentFile {
+                    name: "Show.S02E02.1080p.mkv".into(),
+                    payload: vec![2u8; 16 * 1024],
+                },
+            ],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tb_srv = torrent_bytes.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    tb_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&tb_srv).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let selected_calls = Arc::new(Mutex::new(Vec::new()));
+        state.downloaders.insert(
+            "qb-trial".into(),
+            Arc::new(TrialMockDl {
+                selected_calls: selected_calls.clone(),
+            }),
+        );
+
+        let backend = ServerPtDeliveryBackend { state };
+
+        // 1. Inspect via existing downloader task detail
+        let cand_dl = ResourceCandidateRow {
+            info_hash: "hash_existing_1".into(),
+            ..Default::default()
+        };
+        let files_dl = backend
+            .inspect_trial_torrent_files("qb-trial", &cand_dl)
+            .await
+            .unwrap();
+        assert_eq!(files_dl.len(), 2);
+        assert_eq!(files_dl[1].name, "Show.S01E02.mkv");
+
+        // 2. Inspect via HTTP .torrent bencode metadata
+        let cand_http = ResourceCandidateRow {
+            download_url: format!("http://{addr}/trial.torrent"),
+            ..Default::default()
+        };
+        let files_http = backend
+            .inspect_trial_torrent_files("qb-trial", &cand_http)
+            .await
+            .unwrap();
+        assert!(files_http.iter().any(|f| f.name.contains("Show.S02E02")));
+
+        // 3. Apply selective file indices delegates to downloader `set_file_selection`
+        backend
+            .apply_trial_file_selection("qb-trial", "hash_existing_1", &[1])
+            .await
+            .unwrap();
+        let calls = selected_calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![("hash_existing_1".to_owned(), vec![1])]);
+    }
+
+    #[tokio::test]
+    async fn d3_p1_8_advance_wanted_search_backoff_clamps_to_nearer_wait_until() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let now_iso = now.to_rfc3339();
+
+        let media = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 95396,
+            imdb_id: "tt11280740".into(),
+            douban_id: String::new(),
+            title: "Severance".into(),
+            original_title: "Severance".into(),
+            year: 2022,
+            status: "Returning Series".into(),
+            release_date: "2022-02-18".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        let media_id = state.store.upsert_media_item(&media).await.unwrap();
+        let sub_id = state
+            .store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2026-06-14".into(),
+                status: "waiting".into(),
+                search_attempts: 2,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        let wid = wanted[0].id;
+
+        // 1. Unit smart-waiting with wait_until = now + 10m under pt_rss_controlled (24h backoff):
+        //    next_search_at MUST be clamped to now + 10m!
+        let near_wait = now + ChronoDuration::minutes(10);
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                phase: "waiting".into(),
+                wait_until: Some(near_wait),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let sub_cfg = SubscriptionConfig::default();
+        advance_wanted_search_backoff(
+            &state,
+            &sub_cfg,
+            &media,
+            &wanted,
+            &HashMap::new(),
+            true,
+            true,
+            None,
+            now,
+        )
+        .await;
+        let next_map = load_wanted_next_search_map(&state, sub_id).await;
+        assert_eq!(next_map.get(&wid).copied().flatten(), Some(near_wait));
+
+        // 2. Unit smart-waiting with wait_until = now + 4h:
+        //    next_search_at MUST be min(now + 30m, wait_until) = now + 30m!
+        let far_wait = now + ChronoDuration::hours(4);
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                phase: "awaiting_subtitles".into(),
+                wait_until: Some(far_wait),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        advance_wanted_search_backoff(
+            &state,
+            &sub_cfg,
+            &media,
+            &wanted,
+            &HashMap::new(),
+            true,
+            true,
+            None,
+            now,
+        )
+        .await;
+        let next_map2 = load_wanted_next_search_map(&state, sub_id).await;
+        assert_eq!(
+            next_map2.get(&wid).copied().flatten(),
+            Some(now + ChronoDuration::minutes(30))
+        );
+
+        // 3. Passing report.earliest_wait_until = now + 8m clamps even tighter!
+        let report_wait = now + ChronoDuration::minutes(8);
+        advance_wanted_search_backoff(
+            &state,
+            &sub_cfg,
+            &media,
+            &wanted,
+            &next_map2,
+            false,
+            true,
+            Some(report_wait),
+            now,
+        )
+        .await;
+        let next_map3 = load_wanted_next_search_map(&state, sub_id).await;
+        assert_eq!(next_map3.get(&wid).copied().flatten(), Some(report_wait));
+    }
+
+    #[tokio::test]
+    async fn d3_p2_1_variety_multipart_followup_dispatches_missing_part() {
+        struct VarietyMockDl {
+            added: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl DownloaderClient for VarietyMockDl {
+            fn id(&self) -> &str {
+                "qb-var"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> Result<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(Vec::new())
+            }
+            async fn add_url(
+                &self,
+                url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> Result<()> {
+                self.added.lock().unwrap().push(url.to_owned());
+                Ok(())
+            }
+            async fn pause(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn delete(&self, _hashes: &[String], _delete_files: bool) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let added = Arc::new(Mutex::new(Vec::new()));
+        state.downloaders.insert(
+            "qb-var".into(),
+            Arc::new(VarietyMockDl {
+                added: added.clone(),
+            }),
+        );
+        {
+            let mut cfg = state.config.write();
+            cfg.subscription.enabled = true;
+            cfg.subscription.default_downloader_id = "qb-var".into();
+        }
+
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let media = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 240111,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: "Star Variety".into(),
+            original_title: "Star Variety".into(),
+            year: 2025,
+            status: "Returning Series".into(),
+            release_date: "2025-01-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        let media_id = state.store.upsert_media_item(&media).await.unwrap();
+        state
+            .store
+            .upsert_media_seasons(
+                media_id,
+                &[MediaSeasonRow {
+                    id: 0,
+                    media_item_id: media_id,
+                    season_number: 1,
+                    name: "Season 1".into(),
+                    air_date: "2025-01-01".into(),
+                    episode_count: 10,
+                    episodes_json: "[]".into(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        let sub_id = state
+            .store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "auto".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-var".into(),
+                last_activity_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+
+        state
+            .store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 3,
+                in_scope: true,
+                air_date: "2025-01-15".into(),
+                status: "fulfilled".into(),
+                search_attempts: 1,
+                current_file_path: "/TV/Star Variety/S01E03.Part1.mkv".into(),
+                current_storage_id: "115".into(),
+                active_info_hash: String::new(),
+                emby_synced: true,
+                grabbed_at: Some(now_iso.clone()),
+                fulfilled_at: Some(now_iso.clone()),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        let wid = wanted[0].id;
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                fulfilled_parts: vec![1],
+                part_window_until: Some(now + ChronoDuration::days(3)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Persist a Part2 candidate matching S01E03
+        let part2_magnet = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let part2_cand = CandidateInput {
+            fingerprint: "fp-star-s01e03-part2".into(),
+            source_instance_id: "pt-demo".into(),
+            source_kind: "pt".into(),
+            title: "Star.Variety.2025.S01E03.Part2.1080p.WEB-DL.中字.mkv".into(),
+            tmdb_id: 240111,
+            download_url: part2_magnet.into(),
+            size_bytes: 2_000_000_000,
+            seeders: Some(15),
+            ..Default::default()
+        };
+        let row = candidate_input_to_persisted_row("pt-demo", "pt", &media, &part2_cand, now);
+        state
+            .store
+            .upsert_resource_candidates_batch(&[row])
+            .await
+            .unwrap();
+
+        let watcher = PinnedShareWatcher::new(state.store.clone());
+        let plans = watcher
+            .scan_part_followup_for_subscription(
+                sub_id,
+                &[],
+                &PartFollowupOptions::default(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].missing_part_num, 2);
+
+        let dispatched = dispatch_part_followup_plans_for_subscription(
+            &state,
+            sub_id,
+            &media,
+            &plans,
+            &[part2_cand],
+            &QualityPreference::default(),
+            now,
+        )
+        .await;
+        assert_eq!(dispatched, 1, "missing Part2 follow-up must be dispatched");
+        assert_eq!(added.lock().unwrap().len(), 1);
+
+        let sel_after = load_wanted_selection_state(&state.store, wid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sel_after.part_followup_pending);
+        assert_eq!(sel_after.fulfilled_parts, vec![1]);
+        assert_eq!(sel_after.active_part_nums, vec![2]);
+
+        let (acts, _) = state
+            .store
+            .list_subscription_activities(sub_id, 10, 0)
+            .await
+            .unwrap();
+        assert!(
+            acts.iter()
+                .any(|a| a.event_type == "episode_part_followup_dispatched"),
+            "expected episode_part_followup_dispatched activity"
+        );
+    }
+
+    #[tokio::test]
+    async fn d3_p2_3_upgrade_demand_allows_2160p_webdl_to_remux_and_stops_at_remux() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let now_iso = Utc::now().to_rfc3339();
+        let media_id = state
+            .store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 693134,
+                imdb_id: "tt15239678".into(),
+                douban_id: String::new(),
+                title: "Dune: Part Two".into(),
+                original_title: "Dune: Part Two".into(),
+                year: 2024,
+                status: "Released".into(),
+                release_date: "2024-03-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        let sub = SubscriptionRow {
+            id: 0,
+            media_item_id: media_id,
+            status: "completed".into(),
+            selection_mode: "auto".into(),
+            rule_set_id: None,
+            seasons_json: "[]".into(),
+            follow_future: false,
+            target_storage_id: "115".into(),
+            playback_storage_id: "115".into(),
+            organizer_task_index: None,
+            strm_task_indexes_json: "[]".into(),
+            upgrade_enabled: true,
+            source_ids_json: "[]".into(),
+            downloader_id: String::new(),
+            last_activity_at: now_iso.clone(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        let sub_id = state.store.create_subscription(&sub).await.unwrap();
+        let sub = state.store.get_subscription(sub_id).await.unwrap().unwrap();
+        state
+            .store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2024-03-01".into(),
+                status: "fulfilled".into(),
+                search_attempts: 1,
+                current_file_path: "/Movies/Dune.Part.Two.2024.2160p.WEB-DL.mkv".into(),
+                current_storage_id: "115".into(),
+                active_info_hash: String::new(),
+                emby_synced: true,
+                grabbed_at: Some(now_iso.clone()),
+                fulfilled_at: Some(now_iso.clone()),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            })
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        let wid = wanted[0].id;
+
+        // 1. 2160p WEB-DL with upgrade_enabled MUST report pending upgrade demand (for BluRay/REMUX!)
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                current_quality: Some(hexgate_subscription::QualitySnapshot {
+                    version: 1,
+                    resolution: "2160p".into(),
+                    source_tier: "web-dl".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            subscription_has_pending_upgrade_demand(&state, &sub, &wanted).await,
+            "2160p WEB-DL must still report pending upgrade demand for 2160p BluRay/REMUX"
+        );
+
+        // 2. Locked unit stops upgrade demand
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                phase: "locked".into(),
+                current_quality: Some(hexgate_subscription::QualitySnapshot {
+                    version: 1,
+                    resolution: "2160p".into(),
+                    source_tier: "web-dl".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !subscription_has_pending_upgrade_demand(&state, &sub, &wanted).await,
+            "locked unit must not report pending upgrade demand"
+        );
+
+        // 3. 2160p REMUX reaches top tier and stops upgrade demand
+        save_wanted_selection_state(
+            &state.store,
+            wid,
+            Some(&hexgate_subscription::WantedSelectionState {
+                current_quality: Some(hexgate_subscription::QualitySnapshot {
+                    version: 1,
+                    resolution: "2160p".into(),
+                    source_tier: "remux".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !subscription_has_pending_upgrade_demand(&state, &sub, &wanted).await,
+            "2160p REMUX has reached top tier"
+        );
+    }
+
+    #[test]
+    fn d4_p0_1_candidate_input_to_persisted_row_propagates_requires_unlock_and_cost() {
+        let now = Utc::now();
+        let media = MediaItemRow {
+            id: 1,
+            kind: "movie".into(),
+            tmdb_id: 100,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: "Test Movie".into(),
+            original_title: "Test Movie".into(),
+            year: 2025,
+            status: "Released".into(),
+            release_date: "2025-01-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        };
+
+        let explicit = CandidateInput {
+            fingerprint: "fp-unlock-explicit".into(),
+            source_instance_id: "dian115-1".into(),
+            source_kind: "cloud_share".into(),
+            title: "Test.Movie.2025.2160p.WEB-DL.mkv".into(),
+            download_url: String::new(),
+            requires_unlock: true,
+            unlock_cost: 15,
+            ..Default::default()
+        };
+        let row_explicit =
+            candidate_input_to_persisted_row("dian115-1", "cloud_share", &media, &explicit, now);
+        assert!(row_explicit.requires_unlock);
+        assert_eq!(row_explicit.unlock_cost, 15);
+
+        let locked_ref = CandidateInput {
+            fingerprint: "fp-unlock-ref".into(),
+            source_instance_id: "dian115-1".into(),
+            source_kind: "cloud_share".into(),
+            external_id: "share:9988".into(),
+            title: "Test.Movie.2025.1080p.WEB-DL.mkv".into(),
+            download_url: "dian115:share:9988".into(),
+            requires_unlock: false,
+            unlock_cost: 20,
+            ..Default::default()
+        };
+        let row_ref =
+            candidate_input_to_persisted_row("dian115-1", "cloud_share", &media, &locked_ref, now);
+        assert!(
+            row_ref.requires_unlock,
+            "locked dian115 reference must mark requires_unlock = true"
+        );
+        assert_eq!(row_ref.unlock_cost, 20);
+    }
+
+    #[tokio::test]
+    async fn d5_p1_1_sync_hexpool_from_strm_reports_gates_on_enabled_like_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let rep = StrmRunReport {
+            task_name: "Movies".into(),
+            added_entries: vec![hexgate_strm::StrmGeneratedEntry {
+                strm_path: "/strm/Movies/Dune.2021.strm".into(),
+                remote_path: "/Movies/Dune.2021.mkv".into(),
+                pick_code: "pc_dune_go".into(),
+                file_id: "fid_dune_go".into(),
+                file_name: "Dune.2021.mkv".into(),
+                file_size: 120 * 1024 * 1024,
+                sha1: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+                driver_name: "115".into(),
+                media_type: "movie".into(),
+            }],
+            ..Default::default()
+        };
+
+        // Disabled HexPool skips ingest
+        {
+            let mut cfg = state.config.write();
+            cfg.hexpool.enabled = false;
+            cfg.hexpool.auto_sync = true;
+        }
+        assert!(sync_hexpool_from_strm_reports(&state, std::slice::from_ref(&rep))
+            .await
+            .is_none());
+
+        // Enabled HexPool ingests even if auto_sync is false (matching Go manager.go / strm_ingest.go)
+        {
+            let mut cfg = state.config.write();
+            cfg.hexpool.enabled = true;
+            cfg.hexpool.auto_sync = false;
+        }
+        let ingested = sync_hexpool_from_strm_reports(&state, &[rep])
+            .await
+            .expect("enabled HexPool must ingest STRM reports like Go");
+        assert_eq!(ingested.upserted, 1);
+    }
+
+    #[test]
+    fn d5_p2_1_payment_effective_query_interval_honors_xorpay_override() {
+        let mut pay = hexgate_core::config::PaymentConfig::default();
+        pay.xorpay.query_interval_seconds = 90;
+        assert_eq!(pay.effective_query_interval_seconds(), 90);
     }
 }

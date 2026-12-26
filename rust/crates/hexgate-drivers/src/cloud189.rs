@@ -1780,9 +1780,9 @@ impl StorageDriver for Cloud189Driver {
 
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
         let fid = self.ensure_family_id().await?;
-        for (raw_id, new_name) in renames {
-            let clean = validate_entry_name(new_name)?;
-            let entry = self.resolve_entry(raw_id).await?;
+        for (raw_id, new_name) in crate::dual115::sort_rename_keys_deepest_first(renames) {
+            let clean = validate_entry_name(&new_name)?;
+            let entry = self.resolve_entry(&raw_id).await?;
             let (method, base_prefix, mut q) = if self.is_family() {
                 (
                     reqwest::Method::GET,

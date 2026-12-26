@@ -20,9 +20,9 @@ use crate::identity::{
     prepare_media_identity, CandidateIdentityInput, IdentityTwin, MediaIdentity,
 };
 use crate::orchestrator::{
-    classify_resource_link, effective_delivery_order, load_wanted_selection_state,
-    normalize_storage_provider, route_candidate_input, save_wanted_selection_state,
-    DeliveryCapabilities, DeliveryRoute, ResourceLinkKind,
+    classify_resource_link, effective_delivery_order, is_locked_dian115_reference,
+    load_wanted_selection_state, normalize_storage_provider, route_candidate_input,
+    save_wanted_selection_state, DeliveryCapabilities, DeliveryRoute, ResourceLinkKind,
 };
 use crate::ruleset::{
     evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id,
@@ -30,7 +30,9 @@ use crate::ruleset::{
 };
 use crate::schedules::{sync_schedule_obligations, DEFAULT_MOVIE_GRACE_DAYS};
 use crate::scorer::{score_candidate, CandidateInput, QualityPreference, ScoredCandidate};
-use crate::shares::has_active_part_followup_window;
+use crate::shares::{
+    extract_115_share_code, has_active_part_followup_window, wanted_unit_keys,
+};
 use crate::smart::{
     estimate_import_lead_time, evaluate_smart_wait_decision, is_smart_upgrade, load_smart_memory,
     quality_vector, season_locked_series_key, series_key, smart_eligible, watchable, ReleaseFact,
@@ -525,6 +527,8 @@ pub struct UnitCandidateDecision {
     pub episode_number: i64,
     pub action: UnitEvalAction,
     pub selected_candidate: Option<ScoredCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_candidates: Vec<ScoredCandidate>,
     pub target_quality: Option<QualitySnapshot>,
     pub locked_series_key: String,
     pub smart_state: Option<WantedSelectionState>,
@@ -543,6 +547,8 @@ pub struct CandidateEvalReport {
     pub upgrade_wash_count: usize,
     pub waiting_count: usize,
     pub awaiting_subtitles_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_wait_until: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1530,7 +1536,13 @@ impl SubscriptionEngine {
         let items = self.store.list_wanted_items(subscription_id).await?;
         Ok(items
             .into_iter()
-            .filter(|i| i.in_scope && (i.status == "wanted" || i.status == "waiting"))
+            .filter(|i| {
+                i.in_scope
+                    && matches!(
+                        i.status.as_str(),
+                        "wanted" | "waiting" | "awaiting_subtitles"
+                    )
+            })
             .map(|i| EpisodeGap {
                 subscription_id: i.subscription_id,
                 media_item_id: i.media_item_id,
@@ -1616,7 +1628,13 @@ impl SubscriptionEngine {
         }
         let pending_wanted: Vec<SubscriptionWantedItemRow> = all_wanted
             .into_iter()
-            .filter(|i| i.in_scope && (i.status == "wanted" || i.status == "waiting"))
+            .filter(|i| {
+                i.in_scope
+                    && matches!(
+                        i.status.as_str(),
+                        "wanted" | "waiting" | "awaiting_subtitles"
+                    )
+            })
             .collect();
 
         let now = Utc::now();
@@ -1636,11 +1654,21 @@ impl SubscriptionEngine {
             rank_score: f64,
         }
 
+        let mut share_dead_cache: HashMap<String, bool> = HashMap::new();
+        let mut share_skip_cache: HashMap<String, HashSet<String>> = HashMap::new();
         let mut validated = Vec::new();
         for c in candidates {
+            let share_code = extract_115_share_code(&c.download_url);
+            if let Some(ref sc) = share_code
+                && is_share_cache_dead(&self.store, sc, &mut share_dead_cache).await?
+            {
+                continue;
+            }
             let link_kind = classify_resource_link(&c.download_url, &c.source_kind);
             let sk_lower = c.source_kind.trim().to_ascii_lowercase();
             let tier_rank = if !c.download_url.trim().is_empty()
+                || c.requires_unlock
+                || is_locked_dian115_reference(&c.external_id)
                 || matches!(sk_lower.as_str(), "hexpool" | "hexpool_rapid")
             {
                 let (route, rank) = route_candidate_input(c, &eff_order, &caps, &sk_lower);
@@ -1658,7 +1686,7 @@ impl SubscriptionEngine {
             let cand_in = CandidateIdentityInput::from(c);
             let parsed = parse_candidate(&cand_in);
             let id_match = match_prepared_identity(&prepared, &cand_in, &parsed);
-            if !id_match.matched {
+            if !id_match.matched || id_match.id_conflict {
                 continue;
             }
 
@@ -1672,7 +1700,7 @@ impl SubscriptionEngine {
                 None
             };
 
-            let matched_units = match_candidate_to_pending_units(
+            let mut matched_units = match_candidate_to_pending_units(
                 now,
                 &media.kind,
                 media.year as i32,
@@ -1682,6 +1710,15 @@ impl SubscriptionEngine {
                 &seasons,
                 &pending_wanted,
             );
+            if let Some(ref sc) = share_code {
+                let skipped_units =
+                    load_share_skip_set(&self.store, subscription_id, sc, &mut share_skip_cache)
+                        .await?;
+                if !skipped_units.is_empty() {
+                    matched_units
+                        .retain(|u| !unit_matches_share_skip(&media.kind, u, &skipped_units));
+                }
+            }
             if matched_units.is_empty() {
                 continue;
             }
@@ -1844,10 +1881,13 @@ impl SubscriptionEngine {
         let is_smart_mode = sub.selection_mode.trim().is_empty()
             || sub.selection_mode.trim().eq_ignore_ascii_case("smart");
         let allow_upgrade = sub.upgrade_enabled
-            || bound_rule_set
-                .as_ref()
-                .is_some_and(|rs| rs.upgrade_enabled)
-            || (is_smart_mode && smart_policy.allow_upgrade && sub.upgrade_enabled);
+            && if let Some(ref rs) = bound_rule_set {
+                rs.upgrade_enabled
+            } else if is_smart_mode {
+                smart_policy.allow_upgrade
+            } else {
+                true
+            };
 
         let all_wanted = self.store.list_wanted_items(subscription_id).await?;
         let blacklisted = self
@@ -1939,14 +1979,24 @@ impl SubscriptionEngine {
             is_watchable: bool,
         }
 
+        let mut share_dead_cache: HashMap<String, bool> = HashMap::new();
+        let mut share_skip_cache: HashMap<String, HashSet<String>> = HashMap::new();
         let mut evaluated: Vec<EvalCand> = Vec::new();
         for c in candidates {
             if blacklisted.contains(&c.fingerprint) {
                 continue;
             }
+            let share_code = extract_115_share_code(&c.download_url);
+            if let Some(ref sc) = share_code
+                && is_share_cache_dead(&self.store, sc, &mut share_dead_cache).await?
+            {
+                continue;
+            }
             let link_kind = classify_resource_link(&c.download_url, &c.source_kind);
             let sk_lower = c.source_kind.trim().to_ascii_lowercase();
             let (tier_rank, delivery_route) = if !c.download_url.trim().is_empty()
+                || c.requires_unlock
+                || is_locked_dian115_reference(&c.external_id)
                 || matches!(sk_lower.as_str(), "hexpool" | "hexpool_rapid")
             {
                 let (route, rank) = route_candidate_input(c, &eff_order, &caps, &sk_lower);
@@ -1985,7 +2035,7 @@ impl SubscriptionEngine {
                 f64::from(res_rank * 100 + src_rank * 10)
             };
 
-            let matched = match_candidate_to_pending_units(
+            let mut matched = match_candidate_to_pending_units(
                 now,
                 &media.kind,
                 media.year as i32,
@@ -1995,6 +2045,14 @@ impl SubscriptionEngine {
                 &seasons,
                 &match_scope_units,
             );
+            if let Some(ref sc) = share_code {
+                let skipped_units =
+                    load_share_skip_set(&self.store, subscription_id, sc, &mut share_skip_cache)
+                        .await?;
+                if !skipped_units.is_empty() {
+                    matched.retain(|u| !unit_matches_share_skip(&media.kind, u, &skipped_units));
+                }
+            }
             if matched.is_empty() {
                 continue;
             }
@@ -2048,6 +2106,7 @@ impl SubscriptionEngine {
                     episode_number: w.episode_number,
                     action: UnitEvalAction::NoMatch,
                     selected_candidate: None,
+                    fallback_candidates: Vec::new(),
                     target_quality: None,
                     locked_series_key: String::new(),
                     smart_state: None,
@@ -2058,7 +2117,12 @@ impl SubscriptionEngine {
                 continue;
             }
 
-            let best_watchable = matching.iter().copied().find(|e| e.is_watchable);
+            let watchable_matching: Vec<&EvalCand> = matching
+                .iter()
+                .copied()
+                .filter(|e| e.is_watchable)
+                .collect();
+            let best_watchable = watchable_matching.first().copied();
             let best_raw_title = matching
                 .iter()
                 .find(|e| !e.is_watchable)
@@ -2083,6 +2147,12 @@ impl SubscriptionEngine {
                 );
                 match decision.action {
                     SmartWaitAction::Waiting => {
+                        if let Some(wu) = decision.state.as_ref().and_then(|s| s.wait_until) {
+                            report.earliest_wait_until = Some(match report.earliest_wait_until {
+                                Some(existing) if existing <= wu => existing,
+                                _ => wu,
+                            });
+                        }
                         w.status = "waiting".into();
                         let _ = self.store.upsert_wanted_item(&w).await;
                         let _ = save_wanted_selection_state(
@@ -2097,12 +2167,18 @@ impl SubscriptionEngine {
                             .as_ref()
                             .map(|s| s.reason.clone())
                             .unwrap_or_default();
+                        let fallbacks: Vec<ScoredCandidate> = watchable_matching
+                            .iter()
+                            .skip(1)
+                            .map(|e| e.scored.clone())
+                            .collect();
                         report.decisions.push(UnitCandidateDecision {
                             wanted_id: w.id,
                             season_number: w.season_number,
                             episode_number: w.episode_number,
                             action: UnitEvalAction::Waiting,
                             selected_candidate: best_watchable.map(|e| e.scored.clone()),
+                            fallback_candidates: fallbacks,
                             target_quality: best_watchable
                                 .map(|e| snapshot_from_parsed(&e.parsed)),
                             locked_series_key: best_watchable
@@ -2116,6 +2192,12 @@ impl SubscriptionEngine {
                         });
                     }
                     SmartWaitAction::AwaitingSubtitles => {
+                        if let Some(wu) = decision.state.as_ref().and_then(|s| s.wait_until) {
+                            report.earliest_wait_until = Some(match report.earliest_wait_until {
+                                Some(existing) if existing <= wu => existing,
+                                _ => wu,
+                            });
+                        }
                         w.status = "awaiting_subtitles".into();
                         let _ = self.store.upsert_wanted_item(&w).await;
                         let _ = save_wanted_selection_state(
@@ -2136,6 +2218,7 @@ impl SubscriptionEngine {
                             episode_number: w.episode_number,
                             action: UnitEvalAction::AwaitingSubtitles,
                             selected_candidate: None,
+                            fallback_candidates: Vec::new(),
                             target_quality: None,
                             locked_series_key: String::new(),
                             smart_state: decision.state,
@@ -2146,6 +2229,11 @@ impl SubscriptionEngine {
                     }
                     SmartWaitAction::Dispatch => {
                         if let Some(best) = best_watchable {
+                            let fallbacks: Vec<ScoredCandidate> = watchable_matching
+                                .iter()
+                                .skip(1)
+                                .map(|e| e.scored.clone())
+                                .collect();
                             report.dispatch_count += 1;
                             report.decisions.push(UnitCandidateDecision {
                                 wanted_id: w.id,
@@ -2153,6 +2241,7 @@ impl SubscriptionEngine {
                                 episode_number: w.episode_number,
                                 action: UnitEvalAction::Dispatch,
                                 selected_candidate: Some(best.scored.clone()),
+                                fallback_candidates: fallbacks,
                                 target_quality: Some(snapshot_from_parsed(&best.parsed)),
                                 locked_series_key: series_key(&best.parsed),
                                 smart_state: None,
@@ -2167,6 +2256,7 @@ impl SubscriptionEngine {
                                 episode_number: w.episode_number,
                                 action: UnitEvalAction::NoMatch,
                                 selected_candidate: None,
+                                fallback_candidates: Vec::new(),
                                 target_quality: None,
                                 locked_series_key: String::new(),
                                 smart_state: None,
@@ -2179,6 +2269,21 @@ impl SubscriptionEngine {
                 }
             } else {
                 let best = best_watchable.unwrap_or(matching[0]);
+                let fallbacks: Vec<ScoredCandidate> = if best_watchable.is_some() {
+                    watchable_matching
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .chain(matching.iter().copied().filter(|e| !e.is_watchable))
+                        .map(|e| e.scored.clone())
+                        .collect()
+                } else {
+                    matching
+                        .iter()
+                        .skip(1)
+                        .map(|e| e.scored.clone())
+                        .collect()
+                };
                 report.dispatch_count += 1;
                 report.decisions.push(UnitCandidateDecision {
                     wanted_id: w.id,
@@ -2186,6 +2291,7 @@ impl SubscriptionEngine {
                     episode_number: w.episode_number,
                     action: UnitEvalAction::Dispatch,
                     selected_candidate: Some(best.scored.clone()),
+                    fallback_candidates: fallbacks,
                     target_quality: Some(snapshot_from_parsed(&best.parsed)),
                     locked_series_key: series_key(&best.parsed),
                     smart_state: None,
@@ -2196,15 +2302,18 @@ impl SubscriptionEngine {
             }
         }
 
-        // 2. Evaluate fulfilled units eligible for quality upgrade / wash
+        // 2. Evaluate fulfilled units eligible for quality upgrade / wash:
+        // Filter `matching` to strictly upgrading candidates BEFORE picking the winner and
+        // building `fallback_candidates`, so a lower-quality higher-tier cloud share cannot
+        // shadow a strictly higher-quality PT upgrade candidate.
         for w in upgrade_units {
             let matching: Vec<&EvalCand> = evaluated
                 .iter()
                 .filter(|e| e.matched_unit_ids.contains(&w.id) && e.is_watchable)
                 .collect();
-            let Some(best) = matching.first().copied() else {
+            if matching.is_empty() {
                 continue;
-            };
+            }
 
             let current_quality = prev_states
                 .get(&w.id)
@@ -2216,97 +2325,185 @@ impl SubscriptionEngine {
                     });
                     snapshot_from_parsed(&cur_parsed)
                 });
-            let incoming_quality = snapshot_from_parsed(&best.parsed);
 
-            let (should_wash, wash_reason) = if let Some(ref rs) = bound_rule_set
+            if let Some(ref rs) = bound_rule_set
                 && rs.upgrade_enabled
+                && rule_upgrade_cutoff_reached(&current_quality, &rs.spec, &rs.upgrade_ladder)
             {
-                if rule_upgrade_cutoff_reached(&current_quality, &rs.spec, &rs.upgrade_ladder) {
-                    (false, "已达规则集洗版截止画质".to_owned())
-                } else if is_rule_upgrade(
-                    &incoming_quality,
-                    &current_quality,
-                    &rs.spec,
-                    &rs.upgrade_ladder,
-                ) {
-                    (
-                        true,
-                        format!(
-                            "规则集洗版升级：{} {} -> {} {}",
-                            current_quality.resolution,
-                            current_quality.source_tier,
-                            incoming_quality.resolution,
-                            incoming_quality.source_tier
-                        ),
-                    )
-                } else {
-                    (false, "未满足规则集洗版阶梯".to_owned())
-                }
-            } else if is_smart_mode {
-                if is_smart_upgrade(
-                    &prepared.media,
-                    &incoming_quality,
-                    &current_quality,
-                    &smart_policy,
-                ) {
-                    (
-                        true,
-                        format!(
-                            "智能洗版升级：{} {} -> {} {}",
-                            current_quality.resolution,
-                            current_quality.source_tier,
-                            incoming_quality.resolution,
-                            incoming_quality.source_tier
-                        ),
-                    )
-                } else {
-                    (false, "未达到智能洗版升级条件".to_owned())
-                }
-            } else {
-                let d = evaluate_upgrade(
-                    &w.current_file_path,
-                    &best.scored.input,
-                    &opts.pref,
-                    opts.upgrade_min_delta,
-                    opts.upgrade_cutoff_score,
-                );
-                (d.should_upgrade, d.reason)
-            };
-
-            if should_wash {
-                let old_storage = if !w.current_storage_id.trim().is_empty() {
-                    w.current_storage_id.as_str()
-                } else {
-                    sub.target_storage_id.as_str()
-                };
-                let wash_target = build_wash_target_info(
-                    &self.store,
-                    old_storage,
-                    &w.current_file_path,
-                    Some(current_quality),
-                    incoming_quality.clone(),
-                    wash_reason.clone(),
-                )
-                .await?;
-                report.upgrade_wash_count += 1;
-                report.decisions.push(UnitCandidateDecision {
-                    wanted_id: w.id,
-                    season_number: w.season_number,
-                    episode_number: w.episode_number,
-                    action: UnitEvalAction::UpgradeWash,
-                    selected_candidate: Some(best.scored.clone()),
-                    target_quality: Some(incoming_quality),
-                    locked_series_key: series_key(&best.parsed),
-                    smart_state: None,
-                    wash_target: Some(wash_target),
-                    delivery_route: best.delivery_route.clone(),
-                    reason: wash_reason,
-                });
+                continue;
             }
+
+            let mut upgrading: Vec<(&EvalCand, QualitySnapshot, String)> = Vec::new();
+            for cand in matching {
+                let incoming_quality = snapshot_from_parsed(&cand.parsed);
+                let (should_wash, wash_reason) = if let Some(ref rs) = bound_rule_set
+                    && rs.upgrade_enabled
+                {
+                    if is_rule_upgrade(
+                        &incoming_quality,
+                        &current_quality,
+                        &rs.spec,
+                        &rs.upgrade_ladder,
+                    ) {
+                        (
+                            true,
+                            format!(
+                                "规则集洗版升级：{} {} -> {} {}",
+                                current_quality.resolution,
+                                current_quality.source_tier,
+                                incoming_quality.resolution,
+                                incoming_quality.source_tier
+                            ),
+                        )
+                    } else {
+                        (false, String::new())
+                    }
+                } else if is_smart_mode {
+                    if is_smart_upgrade(
+                        &prepared.media,
+                        &incoming_quality,
+                        &current_quality,
+                        &smart_policy,
+                    ) {
+                        (
+                            true,
+                            format!(
+                                "智能洗版升级：{} {} -> {} {}",
+                                current_quality.resolution,
+                                current_quality.source_tier,
+                                incoming_quality.resolution,
+                                incoming_quality.source_tier
+                            ),
+                        )
+                    } else {
+                        (false, String::new())
+                    }
+                } else {
+                    let d = evaluate_upgrade(
+                        &w.current_file_path,
+                        &cand.scored.input,
+                        &opts.pref,
+                        opts.upgrade_min_delta,
+                        opts.upgrade_cutoff_score,
+                    );
+                    (d.should_upgrade, d.reason)
+                };
+                if should_wash {
+                    upgrading.push((cand, incoming_quality, wash_reason));
+                }
+            }
+
+            if upgrading.is_empty() {
+                continue;
+            }
+
+            let (best, incoming_quality, wash_reason) = upgrading[0].clone();
+            let fallbacks: Vec<ScoredCandidate> = upgrading
+                .iter()
+                .skip(1)
+                .map(|(c, _, _)| c.scored.clone())
+                .collect();
+
+            let old_storage = if !w.current_storage_id.trim().is_empty() {
+                w.current_storage_id.as_str()
+            } else {
+                sub.target_storage_id.as_str()
+            };
+            let wash_target = build_wash_target_info(
+                &self.store,
+                old_storage,
+                &w.current_file_path,
+                Some(current_quality),
+                incoming_quality.clone(),
+                wash_reason.clone(),
+            )
+            .await?;
+            report.upgrade_wash_count += 1;
+            report.decisions.push(UnitCandidateDecision {
+                wanted_id: w.id,
+                season_number: w.season_number,
+                episode_number: w.episode_number,
+                action: UnitEvalAction::UpgradeWash,
+                selected_candidate: Some(best.scored.clone()),
+                fallback_candidates: fallbacks,
+                target_quality: Some(incoming_quality),
+                locked_series_key: series_key(&best.parsed),
+                smart_state: None,
+                wash_target: Some(wash_target),
+                delivery_route: best.delivery_route.clone(),
+                reason: wash_reason,
+            });
         }
 
         Ok(report)
     }
+}
+
+async fn is_share_cache_dead(
+    store: &Store,
+    share_code: &str,
+    cache: &mut HashMap<String, bool>,
+) -> Result<bool> {
+    if let Some(&dead) = cache.get(share_code) {
+        return Ok(dead);
+    }
+    let dead = store
+        .get_share_list_cache(share_code)
+        .await?
+        .is_some_and(|row| {
+            matches!(
+                row.status.trim().to_ascii_lowercase().as_str(),
+                "expired" | "banned"
+            )
+        });
+    cache.insert(share_code.to_owned(), dead);
+    Ok(dead)
+}
+
+async fn load_share_skip_set(
+    store: &Store,
+    subscription_id: i64,
+    share_code: &str,
+    cache: &mut HashMap<String, HashSet<String>>,
+) -> Result<HashSet<String>> {
+    if let Some(existing) = cache.get(share_code) {
+        return Ok(existing.clone());
+    }
+    let set: HashSet<String> = match store.get_share_skip(subscription_id, share_code).await? {
+        Some(row) => serde_json::from_str::<Vec<String>>(&row.checked_units_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => HashSet::new(),
+    };
+    cache.insert(share_code.to_owned(), set.clone());
+    Ok(set)
+}
+
+fn unit_matches_share_skip(
+    media_kind: &str,
+    unit: &SubscriptionWantedItemRow,
+    skipped: &HashSet<String>,
+) -> bool {
+    if skipped.is_empty() {
+        return false;
+    }
+    for key in wanted_unit_keys(media_kind, std::slice::from_ref(unit)) {
+        if skipped.contains(&key.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    if !media_kind.trim().eq_ignore_ascii_case("movie")
+        && (unit.season_number > 0 || unit.episode_number > 0)
+    {
+        let padded = format!("s{:02}e{:02}", unit.season_number, unit.episode_number);
+        if skipped.contains(&padded) {
+            return true;
+        }
+    }
+    false
 }
 
 fn fallback_delivery_rank_for_source_kind(sk_lower: &str, order: &[String]) -> usize {
@@ -3773,6 +3970,504 @@ mod tests {
                 .map(|c| c.input.fingerprint.as_str()),
             Some("fp-sticky-grp"),
             "+12 series-group stickiness bonus must prefer candidate matching locked_series_key"
+        );
+    }
+
+    #[tokio::test]
+    async fn excludes_expired_banned_and_skipped_shares_and_returns_ranked_fallback_candidates() {
+        use hexgate_db::SubscriptionShareListCacheRow;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        let movie = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 27205,
+            imdb_id: "tt1375666".into(),
+            douban_id: String::new(),
+            title: "盗梦空间".into(),
+            original_title: "Inception".into(),
+            year: 2010,
+            status: "Released".into(),
+            release_date: "2010-07-16".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let sub_id = engine
+            .subscribe_media(&movie, &[], "115-main")
+            .await
+            .unwrap();
+
+        let future_exp = (Utc::now() + ChronoDuration::days(7)).to_rfc3339();
+        store
+            .upsert_share_list_cache(&SubscriptionShareListCacheRow {
+                share_code: "sw_expired1".into(),
+                provider: "115".into(),
+                status: "expired".into(),
+                share_title: String::new(),
+                entries_gzip: None,
+                expires_at: future_exp.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_share_list_cache(&SubscriptionShareListCacheRow {
+                share_code: "sw_banned1".into(),
+                provider: "115".into(),
+                status: "banned".into(),
+                share_title: String::new(),
+                entries_gzip: None,
+                expires_at: future_exp.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+        store
+            .merge_share_skip_units(sub_id, "sw_skipped1", &["movie".into()], &future_exp)
+            .await
+            .unwrap();
+
+        let cands = vec![
+            CandidateInput {
+                fingerprint: "fp-expired".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.2160p.REMUX.中字-Exp.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_expired1?password=aaaa".into(),
+                receive_code: "aaaa".into(),
+                size_bytes: 30_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-banned".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.2160p.REMUX.中字-Ban.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_banned1?password=bbbb".into(),
+                receive_code: "bbbb".into(),
+                size_bytes: 30_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-skipped".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.2160p.REMUX.中字-Skip.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_skipped1?password=cccc".into(),
+                receive_code: "cccc".into(),
+                size_bytes: 30_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-good-2160p".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.2160p.WEB-DL.HEVC.中字-A.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_good2160?password=1111".into(),
+                receive_code: "1111".into(),
+                size_bytes: 16_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-good-1080p".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.1080p.WEB-DL.HEVC.中字-B.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_good1080?password=2222".into(),
+                receive_code: "2222".into(),
+                size_bytes: 6_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-good-pt".into(),
+                source_kind: "pt".into(),
+                title: "Inception.2010.2160p.BluRay.REMUX.HEVC.中字-C.mkv".into(),
+                download_url: "https://pt.example.org/download.php?id=10&passkey=xyz".into(),
+                size_bytes: 40_000_000_000,
+                ..Default::default()
+            },
+        ];
+
+        let eval = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_id,
+                &cands,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    delivery_capabilities: Some(DeliveryCapabilities {
+                        storage_id: "115-main".into(),
+                        storage_provider: "115".into(),
+                        supports_share_transfer: true,
+                        supports_offline_download: true,
+                        supports_hexpool_rapid: true,
+                        has_downloader: true,
+                        allow_paid_lazy_unlock: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(eval.dispatch_count, 1);
+        let d = &eval.decisions[0];
+        assert_eq!(
+            d.selected_candidate
+                .as_ref()
+                .map(|c| c.input.fingerprint.as_str()),
+            Some("fp-good-2160p"),
+            "expired/banned/skipped shares must be excluded; top valid cloud_share wins"
+        );
+        let fallback_fps: Vec<&str> = d
+            .fallback_candidates
+            .iter()
+            .map(|c| c.input.fingerprint.as_str())
+            .collect();
+        assert_eq!(
+            fallback_fps,
+            vec!["fp-good-1080p", "fp-good-pt"],
+            "remaining valid candidates must be preserved in exact Cloud-First fallback order"
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_mode_respects_sub_upgrade_enabled_and_filters_strict_upgrades_before_winner() {
+        use crate::ruleset::RuleSetSpec;
+        use hexgate_db::SubscriptionRuleSetRow;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        let rs_spec = RuleSetSpec {
+            resolutions: vec!["2160p".into(), "1080p".into()],
+            ..Default::default()
+        };
+        let rs_id = store
+            .save_subscription_rule_set(&SubscriptionRuleSetRow {
+                id: 0,
+                name: "rule-upgrade-test".into(),
+                is_default: false,
+                priority: 10,
+                match_rules_json: "{}".into(),
+                spec_json: serde_json::to_string(&rs_spec).unwrap(),
+                upgrade_enabled: true,
+                upgrade_ladder_json: r#"["resolution","source"]"#.into(),
+                cutoff_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let movie = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 27205,
+            imdb_id: "tt1375666".into(),
+            douban_id: String::new(),
+            title: "盗梦空间".into(),
+            original_title: "Inception".into(),
+            year: 2010,
+            status: "Released".into(),
+            release_date: "2010-07-16".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let media_id = store.upsert_media_item(&movie).await.unwrap();
+
+        // Part A (D3-P1-3): sub.upgrade_enabled == false + rs.upgrade_enabled == true MUST NOT wash
+        let sub_no_upg = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "completed".into(),
+                selection_mode: "rule".into(),
+                rule_set_id: Some(rs_id),
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_no_upg,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "fulfilled".into(),
+                search_attempts: 0,
+                current_file_path: "/Movies/Inception (2010)/Inception.2010.1080p.WEB-DL.mkv"
+                    .into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let cands = vec![
+            // Higher-tier cloud_share at 1080p (NOT an upgrade over existing 1080p!)
+            CandidateInput {
+                fingerprint: "fp-cloud-1080p".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.1080p.WEB-DL.HEVC.中字-LowCloud.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_lowcloud?password=1111".into(),
+                receive_code: "1111".into(),
+                size_bytes: 5_000_000_000,
+                ..Default::default()
+            },
+            // Lower-tier PT torrent at 2160p REMUX (IS a strict upgrade!)
+            CandidateInput {
+                fingerprint: "fp-pt-2160p".into(),
+                source_kind: "pt".into(),
+                title: "Inception.2010.2160p.BluRay.REMUX.HEVC.中字-HighPT.mkv".into(),
+                download_url: "https://pt.example.org/download.php?id=55&passkey=abc".into(),
+                size_bytes: 45_000_000_000,
+                ..Default::default()
+            },
+        ];
+        let eval_caps = DeliveryCapabilities {
+            storage_id: "115-main".into(),
+            storage_provider: "115".into(),
+            supports_share_transfer: true,
+            supports_offline_download: true,
+            supports_hexpool_rapid: true,
+            has_downloader: true,
+            allow_paid_lazy_unlock: true,
+        };
+
+        let eval_disabled = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_no_upg,
+                &cands,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    delivery_capabilities: Some(eval_caps.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            eval_disabled.upgrade_wash_count, 0,
+            "sub.upgrade_enabled == false must NEVER wash in rule mode even if rs.upgrade_enabled == true"
+        );
+
+        // Part B (D3-P1-4): when sub.upgrade_enabled == true, lower-quality 1080p cloud_share
+        // must NOT shadow the strictly upgrading 2160p PT candidate!
+        store.delete_subscription(sub_no_upg).await.unwrap();
+        let sub_with_upg = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "completed".into(),
+                selection_mode: "rule".into(),
+                rule_set_id: Some(rs_id),
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_with_upg,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "fulfilled".into(),
+                search_attempts: 0,
+                current_file_path: "/Movies/Inception (2010)/Inception.2010.1080p.WEB-DL.mkv"
+                    .into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let eval_enabled = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_with_upg,
+                &cands,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    delivery_capabilities: Some(eval_caps),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(eval_enabled.upgrade_wash_count, 1);
+        assert_eq!(
+            eval_enabled.decisions[0]
+                .selected_candidate
+                .as_ref()
+                .map(|c| c.input.fingerprint.as_str()),
+            Some("fp-pt-2160p"),
+            "strictly upgrading 2160p PT candidate must win over non-upgrading 1080p cloud_share"
+        );
+        assert!(eval_enabled.decisions[0].fallback_candidates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exposes_earliest_wait_until_and_plan_dispatch_handles_awaiting_subtitles_and_id_conflict()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        let tv = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 95396,
+            imdb_id: "tt11280740".into(),
+            douban_id: String::new(),
+            title: "人生切割术".into(),
+            original_title: "Severance".into(),
+            year: 2022,
+            status: "Returning Series".into(),
+            release_date: "2022-02-18".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let media_id = store.upsert_media_item(&tv).await.unwrap();
+        engine
+            .save_media_identity_meta(
+                media_id,
+                &MediaIdentityMeta {
+                    tmdb_id: 95396,
+                    imdb_id: "tt11280740".into(),
+                    title: "人生切割术".into(),
+                    original_title: "Severance".into(),
+                    year: 2022,
+                    original_language: "en".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let sub_id = engine
+            .subscribe_media(&tv, &[(1, 1)], "115-main")
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let mut wanted = store.list_wanted_items(sub_id).await.unwrap();
+        wanted[0].air_date = now.format("%Y-%m-%d").to_string();
+        store.upsert_wanted_item(&wanted[0]).await.unwrap();
+
+        // D3-P1-8: raw foreign episode enters awaiting_subtitles with a wait_until exposed on CandidateEvalReport
+        let raw_cand = vec![CandidateInput {
+            fingerprint: "fp-raw-en".into(),
+            source_kind: "cloud_share".into(),
+            title: "Severance.S01E01.2160p.WEB-DL.H265-RAW.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_rawen?password=1111".into(),
+            receive_code: "1111".into(),
+            size_bytes: 4_000_000_000,
+            ..Default::default()
+        }];
+        let eval_wait = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_id,
+                &raw_cand,
+                &CandidateEvalOptions {
+                    now: Some(now),
+                    smart_policy: Some(SmartPolicy::default()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(eval_wait.awaiting_subtitles_count, 1);
+        assert!(
+            eval_wait.earliest_wait_until.is_some(),
+            "earliest_wait_until must be populated when units enter waiting / awaiting_subtitles"
+        );
+        assert_eq!(
+            eval_wait.earliest_wait_until,
+            eval_wait.decisions[0]
+                .smart_state
+                .as_ref()
+                .and_then(|s| s.wait_until)
+        );
+
+        // D3-P2-8: unit is now in `awaiting_subtitles`; plan_dispatch MUST include it
+        // AND reject candidates with conflicting external ID!
+        let conflict_and_good = vec![
+            CandidateInput {
+                fingerprint: "fp-conflict-imdb".into(),
+                source_kind: "cloud_share".into(),
+                title: "Severance.S01E01.2160p.REMUX.中字-BadId.mkv".into(),
+                imdb_id: "tt9999999".into(),
+                download_url: "https://115cdn.com/s/sw_badid?password=1111".into(),
+                receive_code: "1111".into(),
+                size_bytes: 12_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-good-subbed".into(),
+                source_kind: "cloud_share".into(),
+                title: "Severance.S01E01.1080p.WEB-DL.中字-GoodId.mkv".into(),
+                imdb_id: "tt11280740".into(),
+                download_url: "https://115cdn.com/s/sw_goodid?password=2222".into(),
+                receive_code: "2222".into(),
+                size_bytes: 3_000_000_000,
+                ..Default::default()
+            },
+        ];
+        let plan = engine
+            .plan_dispatch(sub_id, 95396, &conflict_and_good, &QualityPreference::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.gaps_found, 1,
+            "compute_gaps / plan_dispatch must include awaiting_subtitles units"
+        );
+        assert_eq!(plan.best_candidates.len(), 1);
+        assert_eq!(
+            plan.best_candidates[0].input.fingerprint, "fp-good-subbed",
+            "plan_dispatch must reject candidate with id_conflict"
         );
     }
 }

@@ -15,7 +15,10 @@ use hexgate_core::{
 use hexgate_db::{normalize_organizer_correction_title, OrganizerRecordRow, Store};
 use serde::{Deserialize, Serialize};
 
-use crate::confidence::{assess_match_confidence, CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED};
+use crate::confidence::{
+    assess_match_confidence_with_tmdb_configured, CONFIDENCE_CORRECTION,
+    CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED,
+};
 use crate::douban::DoubanClient;
 use crate::engine::{ManualReorganizeRequest, ReorganizeResult};
 use crate::episode_plan::{mark_episode_plan_status, EpisodePlanIndex};
@@ -526,7 +529,7 @@ impl LocalOrganizer {
 
         // Partition discovered videos into movies and TV groups
         let mut movie_files: Vec<LocalStagedVideo> = Vec::new();
-        let mut tv_groups: HashMap<String, Vec<LocalStagedVideo>> = HashMap::new();
+        let mut tv_groups: HashMap<(String, i32), Vec<LocalStagedVideo>> = HashMap::new();
 
         for (video_path, file_size) in discovered_videos {
             if let Some(ref mut idx) = skip_index
@@ -629,7 +632,10 @@ impl LocalOrganizer {
                 forced_lib_episode,
             };
             if is_tv {
-                let show_key = normalized_tmdb_title(&staged.parsed.title);
+                let show_key = (
+                    normalized_tmdb_title(&staged.parsed.title),
+                    staged.parsed.year.unwrap_or(0),
+                );
                 tv_groups.entry(show_key).or_default().push(staged);
             } else {
                 movie_files.push(staged);
@@ -659,13 +665,59 @@ impl LocalOrganizer {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_owned();
-            let tmdb_match = self
-                .resolve_match("movie", &parsed, hint)
-                .await
-                .unwrap_or(None);
+            let tmdb_match = match self.resolve_match("movie", &parsed, hint).await {
+                Ok(m) => m,
+                Err(e) => {
+                    let msg = format!("TMDB API 查询失败，已中止归档: {e}");
+                    report.failed += 1;
+                    report.errors.push(msg.clone());
+                    if !task.dry_run {
+                        let _ = self
+                            .record_local_result(
+                                task_index as i64,
+                                task,
+                                "movie",
+                                &file_name,
+                                &video_path,
+                                &video_path,
+                                file_size,
+                                &parsed,
+                                None,
+                                "",
+                                "failed",
+                                &msg,
+                                pipeline_job_id,
+                            )
+                            .await;
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            episode_plan_id,
+                            "failed",
+                            "",
+                            &msg,
+                        )
+                        .await;
+                    }
+                    report.items.push(LocalOrganizeItemResult {
+                        source_path: video_path,
+                        target_path: PathBuf::new(),
+                        media_type: "movie".into(),
+                        status: "failed".into(),
+                        sidecars_followed: 0,
+                        message: msg,
+                    });
+                    continue;
+                }
+            };
 
-            let assessment =
-                assess_match_confidence(tmdb_match.as_ref(), &parsed, "movie", file_size);
+            let assessment = assess_match_confidence_with_tmdb_configured(
+                tmdb_match.as_ref(),
+                &parsed,
+                "movie",
+                file_size,
+                self.tmdb.is_configured(),
+            );
             if assessment.needs_review {
                 report.needs_review += 1;
                 if !task.dry_run {
@@ -919,10 +971,66 @@ impl LocalOrganizer {
             }
             group_items.sort_by(|a, b| a.video_path.cmp(&b.video_path));
             let first_parsed = group_items[0].parsed.clone();
-            let mut tmdb_match = self
-                .resolve_match("tv", &first_parsed, hint)
-                .await
-                .unwrap_or(None);
+            let mut tmdb_match = match self.resolve_match("tv", &first_parsed, hint).await {
+                Ok(m) => m,
+                Err(e) => {
+                    let msg = format!("TMDB API 查询失败，已中止归档: {e}");
+                    report.errors.push(msg.clone());
+                    for staged in group_items {
+                        let LocalStagedVideo {
+                            video_path,
+                            file_size,
+                            parsed,
+                            episode_plan_id,
+                            ..
+                        } = staged;
+                        let file_name = video_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        report.processed += 1;
+                        report.failed += 1;
+                        if !task.dry_run {
+                            let _ = self
+                                .record_local_result(
+                                    task_index as i64,
+                                    task,
+                                    "tv",
+                                    &file_name,
+                                    &video_path,
+                                    &video_path,
+                                    file_size,
+                                    &parsed,
+                                    None,
+                                    "",
+                                    "failed",
+                                    &msg,
+                                    pipeline_job_id,
+                                )
+                                .await;
+                            mark_episode_plan_status(
+                                &self.store,
+                                &ep_plan_index,
+                                episode_plan_id,
+                                "failed",
+                                "",
+                                &msg,
+                            )
+                            .await;
+                        }
+                        report.items.push(LocalOrganizeItemResult {
+                            source_path: video_path,
+                            target_path: PathBuf::new(),
+                            media_type: "tv".into(),
+                            status: "failed".into(),
+                            sidecars_followed: 0,
+                            message: msg.clone(),
+                        });
+                    }
+                    continue 'tv_groups;
+                }
+            };
 
             let parsed_batch: Vec<ParsedMedia> =
                 group_items.iter().map(|s| s.parsed.clone()).collect();
@@ -988,8 +1096,13 @@ impl LocalOrganizer {
                 }
 
                 report.processed += 1;
-                let assessment =
-                    assess_match_confidence(tmdb_match.as_ref(), &ep, "tv", file_size);
+                let assessment = assess_match_confidence_with_tmdb_configured(
+                    tmdb_match.as_ref(),
+                    &ep,
+                    "tv",
+                    file_size,
+                    self.tmdb.is_configured(),
+                );
                 if assessment.needs_review {
                     report.needs_review += 1;
                     if !task.dry_run {
@@ -1700,7 +1813,7 @@ impl LocalOrganizer {
         // Explicit `{tmdb-123}` tag in filename/path
         if let Some(tid) = parsed.tmdb_id_hint
             && self.tmdb.is_configured()
-            && let Ok(Some(mut m)) = self.tmdb.get_by_id(media_type, tid).await
+            && let Some(mut m) = self.tmdb.get_by_id(media_type, tid).await?
         {
             m.confidence = CONFIDENCE_LOCKED.to_owned();
             return Ok(Some(m));
@@ -1729,7 +1842,7 @@ impl LocalOrganizer {
                 if c.is_empty() || normalized_tmdb_title(c) == normalized_tmdb_title(&parsed.title) {
                     continue;
                 }
-                if let Ok(Some(mut m)) = self.tmdb.search(media_type, c, y).await {
+                if let Some(mut m) = self.tmdb.search(media_type, c, y).await? {
                     m.confidence = CONFIDENCE_DOUBAN_FALLBACK.to_owned();
                     return Ok(Some(m));
                 }
@@ -3223,6 +3336,182 @@ mod tests {
             records.is_empty(),
             "dry_run = true must write 0 organizer_records rows, got {}",
             records.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn local_organize_tmdb_api_error_and_unmatched_quarantine_for_movie_and_tv() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let resp = if path.contains("RateLimit") {
+                        let body = r#"{"status_code":25,"status_message":"Too Many Requests"}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"results":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-tmdbguard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("inbox");
+        let movie_dst = tmp_root.join("movies");
+        let tv_dst = tmp_root.join("tv");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let m_err = src_dir.join("RateLimitMovie.2024.1080p.mkv");
+        let m_miss = src_dir.join("GhostMovie.2024.1080p.mkv");
+        let t_err = src_dir.join("RateLimitShow.2024.S01E01.1080p.mkv");
+        let t_miss = src_dir.join("GhostShow.2024.S01E01.1080p.mkv");
+        std::fs::write(&m_err, b"m-err").unwrap();
+        std::fs::write(&m_miss, b"m-miss").unwrap();
+        std::fs::write(&t_err, b"t-err").unwrap();
+        std::fs::write(&t_miss, b"t-miss").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let tmdb = Arc::new(
+            TmdbClient::new("test-key", "zh-CN")
+                .with_base_urls(vec![format!("http://{addr}/3")]),
+        );
+        let org = LocalOrganizer::new(
+            db.store().clone(),
+            EventBus::new(16),
+            tmdb,
+            Arc::new(DoubanClient::new()),
+        );
+        let task = OrganizerTaskConfig {
+            name: "local-tmdb-guard".into(),
+            task_type: "local".into(),
+            local_mode: "move".into(),
+            dry_run: false,
+            source_path: src_dir.to_string_lossy().into_owned(),
+            movie_dest_path: movie_dst.to_string_lossy().into_owned(),
+            tv_dest_path: tv_dst.to_string_lossy().into_owned(),
+            min_video_size_mb: 0,
+            ..Default::default()
+        };
+
+        let rep = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &LocalOrganizerOptions::default(),
+            )
+            .await
+            .unwrap();
+        srv.abort();
+
+        assert_eq!(rep.succeeded, 0, "no file may be moved on TMDB error or unmatched miss");
+        assert_eq!(rep.failed, 2, "movie + TV HTTP 429 must fail cleanly");
+        assert_eq!(rep.needs_review, 2, "movie + TV TMDB unmatched must quarantine");
+        assert!(m_err.exists() && m_miss.exists() && t_err.exists() && t_miss.exists());
+        assert!(!movie_dst.exists() && !tv_dst.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn local_organize_tv_groups_separates_same_title_remakes_by_year() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-tvyear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("inbox");
+        let movie_dst = tmp_root.join("movies");
+        let tv_dst = tmp_root.join("tv");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("Battlestar.Galactica.1978.S01E01.1080p.mkv"),
+            b"ep-1978",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("Battlestar.Galactica.2004.S01E01.1080p.mkv"),
+            b"ep-2004",
+        )
+        .unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let org = LocalOrganizer::new(
+            db.store().clone(),
+            EventBus::new(16),
+            Arc::new(TmdbClient::new("", "zh-CN")),
+            Arc::new(DoubanClient::new()),
+        );
+        let task = OrganizerTaskConfig {
+            name: "local-tv-remakes".into(),
+            task_type: "local".into(),
+            local_mode: "copy".into(),
+            dry_run: false,
+            source_path: src_dir.to_string_lossy().into_owned(),
+            movie_dest_path: movie_dst.to_string_lossy().into_owned(),
+            tv_dest_path: tv_dst.to_string_lossy().into_owned(),
+            min_video_size_mb: 0,
+            ..Default::default()
+        };
+
+        let rep = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &LocalOrganizerOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rep.succeeded, 2);
+        assert_eq!(
+            rep.tv_count, 2,
+            "same-title remakes from 1978 and 2004 must be grouped separately"
+        );
+        assert!(
+            tv_dst
+                .join("Battlestar Galactica (1978)")
+                .join("Season 1")
+                .exists(),
+            "1978 remake folder must exist"
+        );
+        assert!(
+            tv_dst
+                .join("Battlestar Galactica (2004)")
+                .join("Season 1")
+                .exists(),
+            "2004 remake folder must exist"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);

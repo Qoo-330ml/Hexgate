@@ -2083,6 +2083,15 @@ mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // 4. Native Emby Webhook JSON: 2 concurrent IPs triggers risk_alert; playback.stop removes session
+        {
+            let mut cfg = state.config.write();
+            cfg.emby_monitor.enabled = true;
+            cfg.emby_monitor.action = "audit".into();
+            state
+                .services
+                .monitor
+                .update_monitor_config(cfg.emby_monitor.clone());
+        }
         let (st, ev1) = send_json(
             &app,
             "POST",

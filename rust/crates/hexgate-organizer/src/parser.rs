@@ -457,6 +457,18 @@ pub fn is_subtitle_file_with_exts(name: &str, exts: &HashSet<String>) -> bool {
     !ext.is_empty() && exts.contains(&ext)
 }
 
+fn strip_ext_case_insensitive<'a>(name: &'a str, lower_ext: &str) -> &'a str {
+    if lower_ext.is_empty() || name.len() < lower_ext.len() {
+        return name;
+    }
+    let split = name.len() - lower_ext.len();
+    if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(lower_ext) {
+        &name[..split]
+    } else {
+        name
+    }
+}
+
 /// Returns true for samples, trailers, teasers, featurettes, NCOP/NCED, PV/CM, BD menus,
 /// and non-video files that should not be blindly organized as main media.
 pub fn is_ignored_sample_or_extra(name: &str) -> bool {
@@ -468,7 +480,7 @@ pub fn is_ignored_sample_or_extra(name: &str) -> bool {
     if !ext.is_empty() && !DEFAULT_VIDEO_EXTS.contains(&ext.as_str()) {
         return true;
     }
-    let stem = base.strip_suffix(&ext).unwrap_or(base).trim();
+    let stem = strip_ext_case_insensitive(base, &ext).trim();
     if stem.is_empty() {
         return true;
     }
@@ -492,11 +504,13 @@ pub fn is_hard_sample_or_trailer(name: &str) -> bool {
 pub fn is_extra_or_sample_video(name: &str) -> bool {
     let base = file_basename(name);
     let ext = lowercase_ext(base);
-    let stem = base
-        .strip_suffix(&ext)
-        .or_else(|| base.rsplit_once('.').map(|(s, _)| s))
-        .unwrap_or(base)
-        .trim();
+    let stripped = strip_ext_case_insensitive(base, &ext);
+    let stem = if stripped.len() < base.len() {
+        stripped
+    } else {
+        base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base)
+    }
+    .trim();
     if stem.is_empty() {
         return false;
     }
@@ -565,7 +579,7 @@ fn re_year() -> &'static Regex {
 fn re_season_episode() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])(?:s|season[\s._-]*)(\d{1,4})[\s._-]*(?:e|ep|episode[\s._-]*)(\d{1,4})")
+        Regex::new(r"(?i)(?:^|[^a-zA-Z0-9])(?:s|season[\s._-]*)(\d{1,4})[\s._-]*(?:e|ep|episode[\s._-]*)(\d{1,4})")
             .unwrap()
     })
 }
@@ -1284,7 +1298,12 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
             if !grp.is_empty() && !is_decorative_bracket_content(grp) {
                 out.release_group = grp.to_owned();
             }
-            out.season = Some(1);
+            if let Some(s) = extract_explicit_season(raw_title) {
+                out.season = Some(s);
+                out.season_explicit = true;
+            } else {
+                out.season = Some(1);
+            }
             out.episode = Some(ep);
             out.kind = Some(MediaKind::Anime);
             let cleaned_t = extract_primary_title(raw_title, out.year).unwrap_or_else(|| clean_title(raw_title));
@@ -1307,7 +1326,12 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
             if let Some(y) = y_opt {
                 out.year = Some(y);
             }
-            out.season = Some(1);
+            if let Some(s) = extract_explicit_season(raw_title) {
+                out.season = Some(s);
+                out.season_explicit = true;
+            } else {
+                out.season = Some(1);
+            }
             out.episode = Some(ep);
             out.kind = Some(MediaKind::Anime);
             let cleaned_t = extract_primary_title(raw_title, out.year).unwrap_or_else(|| clean_title(raw_title));
@@ -2349,7 +2373,7 @@ pub(crate) fn apply_tv_miniseries_part(parsed: &mut ParsedMedia, file_name: &str
         return;
     }
     let ext = lowercase_ext(file_name);
-    let stem = file_name.strip_suffix(&ext).unwrap_or(file_name).trim();
+    let stem = strip_ext_case_insensitive(file_name, &ext).trim();
     let Some(caps) = re_miniseries_part().captures(stem) else {
         return;
     };
@@ -2382,7 +2406,7 @@ pub(crate) fn apply_trailing_tv_episode(parsed: &mut ParsedMedia, file_name: &st
         return;
     }
     let ext = lowercase_ext(file_name);
-    let stem = file_name.strip_suffix(&ext).unwrap_or(file_name).trim();
+    let stem = strip_ext_case_insensitive(file_name, &ext).trim();
     if re_cjk_total_or_range_ep().is_match(stem)
         || re_cjk_episode_range().is_match(stem)
         || re_numeric_range().is_match(stem)
@@ -2860,7 +2884,20 @@ fn extract_title(base: &str, clean: &str, _season: i32, episode: i32, year: Opti
         }
     });
     let stripped = re_quality_token().replace_all(&stripped, " ");
-    let stripped = re_season_episode().replace_all(&stripped, " ");
+    let stripped = re_season_episode().replace_all(&stripped, |caps: &regex::Captures<'_>| {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        match full.chars().next() {
+            Some(c)
+                if !matches!(
+                    c,
+                    's' | 'S' | ' ' | '.' | '_' | '-' | '[' | '(' | '（' | '【'
+                ) =>
+            {
+                format!("{c} ")
+            }
+            _ => " ".to_owned(),
+        }
+    });
     let stripped = re_season_only().replace_all(&stripped, " ");
     let stripped = re_cjk_season_episode().replace_all(&stripped, " ");
     let stripped = re_cjk_episode().replace_all(&stripped, " ");
@@ -3033,8 +3070,23 @@ fn extract_primary_title(base: &str, year: Option<i32>) -> Option<String> {
 fn title_prefix(base: &str, year: Option<i32>) -> String {
     let base = strip_leading_prefix_tags(base);
     let mut cut = base.len();
+    if let Some(m) = re_season_episode().find(&base) {
+        let start = match m.as_str().chars().next() {
+            Some(c)
+                if !matches!(
+                    c,
+                    's' | 'S' | ' ' | '.' | '_' | '-' | '[' | '(' | '（' | '【'
+                ) =>
+            {
+                m.start() + c.len_utf8()
+            }
+            _ => m.start(),
+        };
+        if start < cut {
+            cut = start;
+        }
+    }
     for re in [
-        re_season_episode(),
         re_season_episode_no_e(),
         re_season_x_episode(),
         re_ordinal_season(),
@@ -4755,5 +4807,73 @@ mod tests {
         assert_eq!(ctx4.title, "Dr. Stone");
         assert_eq!(ctx4.season, Some(1));
         assert_eq!(ctx4.episode, Some(2));
+    }
+
+    #[test]
+    fn parses_cjk_attached_season_episode_and_anime_dash_explicit_season() {
+        // D3-P1-1: CJK directly attached to SxxExx without separator
+        let p_cjk = parse_media_filename("庆余年S02E01.mkv");
+        assert_eq!(p_cjk.title, "庆余年");
+        assert_eq!(p_cjk.season, Some(2));
+        assert_eq!(p_cjk.episode, Some(1));
+        assert!(p_cjk.season_explicit);
+
+        let p_cjk2 = parse_media_filename("凡人修仙传S01E12.2160p.WEB-DL.mkv");
+        assert_eq!(p_cjk2.title, "凡人修仙传");
+        assert_eq!(p_cjk2.season, Some(1));
+        assert_eq!(p_cjk2.episode, Some(12));
+
+        // D3-P1-2: re_anime_dash & re_year_anime_dash explicit season extraction
+        let a1 = parse_media_filename("[ANi] Frieren S02 - 01 [1080P][Baha][WEB-DL].mp4");
+        assert_eq!(a1.title, "Frieren");
+        assert_eq!(a1.season, Some(2));
+        assert!(a1.season_explicit);
+        assert_eq!(a1.episode, Some(1));
+
+        let a2 = parse_media_filename("[LoliHouse] 葬送的芙莉莲 第2季 - 01 [WebRip 1080p].mkv");
+        assert_eq!(a2.title, "葬送的芙莉莲");
+        assert_eq!(a2.season, Some(2));
+        assert!(a2.season_explicit);
+        assert_eq!(a2.episode, Some(1));
+
+        let a3 = parse_media_filename("Frieren S02 (2026) - 03 [1080p].mkv");
+        assert_eq!(a3.title, "Frieren");
+        assert_eq!(a3.year, Some(2026));
+        assert_eq!(a3.season, Some(2));
+        assert!(a3.season_explicit);
+        assert_eq!(a3.episode, Some(3));
+
+        let a4 = parse_media_filename("葬送的芙莉莲 第2季 (2026) - 04.mkv");
+        assert_eq!(a4.title, "葬送的芙莉莲");
+        assert_eq!(a4.year, Some(2026));
+        assert_eq!(a4.season, Some(2));
+        assert!(a4.season_explicit);
+        assert_eq!(a4.episode, Some(4));
+
+        // Plain anime dash without explicit season still defaults to season 1 (not explicit)
+        let a5 = parse_media_filename("[ANi] Frieren - 05 [1080P].mp4");
+        assert_eq!(a5.season, Some(1));
+        assert!(!a5.season_explicit);
+        assert_eq!(a5.episode, Some(5));
+    }
+
+    #[test]
+    fn strips_media_extensions_case_insensitively() {
+        // D3-P2-6: uppercase extensions must be stripped properly in sample/extra & trailing-ep helpers
+        assert!(is_ignored_sample_or_extra("Sample.MKV"));
+        assert!(is_ignored_sample_or_extra("Trailer.MP4"));
+        assert!(is_ignored_sample_or_extra("subtitle.SRT"));
+        assert!(is_extra_or_sample_video("Movie.Trailer.MKV"));
+        assert!(is_extra_or_sample_video("Show.Featurette.MP4"));
+
+        let mut p_miniseries = parse_media_filename("Chernobyl.Part.2.MKV");
+        apply_tv_miniseries_part(&mut p_miniseries, "Chernobyl.Part.2.MKV");
+        assert_eq!(p_miniseries.season, Some(1));
+        assert_eq!(p_miniseries.episode, Some(2));
+
+        let mut p_trailing = parse_media_filename("庆余年 05.MP4");
+        p_trailing.episode = None;
+        apply_trailing_tv_episode(&mut p_trailing, "庆余年 05.MP4");
+        assert_eq!(p_trailing.episode, Some(5));
     }
 }

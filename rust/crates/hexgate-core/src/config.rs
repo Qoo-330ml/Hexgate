@@ -1840,7 +1840,10 @@ pub struct GoNotificationConfig {
         alias = "channel_type"
     )]
     pub channel_type: String,
-    #[serde(default = "default_go_notification_events")]
+    #[serde(
+        default = "default_go_notification_events",
+        deserialize_with = "deserialize_go_notification_events"
+    )]
     pub events: Vec<String>,
     #[serde(default)]
     pub email: EmailNotificationConfig,
@@ -2288,9 +2291,9 @@ pub struct PaymentConfig {
     pub support_contact: String,
     #[serde(default)]
     pub xorpay: PaymentXorPayConfig,
-    #[serde(default = "default_payment_expire_seconds")]
+    #[serde(default)]
     pub default_expire_seconds: u64,
-    #[serde(default = "default_payment_query_interval_seconds")]
+    #[serde(default)]
     pub query_interval_seconds: u64,
     #[serde(default = "default_payment_order_pending_limit")]
     pub order_pending_limit: usize,
@@ -2313,8 +2316,8 @@ impl Default for PaymentConfig {
             provider: default_payment_provider(),
             support_contact: String::new(),
             xorpay: PaymentXorPayConfig::default(),
-            default_expire_seconds: default_payment_expire_seconds(),
-            query_interval_seconds: default_payment_query_interval_seconds(),
+            default_expire_seconds: 0,
+            query_interval_seconds: 0,
             order_pending_limit: default_payment_order_pending_limit(),
             rate_limit_per_ip_per_min: default_payment_rate_limit_per_ip(),
             min_amount_cents: default_payment_min_amount_cents(),
@@ -2366,6 +2369,30 @@ impl PaymentConfig {
             self.max_amount_cents
         }
     }
+
+    pub fn effective_expire_seconds(&self) -> u64 {
+        if self.xorpay.default_expire_seconds > 0
+            && self.xorpay.default_expire_seconds != default_payment_expire_seconds()
+        {
+            self.xorpay.effective_expire_seconds()
+        } else if self.default_expire_seconds > 0 {
+            self.default_expire_seconds.clamp(300, 7200)
+        } else {
+            self.xorpay.effective_expire_seconds()
+        }
+    }
+
+    pub fn effective_query_interval_seconds(&self) -> u64 {
+        if self.xorpay.query_interval_seconds > 0
+            && self.xorpay.query_interval_seconds != default_payment_query_interval_seconds()
+        {
+            self.xorpay.effective_query_interval_seconds()
+        } else if self.query_interval_seconds > 0 {
+            self.query_interval_seconds.clamp(15, 3600)
+        } else {
+            self.xorpay.effective_query_interval_seconds()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2390,7 +2417,7 @@ pub struct HexPoolConfig {
     pub callback_secret: String,
     #[serde(default)]
     pub publish_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_sync: bool,
     #[serde(default)]
     pub publish_driver: String,
@@ -2441,7 +2468,7 @@ impl Default for HexPoolConfig {
             callback_url: String::new(),
             callback_secret: String::new(),
             publish_enabled: false,
-            auto_sync: false,
+            auto_sync: true,
             publish_driver: String::new(),
             publish_mode: String::new(),
             publish_dirs: Vec::new(),
@@ -3135,24 +3162,28 @@ impl HexgateConfig {
         }
 
         // Sync payment expire/query intervals between PaymentConfig and PaymentXorPayConfig
-        if self.payment.xorpay.default_expire_seconds != default_payment_expire_seconds()
-            && self.payment.default_expire_seconds == default_payment_expire_seconds()
-        {
-            self.payment.default_expire_seconds = self.payment.xorpay.default_expire_seconds;
-        } else if self.payment.default_expire_seconds != default_payment_expire_seconds()
+        // without letting an unset top-level field shadow a customized xorpay value.
+        if self.payment.default_expire_seconds > 0
             && self.payment.xorpay.default_expire_seconds == default_payment_expire_seconds()
         {
             self.payment.xorpay.default_expire_seconds = self.payment.default_expire_seconds;
-        }
-        if self.payment.xorpay.query_interval_seconds != default_payment_query_interval_seconds()
-            && self.payment.query_interval_seconds == default_payment_query_interval_seconds()
+        } else if self.payment.xorpay.default_expire_seconds > 0
+            && self.payment.xorpay.default_expire_seconds != default_payment_expire_seconds()
+            && self.payment.default_expire_seconds == 0
         {
-            self.payment.query_interval_seconds = self.payment.xorpay.query_interval_seconds;
-        } else if self.payment.query_interval_seconds != default_payment_query_interval_seconds()
+            self.payment.default_expire_seconds = self.payment.xorpay.default_expire_seconds;
+        }
+        if self.payment.query_interval_seconds > 0
             && self.payment.xorpay.query_interval_seconds
                 == default_payment_query_interval_seconds()
         {
             self.payment.xorpay.query_interval_seconds = self.payment.query_interval_seconds;
+        } else if self.payment.xorpay.query_interval_seconds > 0
+            && self.payment.xorpay.query_interval_seconds
+                != default_payment_query_interval_seconds()
+            && self.payment.query_interval_seconds == 0
+        {
+            self.payment.query_interval_seconds = self.payment.xorpay.query_interval_seconds;
         }
     }
 
@@ -4593,6 +4624,15 @@ fn default_go_notification_events() -> Vec<String> {
     .into_iter()
     .map(str::to_owned)
     .collect()
+}
+fn deserialize_go_notification_events<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<String>>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_else(default_go_notification_events))
 }
 fn default_payment_provider() -> String {
     "xorpay".to_owned()
@@ -6101,5 +6141,109 @@ open_platform:
                 .extra
                 .contains_key("auto_rss_url")
         );
+    }
+
+    #[test]
+    fn hexpool_auto_sync_defaults_true_and_honors_explicit_false() {
+        assert!(HexPoolConfig::default().auto_sync);
+
+        let omitted: HexgateConfig = serde_yaml_ng::from_str("hexpool:\n  enabled: true\n").unwrap();
+        assert!(
+            omitted.hexpool.auto_sync,
+            "omitted hexpool.auto_sync must default to true for Go config parity"
+        );
+
+        let disabled: HexgateConfig =
+            serde_yaml_ng::from_str("hexpool:\n  enabled: true\n  auto_sync: false\n").unwrap();
+        assert!(!disabled.hexpool.auto_sync);
+    }
+
+    #[test]
+    fn go_notification_events_distinguishes_omitted_null_empty_and_explicit() {
+        let expected_default = default_go_notification_events();
+
+        // 1. Omitted -> default events
+        let omitted_yaml: GoNotificationConfig = serde_yaml_ng::from_str("enabled: true\n").unwrap();
+        assert_eq!(omitted_yaml.events, expected_default);
+        let omitted_json: GoNotificationConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(omitted_json.events, expected_default);
+
+        // 2. Explicit null -> default events
+        let null_yaml: GoNotificationConfig =
+            serde_yaml_ng::from_str("enabled: true\nevents: null\n").unwrap();
+        assert_eq!(null_yaml.events, expected_default);
+        let null_json: GoNotificationConfig =
+            serde_json::from_str(r#"{"enabled":true,"events":null}"#).unwrap();
+        assert_eq!(null_json.events, expected_default);
+
+        // 3. Explicit empty [] -> empty vec (mute all)
+        let empty_yaml: GoNotificationConfig =
+            serde_yaml_ng::from_str("enabled: true\nevents: []\n").unwrap();
+        assert!(empty_yaml.events.is_empty());
+        let empty_json: GoNotificationConfig =
+            serde_json::from_str(r#"{"enabled":true,"events":[]}"#).unwrap();
+        assert!(empty_json.events.is_empty());
+
+        // 4. Explicit subset -> exact subset
+        let subset_yaml: GoNotificationConfig =
+            serde_yaml_ng::from_str("enabled: true\nevents: [\"playback\"]\n").unwrap();
+        assert_eq!(subset_yaml.events, vec!["playback".to_owned()]);
+        let subset_json: GoNotificationConfig =
+            serde_json::from_str(r#"{"enabled":true,"events":["playback"]}"#).unwrap();
+        assert_eq!(subset_json.events, vec!["playback".to_owned()]);
+    }
+
+    #[test]
+    fn payment_config_effective_intervals_do_not_shadow_xorpay_values() {
+        // Default values
+        let def = PaymentConfig::default();
+        assert_eq!(def.effective_expire_seconds(), 1800);
+        assert_eq!(def.effective_query_interval_seconds(), 60);
+
+        // 1. Only xorpay.* customized in YAML (top-level omitted) -> xorpay wins even without normalize
+        let yaml_xorpay = r#"
+payment:
+  enabled: true
+  xorpay:
+    default_expire_seconds: 900
+    query_interval_seconds: 30
+"#;
+        let cfg_xorpay: HexgateConfig = serde_yaml_ng::from_str(yaml_xorpay).unwrap();
+        assert_eq!(cfg_xorpay.payment.default_expire_seconds, 0);
+        assert_eq!(cfg_xorpay.payment.query_interval_seconds, 0);
+        assert_eq!(cfg_xorpay.payment.effective_expire_seconds(), 900);
+        assert_eq!(cfg_xorpay.payment.effective_query_interval_seconds(), 30);
+
+        let mut cfg_xorpay_norm = cfg_xorpay.clone();
+        cfg_xorpay_norm.normalize_legacy_fields();
+        assert_eq!(cfg_xorpay_norm.payment.effective_expire_seconds(), 900);
+        assert_eq!(cfg_xorpay_norm.payment.effective_query_interval_seconds(), 30);
+        assert_eq!(cfg_xorpay_norm.payment.xorpay.default_expire_seconds, 900);
+        assert_eq!(cfg_xorpay_norm.payment.xorpay.query_interval_seconds, 30);
+
+        // 2. Only top-level customized (xorpay omitted) -> top-level fallback works and clamps
+        let yaml_top = r#"
+payment:
+  default_expire_seconds: 1200
+  query_interval_seconds: 45
+"#;
+        let mut cfg_top: HexgateConfig = serde_yaml_ng::from_str(yaml_top).unwrap();
+        assert_eq!(cfg_top.payment.effective_expire_seconds(), 1200);
+        assert_eq!(cfg_top.payment.effective_query_interval_seconds(), 45);
+        cfg_top.normalize_legacy_fields();
+        assert_eq!(cfg_top.payment.xorpay.default_expire_seconds, 1200);
+        assert_eq!(cfg_top.payment.xorpay.query_interval_seconds, 45);
+
+        // 3. Clamping bounds [300, 7200] and [15, 3600]
+        let clamped = PaymentConfig {
+            xorpay: PaymentXorPayConfig {
+                default_expire_seconds: 60,
+                query_interval_seconds: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(clamped.effective_expire_seconds(), 300);
+        assert_eq!(clamped.effective_query_interval_seconds(), 15);
     }
 }

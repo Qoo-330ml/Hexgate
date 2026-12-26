@@ -1744,14 +1744,19 @@ pub fn match_prepared_identity(
 
             // 4b. Short-alias guardrail (<= 2 CJK chars OR <= 4 ASCII chars):
             // Must have strict word boundary (exact normalized segment equality) AND year confirmation
-            // (external ID confirmation already short-circuited in step 3).
+            // (external ID confirmation already short-circuited in step 3). For TV shows with
+            // structural season/episode/pack markers, undated weekly releases (`parsed.year == 0`)
+            // or later-season years (`parsed.year >= media.year`) are allowed.
             if al.is_short {
                 let exact_boundary = seg_norm == al.norm;
-                let year_ok = if media.kind == "tv" {
-                    media.year > 0 && parsed.year > 0 && parsed.year >= media.year
-                } else {
-                    media.year > 0 && parsed.year == media.year
-                };
+                let mut year_ok = media.year > 0 && parsed.year == media.year;
+                if !year_ok
+                    && media.kind == "tv"
+                    && (parsed.season > 0 || !parsed.episodes.is_empty() || parsed.is_season_pack)
+                    && (parsed.year == 0 || (media.year > 0 && parsed.year >= media.year))
+                {
+                    year_ok = true;
+                }
                 if !exact_boundary || !year_ok {
                     short_alias_rejected = true;
                     continue;
@@ -2104,8 +2109,6 @@ pub fn match_candidate_to_pending_units(
         if !remapped_coords.is_empty() {
             let direct_hit = if parsed.season_explicit && cand_season == 0 {
                 ws == 0 && parsed.episodes.contains(&we)
-            } else if cand_season > 0 {
-                ws == cand_season && parsed.episodes.contains(&we)
             } else {
                 remapped_coords.iter().any(|&(ms, me)| ms == ws && me == we)
             };
@@ -2255,7 +2258,7 @@ mod tests {
         let r_id = match_candidate_identity(&up, &by_id, &parse_candidate(&by_id));
         assert!(r_id.matched && r_id.by_external_id);
 
-        // <=2 CJK chars ("三体") & <=4 ASCII ("Dune")
+        // <=2 CJK chars ("三体") & <=4 ASCII ("Silo")
         let santi = MediaIdentity {
             kind: "tv".into(),
             tmdb_id: 200001,
@@ -2263,11 +2266,18 @@ mod tests {
             year: 2023,
             ..Default::default()
         };
-        let santi_no_year = CandidateIdentityInput {
+        // Undated weekly TV episode WITH structural SxxExx marker is allowed (D3-P1-5)
+        let santi_weekly = CandidateIdentityInput {
             title: "三体.S01E01.2160p.WEB-DL.mkv".into(),
             ..Default::default()
         };
-        assert!(!match_candidate_identity(&santi, &santi_no_year, &parse_candidate(&santi_no_year)).matched);
+        assert!(match_candidate_identity(&santi, &santi_weekly, &parse_candidate(&santi_weekly)).matched);
+        // Markerless undated TV release MUST still be rejected
+        let santi_markerless = CandidateIdentityInput {
+            title: "三体.2160p.WEB-DL.mkv".into(),
+            ..Default::default()
+        };
+        assert!(!match_candidate_identity(&santi, &santi_markerless, &parse_candidate(&santi_markerless)).matched);
         let santi_embed = CandidateIdentityInput {
             title: "三体前传.2023.S01E01.2160p.WEB-DL.mkv".into(),
             ..Default::default()
@@ -2278,6 +2288,112 @@ mod tests {
             ..Default::default()
         };
         assert!(match_candidate_identity(&santi, &santi_ok, &parse_candidate(&santi_ok)).matched);
+
+        let silo = MediaIdentity {
+            kind: "tv".into(),
+            tmdb_id: 125988,
+            title: "羊毛战记".into(),
+            original_title: "Silo".into(),
+            year: 2023,
+            aliases: vec!["Silo".into()],
+            ..Default::default()
+        };
+        let silo_weekly = CandidateIdentityInput {
+            title: "Silo.S02E03.2160p.ATVP.WEB-DL.DDP5.1.H.265-GRP".into(),
+            ..Default::default()
+        };
+        assert!(match_candidate_identity(&silo, &silo_weekly, &parse_candidate(&silo_weekly)).matched);
+        let silo_markerless = CandidateIdentityInput {
+            title: "Silo.2160p.ATVP.WEB-DL.H.265-GRP".into(),
+            ..Default::default()
+        };
+        assert!(!match_candidate_identity(&silo, &silo_markerless, &parse_candidate(&silo_markerless)).matched);
+    }
+
+    #[test]
+    fn remaps_absolute_episodes_even_when_candidate_season_is_positive() {
+        // D3-P1-6: anime multi-season absolute numbering when parser assigns season = 1
+        let anime = MediaIdentity {
+            kind: "tv".into(),
+            tmdb_id: 209867,
+            title: "葬送的芙莉莲".into(),
+            original_title: "Frieren".into(),
+            year: 2023,
+            genre_ids: vec![TMDB_GENRE_ANIMATION],
+            aliases: vec!["Frieren".into()],
+            ..Default::default()
+        };
+        let seasons = vec![
+            MediaSeasonRow {
+                media_item_id: 1,
+                season_number: 1,
+                name: "Season 1".into(),
+                episode_count: 28,
+                air_date: "2023-09-29".into(),
+                ..Default::default()
+            },
+            MediaSeasonRow {
+                media_item_id: 1,
+                season_number: 2,
+                name: "Season 2".into(),
+                episode_count: 12,
+                air_date: "2026-01-16".into(),
+                ..Default::default()
+            },
+        ];
+        let now = Utc.with_ymd_and_hms(2026, 2, 1, 12, 0, 0).unwrap();
+        let pending = vec![SubscriptionWantedItemRow {
+            id: 201,
+            subscription_id: 1,
+            media_item_id: 1,
+            kind: "tv".into(),
+            season_number: 2,
+            episode_number: 1,
+            in_scope: true,
+            air_date: "2026-01-16".into(),
+            status: "wanted".into(),
+            search_attempts: 0,
+            current_file_path: String::new(),
+            current_storage_id: String::new(),
+            active_info_hash: String::new(),
+            emby_synced: false,
+            grabbed_at: None,
+            fulfilled_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+
+        // Explicit S01E29 (cand_season == 1 > 0) remaps via map_absolute_episode to S02E01
+        let cand_s01 = CandidateIdentityInput {
+            source_kind: "torrent".into(),
+            title: "Frieren.S01E29.1080p.WEB-DL.H265-GRP".into(),
+            ..Default::default()
+        };
+        let parsed_s01 = parse_candidate(&cand_s01);
+        assert_eq!(parsed_s01.season, 1);
+        assert_eq!(parsed_s01.episodes, vec![29]);
+        let id_s01 = match_candidate_identity(&anime, &cand_s01, &parsed_s01);
+        assert!(id_s01.matched);
+        let matched_s01 = match_candidate_to_pending_units(
+            now, "tv", 2023, &cand_s01, &parsed_s01, &id_s01, &seasons, &pending,
+        );
+        assert_eq!(matched_s01.len(), 1);
+        assert_eq!((matched_s01[0].season_number, matched_s01[0].episode_number), (2, 1));
+
+        // Anime dash `[Sub] Frieren - 29` (parsed season = 1, season_explicit = false) also maps to S02E01
+        let cand_dash = CandidateIdentityInput {
+            source_kind: "torrent".into(),
+            title: "[ANi] Frieren - 29 [1080P][WEB-DL].mp4".into(),
+            ..Default::default()
+        };
+        let parsed_dash = parse_candidate(&cand_dash);
+        let id_dash = match_candidate_identity(&anime, &cand_dash, &parsed_dash);
+        assert!(id_dash.matched);
+        let matched_dash = match_candidate_to_pending_units(
+            now, "tv", 2023, &cand_dash, &parsed_dash, &id_dash, &seasons, &pending,
+        );
+        assert_eq!(matched_dash.len(), 1);
+        assert_eq!((matched_dash[0].season_number, matched_dash[0].episode_number), (2, 1));
     }
 
     #[test]

@@ -357,6 +357,11 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
             ..Default::default()
         })
         .with_stop_verify_delay(Duration::from_millis(10));
+    monitor.update_monitor_config(EmbyMonitorConfig {
+        enabled: true,
+        action: "audit".into(),
+        ..Default::default()
+    });
 
     // 1. Repeated polling of same (session_id, item_id) must produce ONLY 1 row (P0-11)
     for _ in 0..4 {
@@ -2595,7 +2600,7 @@ async fn wave11_embymonitor_threshold_progress_preservation_title_and_oldest_kic
         "concurrent_stream must fire"
     );
     assert!(
-        all_alerts.iter().any(|a| a.risk_type == "concurrent_ip_exceeded"),
+        all_alerts.iter().any(|a| a.risk_type == "multi_ip"),
         "multi_ip must ALSO fire (no premature short-circuit) and trigger at 2 >= 2!"
     );
 

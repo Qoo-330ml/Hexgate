@@ -19,7 +19,8 @@ pub use generator::{
     StrmRunReport, StrmTaskCheckReport,
 };
 pub use incremental::{
-    is_strm_relevant_event_type, resolve_account_key, scoped_baseline_task_key, AccountSyncTarget,
+    is_strm_relevant_event_type, normalize_baseline_output_dir, resolve_account_key,
+    scoped_baseline_task_key, scoped_baseline_task_key_for_task, AccountSyncTarget,
     IncrementalReport, IncrementalStrmReport, IncrementalSyncer,
 };
 pub use notifier::{

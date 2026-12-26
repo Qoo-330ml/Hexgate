@@ -50,7 +50,7 @@ use hexgate_sources::ptadapter::{
     ExecutionInput, RuntimeOptions, SettingField, AI_GUIDE_MARKDOWN,
 };
 use hexgate_sources::ptcatalog::{self, DRIVER_CUSTOM_SCRIPT, DRIVER_MTEAM_API};
-use hexgate_sources::SearchQuery;
+use hexgate_sources::{SearchQuery, SourcePayload};
 use hexgate_strm::{
     resolve_account_key, resolve_effective_task_for_driver, scoped_baseline_task_key,
     StrmRunOptions,
@@ -62,7 +62,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, extract_bearer_header, AdminAuth};
-use crate::pluginhost::normalize_plugin_id;
+use crate::pluginhost::{normalize_plugin_id, RemoteSourceClient};
 use crate::routes::{api_err, api_ok};
 use crate::state::{AppState, HexPoolReceiveTaskResult};
 
@@ -1619,6 +1619,15 @@ async fn hexpool_published(
     }
 }
 
+fn is_generic_115_alias(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("115")
+        || trimmed.eq_ignore_ascii_case("p115")
+        || trimmed.eq_ignore_ascii_case("dual115")
+        || trimmed.eq_ignore_ascii_case("115open")
+}
+
 fn resolve_hexpool_scan_driver(
     state: &AppState,
     requested_driver: Option<&str>,
@@ -1633,13 +1642,18 @@ fn resolve_hexpool_scan_driver(
         if let Some(drv) = state.drivers.get(name) {
             return Some((name.to_owned(), drv));
         }
-        if let Some(d115) = state.pool115.driver_by_name(name) {
+        if let Some(d115) = state.resolve_115_driver_strict(name) {
             let eff_name = if d115.account_name().trim().is_empty() {
                 name.to_owned()
             } else {
                 d115.account_name().trim().to_owned()
             };
             return Some((eff_name, d115 as Arc<dyn StorageDriver>));
+        }
+        // Strict per-account resolution: never silently collapse an unavailable named 115
+        // account onto the primary/default 115 driver.
+        if !is_generic_115_alias(name) {
+            return None;
         }
     }
 
@@ -1662,6 +1676,128 @@ fn resolve_hexpool_scan_driver(
     None
 }
 
+fn is_115_strm_task_for_hexpool(
+    state: &AppState,
+    cfg: &hexgate_core::HexgateConfig,
+    task: &hexgate_core::config::StrmTaskConfig,
+) -> bool {
+    let st = task.storage_type.trim();
+    let sn = task.storage_name.trim();
+    if !is_generic_115_alias(st) {
+        return false;
+    }
+    is_generic_115_alias(sn)
+        || cfg
+            .cookies
+            .main_cookies
+            .iter()
+            .chain(cfg.cookies.guest_cookies.iter())
+            .any(|c| c.name.trim().eq_ignore_ascii_case(sn))
+        || cfg
+            .open_platform
+            .accounts
+            .iter()
+            .any(|a| a.name.trim().eq_ignore_ascii_case(sn))
+        || state
+            .drivers
+            .get(sn)
+            .is_some_and(|d| matches!(d.kind(), VfsKind::P115))
+        || state.pool115.driver_by_name(sn).is_some()
+}
+
+fn collect_hexpool_scan_roots_by_driver(
+    state: &AppState,
+    cfg: &hexgate_core::HexgateConfig,
+    driver_override: Option<&str>,
+    override_roots: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    fn push_unique_root(roots: &mut Vec<String>, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = hexgate_core::normalize_cloud_path(trimmed);
+        if !norm.is_empty() && !roots.iter().any(|r| r.eq_ignore_ascii_case(&norm)) {
+            roots.push(norm);
+        }
+    }
+
+    let req_drv = driver_override.map(str::trim).filter(|s| !s.is_empty());
+    let default_drv = req_drv
+        .map(str::to_owned)
+        .or_else(|| {
+            let p = cfg.hexpool.publish_driver.trim();
+            (!p.is_empty()).then(|| p.to_owned())
+        })
+        .unwrap_or_else(|| "115".to_owned());
+
+    let mut roots_by_driver: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if !override_roots.is_empty() {
+        let mut roots = Vec::new();
+        for r in override_roots {
+            push_unique_root(&mut roots, r);
+        }
+        if !roots.is_empty() {
+            roots_by_driver.insert(default_drv, roots);
+        }
+        return roots_by_driver;
+    }
+
+    let filter = HexPoolPurityFilter::from_config(&cfg.hexpool);
+
+    for task in &cfg.strm.tasks {
+        if task.hexpool_exclude || task.path.trim().is_empty() {
+            continue;
+        }
+        if !is_115_strm_task_for_hexpool(state, cfg, task) {
+            continue;
+        }
+        let drv_key = if !task.storage_name.trim().is_empty() {
+            task.storage_name.trim().to_owned()
+        } else {
+            default_drv.clone()
+        };
+        if let Some(req) = req_drv {
+            let matches_req = drv_key.eq_ignore_ascii_case(req)
+                || (is_generic_115_alias(req) && is_generic_115_alias(&drv_key));
+            if !matches_req {
+                continue;
+            }
+        }
+        let norm_path = hexgate_core::normalize_cloud_path(&task.path);
+        if !filter.is_excluded_dir(&norm_path) {
+            let canonical_key = roots_by_driver
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&drv_key))
+                .cloned()
+                .unwrap_or(drv_key);
+            push_unique_root(
+                roots_by_driver.entry(canonical_key).or_default(),
+                &norm_path,
+            );
+        }
+    }
+
+    roots_by_driver.retain(|_, v| !v.is_empty());
+
+    if roots_by_driver.is_empty() {
+        let mut dirs = Vec::new();
+        for dir in &cfg.hexpool.publish_dirs {
+            let norm_path = hexgate_core::normalize_cloud_path(dir);
+            if !filter.is_excluded_dir(&norm_path) {
+                push_unique_root(&mut dirs, &norm_path);
+            }
+        }
+        if !dirs.is_empty() {
+            roots_by_driver.insert(default_drv, dirs);
+        }
+    }
+
+    roots_by_driver
+}
+
+#[cfg(test)]
 fn collect_hexpool_scan_roots(
     cfg: &hexgate_core::HexgateConfig,
     override_roots: &[String],
@@ -1820,12 +1956,13 @@ async fn run_hexpool_scan_and_sync_inner(
     let cfg = state.config.read().clone();
     state.services.hexpool.update_config(cfg.hexpool.clone()).await;
 
-    let roots = collect_hexpool_scan_roots(&cfg, roots_override);
+    let roots_by_driver =
+        collect_hexpool_scan_roots_by_driver(state, &cfg, driver_override, roots_override);
 
     // P1-38 + P1-39: When effective share roots are empty (either no 115 STRM paths configured
     // or all paths excluded by `exclude_dirs`), perform a full unpublish locally and on the
     // remote gateway (without 500/1000-row truncation) instead of re-publishing stale rows.
-    if roots.is_empty() {
+    if roots_by_driver.is_empty() {
         let driver_filter = driver_override.map(str::trim).unwrap_or("");
         let mut report = HexPoolScanReport {
             driver_name: if driver_filter.is_empty() {
@@ -1912,7 +2049,105 @@ async fn run_hexpool_scan_and_sync_inner(
         return Ok(format_hexpool_scan_response(&report, 0, 0, synced_remote));
     }
 
-    let Some((driver_name, driver)) = resolve_hexpool_scan_driver(state, driver_override) else {
+    let gateway_configured =
+        !cfg.hexpool.pool_url.trim().is_empty() && !cfg.hexpool.node_token.trim().is_empty();
+
+    // Sync latest HexPoolConfig immediately before calling `scan_and_sync_driver` so
+    // `purity_filter()` sees the current `exclude_samples` / `min_file_size_mb` / `exclude_dirs`.
+    state
+        .services
+        .hexpool
+        .update_config(cfg.hexpool.clone())
+        .await;
+
+    let mut combined_report = HexPoolScanReport::default();
+    let mut scan_reports: Vec<HexPoolScanReport> = Vec::new();
+    let mut scanned_drivers: HashSet<String> = HashSet::new();
+    let mut active_driver_keys: HashSet<String> = HashSet::new();
+    let mut scanned_driver_names: Vec<String> = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_updated = 0usize;
+    let mut any_driver_resolved = false;
+    let mut succeeded_drivers = 0usize;
+    let mut first_scan_err: Option<String> = None;
+
+    for (req_drv_name, roots) in &roots_by_driver {
+        active_driver_keys.insert(req_drv_name.trim().to_ascii_lowercase());
+        let Some((resolved_name, driver)) =
+            resolve_hexpool_scan_driver(state, Some(req_drv_name.as_str()))
+        else {
+            continue;
+        };
+        any_driver_resolved = true;
+        active_driver_keys.insert(resolved_name.trim().to_ascii_lowercase());
+        scanned_drivers.insert(req_drv_name.trim().to_ascii_lowercase());
+        scanned_drivers.insert(resolved_name.trim().to_ascii_lowercase());
+
+        let before_shas: HashSet<String> = state
+            .store
+            .list_all_hexpool_published_files(&resolved_name, false)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.sha1.trim().to_ascii_uppercase())
+            .collect();
+
+        match state
+            .services
+            .hexpool
+            .scan_and_sync_driver(&resolved_name, driver, roots, delete_stale)
+            .await
+        {
+            Ok(rep) => {
+                succeeded_drivers += 1;
+                let after_rows = state
+                    .store
+                    .list_all_hexpool_published_files(&resolved_name, true)
+                    .await
+                    .unwrap_or_default();
+                let added = after_rows
+                    .iter()
+                    .filter(|r| !before_shas.contains(&r.sha1.trim().to_ascii_uppercase()))
+                    .count();
+                let updated = rep.upserted.saturating_sub(added);
+
+                total_added += added;
+                total_updated += updated;
+                combined_report.scanned += rep.scanned;
+                combined_report.pure_matched += rep.pure_matched;
+                combined_report.upserted += rep.upserted;
+                combined_report.skipped += rep.skipped;
+                combined_report.stale_pruned += rep.stale_pruned;
+                combined_report.gateway_upserted += rep.gateway_upserted;
+                combined_report.gateway_revoked += rep.gateway_revoked;
+                for (reason, cnt) in &rep.skipped_reasons {
+                    *combined_report
+                        .skipped_reasons
+                        .entry(reason.clone())
+                        .or_insert(0) += cnt;
+                }
+                combined_report.errors.extend(rep.errors.iter().cloned());
+                if !scanned_driver_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&rep.driver_name))
+                {
+                    scanned_driver_names.push(rep.driver_name.clone());
+                }
+                scan_reports.push(rep);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if first_scan_err.is_none() {
+                    first_scan_err = Some(msg.clone());
+                }
+                combined_report
+                    .errors
+                    .push(format!("{resolved_name}: {msg}"));
+            }
+        }
+    }
+
+    if !any_driver_resolved {
         // Fallback when no 115 storage driver is mounted: sync ALL already-indexed enabled rows
         // (P1-39: no 500-row truncation).
         let enabled_rows = state
@@ -1950,55 +2185,103 @@ async fn run_hexpool_scan_and_sync_inner(
             }
         }
         return Ok(resp);
+    }
+
+    if succeeded_drivers == 0
+        && let Some(err_msg) = first_scan_err
+    {
+        return Err((StatusCode::BAD_GATEWAY, err_msg));
+    }
+
+    // D5-P1-2: Prune published rows belonging to removed 115 drivers that no longer have any
+    // configured STRM task roots, and revoke unreferenced SHA1s on the gateway (parity with
+    // `scheduler::run_hexpool_sync_once` and Go `reconcileRemovedDrivers`).
+    if delete_stale && driver_override.is_none() && roots_override.is_empty() {
+        let all_existing_rows = state
+            .store
+            .list_all_hexpool_published_files("", false)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut orphan_rows_by_driver: BTreeMap<String, Vec<HexPoolPublishedFileRow>> =
+            BTreeMap::new();
+        for row in all_existing_rows {
+            let drv_key = row.driver_name.trim().to_ascii_lowercase();
+            if !drv_key.is_empty()
+                && !active_driver_keys.contains(&drv_key)
+                && !scanned_drivers.contains(&drv_key)
+            {
+                orphan_rows_by_driver
+                    .entry(row.driver_name.clone())
+                    .or_default()
+                    .push(row);
+            }
+        }
+        if !orphan_rows_by_driver.is_empty() {
+            let mut revoke_candidates: Vec<(i64, String)> = Vec::new();
+            for (orphan_drv, rows) in orphan_rows_by_driver {
+                for r in &rows {
+                    if r.enabled && !r.user_disabled {
+                        let sha = r.sha1.trim().to_ascii_uppercase();
+                        if !sha.is_empty() {
+                            revoke_candidates.push((r.id, sha));
+                        }
+                    }
+                }
+                let pruned = state
+                    .store
+                    .delete_hexpool_published_files_not_in_keys(&orphan_drv, &[])
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                combined_report.stale_pruned += pruned as usize;
+            }
+            if gateway_configured && !revoke_candidates.is_empty() {
+                let ids: Vec<i64> = revoke_candidates.iter().map(|(id, _)| *id).collect();
+                let shas: Vec<String> = revoke_candidates.iter().map(|(_, s)| s.clone()).collect();
+                let still_held = state
+                    .store
+                    .find_other_enabled_hexpool_sha1s(&shas, &ids)
+                    .await
+                    .unwrap_or_default();
+                let mut seen_revoke = HashSet::new();
+                let revoke_sha1s: Vec<String> = shas
+                    .into_iter()
+                    .filter(|s| !still_held.contains(s) && seen_revoke.insert(s.clone()))
+                    .collect();
+                if !revoke_sha1s.is_empty() {
+                    let gateway = HexPoolGatewayClient::from_config(&cfg.hexpool);
+                    for chunk in revoke_sha1s.chunks(hexgate_services::hexpool::MAX_BATCH_SIZE) {
+                        match gateway.unpublish_batch(chunk).await {
+                            Ok(r) => combined_report.gateway_revoked += r.deleted,
+                            Err(e) => combined_report
+                                .errors
+                                .push(format!("gateway unpublish removed drivers: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    combined_report.driver_name = if scanned_driver_names.is_empty() {
+        driver_override.unwrap_or("115").to_owned()
+    } else {
+        scanned_driver_names.join(",")
     };
 
-    let before_shas: HashSet<String> = state
-        .store
-        .list_all_hexpool_published_files(&driver_name, false)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.sha1.trim().to_ascii_uppercase())
-        .collect();
+    let synced_remote = combined_report.gateway_upserted > 0
+        || combined_report.gateway_revoked > 0
+        || (cfg.hexpool.enabled && gateway_configured && combined_report.errors.is_empty());
 
-    // Sync latest HexPoolConfig immediately before calling `scan_and_sync_driver` so
-    // `purity_filter()` sees the current `exclude_samples` / `min_file_size_mb` / `exclude_dirs`.
-    state
-        .services
-        .hexpool
-        .update_config(cfg.hexpool.clone())
-        .await;
-
-    let report = state
-        .services
-        .hexpool
-        .scan_and_sync_driver(&driver_name, driver, &roots, delete_stale)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-
-    let after_rows = state
-        .store
-        .list_all_hexpool_published_files(&driver_name, true)
-        .await
-        .unwrap_or_default();
-    let added = after_rows
-        .iter()
-        .filter(|r| !before_shas.contains(&r.sha1.trim().to_ascii_uppercase()))
-        .count();
-    let updated = report.upserted.saturating_sub(added);
-    let synced_remote = report.gateway_upserted > 0
-        || report.gateway_revoked > 0
-        || (cfg.hexpool.enabled
-            && !cfg.hexpool.pool_url.trim().is_empty()
-            && !cfg.hexpool.node_token.trim().is_empty()
-            && report.errors.is_empty());
-
-    Ok(format_hexpool_scan_response(
-        &report,
-        added,
-        updated,
+    let mut resp = format_hexpool_scan_response(
+        &combined_report,
+        total_added,
+        total_updated,
         synced_remote,
-    ))
+    );
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("scan_reports".into(), json!(scan_reports));
+    }
+    Ok(resp)
 }
 
 fn extract_scan_params(raw: &Value) -> (Option<String>, Vec<String>, bool) {
@@ -2214,6 +2497,43 @@ async fn hexpool_toggle_published(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    // D5-P1-4 (Go `SetPublishedUserDisabled` parity): Sync to HexPool gateway FIRST when
+    // configured; abort without mutating local DB if gateway fails to prevent split-brain.
+    let hp_cfg = state.config.read().hexpool.clone();
+    if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
+        let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
+        if next_enabled {
+            if let Err(e) = gateway
+                .publish_batch(&[ResourceMetadata::from(&existing)])
+                .await
+            {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("同步恢复共享至 HexPool 网关失败，未修改本地状态: {e}"),
+                );
+            }
+        } else if !existing.sha1.trim().is_empty() {
+            let still_held = match state
+                .store
+                .find_other_enabled_hexpool_sha1s(std::slice::from_ref(&existing.sha1), &[id])
+                .await
+            {
+                Ok(set) => set,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            if !still_held.contains(&existing.sha1.trim().to_ascii_uppercase())
+                && let Err(e) = gateway
+                    .unpublish_batch(std::slice::from_ref(&existing.sha1))
+                    .await
+            {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("同步下架至 HexPool 网关失败，未修改本地状态: {e}"),
+                );
+            }
+        }
+    }
+
     if let Err(e) = state
         .store
         .set_hexpool_published_user_disabled(id, !next_enabled)
@@ -2236,28 +2556,6 @@ async fn hexpool_toggle_published(
         .ok()
         .flatten()
         .unwrap_or(existing);
-
-    // Best-effort sync enable/disable to remote gateway without blocking local state
-    let hp_cfg = state.config.read().hexpool.clone();
-    if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
-        let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
-        if next_enabled {
-            let _ = gateway
-                .publish_batch(&[ResourceMetadata::from(&updated)])
-                .await;
-        } else if !updated.sha1.trim().is_empty() {
-            let still_held = state
-                .store
-                .find_other_enabled_hexpool_sha1s(std::slice::from_ref(&updated.sha1), &[id])
-                .await
-                .unwrap_or_default();
-            if !still_held.contains(&updated.sha1.trim().to_ascii_uppercase()) {
-                let _ = gateway
-                    .unpublish_batch(std::slice::from_ref(&updated.sha1))
-                    .await;
-            }
-        }
-    }
 
     let msg = if next_enabled {
         "已恢复共享并同步至 HexPool"
@@ -2291,6 +2589,35 @@ async fn hexpool_delete_published(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    // D5-P1-4 (Go `SetPublishedUserDisabled` parity): Revoke on HexPool gateway FIRST when
+    // configured and no other enabled row holds the same SHA1; abort without mutating local DB on
+    // gateway error.
+    if !existing.sha1.trim().is_empty() {
+        let hp_cfg = state.config.read().hexpool.clone();
+        if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
+            let still_held = match state
+                .store
+                .find_other_enabled_hexpool_sha1s(std::slice::from_ref(&existing.sha1), &[id])
+                .await
+            {
+                Ok(set) => set,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            if !still_held.contains(&existing.sha1.trim().to_ascii_uppercase()) {
+                let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
+                if let Err(e) = gateway
+                    .unpublish_batch(std::slice::from_ref(&existing.sha1))
+                    .await
+                {
+                    return api_err(
+                        StatusCode::BAD_GATEWAY,
+                        format!("同步下架至 HexPool 网关失败，未修改本地状态: {e}"),
+                    );
+                }
+            }
+        }
+    }
+
     // Soft-disable with `user_disabled = true` instead of hard-deleting so the next scan
     // never immediately re-publishes this file (Go deleteHexPoolPublishedHandler parity).
     if let Err(e) = state
@@ -2299,23 +2626,6 @@ async fn hexpool_delete_published(
         .await
     {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-
-    if !existing.sha1.trim().is_empty() {
-        let still_held = state
-            .store
-            .find_other_enabled_hexpool_sha1s(std::slice::from_ref(&existing.sha1), &[id])
-            .await
-            .unwrap_or_default();
-        if !still_held.contains(&existing.sha1.trim().to_ascii_uppercase()) {
-            let hp_cfg = state.config.read().hexpool.clone();
-            if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
-                let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
-                let _ = gateway
-                    .unpublish_batch(std::slice::from_ref(&existing.sha1))
-                    .await;
-            }
-        }
     }
 
     let updated = state
@@ -2484,7 +2794,12 @@ async fn enqueue_hexpool_receive_pipelines(
     let mut job_ids = Vec::new();
 
     for (idx, outcome) in res.outcomes.iter().enumerate() {
-        if outcome.status != "success" && outcome.status != "existed" {
+        // D5-P1-3 (Go `receiveFile` parity): Only trigger auto-organize pipeline for newly
+        // transferred files (`status == "success"`), never for already-existing (`"existed"`) items.
+        if outcome.existed
+            || outcome.status.eq_ignore_ascii_case("existed")
+            || !outcome.status.eq_ignore_ascii_case("success")
+        {
             continue;
         }
         let meta = items_meta.get(idx).cloned().unwrap_or_default();
@@ -5146,7 +5461,8 @@ async fn pt_rss_run(
             Ok(mut feed_items) => {
                 fetched_sites += 1;
                 feed_items.truncate(max_per_site);
-                total_fetched += feed_items.len();
+                let site_count = feed_items.len();
+                total_fetched += site_count;
                 let mut site_new = 0usize;
                 for it in feed_items {
                     let key = pt_rss_item_dedupe_key(&it);
@@ -5159,7 +5475,7 @@ async fn pt_rss_run(
                     }
                 }
                 entry.last_fetch_at = now_iso.clone();
-                entry.last_item_count = total_fetched.min(max_per_site);
+                entry.last_item_count = site_count;
                 entry.last_new_count = site_new;
                 entry.last_status = "ok".into();
                 entry.last_error.clear();
@@ -8946,6 +9262,157 @@ fn build_anime_source_for_downloader_submit(
     .ok()
 }
 
+fn build_remote_source_instance_json(
+    inst: &PluginInstanceConfig,
+    id: &str,
+    plugin_id: &str,
+    global_proxy: &str,
+) -> Value {
+    let effective_proxy = {
+        let p = plugin_extra_str(inst, "proxy_url");
+        if !p.is_empty() {
+            p
+        } else {
+            let p2 = plugin_extra_str(inst, "proxy");
+            if !p2.is_empty() {
+                p2
+            } else {
+                global_proxy.trim().to_owned()
+            }
+        }
+    };
+    let mut extra_map = match serde_json::to_value(&inst.extra) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    if !effective_proxy.is_empty()
+        && !extra_map.contains_key("proxy_url")
+        && !extra_map.contains_key("proxy")
+    {
+        extra_map.insert("proxy_url".to_owned(), Value::String(effective_proxy));
+    }
+    json!({
+        "id": id,
+        "name": inst.name,
+        "type": plugin_id,
+        "enabled": inst.enabled,
+        "base_url": inst.base_url,
+        "username": inst.username,
+        "password": inst.password,
+        "token": inst.token,
+        "root_path": inst.root_path,
+        "stream_mode": inst.stream_mode,
+        "insecure_tls": inst.insecure_tls,
+        "extra": Value::Object(extra_map),
+    })
+}
+
+fn resolve_external_uds_source_for_payload(
+    state: &AppState,
+    cfg: &hexgate_core::HexgateConfig,
+    source_id: &str,
+    download_url: &str,
+    global_proxy: &str,
+) -> Option<RemoteSourceClient> {
+    let sid = source_id.trim();
+    let host_policy = Some(Arc::new(state.services.filemanager.host_policies().clone()));
+
+    // 1. Prefer registered live source in `state.sources` when `source_id` is supplied.
+    if !sid.is_empty()
+        && let Some(src_entry) = state.sources.get(sid)
+    {
+        let src = src_entry.value().clone();
+        let plugin_id = normalize_plugin_id(src.kind());
+        if let Some(ext) = state.plugin_host.get_running_plugin(&plugin_id)
+            && ext.category == "source"
+        {
+            let inst_id = if src.id().trim().is_empty() {
+                sid.to_owned()
+            } else {
+                src.id().trim().to_owned()
+            };
+            let cfg_json = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id.eq_ignore_ascii_case(&inst_id) || i.name.eq_ignore_ascii_case(sid))
+                .map(|inst| build_remote_source_instance_json(inst, &inst_id, &plugin_id, global_proxy))
+                .unwrap_or_else(|| json!({ "id": inst_id, "type": plugin_id }));
+            return Some(RemoteSourceClient::new(
+                state.plugin_host.clone(),
+                &plugin_id,
+                inst_id,
+                cfg_json,
+                host_policy,
+            ));
+        }
+    }
+
+    // 2. Fallback to matched enabled plugin instance backed by a running external UDS source plugin.
+    if let Some(inst) = find_plugin_instance_for_downloader_submit(cfg, sid, download_url) {
+        let plugin_id = normalize_plugin_id(&inst.plugin_type);
+        if let Some(ext) = state.plugin_host.get_running_plugin(&plugin_id)
+            && ext.category == "source"
+        {
+            let inst_id = if inst.id.trim().is_empty() {
+                inst.name.trim().to_owned()
+            } else {
+                inst.id.trim().to_owned()
+            };
+            let cfg_json =
+                build_remote_source_instance_json(inst, &inst_id, &plugin_id, global_proxy);
+            return Some(RemoteSourceClient::new(
+                state.plugin_host.clone(),
+                &plugin_id,
+                inst_id,
+                cfg_json,
+                host_policy,
+            ));
+        }
+    }
+
+    None
+}
+
+fn convert_source_payload_to_downloader_payload(
+    payload: SourcePayload,
+    label: &str,
+) -> hexgate_core::Result<DownloaderFetchedPayload> {
+    if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty() {
+        let mag = if !payload.magnet.trim().is_empty() {
+            payload.magnet
+        } else {
+            payload.url
+        };
+        return Ok(DownloaderFetchedPayload::Magnet {
+            info_hash: if !payload.info_hash.trim().is_empty() {
+                payload.info_hash
+            } else {
+                extract_magnet_info_hash(&mag).unwrap_or_default()
+            },
+            url: mag,
+        });
+    }
+    if !payload.payload_b64.trim().is_empty() {
+        let bytes = decode_base64_bytes(&payload.payload_b64)
+            .map_err(|e| HexError::Parse(format!("{label}返回的种子 Base64 载荷无效: {e}")))?;
+        let meta = parse_torrent_metadata(&bytes)?;
+        return Ok(DownloaderFetchedPayload::Torrent { bytes, meta });
+    }
+    if payload.url.trim().to_ascii_lowercase().starts_with("magnet:?") {
+        let mag = payload.url.trim().to_owned();
+        return Ok(DownloaderFetchedPayload::Magnet {
+            info_hash: if !payload.info_hash.trim().is_empty() {
+                payload.info_hash
+            } else {
+                extract_magnet_info_hash(&mag).unwrap_or_default()
+            },
+            url: mag,
+        });
+    }
+    Err(HexError::Parse(format!("{label}返回的种子载荷为空")))
+}
+
 async fn fetch_downloader_torrent_payload(
     state: &AppState,
     source_id: &str,
@@ -8964,7 +9431,24 @@ async fn fetch_downloader_torrent_payload(
     let global_proxy = cfg.system.proxy.trim().to_owned();
     let state_dir = state.data_dir().join("plugins").join("state");
 
-    // 1. Prefer authoritative plugin-level fetch (handles M-Team API, site cookies, announcement confirm)
+    // 0. D4-P1-7: Prefer registered external UDS source plugins (`/v1/instances/{id}/source/payload`)
+    //    FIRST before falling back to ephemeral built-in PT/Anime builders or generic HTTP fetch.
+    if let Some(remote_src) =
+        resolve_external_uds_source_for_payload(state, &cfg, source_id, trimmed, &global_proxy)
+    {
+        match remote_src
+            .fetch_torrent_payload(external_id, trimmed, false)
+            .await
+        {
+            Ok(payload) => {
+                return convert_source_payload_to_downloader_payload(payload, "外置源插件");
+            }
+            Err(HexError::Unsupported(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    // 1. Prefer authoritative built-in plugin-level fetch (handles M-Team API, site cookies, announcement confirm)
     if let Some(inst) = find_plugin_instance_for_downloader_submit(&cfg, source_id, trimmed) {
         let kind = inst.plugin_type.trim().to_ascii_lowercase();
         if matches!(kind.as_str(), "pt" | "torznab")
@@ -8972,54 +9456,17 @@ async fn fetch_downloader_torrent_payload(
                 build_pt_source_for_downloader_submit(state, inst, &state_dir, &global_proxy)
         {
             let payload = pt.fetch_torrent_payload(trimmed, external_id).await?;
-            if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty() {
-                let mag = if !payload.magnet.trim().is_empty() {
-                    payload.magnet
-                } else {
-                    payload.url
-                };
-                return Ok(DownloaderFetchedPayload::Magnet {
-                    info_hash: if !payload.info_hash.trim().is_empty() {
-                        payload.info_hash
-                    } else {
-                        extract_magnet_info_hash(&mag).unwrap_or_default()
-                    },
-                    url: mag,
-                });
-            }
-            if payload.payload_b64.trim().is_empty() {
-                return Err(HexError::Parse("PT 插件返回的种子载荷为空".into()));
-            }
-            let bytes = decode_base64_bytes(&payload.payload_b64)
-                .map_err(|e| HexError::Parse(format!("PT 插件返回的种子 Base64 载荷无效: {e}")))?;
-            let meta = parse_torrent_metadata(&bytes)?;
-            return Ok(DownloaderFetchedPayload::Torrent { bytes, meta });
+            return convert_source_payload_to_downloader_payload(payload, "PT 插件");
         }
         if matches!(kind.as_str(), "anime" | "rss" | "mikan" | "nyaa" | "dmhy")
             && let Some(anime) = build_anime_source_for_downloader_submit(inst, &global_proxy)
         {
             let payload = anime.fetch_torrent_payload(trimmed).await?;
-            if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty() {
-                let mag = if !payload.magnet.trim().is_empty() {
-                    payload.magnet
-                } else {
-                    payload.url
-                };
-                return Ok(DownloaderFetchedPayload::Magnet {
-                    info_hash: if !payload.info_hash.trim().is_empty() {
-                        payload.info_hash
-                    } else {
-                        extract_magnet_info_hash(&mag).unwrap_or_default()
-                    },
-                    url: mag,
-                });
-            }
-            if !payload.payload_b64.trim().is_empty() {
-                let bytes = decode_base64_bytes(&payload.payload_b64).map_err(|e| {
-                    HexError::Parse(format!("番剧源返回的种子 Base64 载荷无效: {e}"))
-                })?;
-                let meta = parse_torrent_metadata(&bytes)?;
-                return Ok(DownloaderFetchedPayload::Torrent { bytes, meta });
+            if payload.kind.eq_ignore_ascii_case("magnet")
+                || !payload.magnet.trim().is_empty()
+                || !payload.payload_b64.trim().is_empty()
+            {
+                return convert_source_payload_to_downloader_payload(payload, "番剧源");
             }
         }
     }
@@ -9143,11 +9590,17 @@ async fn submit_url_to_downloader(
 
     let is_mteam = lower.starts_with("mteam-id://");
     let is_http = lower.starts_with("http://") || lower.starts_with("https://");
-    if from_payload_token || is_mteam || is_http {
+    let has_external_uds_source = {
+        let cfg = state.config_snapshot();
+        resolve_external_uds_source_for_payload(state, &cfg, source_id, trimmed, &cfg.system.proxy)
+            .is_some()
+    };
+    if from_payload_token || is_mteam || is_http || has_external_uds_source {
         let is_authoritative_pt = {
             let cfg = state.config_snapshot();
             from_payload_token
                 || is_mteam
+                || has_external_uds_source
                 || find_plugin_instance_for_downloader_submit(&cfg, source_id, trimmed).is_some_and(
                     |inst| {
                         matches!(
@@ -14565,7 +15018,54 @@ mod tests {
         }
         assert_eq!(task_snap["running"], false, "task_snap={task_snap}");
         assert_eq!(task_snap["succeeded"], 1, "task_snap={task_snap}");
+        assert_eq!(task_snap["results"][0]["existed"], true, "task_snap={task_snap}");
 
+        // D5-P1-3: `existed` receive outcomes must NOT trigger auto-organize pipeline jobs.
+        assert!(
+            state
+                .store
+                .list_media_pipeline_jobs(20)
+                .await
+                .unwrap()
+                .is_empty(),
+            "existed receive outcome must not enqueue a media pipeline job"
+        );
+
+        // Fresh rapid-transfer `success` outcome DOES enqueue a locked MediaPipelineJobRow.
+        let created_ids = enqueue_hexpool_receive_pipelines(
+            &state,
+            &[HexPoolReceiveItemMeta {
+                sha1: recv_sha1.into(),
+                file_size: 2147483648_i64,
+                file_name: "Inception.2010.2160p.mkv".into(),
+                receive_dir: "/HexPoolInbox".into(),
+                media_type: "movie".into(),
+                tmdb_id: 27205,
+                tmdb_title: "Inception".into(),
+                tmdb_year: 2010,
+                ..Default::default()
+            }],
+            &ReceiveBatchResult {
+                total: 1,
+                succeeded: 1,
+                existed: 0,
+                failed: 0,
+                outcomes: vec![hexgate_services::ReceiveItemOutcome {
+                    sha1: recv_sha1.into(),
+                    file_name: "Inception.2010.2160p.mkv".into(),
+                    status: "success".into(),
+                    existed: false,
+                    pick_code: "pc_recv_1".into(),
+                    error_message: String::new(),
+                    latency_ms: 12,
+                }],
+            },
+            "main115",
+            "/HexPoolInbox",
+            Some(true),
+        )
+        .await;
+        assert_eq!(created_ids.len(), 1);
         let jobs = state.store.list_media_pipeline_jobs(20).await.unwrap();
         assert_eq!(jobs.len(), 1);
         let job = &jobs[0];
@@ -18055,5 +18555,869 @@ function download(ctx) {
         assert_eq!(st3, StatusCode::OK, "res3={res3}");
         assert_eq!(added_bytes.lock().len(), 2);
         assert_eq!(added_urls.lock().as_slice(), &[redirect_magnet.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn wave19_d5_p1_2_manual_hexpool_sync_preserves_multi_account_roots_and_prunes_removed_drivers()
+    {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let upserted_shas = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let revoked_shas = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let up_srv = upserted_shas.clone();
+        let rev_srv = revoked_shas.clone();
+
+        let mock_gw = Router::new()
+            .route(
+                "/hexpool/v1/resources/batch-upsert",
+                post(move |Json(body): Json<Value>| {
+                    let up = up_srv.clone();
+                    async move {
+                        let shas: Vec<String> = body["items"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v["sha1"].as_str())
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let n = shas.len();
+                        up.lock().extend(shas);
+                        Json(json!({ "upserted": n, "skipped": 0 }))
+                    }
+                }),
+            )
+            .route(
+                "/hexpool/v1/resources/batch-delete",
+                post(move |Json(body): Json<Value>| {
+                    let rev = rev_srv.clone();
+                    async move {
+                        let shas: Vec<String> = body["sha1s"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let n = shas.len();
+                        rev.lock().extend(shas);
+                        Json(json!({ "deleted": n }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_gw).await;
+        });
+
+        let sha_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let sha_b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let sha_shared = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+        let sha_removed = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+
+        // Seed published rows for a removed 115 account (one unique SHA1 + one shared with acct-a)
+        for (sha, name, pc) in [
+            (sha_removed, "Removed.Movie.2023.1080p.mkv", "pc_rem_1"),
+            (sha_shared, "Shared.Movie.2024.1080p.mkv", "pc_rem_2"),
+        ] {
+            state
+                .store
+                .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                    id: 0,
+                    driver_name: "115-removed".into(),
+                    sha1: sha.into(),
+                    file_size: 200 * 1024 * 1024,
+                    file_name: name.into(),
+                    file_path: format!("/Old/{name}"),
+                    pick_code: pc.into(),
+                    media_type: "movie".into(),
+                    tmdb_id: 0,
+                    tmdb_title: name.into(),
+                    tmdb_year: 2024,
+                    season: 0,
+                    episode: 0,
+                    quality: "1080P".into(),
+                    source: "WEB-DL".into(),
+                    video_codec: "HEVC".into(),
+                    publish_origin: "scan".into(),
+                    enabled: true,
+                    user_disabled: false,
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // Configure two distinct 115 accounts' STRM roots + remote gateway
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = true;
+            next.hexpool.pool_url = format!("http://{gw_addr}");
+            next.hexpool.node_id = "node_multi".into();
+            next.hexpool.node_token = "tok_multi".into();
+            next.hexpool.min_file_size_mb = 50;
+            next.strm.tasks.push(StrmTaskConfig {
+                name: "AcctA Movies".into(),
+                storage_type: "115".into(),
+                storage_name: "115-acct-a".into(),
+                path: "/MoviesA".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            next.strm.tasks.push(StrmTaskConfig {
+                name: "AcctB Series".into(),
+                storage_type: "115".into(),
+                storage_name: "115-acct-b".into(),
+                path: "/SeriesB".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // Mount separate mock 115 drivers for each account after persist_config
+        state.drivers.register(
+            "115-acct-a",
+            Arc::new(Mock115ScanDriver {
+                account: "115-acct-a".into(),
+                files: vec![
+                    VfsFile {
+                        id: "fa1".into(),
+                        name: "Dune.2021.2160p.mkv".into(),
+                        path: "/MoviesA/Dune.2021.2160p.mkv".into(),
+                        size: 250 * 1024 * 1024,
+                        is_dir: false,
+                        pick_code: "pc_a_1".into(),
+                        sha1: sha_a.into(),
+                        ..Default::default()
+                    },
+                    VfsFile {
+                        id: "fa2".into(),
+                        name: "Shared.Movie.2024.1080p.mkv".into(),
+                        path: "/MoviesA/Shared.Movie.2024.1080p.mkv".into(),
+                        size: 200 * 1024 * 1024,
+                        is_dir: false,
+                        pick_code: "pc_a_2".into(),
+                        sha1: sha_shared.into(),
+                        ..Default::default()
+                    },
+                ],
+            }),
+        );
+        state.drivers.register(
+            "115-acct-b",
+            Arc::new(Mock115ScanDriver {
+                account: "115-acct-b".into(),
+                files: vec![VfsFile {
+                    id: "fb1".into(),
+                    name: "Show.S01E01.1080p.mkv".into(),
+                    path: "/SeriesB/Show.S01E01.1080p.mkv".into(),
+                    size: 180 * 1024 * 1024,
+                    is_dir: false,
+                    pick_code: "pc_b_1".into(),
+                    sha1: sha_b.into(),
+                    ..Default::default()
+                }],
+            }),
+        );
+
+        let (st, scan) = call_json(&app, "POST", "/api/hexpool/sync", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "scan={scan}");
+        assert_eq!(scan["scanned"], 3, "both 115 accounts must be scanned: {scan}");
+        assert_eq!(scan["upserted"], 3, "all 3 files across 2 accounts upserted: {scan}");
+        assert_eq!(
+            scan["removed"], 2,
+            "removed driver's 2 stale rows must be pruned: {scan}"
+        );
+        assert_eq!(
+            scan["scan_reports"].as_array().map(Vec::len),
+            Some(2),
+            "must emit per-driver scan reports: {scan}"
+        );
+
+        let acct_a_rows = state
+            .store
+            .list_all_hexpool_published_files("115-acct-a", true)
+            .await
+            .unwrap();
+        let acct_b_rows = state
+            .store
+            .list_all_hexpool_published_files("115-acct-b", true)
+            .await
+            .unwrap();
+        let removed_rows = state
+            .store
+            .list_all_hexpool_published_files("115-removed", false)
+            .await
+            .unwrap();
+        assert_eq!(acct_a_rows.len(), 2, "acct-a must keep its 2 files");
+        assert_eq!(acct_b_rows.len(), 1, "acct-b must keep its 1 file under 115-acct-b");
+        assert_eq!(acct_b_rows[0].sha1, sha_b);
+        assert!(
+            removed_rows.is_empty(),
+            "removed driver rows must be pruned locally"
+        );
+
+        let rev = revoked_shas.lock().clone();
+        assert_eq!(
+            rev,
+            vec![sha_removed.to_owned()],
+            "must revoke only unreferenced SHA1 from removed driver, not SHA1 still held by acct-a"
+        );
+        let up = upserted_shas.lock().clone();
+        assert!(up.contains(&sha_a.to_owned()));
+        assert!(up.contains(&sha_b.to_owned()));
+        assert!(up.contains(&sha_shared.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn wave19_d5_p1_3_hexpool_receive_skips_auto_pipeline_when_existed() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let sha_existed = "1111111111111111111111111111111111111111";
+        let sha_fresh = "2222222222222222222222222222222222222222";
+
+        let mock_115 = Router::new()
+            .route(
+                "/files/getid",
+                get(|| async { Json(json!({ "state": true, "id": "9300" })) }),
+            )
+            .route(
+                "/files/list",
+                get(move || async move {
+                    Json(json!({
+                        "state": true,
+                        "count": 1,
+                        "data": [
+                            { "fid": "f_ex", "n": "AlreadyHere.2024.1080p.mkv", "s": 200_000_000_i64, "pc": "pc_ex", "sha": sha_existed }
+                        ]
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_115).await;
+        });
+        let base = format!("http://{addr}");
+
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.auto_pipeline = true;
+            next.organizer.tasks.push(OrganizerTaskConfig {
+                name: "Cloud Org".into(),
+                enabled: true,
+                task_type: "cloud".into(),
+                source_path: "/HexPoolInbox".into(),
+                auto_generate_strm: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let cookies_cfg = CookiesConfig {
+            main_cookies: vec![CookieAccount {
+                name: "main115".into(),
+                cookie: "UID=60086_A1_1700000000; CID=c6; SEID=s6".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+        let drv115 = state.pool115.primary_driver().unwrap();
+        drv115.client().set_api_endpoints(ApiEndpoints {
+            dir_name_2_cid: format!("{base}/files/getid"),
+            file_list: format!("{base}/files/list"),
+            ..Default::default()
+        });
+
+        // 1. HTTP POST /api/hexpool/receive?sync=1 with auto_pipeline=true on an existing SHA1
+        let (st, rx) = call_json(
+            &app,
+            "POST",
+            "/api/hexpool/receive?sync=1",
+            Some(&tok),
+            Some(json!({
+                "sha1": sha_existed,
+                "file_name": "AlreadyHere.2024.1080p.mkv",
+                "file_size": 200_000_000_i64,
+                "receive_dir": "/HexPoolInbox",
+                "media_type": "movie",
+                "tmdb_id": 99901,
+                "tmdb_title": "Already Here",
+                "auto_pipeline": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rx={rx}");
+        assert_eq!(rx["existed"], 1);
+        assert!(
+            state
+                .store
+                .list_media_pipeline_jobs(20)
+                .await
+                .unwrap()
+                .is_empty(),
+            "POST /api/hexpool/receive must NOT enqueue auto-organize pipeline when outcome.status == existed"
+        );
+
+        // 2. Mixed batch ["existed", "success"] -> ONLY "success" enqueues a pipeline job
+        let job_ids = enqueue_hexpool_receive_pipelines(
+            &state,
+            &[
+                HexPoolReceiveItemMeta {
+                    sha1: sha_existed.into(),
+                    file_size: 200_000_000_i64,
+                    file_name: "AlreadyHere.2024.1080p.mkv".into(),
+                    media_type: "movie".into(),
+                    tmdb_id: 99901,
+                    tmdb_title: "Already Here".into(),
+                    ..Default::default()
+                },
+                HexPoolReceiveItemMeta {
+                    sha1: sha_fresh.into(),
+                    file_size: 300_000_000_i64,
+                    file_name: "FreshMovie.2024.2160p.mkv".into(),
+                    media_type: "movie".into(),
+                    tmdb_id: 99902,
+                    tmdb_title: "Fresh Movie".into(),
+                    ..Default::default()
+                },
+            ],
+            &ReceiveBatchResult {
+                total: 2,
+                succeeded: 2,
+                existed: 1,
+                failed: 0,
+                outcomes: vec![
+                    hexgate_services::ReceiveItemOutcome {
+                        sha1: sha_existed.into(),
+                        file_name: "AlreadyHere.2024.1080p.mkv".into(),
+                        status: "existed".into(),
+                        existed: true,
+                        pick_code: "pc_ex".into(),
+                        error_message: String::new(),
+                        latency_ms: 5,
+                    },
+                    hexgate_services::ReceiveItemOutcome {
+                        sha1: sha_fresh.into(),
+                        file_name: "FreshMovie.2024.2160p.mkv".into(),
+                        status: "success".into(),
+                        existed: false,
+                        pick_code: "pc_new".into(),
+                        error_message: String::new(),
+                        latency_ms: 15,
+                    },
+                ],
+            },
+            "main115",
+            "/HexPoolInbox",
+            Some(true),
+        )
+        .await;
+        assert_eq!(job_ids.len(), 1);
+        let jobs = state.store.list_media_pipeline_jobs(20).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].tmdb_id, 99902);
+        assert_eq!(jobs[0].canonical_title, "Fresh Movie");
+    }
+
+    #[tokio::test]
+    async fn wave19_d5_p1_4_hexpool_published_toggle_and_delete_abort_on_gateway_error() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let upsert_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let up_srv = upsert_hits.clone();
+        let del_srv = delete_hits.clone();
+
+        let failing_gw = Router::new()
+            .route(
+                "/hexpool/v1/resources/batch-upsert",
+                post(move || {
+                    let c = up_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "gateway upsert down" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/hexpool/v1/resources/batch-delete",
+                post(move || {
+                    let c = del_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "gateway delete down" })),
+                        )
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, failing_gw).await;
+        });
+
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = true;
+            next.hexpool.pool_url = format!("http://{gw_addr}");
+            next.hexpool.node_id = "node_fail".into();
+            next.hexpool.node_token = "tok_fail".into();
+            state.persist_config(None, next).unwrap();
+        }
+
+        let row_enabled = state
+            .store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115".into(),
+                sha1: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE".into(),
+                file_size: 200 * 1024 * 1024,
+                file_name: "Enabled.Movie.2024.1080p.mkv".into(),
+                file_path: "/Movies/Enabled.Movie.2024.1080p.mkv".into(),
+                pick_code: "pc_en_1".into(),
+                media_type: "movie".into(),
+                tmdb_id: 2001,
+                tmdb_title: "Enabled Movie".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "1080P".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "scan".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let row_disabled = state
+            .store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115".into(),
+                sha1: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".into(),
+                file_size: 200 * 1024 * 1024,
+                file_name: "Disabled.Movie.2024.1080p.mkv".into(),
+                file_path: "/Movies/Disabled.Movie.2024.1080p.mkv".into(),
+                pick_code: "pc_dis_1".into(),
+                media_type: "movie".into(),
+                tmdb_id: 2002,
+                tmdb_title: "Disabled Movie".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "1080P".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "scan".into(),
+                enabled: false,
+                user_disabled: true,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .set_hexpool_published_user_disabled(row_disabled.id, true)
+            .await
+            .unwrap();
+
+        // 1. PUT disable with failing gateway -> returns 502 and leaves DB row enabled=true, user_disabled=false
+        let (st1, body1) = call_json(
+            &app,
+            "PUT",
+            &format!("/api/hexpool/published/{}", row_enabled.id),
+            Some(&tok),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::BAD_GATEWAY, "body1={body1}");
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
+        let after1 = state
+            .store
+            .get_hexpool_published_file(row_enabled.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after1.enabled, "local DB must remain enabled after gateway disable failure");
+        assert!(
+            !after1.user_disabled,
+            "local DB must remain user_disabled=false after gateway disable failure"
+        );
+
+        // 2. PUT re-enable with failing gateway -> returns 502 and leaves DB row enabled=false, user_disabled=true
+        let (st2, body2) = call_json(
+            &app,
+            "PUT",
+            &format!("/api/hexpool/published/{}", row_disabled.id),
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::BAD_GATEWAY, "body2={body2}");
+        assert_eq!(upsert_hits.load(Ordering::SeqCst), 1);
+        let after2 = state
+            .store
+            .get_hexpool_published_file(row_disabled.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !after2.enabled,
+            "local DB must remain enabled=false after gateway re-enable failure"
+        );
+        assert!(
+            after2.user_disabled,
+            "local DB must remain user_disabled=true after gateway re-enable failure"
+        );
+
+        // 3. DELETE with failing gateway -> returns 502 and leaves DB row enabled=true, user_disabled=false
+        let (st3, body3) = call_json(
+            &app,
+            "DELETE",
+            &format!("/api/hexpool/published/{}", row_enabled.id),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::BAD_GATEWAY, "body3={body3}");
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 2);
+        let after3 = state
+            .store
+            .get_hexpool_published_file(row_enabled.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after3.enabled, "local DB must remain enabled after gateway delete failure");
+        assert!(
+            !after3.user_disabled,
+            "local DB must remain user_disabled=false after gateway delete failure"
+        );
+    }
+
+    #[cfg(unix)]
+    fn encode_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave19_d4_p1_7_downloader_submit_invokes_external_uds_source_payload_rpc() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let (torrent_bytes, expected_hash) = hexgate_sources::bencode::build_probe_torrent(
+            "Wave19.UDS.External.Source.2025.1080p",
+            16 * 1024,
+            &[hexgate_sources::bencode::ProbeTorrentFile {
+                name: "movie.mkv".into(),
+                payload: hexgate_sources::bencode::build_probe_file_payload("wave19uds", 0, 16 * 1024),
+            }],
+        );
+        let payload_b64 = encode_base64_for_test(&torrent_bytes);
+        let expected_hash_srv = expected_hash.clone();
+
+        let rpc_calls = Arc::new(parking_lot::Mutex::new(Vec::<(String, String, String)>::new()));
+        let rpc_calls_srv = rpc_calls.clone();
+
+        let uds_router = Router::new()
+            .route(
+                "/v1/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "plugin_id": "mockextsrc",
+                        "api_version": "vfs.v1",
+                        "boot_id": "boot-wave19-1",
+                        "instances": 1
+                    }))
+                }),
+            )
+            .route(
+                "/v1/manifest",
+                get(|| async {
+                    Json(json!({
+                        "id": "mockextsrc",
+                        "category": "source",
+                        "display_name": "Mock External Source",
+                        "version": "1.0.0",
+                        "api_version": "vfs.v1",
+                        "capabilities": ["source_search", "source_payload"]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/instances/{id}",
+                put(|Path(id): Path<String>, Json(_cfg): Json<Value>| async move {
+                    Json(json!({ "ok": true, "instance_id": id }))
+                }),
+            )
+            .route(
+                "/v1/instances/{id}/source/payload",
+                post(
+                    move |Path(id): Path<String>,
+                          Json(req): Json<crate::pluginhost::PluginSourcePayloadRequest>| {
+                        let calls = rpc_calls_srv.clone();
+                        let b64 = payload_b64.clone();
+                        let hash = expected_hash_srv.clone();
+                        async move {
+                            calls.lock().push((id, req.external_id, req.download_url));
+                            Json(json!({
+                                "kind": "torrent",
+                                "payload_b64": b64,
+                                "info_hash": hash
+                            }))
+                        }
+                    },
+                ),
+            );
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let sock_tmp = tempfile::tempdir_in(base).unwrap();
+        let sock_path = sock_tmp.path().join("w19_src.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind mock source UDS");
+        let uds_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, uds_router).await;
+        });
+
+        state
+            .plugin_host
+            .attach_socket("mockextsrc", &sock_path)
+            .await
+            .expect("attach external source UDS");
+
+        {
+            let mut next = state.config.read().clone();
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "ext-src-1".into(),
+                plugin_type: "mockextsrc".into(),
+                category: "source".into(),
+                name: "External Source 1".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+        assert!(
+            state.sources.contains_key("ext-src-1"),
+            "external UDS source instance must be registered in state.sources"
+        );
+
+        let added_bytes = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+        let added_urls = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        state.downloaders.insert(
+            "qb-uds".into(),
+            Arc::new(BytesRecordingDownloader {
+                id: "qb-uds".into(),
+                added_bytes: added_bytes.clone(),
+                added_urls: added_urls.clone(),
+            }),
+        );
+
+        let ext_url = "https://uds-only-tracker.invalid/dl/999.torrent";
+        let (st, res) = call_json(
+            &app,
+            "POST",
+            "/api/downloaders/qb-uds/submit",
+            Some(&tok),
+            Some(json!({
+                "source_id": "ext-src-1",
+                "external_id": "ext-item-999",
+                "url": ext_url
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "res={res}");
+        assert_eq!(
+            res["info_hash"].as_str().unwrap().to_ascii_lowercase(),
+            expected_hash.to_ascii_lowercase()
+        );
+        assert_eq!(
+            rpc_calls.lock().as_slice(),
+            &[(
+                "ext-src-1".to_owned(),
+                "ext-item-999".to_owned(),
+                ext_url.to_owned(),
+            )],
+            "external UDS source plugin /v1/instances/{{id}}/source/payload RPC must be invoked"
+        );
+        assert_eq!(added_bytes.lock().len(), 1);
+        assert_eq!(added_bytes.lock()[0], torrent_bytes);
+        assert!(added_urls.lock().is_empty());
+
+        uds_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave19_d4_p2_4_pt_rss_run_records_per_site_item_count() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let mock_rss = Router::new()
+            .route(
+                "/rss-a.xml",
+                get(|| async {
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <rss version="2.0">
+                      <channel>
+                        <title>SiteA</title>
+                        <item>
+                          <title>Movie.A1.2024.1080p.WEB-DL</title>
+                          <guid>https://site-a.local/details.php?id=1</guid>
+                          <link>https://site-a.local/details.php?id=1</link>
+                          <enclosure url="https://site-a.local/download.php?id=1" length="1000000000" type="application/x-bittorrent"/>
+                        </item>
+                        <item>
+                          <title>Movie.A2.2024.1080p.WEB-DL</title>
+                          <guid>https://site-a.local/details.php?id=2</guid>
+                          <link>https://site-a.local/details.php?id=2</link>
+                          <enclosure url="https://site-a.local/download.php?id=2" length="1000000000" type="application/x-bittorrent"/>
+                        </item>
+                        <item>
+                          <title>Movie.A3.2024.1080p.WEB-DL</title>
+                          <guid>https://site-a.local/details.php?id=3</guid>
+                          <link>https://site-a.local/details.php?id=3</link>
+                          <enclosure url="https://site-a.local/download.php?id=3" length="1000000000" type="application/x-bittorrent"/>
+                        </item>
+                      </channel>
+                    </rss>"#
+                }),
+            )
+            .route(
+                "/rss-b.xml",
+                get(|| async {
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <rss version="2.0">
+                      <channel>
+                        <title>SiteB</title>
+                        <item>
+                          <title>Movie.B1.2024.2160p.WEB-DL</title>
+                          <guid>https://site-b.local/details.php?id=9</guid>
+                          <link>https://site-b.local/details.php?id=9</link>
+                          <enclosure url="https://site-b.local/download.php?id=9" length="2000000000" type="application/x-bittorrent"/>
+                        </item>
+                      </channel>
+                    </rss>"#
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_rss).await;
+        });
+        let base = format!("http://{addr}");
+
+        {
+            let mut next = state.config.read().clone();
+            let mut extra_a = BTreeMap::new();
+            extra_a.insert("site_id".into(), serde_yaml_ng::Value::String("site_a".into()));
+            extra_a.insert(
+                "rss_url".into(),
+                serde_yaml_ng::Value::String(format!("{base}/rss-a.xml")),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-site-a".into(),
+                name: "Site A".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: base.clone(),
+                extra: extra_a,
+                ..Default::default()
+            });
+
+            let mut extra_b = BTreeMap::new();
+            extra_b.insert("site_id".into(), serde_yaml_ng::Value::String("site_b".into()));
+            extra_b.insert(
+                "rss_url".into(),
+                serde_yaml_ng::Value::String(format!("{base}/rss-b.xml")),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-site-b".into(),
+                name: "Site B".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: base,
+                extra: extra_b,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let (st, run_res) = call_json(
+            &app,
+            "POST",
+            "/api/pt/rss/run",
+            Some(&tok),
+            Some(json!({ "discover_missing": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "run_res={run_res}");
+        assert_eq!(run_res["summary"]["fetched_sites"], 2);
+        assert_eq!(run_res["summary"]["total_fetched"], 4);
+
+        let sites = run_res["sites"].as_array().expect("sites array");
+        let site_a = sites
+            .iter()
+            .find(|s| s["instance_id"] == "pt-site-a")
+            .expect("site A status");
+        let site_b = sites
+            .iter()
+            .find(|s| s["instance_id"] == "pt-site-b")
+            .expect("site B status");
+        assert_eq!(site_a["last_item_count"], 3, "site_a={site_a}");
+        assert_eq!(
+            site_b["last_item_count"], 1,
+            "site B must record its own per-site item count (1), not cumulative total_fetched (4): {site_b}"
+        );
+
+        let (st_get, status_res) =
+            call_json(&app, "GET", "/api/pt/rss/status", Some(&tok), None).await;
+        assert_eq!(st_get, StatusCode::OK);
+        let status_b = status_res["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["instance_id"] == "pt-site-b")
+            .unwrap();
+        assert_eq!(status_b["last_item_count"], 1);
     }
 }

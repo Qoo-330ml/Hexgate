@@ -41,9 +41,10 @@ pub use tmdb::{
 
 // New Go-parity module exports
 pub use confidence::{
-    assess_match_confidence, evaluate_match_sanity, infer_match_confidence, MatchReviewAssessment,
-    CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_HISTORY, CONFIDENCE_LOCKED,
-    CONFIDENCE_LOW, CONFIDENCE_TITLE_YEAR, CONFIDENCE_TMDB_EXACT,
+    assess_match_confidence, assess_match_confidence_with_tmdb_configured, evaluate_match_sanity,
+    infer_match_confidence, MatchReviewAssessment, CONFIDENCE_CORRECTION,
+    CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_HISTORY, CONFIDENCE_LOCKED, CONFIDENCE_LOW,
+    CONFIDENCE_TITLE_YEAR, CONFIDENCE_TMDB_EXACT,
 };
 pub use direct_plan::{
     plan_direct_targets, DirectTargetFile, DirectTargetInput, DirectTargetPlan,

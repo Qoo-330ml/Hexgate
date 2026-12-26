@@ -1423,9 +1423,9 @@ impl StorageDriver for AlipanDriver {
 
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
         let drive_id = self.ensure_drive_id().await?;
-        for (raw_id, new_name) in renames {
-            let clean = validate_entry_name(new_name)?;
-            let fid = self.normalize_ref_to_id(raw_id).await?;
+        for (raw_id, new_name) in crate::dual115::sort_rename_keys_deepest_first(renames) {
+            let clean = validate_entry_name(&new_name)?;
+            let fid = self.normalize_ref_to_id(&raw_id).await?;
             self.api_post(
                 "/adrive/v1.0/openFile/update",
                 json!({

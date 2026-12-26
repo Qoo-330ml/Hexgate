@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
+use dashmap::DashMap;
 use hexgate_core::crypto_util::{hash_portal_password, verify_portal_password};
 use hexgate_core::{EmbyConfig, HexError, Result};
 use hexgate_db::{EmbyUserAccountRow, Store};
@@ -572,6 +573,7 @@ pub struct AdjustGranulesRequest {
 pub struct EconomyService {
     store: Store,
     emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
+    unban_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl EconomyService {
@@ -579,6 +581,7 @@ impl EconomyService {
         Self {
             store,
             emby_cfg: Arc::new(RwLock::new(None)),
+            unban_locks: Arc::new(DashMap::new()),
         }
     }
 
@@ -586,7 +589,15 @@ impl EconomyService {
         Self {
             store,
             emby_cfg: Arc::new(RwLock::new(Some(emby_cfg))),
+            unban_locks: Arc::new(DashMap::new()),
         }
+    }
+
+    fn user_unban_lock(&self, emby_user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.unban_locks
+            .entry(emby_user_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn configure_emby(&self, emby_cfg: EmbyConfig) {
@@ -1349,12 +1360,72 @@ impl EconomyService {
             return Err(HexError::InvalidInput("invalid item cost_granules".into()));
         }
 
-        // Unban pack delegates to the strict `self_unban_with_params` flow so Emby failures
-        // atomically refund deducted points and keep the active ban intact (D5-P1-7).
+        // Unban pack delegates to the atomic 3-phase flow so Emby failures
+        // atomically refund deducted points, release stock, and keep the active ban intact (D5-P1-7).
         if pre_item.item_type == ITEM_TYPE_UNBAN_PACK {
             return self
                 .redeem_unban_pack(emby_user_id, &pre_item, &eco_cfg)
                 .await;
+        }
+
+        // D5-P1-8: If renewing a grace-banned user while Emby is configured, verify eligibility
+        // and re-enable on Emby BEFORE deducting points or clearing the local ban so an Emby
+        // failure never silently locks out a paying/redeeming user.
+        let mut emby_already_enabled = false;
+        let pre_is_renew = matches!(pre_item.item_type.as_str(), "renew" | ITEM_TYPE_RENEW_DAYS);
+        if pre_is_renew
+            && let Some(client) = self.emby_client()
+        {
+            let pre_ban: Option<(String,)> = sqlx::query_as(
+                "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
+            )
+            .bind(emby_user_id)
+            .fetch_optional(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if let Some((ref reason,)) = pre_ban
+                && reason == BAN_REASON_EXPIRED_GRACE
+            {
+                let pre_acct: Option<(i64, bool)> = sqlx::query_as(
+                    "SELECT granules, never_expires FROM emby_user_accounts WHERE emby_user_id = ?",
+                )
+                .bind(emby_user_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                let (bal_check, never_exp_check) = pre_acct
+                    .ok_or_else(|| HexError::InvalidInput("insufficient granules".into()))?;
+                if never_exp_check {
+                    return Err(HexError::InvalidInput(
+                        "您的账号已是永久有效，无需兑换续费天数".into(),
+                    ));
+                }
+                if bal_check < pre_item.cost_granules {
+                    return Err(HexError::InvalidInput("insufficient granules".into()));
+                }
+                if pre_item.stock > 0 && pre_item.sold >= pre_item.stock {
+                    return Err(HexError::InvalidInput("shop item out of stock".into()));
+                }
+                if pre_item.per_user_limit > 0 {
+                    let (used_cnt,): (i64,) = sqlx::query_as(
+                        "SELECT COUNT(*) FROM points_redeem_orders WHERE emby_user_id = ? AND item_id = ? AND status IN ('done', 'active', 'reverted')",
+                    )
+                    .bind(emby_user_id)
+                    .bind(&pre_item.id)
+                    .fetch_one(self.store.pool())
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
+                    if used_cnt >= pre_item.per_user_limit {
+                        return Err(HexError::InvalidInput(
+                            "per-user redemption limit reached".into(),
+                        ));
+                    }
+                }
+                enable_emby_user_with_retry(&client, emby_user_id)
+                    .await
+                    .map_err(|e| HexError::Other(format!("恢复 Emby 账号失败: {e}")))?;
+                emby_already_enabled = true;
+            }
         }
 
         let mut tx = self.store.begin_immediate().await?;
@@ -1687,8 +1758,21 @@ impl EconomyService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
-        if need_enable_emby && let Some(client) = self.emby_client() {
-            let _ = client.set_user_disabled(emby_user_id, false).await;
+        if need_enable_emby
+            && !emby_already_enabled
+            && let Some(client) = self.emby_client()
+            && let Err(e) = enable_emby_user_with_retry(&client, emby_user_id).await
+        {
+            let reactivate_ts = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                "UPDATE emby_user_ban_states SET active = 1, cleared_at = NULL, updated_at = ? WHERE emby_user_id = ? AND reason = ?",
+            )
+            .bind(&reactivate_ts)
+            .bind(emby_user_id)
+            .bind(BAN_REASON_EXPIRED_GRACE)
+            .execute(self.store.pool())
+            .await;
+            return Err(HexError::Other(format!("恢复 Emby 账号失败: {e}")));
         }
 
         let order = PointsRedeemOrderRow {
@@ -1706,10 +1790,15 @@ impl EconomyService {
         Ok((order, balance))
     }
 
-    /// Strict Go-parity `unban_pack` shop redemption (Go `internal/economy/shop.go:513-539`):
-    /// validates stock/per-user limit, delegates to `self_unban_with_params` (which atomically
-    /// refunds points and keeps `emby_user_ban_states.active = 1` if Emby re-enable fails),
-    /// and only records the redeem order & increments `sold` after Emby + DB unban succeed.
+    /// Strict Go-parity `unban_pack` shop redemption (D5-P1-7):
+    /// 1. Acquires per-user async lock and opens a SQLite `BEGIN IMMEDIATE` reservation tx that
+    ///    atomically checks active grace ban, enforces `per_user_limit`, reserves `stock` via
+    ///    conditional `UPDATE ... WHERE stock <= 0 OR sold < stock`, deducts `cost_granules`, and
+    ///    inserts a `'pending'` order row.
+    /// 2. Calls remote Emby `set_user_disabled(uid, false)` outside the DB transaction.
+    /// 3. On Emby failure (or concurrent ban clear), runs a compensating immediate tx that refunds
+    ///    points, releases reserved `sold`, deletes the `'pending'` order, and keeps ban active.
+    /// 4. On success, atomically clears the ban, extends `expires_at`, and marks order `'done'`.
     async fn redeem_unban_pack(
         &self,
         emby_user_id: &str,
@@ -1720,91 +1809,137 @@ impl EconomyService {
         if uid.is_empty() {
             return Err(HexError::InvalidInput("emby_user_id is required".into()));
         }
-        if item.stock > 0 && item.sold >= item.stock {
-            return Err(HexError::InvalidInput("shop item out of stock".into()));
-        }
-        if item.per_user_limit > 0 {
+
+        let user_lock = self.user_unban_lock(uid);
+        let _user_guard = user_lock.lock().await;
+
+        let now_reserve = Utc::now().to_rfc3339();
+        let op_id = format!("unban_{}", Uuid::now_v7().simple());
+        let order_id = format!("rdm_{}", Uuid::now_v7().simple());
+
+        // Phase 1: Atomic reservation transaction (ban check + per_user_limit + stock + points + pending order)
+        let mut tx = self.store.begin_immediate().await?;
+
+        let fresh_item: PointsShopItemRow = sqlx::query_as(
+            "SELECT id, name, description, item_type, cost_granules, duration_days, ip_delta, group_id, valid_days, stock, sold, per_user_limit, badge, features_json, enabled, sort_order, created_at, updated_at FROM points_shop_items WHERE id = ? AND deleted_at IS NULL AND enabled = 1",
+        )
+        .bind(&item.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?
+        .ok_or_else(|| HexError::NotFound(format!("shop item not found: {}", item.id)))?;
+
+        let active_grace_ban: Option<(String,)> = sqlx::query_as(
+            "SELECT emby_user_name FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 AND reason = ? LIMIT 1",
+        )
+        .bind(uid)
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        let Some((ban_user_name,)) = active_grace_ban else {
+            return Err(HexError::InvalidInput(
+                "self-unban is only permitted for accounts banned due to expired grace period"
+                    .into(),
+            ));
+        };
+
+        if fresh_item.per_user_limit > 0 {
             let (used_count,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM points_redeem_orders WHERE emby_user_id = ? AND item_id = ? AND status IN ('done', 'active', 'reverted')",
+                "SELECT COUNT(*) FROM points_redeem_orders WHERE emby_user_id = ? AND item_id = ? AND status IN ('done', 'active', 'reverted', 'pending')",
             )
             .bind(uid)
-            .bind(&item.id)
-            .fetch_one(self.store.pool())
+            .bind(&fresh_item.id)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
-            if used_count >= item.per_user_limit {
+            if used_count >= fresh_item.per_user_limit {
                 return Err(HexError::InvalidInput(
                     "per-user redemption limit reached".into(),
                 ));
             }
         }
 
-        let emby_user_name: String = sqlx::query_scalar(
-            "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
+        let stock_res = sqlx::query(
+            "UPDATE points_shop_items SET sold = sold + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND enabled = 1 AND (stock <= 0 OR sold < stock)",
         )
-        .bind(uid)
-        .fetch_optional(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?
-        .unwrap_or_default();
-
-        let buffer_days = if item.duration_days > 0 {
-            item.duration_days
-        } else {
-            eco_cfg.unban_buffer_days.max(1)
-        };
-
-        let unban = self
-            .self_unban_with_params(uid, &emby_user_name, item.cost_granules, buffer_days)
-            .await?;
-
-        let now_iso = Utc::now().to_rfc3339();
-        let order_id = format!("rdm_{}", Uuid::now_v7().simple());
-        let resolved_name = if !emby_user_name.trim().is_empty() {
-            emby_user_name
-        } else {
-            uid.to_owned()
-        };
-        let result_summary = format!(
-            "已解除到期宽限封禁并赠送 {} 天缓冲期",
-            unban.buffer_days
-        );
-        let result_json = json!({
-            "unbanned": true,
-            "buffer_days": unban.buffer_days,
-            "new_expires_at": unban.new_expires_at,
-            "emby_synced": unban.emby_synced,
-        })
-        .to_string();
-
-        let mut tx = self.store.begin_immediate().await?;
-        sqlx::query(
-            "UPDATE points_shop_items SET sold = sold + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
-        )
-        .bind(&now_iso)
-        .bind(&item.id)
+        .bind(&now_reserve)
+        .bind(&fresh_item.id)
         .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+        if stock_res.rows_affected() == 0 {
+            return Err(HexError::InvalidInput("shop item out of stock".into()));
+        }
+
+        let acct_name: Option<String> = sqlx::query_scalar(
+            "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
+        )
+        .bind(uid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        let resolved_name = acct_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let b = ban_user_name.trim();
+                (!b.is_empty()).then(|| b.to_owned())
+            })
+            .unwrap_or_else(|| uid.to_owned());
+
+        let buffer_days = if fresh_item.duration_days > 0 {
+            fresh_item.duration_days
+        } else {
+            eco_cfg.unban_buffer_days.max(1)
+        };
+        let cost = fresh_item.cost_granules.max(0);
+
+        let balance_after = if cost > 0 {
+            let (bal, _, _) = adjust_granules_tx(
+                &mut tx,
+                &AdjustGranulesRequest {
+                    emby_user_id: uid.to_owned(),
+                    emby_user_name: resolved_name.clone(),
+                    delta: -cost,
+                    tx_type: TX_TYPE_SELF_UNBAN.into(),
+                    related_type: "unban".into(),
+                    related_id: op_id.clone(),
+                    related_order_id: order_id.clone(),
+                    idempotency_key: format!("self_unban:{op_id}"),
+                    note: format!("积分解封到期封禁账号（赠送 {buffer_days} 天缓冲期）"),
+                    operator: resolved_name.clone(),
+                    allow_clamp_to_zero: false,
+                },
+                &now_reserve,
+            )
+            .await?;
+            bal
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(granules, 0) FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+            .unwrap_or(0)
+        };
 
         sqlx::query(
             r#"INSERT INTO points_redeem_orders
                (id, emby_user_id, emby_user_name, item_id, item_name, item_type, cost_granules,
                 status, result_summary, result_json, expires_at, revert_payload_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?)"#,
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', '{}', NULL, '', ?, ?)"#,
         )
         .bind(&order_id)
         .bind(uid)
         .bind(&resolved_name)
-        .bind(&item.id)
-        .bind(&item.name)
-        .bind(&item.item_type)
-        .bind(item.cost_granules)
-        .bind(REDEEM_STATUS_DONE)
-        .bind(&result_summary)
-        .bind(&result_json)
-        .bind(&now_iso)
-        .bind(&now_iso)
+        .bind(&fresh_item.id)
+        .bind(&fresh_item.name)
+        .bind(&fresh_item.item_type)
+        .bind(cost)
+        .bind(&now_reserve)
+        .bind(&now_reserve)
         .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
@@ -1813,21 +1948,175 @@ impl EconomyService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
+        // Phase 2: Re-enable user on Emby outside DB transaction; compensate cleanly on failure.
+        let mut emby_synced = false;
+        if let Some(client) = self.emby_client() {
+            if let Err(e) = client.set_user_disabled(uid, false).await {
+                self.rollback_unban_pack_reservation(
+                    &order_id,
+                    &fresh_item.id,
+                    uid,
+                    &resolved_name,
+                    cost,
+                    &op_id,
+                    "Emby 恢复账号失败，原路退回解封积分",
+                )
+                .await;
+                return Err(HexError::Other(format!(
+                    "恢复 Emby 账号失败，积分已退回: {e}"
+                )));
+            }
+            emby_synced = true;
+        }
+
+        // Phase 3: Atomically clear active grace ban, extend expiry, and finalize order as 'done'.
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let mut done_tx = self.store.begin_immediate().await?;
+        let ban_cleared = sqlx::query(
+            "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = ?",
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(uid)
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .execute(&mut *done_tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if ban_cleared.rows_affected() == 0 {
+            drop(done_tx);
+            self.rollback_unban_pack_reservation(
+                &order_id,
+                &fresh_item.id,
+                uid,
+                &resolved_name,
+                cost,
+                &op_id,
+                "账号封禁状态已变更，原路退回解封积分",
+            )
+            .await;
+            return Err(HexError::InvalidInput(
+                "self-unban is only permitted for accounts banned due to expired grace period"
+                    .into(),
+            ));
+        }
+
+        let current_exp: Option<String> = sqlx::query_scalar(
+            "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = ?",
+        )
+        .bind(uid)
+        .fetch_optional(&mut *done_tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?
+        .flatten();
+        let base = current_exp
+            .as_deref()
+            .and_then(hexgate_db::parse_compat_timestamp)
+            .filter(|dt| *dt > now)
+            .unwrap_or(now);
+        let new_exp = (base + ChronoDuration::days(buffer_days.max(0))).to_rfc3339();
+
+        sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = 1, expires_at = ?, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
+        )
+        .bind(&new_exp)
+        .bind(&now_iso)
+        .bind(uid)
+        .execute(&mut *done_tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let result_summary = format!("已解除到期宽限封禁并赠送 {buffer_days} 天缓冲期");
+        let result_json = json!({
+            "unbanned": true,
+            "buffer_days": buffer_days,
+            "new_expires_at": new_exp,
+            "emby_synced": emby_synced,
+        })
+        .to_string();
+
+        sqlx::query(
+            "UPDATE points_redeem_orders SET status = ?, result_summary = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+        )
+        .bind(REDEEM_STATUS_DONE)
+        .bind(&result_summary)
+        .bind(&result_json)
+        .bind(&now_iso)
+        .bind(&order_id)
+        .execute(&mut *done_tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        done_tx
+            .commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
         Ok((
             PointsRedeemOrderRow {
                 id: order_id,
                 emby_user_id: uid.to_owned(),
                 emby_user_name: resolved_name,
-                item_id: item.id.clone(),
-                item_name: item.name.clone(),
-                item_type: item.item_type.clone(),
-                cost_granules: item.cost_granules,
+                item_id: fresh_item.id,
+                item_name: fresh_item.name,
+                item_type: fresh_item.item_type,
+                cost_granules: cost,
                 status: REDEEM_STATUS_DONE.to_owned(),
                 result_summary,
                 created_at: now_iso,
             },
-            unban.balance_after,
+            balance_after,
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rollback_unban_pack_reservation(
+        &self,
+        order_id: &str,
+        item_id: &str,
+        uid: &str,
+        user_name: &str,
+        cost: i64,
+        op_id: &str,
+        refund_note: &str,
+    ) {
+        let rb_iso = Utc::now().to_rfc3339();
+        if let Ok(mut rb_tx) = self.store.begin_immediate().await {
+            if cost > 0 {
+                let _ = adjust_granules_tx(
+                    &mut rb_tx,
+                    &AdjustGranulesRequest {
+                        emby_user_id: uid.to_owned(),
+                        emby_user_name: user_name.to_owned(),
+                        delta: cost,
+                        tx_type: TX_TYPE_ADMIN_ADJUST.into(),
+                        related_type: "unban_rollback".into(),
+                        related_id: op_id.to_owned(),
+                        related_order_id: order_id.to_owned(),
+                        idempotency_key: format!("self_unban_refund:{op_id}"),
+                        note: refund_note.to_owned(),
+                        operator: "system".into(),
+                        allow_clamp_to_zero: false,
+                    },
+                    &rb_iso,
+                )
+                .await;
+            }
+            let _ = sqlx::query(
+                "UPDATE points_shop_items SET sold = MAX(sold - 1, 0), updated_at = ? WHERE id = ?",
+            )
+            .bind(&rb_iso)
+            .bind(item_id)
+            .execute(&mut *rb_tx)
+            .await;
+            let _ = sqlx::query(
+                "DELETE FROM points_redeem_orders WHERE id = ? AND status = 'pending'",
+            )
+            .bind(order_id)
+            .execute(&mut *rb_tx)
+            .await;
+            let _ = rb_tx.commit().await;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1879,6 +2168,12 @@ impl EconomyService {
         if uid.is_empty() {
             return Err(HexError::InvalidInput("emby_user_id is required".into()));
         }
+
+        // D5-P1-7: Per-user async lock serializes concurrent self-unban requests so a user
+        // cannot be double-charged or double-extended while Emby I/O is in flight.
+        let user_lock = self.user_unban_lock(uid);
+        let _user_guard = user_lock.lock().await;
+
         // Strictly allow self-unban ONLY when user has an active expired_grace_exhausted ban.
         let active_grace_ban: Option<(String,)> = sqlx::query_as(
             "SELECT emby_user_name FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 AND reason = ? LIMIT 1",
@@ -1955,6 +2250,43 @@ impl EconomyService {
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
         let mut tx = self.store.begin_immediate().await?;
+
+        // Atomic conditional state transition protects even against separate EconomyService handles.
+        let ban_cleared = sqlx::query(
+            "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = ?",
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(uid)
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if ban_cleared.rows_affected() == 0 {
+            drop(tx);
+            if cost > 0 {
+                let _ = self
+                    .adjust_granules(&AdjustGranulesRequest {
+                        emby_user_id: uid.to_owned(),
+                        emby_user_name: uname,
+                        delta: cost,
+                        tx_type: TX_TYPE_ADMIN_ADJUST.into(),
+                        related_type: "unban_rollback".into(),
+                        related_id: op_id.clone(),
+                        related_order_id: String::new(),
+                        idempotency_key: format!("self_unban_refund:{op_id}"),
+                        note: "账号已解封，原路退回重复扣除的解封积分".into(),
+                        operator: "system".into(),
+                        allow_clamp_to_zero: false,
+                    })
+                    .await;
+            }
+            return Err(HexError::InvalidInput(
+                "self-unban is only permitted for accounts banned due to expired grace period"
+                    .into(),
+            ));
+        }
+
         let current_exp: Option<String> = sqlx::query_scalar(
             "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = ?",
         )
@@ -1969,17 +2301,6 @@ impl EconomyService {
             .filter(|dt| *dt > now)
             .unwrap_or(now);
         let new_exp = (base + ChronoDuration::days(buffer_days.max(0))).to_rfc3339();
-
-        sqlx::query(
-            "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = ?",
-        )
-        .bind(&now_iso)
-        .bind(&now_iso)
-        .bind(uid)
-        .bind(BAN_REASON_EXPIRED_GRACE)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
 
         sqlx::query(
             "UPDATE emby_user_accounts SET enabled = 1, expires_at = ?, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
@@ -2499,7 +2820,11 @@ impl EconomyService {
         .flatten();
         if grace_ban.is_some() {
             if let Some(client) = self.emby_client() {
-                let _ = client.set_user_disabled(uid, false).await;
+                enable_emby_user_with_retry(&client, uid)
+                    .await
+                    .map_err(|e| {
+                        HexError::Other(format!("订单履约自动解封 Emby 账号失败: {e}"))
+                    })?;
             }
             let _ = sqlx::query(
                 "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = ?",
@@ -3125,66 +3450,85 @@ impl EconomyService {
 
     /// Atomically refund remaining granules of expired user-created red packets back to creators.
     pub async fn refund_expired_coupons(&self, limit: i64) -> Result<usize> {
+        const PAGE_SIZE: i64 = 200;
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
+        let target = limit.clamp(1, 500) as usize;
         type Candidate = (String, String, String, i64, String);
-        let candidates: Vec<Candidate> = sqlx::query_as(
-            r#"SELECT id, code, creator_emby_user_id, remaining_granules, expires_at
-               FROM points_coupons
-               WHERE creator_type = 'user'
-                 AND remaining_granules > 0
-                 AND expires_at IS NOT NULL
-                 AND expires_at != ''
-               ORDER BY created_at ASC
-               LIMIT ?"#,
-        )
-        .bind(limit.clamp(1, 500))
-        .fetch_all(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
 
         let mut refunded = 0usize;
-        for (coupon_id, code, creator_id, remaining, expires_at) in candidates {
-            if !hexgate_db::is_timestamp_due(&expires_at, now) || creator_id.trim().is_empty() {
-                continue;
-            }
-            let mut tx = self.store.begin_immediate().await?;
-            let cas = sqlx::query(
-                "UPDATE points_coupons SET remaining_granules = 0, enabled = 0, updated_at = ? WHERE id = ? AND remaining_granules = ?",
+        let mut last_id = String::new();
+        while refunded < target {
+            let candidates: Vec<Candidate> = sqlx::query_as(
+                r#"SELECT id, code, creator_emby_user_id, remaining_granules, expires_at
+                   FROM points_coupons
+                   WHERE creator_type = 'user'
+                     AND remaining_granules > 0
+                     AND expires_at IS NOT NULL
+                     AND expires_at != ''
+                     AND id > ?
+                   ORDER BY id ASC
+                   LIMIT ?"#,
             )
-            .bind(&now_iso)
-            .bind(&coupon_id)
-            .bind(remaining)
-            .execute(&mut *tx)
+            .bind(&last_id)
+            .bind(PAGE_SIZE)
+            .fetch_all(self.store.pool())
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
-            if cas.rows_affected() == 0 {
-                continue;
+
+            if candidates.is_empty() {
+                break;
             }
-
-            let _ = adjust_granules_tx(
-                &mut tx,
-                &AdjustGranulesRequest {
-                    emby_user_id: creator_id.clone(),
-                    emby_user_name: creator_id,
-                    delta: remaining,
-                    tx_type: TX_TYPE_ORDER_POINTS_REFUND.into(),
-                    related_type: "points_coupon".into(),
-                    related_id: coupon_id.clone(),
-                    related_order_id: String::new(),
-                    idempotency_key: format!("rp-refund:{coupon_id}"),
-                    note: format!("红包 {code} 过期退回余额"),
-                    operator: "system".into(),
-                    allow_clamp_to_zero: false,
-                },
-                &now_iso,
-            )
-            .await?;
-
-            tx.commit()
+            let batch_len = candidates.len();
+            for (coupon_id, code, creator_id, remaining, expires_at) in candidates {
+                last_id = coupon_id.clone();
+                if refunded >= target {
+                    break;
+                }
+                if !hexgate_db::is_timestamp_due(&expires_at, now) || creator_id.trim().is_empty() {
+                    continue;
+                }
+                let mut tx = self.store.begin_immediate().await?;
+                let cas = sqlx::query(
+                    "UPDATE points_coupons SET remaining_granules = 0, enabled = 0, updated_at = ? WHERE id = ? AND remaining_granules = ?",
+                )
+                .bind(&now_iso)
+                .bind(&coupon_id)
+                .bind(remaining)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
-            refunded += 1;
+                if cas.rows_affected() == 0 {
+                    continue;
+                }
+
+                let _ = adjust_granules_tx(
+                    &mut tx,
+                    &AdjustGranulesRequest {
+                        emby_user_id: creator_id.clone(),
+                        emby_user_name: creator_id,
+                        delta: remaining,
+                        tx_type: TX_TYPE_ORDER_POINTS_REFUND.into(),
+                        related_type: "points_coupon".into(),
+                        related_id: coupon_id.clone(),
+                        related_order_id: String::new(),
+                        idempotency_key: format!("rp-refund:{coupon_id}"),
+                        note: format!("红包 {code} 过期退回余额"),
+                        operator: "system".into(),
+                        allow_clamp_to_zero: false,
+                    },
+                    &now_iso,
+                )
+                .await?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
+                refunded += 1;
+            }
+            if (batch_len as i64) < PAGE_SIZE {
+                break;
+            }
         }
         Ok(refunded)
     }
@@ -3802,94 +4146,115 @@ impl EconomyService {
         now_iso: &str,
         sum: &mut GracePassSummary,
     ) {
+        const PAGE_SIZE: i64 = 200;
+        const MAX_DUE_PER_PASS: usize = 100;
         type ActivePerkRow = (String, String, String, Option<String>, String);
-        let candidates: Vec<ActivePerkRow> = match sqlx::query_as(
-            "SELECT id, emby_user_id, item_type, expires_at, revert_payload_json FROM points_redeem_orders WHERE status = ? AND expires_at IS NOT NULL AND expires_at <> '' LIMIT 100",
-        )
-        .bind(REDEEM_STATUS_ACTIVE)
-        .fetch_all(self.store.pool())
-        .await
-        {
-            Ok(rows) => rows,
-            Err(_) => {
-                sum.errors += 1;
-                return;
-            }
-        };
 
-        for (order_id, uid, item_type, expires_at, revert_json) in candidates {
-            let Some(exp) = expires_at.as_deref() else {
-                continue;
-            };
-            if !hexgate_db::is_timestamp_due(exp, now_utc) {
-                continue;
-            }
-            let payload: serde_json::Value =
-                serde_json::from_str(&revert_json).unwrap_or_else(|_| json!({}));
-
-            let Ok(mut tx) = self.store.begin_immediate().await else {
-                sum.errors += 1;
-                continue;
-            };
-
-            let cas = sqlx::query(
-                "UPDATE points_redeem_orders SET status = ?, reverted_at = ?, updated_at = ? WHERE id = ? AND status = ?",
+        let mut due_processed = 0usize;
+        let mut last_id = String::new();
+        while due_processed < MAX_DUE_PER_PASS {
+            let candidates: Vec<ActivePerkRow> = match sqlx::query_as(
+                "SELECT id, emby_user_id, item_type, expires_at, revert_payload_json FROM points_redeem_orders WHERE status = ? AND expires_at IS NOT NULL AND expires_at <> '' AND id > ? ORDER BY id ASC LIMIT ?",
             )
-            .bind(REDEEM_STATUS_REVERTED)
-            .bind(now_iso)
-            .bind(now_iso)
-            .bind(&order_id)
             .bind(REDEEM_STATUS_ACTIVE)
-            .execute(&mut *tx)
-            .await;
-            let Ok(cas_res) = cas else {
-                sum.errors += 1;
-                continue;
+            .bind(&last_id)
+            .bind(PAGE_SIZE)
+            .fetch_all(self.store.pool())
+            .await
+            {
+                Ok(rows) => rows,
+                Err(_) => {
+                    sum.errors += 1;
+                    return;
+                }
             };
-            if cas_res.rows_affected() == 0 {
-                continue;
+
+            if candidates.is_empty() {
+                break;
             }
-
-            let revert_ok = match item_type.as_str() {
-                ITEM_TYPE_IP_BOOST_TEMP => {
-                    let delta = payload["ip_delta"].as_i64().unwrap_or(0);
-                    if delta > 0 {
-                        sqlx::query(
-                            "UPDATE emby_user_accounts SET ip_threshold = MAX(ip_threshold - ?, 0), updated_at = ? WHERE emby_user_id = ?",
-                        )
-                        .bind(delta)
-                        .bind(now_iso)
-                        .bind(&uid)
-                        .execute(&mut *tx)
-                        .await
-                        .is_ok()
-                    } else {
-                        true
-                    }
+            let batch_len = candidates.len();
+            for (order_id, uid, item_type, expires_at, revert_json) in candidates {
+                last_id = order_id.clone();
+                if due_processed >= MAX_DUE_PER_PASS {
+                    break;
                 }
-                ITEM_TYPE_GROUP_TRIAL => {
-                    let already_member = payload["already_member"].as_bool().unwrap_or(false);
-                    let gid = payload["group_id"].as_str().unwrap_or("").trim();
-                    if !already_member && !gid.is_empty() {
-                        sqlx::query(
-                            "DELETE FROM emby_user_group_members WHERE group_id = ? AND user_id = ?",
-                        )
-                        .bind(gid)
-                        .bind(&uid)
-                        .execute(&mut *tx)
-                        .await
-                        .is_ok()
-                    } else {
-                        true
-                    }
+                let Some(exp) = expires_at.as_deref() else {
+                    continue;
+                };
+                if !hexgate_db::is_timestamp_due(exp, now_utc) {
+                    continue;
                 }
-                _ => true,
-            };
+                due_processed += 1;
+                let payload: serde_json::Value =
+                    serde_json::from_str(&revert_json).unwrap_or_else(|_| json!({}));
 
-            if revert_ok && tx.commit().await.is_ok() {
-                sum.temp_perks_reverted += 1;
-            } else {
-                sum.errors += 1;
+                let Ok(mut tx) = self.store.begin_immediate().await else {
+                    sum.errors += 1;
+                    continue;
+                };
+
+                let cas = sqlx::query(
+                    "UPDATE points_redeem_orders SET status = ?, reverted_at = ?, updated_at = ? WHERE id = ? AND status = ?",
+                )
+                .bind(REDEEM_STATUS_REVERTED)
+                .bind(now_iso)
+                .bind(now_iso)
+                .bind(&order_id)
+                .bind(REDEEM_STATUS_ACTIVE)
+                .execute(&mut *tx)
+                .await;
+                let Ok(cas_res) = cas else {
+                    sum.errors += 1;
+                    continue;
+                };
+                if cas_res.rows_affected() == 0 {
+                    continue;
+                }
+
+                let revert_ok = match item_type.as_str() {
+                    ITEM_TYPE_IP_BOOST_TEMP => {
+                        let delta = payload["ip_delta"].as_i64().unwrap_or(0);
+                        if delta > 0 {
+                            sqlx::query(
+                                "UPDATE emby_user_accounts SET ip_threshold = MAX(ip_threshold - ?, 0), updated_at = ? WHERE emby_user_id = ?",
+                            )
+                            .bind(delta)
+                            .bind(now_iso)
+                            .bind(&uid)
+                            .execute(&mut *tx)
+                            .await
+                            .is_ok()
+                        } else {
+                            true
+                        }
+                    }
+                    ITEM_TYPE_GROUP_TRIAL => {
+                        let already_member = payload["already_member"].as_bool().unwrap_or(false);
+                        let gid = payload["group_id"].as_str().unwrap_or("").trim();
+                        if !already_member && !gid.is_empty() {
+                            sqlx::query(
+                                "DELETE FROM emby_user_group_members WHERE group_id = ? AND user_id = ?",
+                            )
+                            .bind(gid)
+                            .bind(&uid)
+                            .execute(&mut *tx)
+                            .await
+                            .is_ok()
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
+                };
+
+                if revert_ok && tx.commit().await.is_ok() {
+                    sum.temp_perks_reverted += 1;
+                } else {
+                    sum.errors += 1;
+                }
+            }
+            if (batch_len as i64) < PAGE_SIZE {
+                break;
             }
         }
     }
@@ -4309,6 +4674,19 @@ pub fn calculate_points_discount(
     q
 }
 
+pub(crate) async fn enable_emby_user_with_retry(
+    client: &EmbyHttpClient,
+    user_id: &str,
+) -> Result<()> {
+    match client.set_user_disabled(user_id, false).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.set_user_disabled(user_id, false).await
+        }
+    }
+}
+
 fn local_date_string(dt: DateTime<Local>) -> String {
     dt.format("%Y-%m-%d").to_string()
 }
@@ -4621,5 +4999,360 @@ mod tests {
         assert_eq!(ban_active_after, 0);
 
         mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn d5_p1_7_concurrent_self_unban_and_unban_pack_stock_and_per_user_limit() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        eco.save_economy_settings(&EconomySettings {
+            enabled: true,
+            unban_cost: 50,
+            unban_buffer_days: 3,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let now_iso = Utc::now().to_rfc3339();
+        let past_exp = (Utc::now() - ChronoDuration::days(5)).to_rfc3339();
+
+        // 1. Concurrent `self_unban` on same grace-banned user -> strictly 1 succeeds, charged once
+        eco.ensure_user_account("u-race", "race_user").await.unwrap();
+        eco.admin_airdrop(&["u-race".into()], 500, "seed", "admin")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE emby_user_accounts SET expires_at = ? WHERE emby_user_id = ?")
+            .bind(&past_exp)
+            .bind("u-race")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES (?, 'race_user', ?, 1, 'grace', ?, ?, NULL)",
+        )
+        .bind("u-race")
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let svc = eco.clone();
+            handles.push(tokio::spawn(async move {
+                svc.self_unban("u-race", 50).await
+            }));
+        }
+        let mut ok_count = 0usize;
+        for h in handles {
+            if h.await.unwrap().is_ok() {
+                ok_count += 1;
+            }
+        }
+        assert_eq!(ok_count, 1, "concurrent self_unban must succeed at most once");
+        assert_eq!(
+            eco.get_user_balance("u-race").await.unwrap(),
+            450,
+            "points must be deducted strictly once (no double charge)"
+        );
+
+        // 2. Concurrent `redeem_unban_pack` across 6 distinct grace-banned users with stock=2
+        eco.save_shop_item(&PointsShopItemRow {
+            id: "shop_unban_limited".into(),
+            name: "限量解封包".into(),
+            description: "stock=2".into(),
+            item_type: ITEM_TYPE_UNBAN_PACK.into(),
+            cost_granules: 40,
+            duration_days: 3,
+            ip_delta: 0,
+            group_id: String::new(),
+            valid_days: 0,
+            stock: 2,
+            sold: 0,
+            per_user_limit: 1,
+            badge: String::new(),
+            features_json: "[]".into(),
+            enabled: true,
+            sort_order: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await
+        .unwrap();
+
+        let mut stock_handles = Vec::new();
+        for i in 0..6 {
+            let uid = format!("u-stock-{i}");
+            eco.ensure_user_account(&uid, &uid).await.unwrap();
+            eco.admin_airdrop(std::slice::from_ref(&uid), 100, "seed", "admin")
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES (?, ?, ?, 1, 'grace', ?, ?, NULL)",
+            )
+            .bind(&uid)
+            .bind(&uid)
+            .bind(BAN_REASON_EXPIRED_GRACE)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            let svc = eco.clone();
+            stock_handles.push(tokio::spawn(async move {
+                svc.redeem_shop_item_by_id(&uid, "shop_unban_limited").await
+            }));
+        }
+        let mut stock_ok = 0usize;
+        for h in stock_handles {
+            if h.await.unwrap().is_ok() {
+                stock_ok += 1;
+            }
+        }
+        assert_eq!(stock_ok, 2, "unban_pack stock=2 must never oversell");
+        let (sold,): (i64,) =
+            sqlx::query_as("SELECT sold FROM points_shop_items WHERE id = 'shop_unban_limited'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(sold, 2);
+
+        // 3. Re-banning one of the winners and trying again MUST be blocked by per_user_limit=1
+        let (winner_uid,): (String,) = sqlx::query_as(
+            "SELECT emby_user_id FROM points_redeem_orders WHERE item_id = 'shop_unban_limited' AND status = 'done' LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE points_shop_items SET stock = 10 WHERE id = 'shop_unban_limited'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_ban_states SET active = 1, cleared_at = NULL WHERE emby_user_id = ?",
+        )
+        .bind(&winner_uid)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let limit_err = eco
+            .redeem_shop_item_by_id(&winner_uid, "shop_unban_limited")
+            .await
+            .unwrap_err();
+        assert!(limit_err.to_string().contains("per-user redemption limit"));
+    }
+
+    #[tokio::test]
+    async fn d5_p1_8_economy_propagates_emby_reenable_errors_without_clearing_ban() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("POST ")
+                        && first_line.contains("/Policy")
+                    {
+                        ("500 Internal Server Error", r#"{"error":"emby unreachable"}"#)
+                    } else {
+                        ("200 OK", r#"{"Id":"u-locked","Policy":{"IsDisabled":true}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::with_emby(
+            store.clone(),
+            EmbyConfig {
+                url: format!("http://{addr}"),
+                api_key: "test-key".into(),
+                ..Default::default()
+            },
+        );
+        eco.save_economy_settings(&EconomySettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        eco.seed_default_shop_items().await.unwrap();
+
+        eco.ensure_user_account("u-locked", "locked_user")
+            .await
+            .unwrap();
+        eco.admin_airdrop(&["u-locked".into()], 300, "seed", "admin")
+            .await
+            .unwrap();
+        let now_iso = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES (?, 'locked_user', ?, 1, 'grace', ?, ?, NULL)",
+        )
+        .bind("u-locked")
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 1. Shop renew_days MUST fail when Emby set_user_disabled(false) fails, without deducting points or clearing ban
+        let shop_err = eco
+            .redeem_shop_item_by_id("u-locked", "shop_renew_7d")
+            .await
+            .unwrap_err();
+        assert!(shop_err.to_string().contains("恢复 Emby 账号失败"));
+        assert_eq!(eco.get_user_balance("u-locked").await.unwrap(), 300);
+        let (active_after_shop,): (i64,) = sqlx::query_as(
+            "SELECT active FROM emby_user_ban_states WHERE emby_user_id = ? AND reason = ?",
+        )
+        .bind("u-locked")
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(active_after_shop, 1);
+
+        // 2. on_order_fulfilled MUST propagate Emby re-enable failure and keep ban active
+        let hook_err = eco
+            .on_order_fulfilled("ord-fail-1", "u-locked", "locked_user", 1500)
+            .await
+            .unwrap_err();
+        assert!(hook_err.to_string().contains("自动解封 Emby 账号失败"));
+        let (active_after_hook,): (i64,) = sqlx::query_as(
+            "SELECT active FROM emby_user_ban_states WHERE emby_user_id = ? AND reason = ?",
+        )
+        .bind("u-locked")
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(active_after_hook, 1);
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn d5_p2_2_expiry_scans_not_starved_by_many_non_expired_rows() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        eco.save_economy_settings(&EconomySettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        eco.ensure_user_account("u-scan", "scanner").await.unwrap();
+
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let future_exp = (now + ChronoDuration::days(30)).to_rfc3339();
+        let past_exp = (now - ChronoDuration::days(2)).to_rfc3339();
+
+        // 1. Seed 20 non-expired user coupons + 1 expired coupon sorting AFTER them; limit=5 must STILL refund it
+        for i in 0..20 {
+            sqlx::query(
+                r#"INSERT INTO points_coupons
+                   (id, code, title, creator_type, creator_emby_user_id, creator_name, split_mode,
+                    total_granules, remaining_granules, per_claim_granules, max_claims, claimed_count,
+                    expires_at, enabled, note, created_at, updated_at)
+                   VALUES (?, ?, 'future', 'user', 'u-scan', 'scanner', 'fixed', 10, 10, 10, 1, 0, ?, 1, '', ?, ?)"#,
+            )
+            .bind(format!("cpn_a_{i:03}"))
+            .bind(format!("FUT{i:03}"))
+            .bind(&future_exp)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            r#"INSERT INTO points_coupons
+               (id, code, title, creator_type, creator_emby_user_id, creator_name, split_mode,
+                total_granules, remaining_granules, per_claim_granules, max_claims, claimed_count,
+                expires_at, enabled, note, created_at, updated_at)
+               VALUES ('cpn_z_expired', 'EXP999', 'expired', 'user', 'u-scan', 'scanner', 'fixed', 25, 25, 25, 1, 0, ?, 1, '', ?, ?)"#,
+        )
+        .bind(&past_exp)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let refunded = eco.refund_expired_coupons(5).await.unwrap();
+        assert_eq!(refunded, 1, "expired coupon beyond limit non-expired rows must not be starved");
+        assert_eq!(eco.get_user_balance("u-scan").await.unwrap(), 25);
+
+        // 2. Seed 120 non-expired active temp perks + 1 expired active perk sorting AFTER them; grace pass must revert it
+        sqlx::query("UPDATE emby_user_accounts SET ip_threshold = 5 WHERE emby_user_id = 'u-scan'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        for i in 0..120 {
+            sqlx::query(
+                r#"INSERT INTO points_redeem_orders
+                   (id, emby_user_id, emby_user_name, item_id, item_name, item_type, cost_granules,
+                    status, result_summary, result_json, expires_at, revert_payload_json, created_at, updated_at)
+                   VALUES (?, 'u-scan', 'scanner', 'item_boost', 'boost', ?, 10, ?, '', '{}', ?, '{"ip_delta":1}', ?, ?)"#,
+            )
+            .bind(format!("ord_a_{i:03}"))
+            .bind(ITEM_TYPE_IP_BOOST_TEMP)
+            .bind(REDEEM_STATUS_ACTIVE)
+            .bind(&future_exp)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            r#"INSERT INTO points_redeem_orders
+               (id, emby_user_id, emby_user_name, item_id, item_name, item_type, cost_granules,
+                status, result_summary, result_json, expires_at, revert_payload_json, created_at, updated_at)
+               VALUES ('ord_z_expired', 'u-scan', 'scanner', 'item_boost', 'boost', ?, 10, ?, '', '{}', ?, '{"ip_delta":2}', ?, ?)"#,
+        )
+        .bind(ITEM_TYPE_IP_BOOST_TEMP)
+        .bind(REDEEM_STATUS_ACTIVE)
+        .bind(&past_exp)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let sum = eco.run_grace_and_expiry_pass().await.unwrap();
+        assert_eq!(
+            sum.temp_perks_reverted, 1,
+            "expired temp perk beyond 100 active non-expired rows must not be starved"
+        );
+        let (ip_after,): (i64,) = sqlx::query_as(
+            "SELECT ip_threshold FROM emby_user_accounts WHERE emby_user_id = 'u-scan'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(ip_after, 3);
     }
 }

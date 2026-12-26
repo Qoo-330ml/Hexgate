@@ -581,10 +581,25 @@ impl EmbyMonitorService {
     /// applicable rules (`client_control`, `concurrent_stream`, `multi_ip`).
     pub async fn record_playback_all(
         &self,
-        mut session: ActivePlaybackSession,
+        session: ActivePlaybackSession,
         ip_threshold: usize,
     ) -> Result<Vec<RiskAlert>> {
         let cfg = self.monitor_config();
+        let enriched = self.upsert_playback_session(session, &cfg).await;
+        if !cfg.enabled {
+            return Ok(Vec::new());
+        }
+        let snapshot: Vec<ActivePlaybackSession> =
+            self.sessions.iter().map(|e| e.value().clone()).collect();
+        self.evaluate_session_risks(&enriched, &cfg, ip_threshold, &snapshot)
+            .await
+    }
+
+    async fn upsert_playback_session(
+        &self,
+        mut session: ActivePlaybackSession,
+        cfg: &EmbyMonitorConfig,
+    ) -> ActivePlaybackSession {
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
 
@@ -663,6 +678,7 @@ impl EmbyMonitorService {
             && entry.progress <= 0.0
         {
             entry.progress = effective_progress;
+            session.progress = effective_progress;
         }
 
         // P0-11: Idempotent update of active session row (never duplicates on repeated polls).
@@ -676,8 +692,8 @@ impl EmbyMonitorService {
             source: "emby_monitor".into(),
             driver: session.driver.clone(),
             ip: clean_ip.clone(),
-            network: network.clone(),
-            location: location.clone(),
+            network,
+            location,
             client: session.client_name.clone(),
             device: session.device_name.clone(),
             started_at: session.started_at.clone(),
@@ -693,35 +709,64 @@ impl EmbyMonitorService {
         let _ = self
             .store
             .record_playback_stat(&PlaybackStatEvent {
-                at: Some(now_iso.clone()),
+                at: Some(now_iso),
                 source: "emby_monitor".into(),
                 session_id: session.session_id.clone(),
                 user_id: session.user_id.clone(),
                 item_id: session.item_id.clone(),
                 media_key: session.item_name.clone(),
-                client_ip: clean_ip.clone(),
+                client_ip: clean_ip,
                 ttl_seconds: Some(15 * 60),
             })
             .await;
 
-        // Whitelisted users bypass all risk rules.
-        if self.is_whitelisted(&cfg, &session.user_id, &session.user_name) {
+        session
+    }
+
+    async fn evaluate_session_risks(
+        &self,
+        session: &ActivePlaybackSession,
+        cfg: &EmbyMonitorConfig,
+        ip_threshold: usize,
+        snapshot_sessions: &[ActivePlaybackSession],
+    ) -> Result<Vec<RiskAlert>> {
+        if !cfg.enabled {
             return Ok(Vec::new());
         }
+
+        // Whitelisted users bypass all risk rules.
+        if self.is_whitelisted(cfg, &session.user_id, &session.user_name) {
+            return Ok(Vec::new());
+        }
+
+        let now_iso = Utc::now().to_rfc3339();
+        let clean_ip = extract_ip(&session.client_ip);
+        let ipv6_prefix = if cfg.ipv6_prefix_length == 0 || cfg.ipv6_prefix_length > 128 {
+            64
+        } else {
+            cfg.ipv6_prefix_length
+        };
+        let network = if session.network.is_empty() {
+            network_key(&clean_ip, ipv6_prefix)
+        } else {
+            session.network.clone()
+        };
+        let location = session.location.clone();
 
         let mut alerts: Vec<RiskAlert> = Vec::new();
 
         // Snapshot distinct networks BEFORE any kick removes a session, so multi-IP rule still
         // observes the true concurrent network count even when multiple rules fire together!
-        let distinct_networks: HashSet<String> = self
-            .sessions
+        let distinct_networks: HashSet<String> = snapshot_sessions
             .iter()
-            .filter(|e| {
-                e.value().user_id == session.user_id && !e.value().client_ip.trim().is_empty()
-            })
-            .map(|e| {
-                let ip = extract_ip(&e.value().client_ip);
-                network_key(&ip, ipv6_prefix)
+            .filter(|s| s.user_id == session.user_id && !s.client_ip.trim().is_empty())
+            .map(|s| {
+                if !s.network.is_empty() {
+                    s.network.clone()
+                } else {
+                    let ip = extract_ip(&s.client_ip);
+                    network_key(&ip, ipv6_prefix)
+                }
             })
             .filter(|n| !n.is_empty())
             .collect();
@@ -744,8 +789,8 @@ impl EmbyMonitorService {
                     "user {} matched client control rule '{}' ({} / {})",
                     session.user_name, rule.name, session.client_name, session.device_name
                 );
-                let (action_used, result_str) = if cfg.enabled {
-                    self.execute_risk_action(
+                let (action_used, result_str) = self
+                    .execute_risk_action(
                         &cfg.client_control.risk_action,
                         "client_control",
                         &session.user_id,
@@ -753,10 +798,7 @@ impl EmbyMonitorService {
                         &session.session_id,
                         &detail,
                     )
-                    .await
-                } else {
-                    ("audit", "alerted".to_owned())
-                };
+                    .await;
                 let alert = RiskAlert {
                     user_id: session.user_id.clone(),
                     user_name: session.user_name.clone(),
@@ -804,11 +846,10 @@ impl EmbyMonitorService {
         // does NOT short-circuit other rules)
         if cfg.concurrent_stream.enabled {
             let max_streams = cfg.concurrent_stream.max_streams.max(1);
-            let mut active_user_sessions: Vec<ActivePlaybackSession> = self
-                .sessions
+            let mut active_user_sessions: Vec<ActivePlaybackSession> = snapshot_sessions
                 .iter()
-                .filter(|e| e.value().user_id == session.user_id)
-                .map(|e| e.value().clone())
+                .filter(|s| s.user_id == session.user_id)
+                .cloned()
                 .collect();
             if active_user_sessions.len() > max_streams {
                 // Sort ascending by started_at so the earliest `max_streams` legitimate sessions
@@ -843,8 +884,8 @@ impl EmbyMonitorService {
                         "user {} exceeded concurrent streams ({} > {}), targeting excess session {}",
                         victim.user_name, total_streams, max_streams, victim.session_id
                     );
-                    let (action_used, result_str) = if cfg.enabled {
-                        self.execute_risk_action(
+                    let (action_used, result_str) = self
+                        .execute_risk_action(
                             &cfg.concurrent_stream.risk_action,
                             "concurrent_stream",
                             &victim.user_id,
@@ -852,10 +893,7 @@ impl EmbyMonitorService {
                             &victim.session_id,
                             &detail,
                         )
-                        .await
-                    } else {
-                        ("audit", "alerted".to_owned())
-                    };
+                        .await;
                     let alert = RiskAlert {
                         user_id: victim.user_id.clone(),
                         user_name: victim.user_name.clone(),
@@ -907,12 +945,12 @@ impl EmbyMonitorService {
         let threshold = account_threshold.unwrap_or(default_threshold);
 
         if distinct_networks.len() >= threshold {
-            let cooldown_hit = cfg.enabled && self.check_and_mark_user_handled(&session.user_id);
+            let cooldown_hit = self.check_and_mark_user_handled(&session.user_id);
             if !cooldown_hit {
                 let alert = RiskAlert {
                     user_id: session.user_id.clone(),
                     user_name: session.user_name.clone(),
-                    risk_type: "concurrent_ip_exceeded".into(),
+                    risk_type: "multi_ip".into(),
                     detail: format!(
                         "user {} active on {} distinct networks (threshold {}): {:?}",
                         session.user_name,
@@ -923,8 +961,8 @@ impl EmbyMonitorService {
                     distinct_ips: distinct_networks.len(),
                     threshold,
                 };
-                let (action_used, result_str) = if cfg.enabled {
-                    self.execute_risk_action(
+                let (action_used, result_str) = self
+                    .execute_risk_action(
                         cfg.normalized_risk_action(),
                         "multi_ip",
                         &session.user_id,
@@ -932,14 +970,11 @@ impl EmbyMonitorService {
                         &session.session_id,
                         &alert.detail,
                     )
-                    .await
-                } else {
-                    ("alert", "alerted".to_owned())
-                };
+                    .await;
                 self.store
                     .insert_risk_event(&DbRiskEventRow {
                         id: 0,
-                        rule_type: alert.risk_type.clone(),
+                        rule_type: "multi_ip".into(),
                         action: action_used.into(),
                         result: result_str,
                         emby_user_id: alert.user_id.clone(),
@@ -1018,6 +1053,8 @@ impl EmbyMonitorService {
             }
         }
 
+        // Pass 1 (D1-P2-1): upsert ALL live sessions into `self.sessions` and SQLite first.
+        let mut upserted_sessions = Vec::new();
         for dto in raw_sessions {
             if !dto.has_now_playing {
                 continue;
@@ -1062,8 +1099,7 @@ impl EmbyMonitorService {
                 last_seen_instant: None,
             };
 
-            let alerts = self.record_playback_all(active, ip_threshold).await?;
-            summary.alerts.extend(alerts);
+            let enriched = self.upsert_playback_session(active, cfg).await;
             if progress > 0.0 {
                 let _ = sqlx::query(
                     "UPDATE emby_playback_sessions SET last_progress_percent = ? WHERE session_id = ? AND ended_at IS NULL",
@@ -1072,6 +1108,21 @@ impl EmbyMonitorService {
                 .bind(&dto.id)
                 .execute(self.store.pool())
                 .await;
+            }
+            upserted_sessions.push(enriched);
+        }
+
+        // Pass 2 (D1-P1-4 & D1-P2-1): evaluate risk rules only when enabled, using the full
+        // pre-action batch snapshot so terminating an earlier session via `client_control`
+        // never undercounts `distinct_networks` or `active_user_sessions` for remaining sessions.
+        if cfg.enabled {
+            let batch_snapshot: Vec<ActivePlaybackSession> =
+                self.sessions.iter().map(|e| e.value().clone()).collect();
+            for session in &upserted_sessions {
+                let alerts = self
+                    .evaluate_session_risks(session, cfg, ip_threshold, &batch_snapshot)
+                    .await?;
+                summary.alerts.extend(alerts);
             }
         }
 
@@ -2231,5 +2282,238 @@ mod tests {
             monitor.recent_risk_events(10).await.unwrap().is_empty(),
             "no risk events should be recorded for normal device switching"
         );
+    }
+
+    #[tokio::test]
+    async fn d1_p1_3_multi_ip_persists_canonical_rule_type_and_respects_cooldown() {
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let monitor = EmbyMonitorService::new(db.store());
+        monitor.update_monitor_config(EmbyMonitorConfig {
+            enabled: true,
+            max_concurrent_ips: 2,
+            action: "audit".into(),
+            ..Default::default()
+        });
+
+        let make = |sid: &str, ip: &str| ActivePlaybackSession {
+            session_id: sid.into(),
+            user_id: "u-multi".into(),
+            user_name: "alice".into(),
+            item_id: format!("item-{sid}"),
+            item_name: format!("Film {sid}"),
+            client_ip: ip.into(),
+            device_name: "Apple TV".into(),
+            client_name: "Infuse".into(),
+            ..Default::default()
+        };
+
+        assert!(monitor.record_playback_all(make("s1", "1.1.1.1"), 2).await.unwrap().is_empty());
+        let alerts = monitor.record_playback_all(make("s2", "2.2.2.2"), 2).await.unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].risk_type, "multi_ip");
+
+        let events = monitor.recent_risk_events(10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].rule_type, "multi_ip");
+
+        // Second multi-IP hit within cooldown MUST be suppressed
+        let repeat_alerts = monitor.record_playback_all(make("s3", "3.3.3.3"), 2).await.unwrap();
+        assert!(
+            repeat_alerts.is_empty(),
+            "user cooldown must suppress duplicate multi_ip alerts within 10m window"
+        );
+        assert_eq!(monitor.recent_risk_events(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn d1_p1_4_disabled_monitor_tracks_sessions_without_firing_or_persisting_risk_events() {
+        use hexgate_core::config::{ClientControlConfig, ConcurrentStreamControlConfig};
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let monitor = EmbyMonitorService::new(db.store());
+        let disabled_cfg = EmbyMonitorConfig {
+            enabled: false,
+            max_concurrent_ips: 2,
+            action: "disable_user".into(),
+            concurrent_stream: ConcurrentStreamControlConfig {
+                enabled: true,
+                max_streams: 1,
+                risk_action: "stop_session".into(),
+                cooldown_seconds: 60,
+                ..Default::default()
+            },
+            client_control: ClientControlConfig {
+                enabled: true,
+                risk_action: "stop_session".into(),
+                cooldown_seconds: 60,
+                rules: vec![ClientControlRule {
+                    name: "block_kodi".into(),
+                    enabled: true,
+                    match_patterns: vec!["kodi".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        monitor.update_monitor_config(disabled_cfg.clone());
+
+        let s1 = ActivePlaybackSession {
+            session_id: "dis-1".into(),
+            user_id: "u-dis".into(),
+            user_name: "dave".into(),
+            item_id: "i1".into(),
+            item_name: "M1".into(),
+            client_ip: "1.1.1.1".into(),
+            device_name: "TV".into(),
+            client_name: "Kodi".into(),
+            ..Default::default()
+        };
+        let s2 = ActivePlaybackSession {
+            session_id: "dis-2".into(),
+            user_id: "u-dis".into(),
+            user_name: "dave".into(),
+            item_id: "i2".into(),
+            item_name: "M2".into(),
+            client_ip: "2.2.2.2".into(),
+            device_name: "Phone".into(),
+            client_name: "Infuse".into(),
+            ..Default::default()
+        };
+
+        assert!(monitor.record_playback_all(s1, 2).await.unwrap().is_empty());
+        assert!(monitor.record_playback_all(s2, 2).await.unwrap().is_empty());
+        assert_eq!(monitor.active_session_ids().len(), 2, "session tracking must still work");
+        assert!(
+            monitor.recent_risk_events(10).await.unwrap().is_empty(),
+            "disabled monitor must NOT insert emby_risk_events"
+        );
+
+        let poll_summary = monitor
+            .process_polled_sessions(
+                &[
+                    EmbyRawSession {
+                        id: "dis-1".into(),
+                        user_id: "u-dis".into(),
+                        user_name: "dave".into(),
+                        client: "Kodi".into(),
+                        device_name: "TV".into(),
+                        remote_end_point: "1.1.1.1".into(),
+                        has_now_playing: true,
+                        now_playing_item_id: "i1".into(),
+                        now_playing_item_name: "M1".into(),
+                        ..Default::default()
+                    },
+                    EmbyRawSession {
+                        id: "dis-2".into(),
+                        user_id: "u-dis".into(),
+                        user_name: "dave".into(),
+                        client: "Infuse".into(),
+                        device_name: "Phone".into(),
+                        remote_end_point: "2.2.2.2".into(),
+                        has_now_playing: true,
+                        now_playing_item_id: "i2".into(),
+                        now_playing_item_name: "M2".into(),
+                        ..Default::default()
+                    },
+                ],
+                &disabled_cfg,
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_summary.live_sessions, 2);
+        assert!(poll_summary.alerts.is_empty());
+        assert!(monitor.recent_risk_events(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn d1_p2_1_process_polled_sessions_upserts_batch_before_risk_eval() {
+        use hexgate_core::config::{ClientControlConfig, ConcurrentStreamControlConfig};
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let monitor = EmbyMonitorService::new(db.store());
+        let cfg = EmbyMonitorConfig {
+            enabled: true,
+            max_concurrent_ips: 2,
+            action: "audit".into(),
+            concurrent_stream: ConcurrentStreamControlConfig {
+                enabled: true,
+                max_streams: 1,
+                risk_action: "audit".into(),
+                cooldown_seconds: 60,
+                ..Default::default()
+            },
+            client_control: ClientControlConfig {
+                enabled: true,
+                risk_action: "stop_session".into(),
+                cooldown_seconds: 60,
+                rules: vec![ClientControlRule {
+                    name: "block_kodi".into(),
+                    enabled: true,
+                    match_patterns: vec!["kodi".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        monitor.update_monitor_config(cfg.clone());
+
+        // S1 triggers client_control (stop_session -> removes S1 from `self.sessions`),
+        // S2 is from a second distinct IP. Because pass 1 upserts both before pass 2 evaluates
+        // against the pre-action snapshot, ALL THREE rules (`client_control`, `concurrent_stream`,
+        // `multi_ip`) MUST detect the concurrent violation!
+        let batch = vec![
+            EmbyRawSession {
+                id: "batch-s1".into(),
+                user_id: "u-batch".into(),
+                user_name: "eve".into(),
+                client: "Kodi 21".into(),
+                device_name: "Box".into(),
+                remote_end_point: "203.0.113.10".into(),
+                has_now_playing: true,
+                now_playing_item_id: "m1".into(),
+                now_playing_item_name: "Movie 1".into(),
+                ..Default::default()
+            },
+            EmbyRawSession {
+                id: "batch-s2".into(),
+                user_id: "u-batch".into(),
+                user_name: "eve".into(),
+                client: "Infuse".into(),
+                device_name: "Apple TV".into(),
+                remote_end_point: "198.51.100.20".into(),
+                has_now_playing: true,
+                now_playing_item_id: "m2".into(),
+                now_playing_item_name: "Movie 2".into(),
+                ..Default::default()
+            },
+        ];
+
+        let summary = monitor.process_polled_sessions(&batch, &cfg).await.unwrap();
+        assert_eq!(summary.live_sessions, 2);
+        assert!(
+            summary.alerts.iter().any(|a| a.risk_type == "client_control"),
+            "client_control must fire for batch-s1"
+        );
+        assert!(
+            summary
+                .alerts
+                .iter()
+                .any(|a| a.risk_type == "concurrent_stream"),
+            "concurrent_stream must NOT be undercounted after client_control kicks batch-s1"
+        );
+        assert!(
+            summary.alerts.iter().any(|a| a.risk_type == "multi_ip"),
+            "multi_ip must NOT be undercounted after client_control kicks batch-s1"
+        );
+        let events = monitor.recent_risk_events(10).await.unwrap();
+        assert!(events.iter().any(|e| e.rule_type == "multi_ip"));
+        assert!(events.iter().any(|e| e.rule_type == "concurrent_stream"));
+        assert!(events.iter().any(|e| e.rule_type == "client_control"));
     }
 }

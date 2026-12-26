@@ -347,7 +347,7 @@ async fn notify_risk_alert(
     alert: &RiskAlert,
 ) {
     let cfg = state.config.read().clone();
-    if !is_notification_event_enabled(&cfg.notification, "risk") {
+    if !cfg.emby_monitor.enabled || !is_notification_event_enabled(&cfg.notification, "risk") {
         return;
     }
     let dedupe_key = format!("emby_risk:{}:{}", alert.user_id, alert.risk_type);
@@ -2709,6 +2709,7 @@ async fn emby_webhook_event(
             .await;
     }
 
+    let monitor_enabled = state.config.read().emby_monitor.enabled;
     let threshold = effective_ip_threshold(&state, &session.user_id).await;
     match state
         .services
@@ -2726,9 +2727,14 @@ async fn emby_webhook_event(
                 .execute(state.store.pool())
                 .await;
             }
+            // D1-P1-4: When `emby_monitor.enabled == false`, keep recording session/playback state
+            // but skip emitting risk alerts and `notify_risk_alert` notifications.
+            let alerts = if monitor_enabled { alerts } else { Vec::new() };
             let primary_alert = alerts.first().cloned();
-            for a in &alerts {
-                notify_risk_alert(&state, &session, a).await;
+            if monitor_enabled {
+                for a in &alerts {
+                    notify_risk_alert(&state, &session, a).await;
+                }
             }
             state.emit_topic_event(
                 "playback",
@@ -9073,5 +9079,107 @@ mod tests {
         )
         .await;
         assert_eq!(st_past, StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn d1_p1_4_webhook_skips_risk_notification_when_emby_monitor_disabled() {
+        let (_dir, state, app, _tok) = setup_test_app().await;
+
+        let risk_notify_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = risk_notify_hits.clone();
+        let hook_router = Router::new().route(
+            "/risk-hook",
+            post(move || {
+                let h = hits_bg.clone();
+                async move {
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, hook_router).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "risk-disabled-key".into();
+            cfg.emby_monitor.enabled = false;
+            cfg.emby_monitor.max_concurrent_ips = 2;
+            cfg.notification.enabled = true;
+            cfg.notification.channel_type = "webhook".into();
+            cfg.notification.events = vec!["risk".into()];
+            cfg.notification.webhooks = vec![WebhookNotificationConfig {
+                name: "risk-test-hook".into(),
+                enabled: true,
+                url: format!("http://{hook_addr}/risk-hook"),
+                body: String::new(),
+                extra: Default::default(),
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // Send 2 concurrent playback sessions from distinct IPs for the same user while
+        // `emby_monitor.enabled == false`.
+        let sess1 = json!({
+            "session_id": "sess-disabled-1",
+            "user_id": "u-risk-disabled",
+            "user_name": "RiskDisabledUser",
+            "item_id": "item-1",
+            "item_name": "Movie A",
+            "client_ip": "1.1.1.1",
+            "client_name": "Infuse"
+        });
+        let sess2 = json!({
+            "session_id": "sess-disabled-2",
+            "user_id": "u-risk-disabled",
+            "user_name": "RiskDisabledUser",
+            "item_id": "item-2",
+            "item_name": "Movie B",
+            "client_ip": "2.2.2.2",
+            "client_name": "Infuse"
+        });
+
+        let (st1, res1) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=risk-disabled-key",
+            None,
+            Some(sess1),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(res1["recorded"], true);
+
+        let (st2, res2) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=risk-disabled-key",
+            None,
+            Some(sess2),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(res2["recorded"], true);
+        assert!(
+            res2["risk_alert"].is_null(),
+            "risk_alert must be null when emby_monitor.enabled == false: {res2}"
+        );
+        assert_eq!(
+            res2["risk_alerts"].as_array().map(Vec::len),
+            Some(0),
+            "risk_alerts must be empty when emby_monitor.enabled == false: {res2}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            risk_notify_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "notify_risk_alert must NOT send notifications when emby_monitor.enabled == false"
+        );
+        // Active sessions must still have been recorded in monitor state
+        assert_eq!(state.services.monitor.status().active_sessions, 2);
     }
 }

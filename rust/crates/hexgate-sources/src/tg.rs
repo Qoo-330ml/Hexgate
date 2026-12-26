@@ -47,8 +47,8 @@ use crate::tg_mtproto::{
     TgGlobalSearchHit,
 };
 use crate::{
-    configure_http_client, make_fingerprint, DiagnoseCheck, ResourceSource, SearchQuery,
-    SourceActionResponse, SourceDiagnoseResult, SourceItem, SourceItemsResponse,
+    configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse,
+    SourceDiagnoseResult, SourceItem, SourceItemsResponse,
 };
 
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -3337,26 +3337,7 @@ impl ResourceSource for TgChannelSource {
         Ok(resp
             .items
             .into_iter()
-            .map(|it| CandidateInput {
-                fingerprint: make_fingerprint("tg", &it.download_url),
-                source_instance_id: self.id.clone(),
-                source_kind: "tg".into(),
-                provider: it.provider,
-                category: it.category,
-                external_id: it.external_id,
-                title: it.title,
-                subtitle: it.subtitle,
-                tmdb_id: it.tmdb_id,
-                imdb_id: it.imdb_id,
-                douban_id: it.douban_id,
-                download_url: it.download_url,
-                receive_code: it.receive_code,
-                ed2k: it.ed2k,
-                info_hash: it.info_hash,
-                files_hint: it.files_hint,
-                size_bytes: it.size_bytes,
-                ..Default::default()
-            })
+            .map(|it| it.into_candidate_input_for(&self.id, "tg"))
             .collect())
     }
 
@@ -3391,7 +3372,7 @@ impl ResourceSource for TgChannelSource {
             let share_key = format!(
                 "{}\0{}",
                 normalize_provider(&it.provider),
-                it.download_url.trim().to_ascii_lowercase()
+                it.download_url.trim()
             );
             if let Some(existing_id) = seen_share.get(&share_key).cloned()
                 && existing_id != it.external_id
@@ -3603,12 +3584,24 @@ impl ResourceSource for TgChannelSource {
         let start = Instant::now();
         let probe_targets: Vec<&TgChannelTarget> =
             self.targets.iter().take(MAX_DIAGNOSE_CHANNELS).collect();
-        let mut checks = Vec::new();
+        let probe_count = probe_targets.len().max(1);
+        let sem = Arc::new(Semaphore::new(self.concurrency.max(1)));
+        let futs = probe_targets.into_iter().map(|target| {
+            let sem_c = Arc::clone(&sem);
+            async move {
+                let _permit = sem_c.acquire().await;
+                let res = self.fetch_target_pages(target, "", 25, 1).await;
+                (target, res)
+            }
+        });
+        let probe_results = futures_util::future::join_all(futs).await;
+
+        let mut checks = Vec::with_capacity(probe_results.len());
         let mut ok_count = 0usize;
         let mut total_samples = 0usize;
 
-        for target in &probe_targets {
-            match self.fetch_target_pages(target, "", 25, 1).await {
+        for (target, res) in probe_results {
+            match res {
                 Ok((items, blocks, _, _, via)) if blocks > 0 => {
                     let via_label = if via == "mtproto" { "MTProto" } else { "网页" };
                     ok_count += 1;
@@ -3692,7 +3685,7 @@ impl ResourceSource for TgChannelSource {
                 "{}/{} 个探测频道连通正常（并发 {} · {} · {}{}），解析 {} 条资源",
                 ok_count,
                 checks.len(),
-                self.concurrency.min(probe_targets.len().max(1)),
+                self.concurrency.min(probe_count),
                 proxy_tag,
                 login_tag,
                 hist_tag,
@@ -4336,5 +4329,128 @@ mod tests {
         assert_eq!(feed.items.len(), 1);
         assert_eq!(feed.items[0].external_id, "rt-live-1");
         assert!(!feed.warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tg_search_preserves_metadata_case_sensitive_share_key_and_concurrent_diagnose() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inflight_srv = Arc::clone(&inflight);
+        let max_inflight_srv = Arc::clone(&max_inflight);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let inf = Arc::clone(&inflight_srv);
+                let max_inf = Arc::clone(&max_inflight_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path.contains("diag") {
+                        let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_inf.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        inf.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let body = if path.contains("casechan") {
+                        r#"
+                        <div class="tgme_widget_message_wrap">
+                          <div data-post="casechan/101">
+                            <div class="tgme_widget_message_text">
+                              星际穿越 4K 版本A<br/>
+                              https://115cdn.com/s/sw3AbC123
+                            </div>
+                            <time datetime="2025-04-01T10:00:00+00:00"></time>
+                          </div>
+                        </div>
+                        <div class="tgme_widget_message_wrap">
+                          <div data-post="casechan/102">
+                            <div class="tgme_widget_message_text">
+                              星际穿越 4K 版本B<br/>
+                              https://115cdn.com/s/sw3abc123
+                            </div>
+                            <time datetime="2025-04-01T11:00:00+00:00"></time>
+                          </div>
+                        </div>"#
+                    } else {
+                        r#"
+                        <div class="tgme_widget_message_wrap">
+                          <div data-post="diag/1">
+                            <div class="tgme_widget_message_text">
+                              Diag Movie 4K<br/>
+                              https://115cdn.com/s/sw3diag01
+                            </div>
+                            <time datetime="2025-04-01T10:00:00+00:00"></time>
+                          </div>
+                        </div>"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Case-sensitive Base62 share_key dedup + source_kind / published_at / source_instance_id
+        let src = TgChannelSource::from_config(TgChannelConfig {
+            id: "tg-case-inst".into(),
+            base_url: format!("http://{addr}"),
+            channels: vec!["casechan".into()],
+            search_pages: 1,
+            concurrency: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let cands = src
+            .search(&SearchQuery {
+                keyword: "星际穿越".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            cands.len(),
+            2,
+            "distinct Base62 case share URLs must NOT be deduplicated"
+        );
+        for c in &cands {
+            assert_eq!(c.source_instance_id, "tg-case-inst");
+            assert_eq!(c.source_kind, "cloud_share");
+            assert!(!c.published_at.is_empty());
+        }
+
+        // 2. Concurrent diagnose across multiple channels
+        let diag_src = TgChannelSource::from_config(TgChannelConfig {
+            id: "tg-diag-conc".into(),
+            base_url: format!("http://{addr}"),
+            channels: vec!["diag1".into(), "diag2".into(), "diag3".into()],
+            concurrency: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        let diag = diag_src.diagnose().await.unwrap();
+        assert!(diag.ok);
+        assert_eq!(diag.checks.len(), 3);
+        assert!(
+            max_inflight.load(Ordering::SeqCst) >= 2,
+            "diagnose must probe channels concurrently, max_inflight={}",
+            max_inflight.load(Ordering::SeqCst)
+        );
+
+        srv.abort();
     }
 }

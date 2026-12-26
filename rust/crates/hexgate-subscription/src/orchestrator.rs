@@ -201,6 +201,12 @@ pub fn is_115_storage_provider(storage_id_or_provider: &str) -> bool {
     trimmed.is_empty() || normalize_storage_provider(trimmed) == "115"
 }
 
+/// Returns `true` when `raw` is a Dian115/MadReel locked reference token or portal URL
+/// requiring Phase-2 lazy unlock before obtaining the concrete share/offline link.
+pub fn is_locked_dian115_reference(raw: &str) -> bool {
+    is_locked_dian115_reference_url(raw)
+}
+
 fn is_locked_dian115_reference_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -253,9 +259,15 @@ pub fn classify_resource_link(url: &str, source_kind: &str) -> ResourceLinkKind 
     if lower.contains("115.com/s/")
         || lower.contains("115cdn.com/s/")
         || lower.contains("anxia.com/s/")
-        || is_locked_dian115_reference_url(raw)
     {
         return ResourceLinkKind::P115Share;
+    }
+    if is_locked_dian115_reference_url(raw) {
+        return match sk.as_str() {
+            "magnet" => ResourceLinkKind::Magnet,
+            "ed2k" => ResourceLinkKind::Ed2k,
+            _ => ResourceLinkKind::P115Share,
+        };
     }
     if lower.contains("pan.quark.cn/s/") || lower.contains("quark.cn/s/") {
         return ResourceLinkKind::QuarkShare;
@@ -559,19 +571,35 @@ pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandid
         String::new()
     };
 
+    let locked_ref = is_locked_dian115_reference_url(url)
+        || (url.is_empty() && is_locked_dian115_reference_url(&input.external_id));
+    let requires_unlock = if input.unlocked
+        && !url.is_empty()
+        && !is_locked_dian115_reference_url(url)
+    {
+        false
+    } else {
+        input.requires_unlock || locked_ref
+    };
+    let unlock_cost = if requires_unlock && !input.unlocked {
+        i64::from(input.unlock_cost.max(0))
+    } else {
+        0
+    };
+
     let provider = if !input.provider.trim().is_empty() {
         input.provider.trim().to_owned()
     } else if let Some(p) = link_kind.cloud_provider() {
         p.to_owned()
     } else if matches!(sk.as_str(), "hexpool" | "hexpool_rapid") {
         "hexpool".to_owned()
-    } else if matches!(sk.as_str(), "115_share" | "dian115") {
+    } else if matches!(sk.as_str(), "115_share" | "dian115")
+        || ((locked_ref || requires_unlock) && sk == "cloud_share")
+    {
         "115".to_owned()
     } else {
         String::new()
     };
-
-    let requires_unlock = is_locked_dian115_reference_url(url);
 
     ResourceCandidateRow {
         fingerprint: input.fingerprint.clone(),
@@ -596,6 +624,7 @@ pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandid
         hit_and_run: input.hit_and_run,
         published_at: (!input.published_at.trim().is_empty()).then(|| input.published_at.clone()),
         requires_unlock,
+        unlock_cost,
         ..Default::default()
     }
 }
@@ -716,6 +745,77 @@ pub fn select_pt_torrent_files_for_wanted(
     })
 }
 
+fn extract_torrent_files_from_parsed_json(parsed_json: &str) -> Vec<PtTorrentFile> {
+    let trimmed = parsed_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    out.push(PtTorrentFile {
+                        index: idx as i64,
+                        name: s.trim().to_owned(),
+                        size: 0,
+                        selected: true,
+                        progress: 0.0,
+                    });
+                }
+            } else if let Some(obj) = item.as_object() {
+                let name = obj
+                    .get("name")
+                    .or_else(|| obj.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let fidx = obj
+                    .get("index")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(idx as i64);
+                let size = obj.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+                out.push(PtTorrentFile {
+                    index: fidx,
+                    name: name.to_owned(),
+                    size,
+                    selected: true,
+                    progress: 0.0,
+                });
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(arr) = val.get("files_hint").and_then(|v| v.as_array()) {
+        return arr
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let name = item.as_str()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(PtTorrentFile {
+                    index: idx as i64,
+                    name: name.to_owned(),
+                    size: 0,
+                    selected: true,
+                    progress: 0.0,
+                })
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
 /// Strictly routes a candidate honoring Cloud-First `delivery_order` while enforcing hard link safety:
 /// - Named 115 accounts (`"115-vip"`, `"115-main"`, `"open115"`, etc.) are canonicalized to `"115"`.
 /// - Quark / 123 / Alipan / Baidu share links are NEVER routed to 115 offline or qB/TR!
@@ -746,6 +846,11 @@ pub fn route_candidate_delivery(
     let is_private_pt = source_plugin_type.trim().eq_ignore_ascii_case("pt")
         || sk == "pt"
         || is_private_pt_url(url);
+    let is_locked_dian115 = cand.requires_unlock
+        && (is_locked_dian115_reference_url(url)
+            || is_locked_dian115_reference_url(&cand.external_id)
+            || cand.provider.trim().eq_ignore_ascii_case("dian115")
+            || sk == "dian115");
 
     // Hard block: cloud share links whose provider does not match the target storage (or when
     // share transfer is unsupported) MUST NEVER leak to 115 offline or qB/TR!
@@ -822,7 +927,12 @@ pub fn route_candidate_delivery(
                             "123" => Some("123"),
                             "aliyun" => Some("aliyun"),
                             "baidu" => Some("baidu"),
-                            "" if matches!(sk.as_str(), "115_share" | "dian115") => Some("115"),
+                            "" | "dian115" | "madreel" | "nullbr"
+                                if matches!(sk.as_str(), "115_share" | "dian115")
+                                    || is_locked_dian115 =>
+                            {
+                                Some("115")
+                            }
                             _ => None,
                         }
                     } else {
@@ -859,6 +969,8 @@ pub fn route_candidate_delivery(
                 if !caps.supports_offline_download
                     || is_private_pt
                     || link_kind.cloud_provider().is_some()
+                    || (cand.requires_unlock
+                        && matches!(sk.as_str(), "cloud_share" | "115_share" | "dian115"))
                 {
                     continue;
                 }
@@ -871,6 +983,8 @@ pub fn route_candidate_delivery(
                                 "magnet:?xt=urn:btih:{}",
                                 cand.info_hash.trim().to_ascii_lowercase()
                             )
+                        } else if cand.requires_unlock {
+                            cand.external_id.trim().to_owned()
                         } else {
                             continue;
                         }
@@ -880,6 +994,8 @@ pub fn route_candidate_delivery(
                             cand.ed2k.trim().to_owned()
                         } else if !url.is_empty() {
                             url.to_owned()
+                        } else if cand.requires_unlock {
+                            cand.external_id.trim().to_owned()
                         } else {
                             continue;
                         }
@@ -920,7 +1036,11 @@ pub fn route_candidate_delivery(
                 return (DeliveryRoute::CloudOffline { offline_url }, eff_rank);
             }
             "pt_upload" => {
-                if !caps.has_downloader || link_kind.cloud_provider().is_some() {
+                if !caps.has_downloader
+                    || link_kind.cloud_provider().is_some()
+                    || is_locked_dian115_reference_url(url)
+                    || (cand.requires_unlock && url.is_empty() && cand.info_hash.trim().is_empty())
+                {
                     continue;
                 }
                 if !matches!(link_kind, ResourceLinkKind::Torrent | ResourceLinkKind::Magnet) {
@@ -1110,6 +1230,27 @@ pub trait PtDeliveryBackend: Send + Sync {
         candidate: &ResourceCandidateRow,
         selected_files: &[i64],
     ) -> Result<String>;
+
+    /// Optional pre-submission torrent file inspection so parallel trial replacement can compute
+    /// selective file indices before calling `add_trial_torrent`.
+    async fn inspect_trial_torrent_files(
+        &self,
+        _downloader_id: &str,
+        _candidate: &ResourceCandidateRow,
+    ) -> Result<Vec<PtTorrentFile>> {
+        Ok(Vec::new())
+    }
+
+    /// Optional post-submission selective file update when torrent files only become available
+    /// after adding the torrent (e.g. magnet metadata resolution).
+    async fn apply_trial_file_selection(
+        &self,
+        _downloader_id: &str,
+        _info_hash: &str,
+        _selected_files: &[i64],
+    ) -> Result<()> {
+        Ok(())
+    }
 
     async fn delete_tasks(
         &self,
@@ -2519,13 +2660,50 @@ impl PostDeliveryOrchestrator {
             return Ok(false);
         };
 
+        let mut candidate_files = backend
+            .inspect_trial_torrent_files(&old_att.downloader_id, &alt)
+            .await
+            .unwrap_or_default();
+        if candidate_files.is_empty() {
+            candidate_files = extract_torrent_files_from_parsed_json(&alt.parsed_json);
+        }
+        let mut selected_files: Vec<i64> = if !candidate_files.is_empty() {
+            select_pt_torrent_files_for_wanted(&media, &seasons, &units, &candidate_files)
+                .ok()
+                .map(|plan| plan.selected_file_indexes)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let new_hash = match backend
-            .add_trial_torrent(&old_att.downloader_id, &alt, &[])
+            .add_trial_torrent(&old_att.downloader_id, &alt, &selected_files)
             .await
         {
             Ok(h) if !h.trim().is_empty() => h.trim().to_ascii_lowercase(),
             _ => return Ok(false),
         };
+
+        if selected_files.is_empty()
+            && let Ok(Some(task)) = backend
+                .get_torrent(&old_att.downloader_id, &new_hash, true)
+                .await
+            && !task.files.is_empty()
+            && let Ok(plan) =
+                select_pt_torrent_files_for_wanted(&media, &seasons, &units, &task.files)
+            && !plan.selected_file_indexes.is_empty()
+        {
+            let _ = backend
+                .apply_trial_file_selection(
+                    &old_att.downloader_id,
+                    &new_hash,
+                    &plan.selected_file_indexes,
+                )
+                .await;
+            selected_files = plan.selected_file_indexes;
+        }
+        let selected_files_json =
+            serde_json::to_string(&selected_files).unwrap_or_else(|_| "[]".into());
 
         old_att.status = "replacement_pending".into();
         self.store.save_subscription_attempt(old_att).await?;
@@ -2542,6 +2720,7 @@ impl PostDeliveryOrchestrator {
                 target_storage_id: old_att.target_storage_id.clone(),
                 downloader_id: old_att.downloader_id.clone(),
                 info_hash: new_hash,
+                selected_files_json,
                 status: "trial".into(),
                 replaced_attempt_id: Some(old_att.id),
                 ..Default::default()
@@ -5648,5 +5827,447 @@ mod tests {
         assert!(failed_att.blacklisted);
         let refreshed_wanted = store.list_wanted_items(sub_id).await.unwrap();
         assert_eq!(refreshed_wanted[0].status, "wanted");
+    }
+
+    #[test]
+    fn dian115_lazy_unlock_routes_locked_cloud_share_magnet_and_ed2k_with_empty_download_url() {
+        let order: Vec<String> = DEFAULT_DELIVERY_ORDER
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let caps_allow_paid = DeliveryCapabilities {
+            storage_id: "115-main".into(),
+            storage_provider: "115".into(),
+            supports_share_transfer: true,
+            supports_offline_download: true,
+            supports_hexpool_rapid: true,
+            has_downloader: true,
+            allow_paid_lazy_unlock: true,
+        };
+        let caps_free_only = DeliveryCapabilities {
+            allow_paid_lazy_unlock: false,
+            ..caps_allow_paid.clone()
+        };
+
+        // 1. Free locked cloud_share with empty download_url (only external_id carries dian115:share:...)
+        let free_share = CandidateInput {
+            fingerprint: "fp-d115-share-free".into(),
+            source_kind: "cloud_share".into(),
+            external_id: "dian115:share:1001".into(),
+            title: "Inception.2010.2160p.WEB-DL.mkv".into(),
+            download_url: String::new(),
+            requires_unlock: false,
+            unlock_cost: 0,
+            unlocked: false,
+            ..Default::default()
+        };
+        let row_free_share = candidate_input_to_resource_row(&free_share);
+        assert!(row_free_share.requires_unlock);
+        assert_eq!(row_free_share.unlock_cost, 0);
+        assert_eq!(row_free_share.provider, "115");
+        let (r_free_share, rank_free_share) =
+            route_candidate_input(&free_share, &order, &caps_free_only, "dian115");
+        assert_eq!(
+            r_free_share,
+            DeliveryRoute::CloudShare {
+                provider: "115".into()
+            }
+        );
+
+        // 2. Paid locked cloud_share: blocked when allow_paid_lazy_unlock == false, deprioritized when true
+        let paid_share = CandidateInput {
+            fingerprint: "fp-d115-share-paid".into(),
+            source_kind: "cloud_share".into(),
+            provider: "dian115".into(),
+            external_id: "dian115:share:1002".into(),
+            title: "Inception.2010.2160p.REMUX.mkv".into(),
+            download_url: String::new(),
+            requires_unlock: true,
+            unlock_cost: 50,
+            unlocked: false,
+            ..Default::default()
+        };
+        let (r_paid_blocked, _) =
+            route_candidate_input(&paid_share, &order, &caps_free_only, "dian115");
+        assert!(matches!(r_paid_blocked, DeliveryRoute::Blocked { .. }));
+        let (r_paid_allowed, rank_paid_share) =
+            route_candidate_input(&paid_share, &order, &caps_allow_paid, "dian115");
+        assert_eq!(
+            r_paid_allowed,
+            DeliveryRoute::CloudShare {
+                provider: "115".into()
+            }
+        );
+        assert!(
+            rank_paid_share > rank_free_share,
+            "paid locked cloud_share must be deprioritized below free cloud_share"
+        );
+
+        // 2b. Already-unlocked on server (unlocked=true, requires_unlock=true, empty url) -> zero cost & allowed even in free_only mode
+        let server_unlocked = CandidateInput {
+            unlocked: true,
+            ..paid_share.clone()
+        };
+        let row_su = candidate_input_to_resource_row(&server_unlocked);
+        assert!(row_su.requires_unlock);
+        assert_eq!(row_su.unlock_cost, 0);
+        let (r_su, rank_su) =
+            route_candidate_input(&server_unlocked, &order, &caps_free_only, "dian115");
+        assert_eq!(
+            r_su,
+            DeliveryRoute::CloudShare {
+                provider: "115".into()
+            }
+        );
+        assert_eq!(rank_su, rank_free_share);
+
+        // 3. Free & paid locked magnet with empty download_url -> routes to cloud_offline
+        let free_mag = CandidateInput {
+            fingerprint: "fp-d115-mag-free".into(),
+            source_kind: "magnet".into(),
+            provider: "dian115".into(),
+            external_id: "dian115:share:2001".into(),
+            title: "Inception.2010.2160p.WEB-DL.mkv".into(),
+            download_url: String::new(),
+            requires_unlock: true,
+            unlock_cost: 0,
+            unlocked: false,
+            ..Default::default()
+        };
+        let (r_free_mag, rank_free_mag) =
+            route_candidate_input(&free_mag, &order, &caps_free_only, "dian115");
+        assert_eq!(
+            r_free_mag,
+            DeliveryRoute::CloudOffline {
+                offline_url: "dian115:share:2001".into()
+            }
+        );
+
+        let paid_mag = CandidateInput {
+            unlock_cost: 30,
+            ..free_mag.clone()
+        };
+        assert!(matches!(
+            route_candidate_input(&paid_mag, &order, &caps_free_only, "dian115").0,
+            DeliveryRoute::Blocked { .. }
+        ));
+        let (r_paid_mag, rank_paid_mag) =
+            route_candidate_input(&paid_mag, &order, &caps_allow_paid, "dian115");
+        assert_eq!(
+            r_paid_mag,
+            DeliveryRoute::CloudOffline {
+                offline_url: "dian115:share:2001".into()
+            }
+        );
+        assert!(rank_paid_mag > rank_free_mag);
+
+        // 4. Free & paid locked ed2k with empty download_url -> routes to cloud_offline
+        let free_ed2k = CandidateInput {
+            fingerprint: "fp-d115-ed2k-free".into(),
+            source_kind: "ed2k".into(),
+            provider: "dian115".into(),
+            external_id: "dian115:share:3001".into(),
+            title: "Inception.2010.1080p.BluRay.mkv".into(),
+            download_url: String::new(),
+            requires_unlock: true,
+            unlock_cost: 0,
+            unlocked: false,
+            ..Default::default()
+        };
+        let (r_free_ed2k, rank_free_ed2k) =
+            route_candidate_input(&free_ed2k, &order, &caps_free_only, "dian115");
+        assert_eq!(
+            r_free_ed2k,
+            DeliveryRoute::CloudOffline {
+                offline_url: "dian115:share:3001".into()
+            }
+        );
+
+        let paid_ed2k = CandidateInput {
+            unlock_cost: 20,
+            ..free_ed2k.clone()
+        };
+        assert!(matches!(
+            route_candidate_input(&paid_ed2k, &order, &caps_free_only, "dian115").0,
+            DeliveryRoute::Blocked { .. }
+        ));
+        let (r_paid_ed2k, rank_paid_ed2k) =
+            route_candidate_input(&paid_ed2k, &order, &caps_allow_paid, "dian115");
+        assert_eq!(
+            r_paid_ed2k,
+            DeliveryRoute::CloudOffline {
+                offline_url: "dian115:share:3001".into()
+            }
+        );
+        assert!(rank_paid_ed2k > rank_free_ed2k);
+    }
+
+    #[tokio::test]
+    async fn parallel_trial_replacement_computes_selective_pt_files_and_persists_selected_files_json()
+    {
+        struct SelectiveTrialPtBackend {
+            torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+            trial_files: Vec<PtTorrentFile>,
+            captured_selected: Mutex<Vec<Vec<i64>>>,
+        }
+
+        #[async_trait]
+        impl PtDeliveryBackend for SelectiveTrialPtBackend {
+            async fn get_torrent(
+                &self,
+                _downloader_id: &str,
+                info_hash: &str,
+                _include_files: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+            }
+            async fn inspect_trial_torrent_files(
+                &self,
+                _downloader_id: &str,
+                _candidate: &ResourceCandidateRow,
+            ) -> Result<Vec<PtTorrentFile>> {
+                Ok(self.trial_files.clone())
+            }
+            async fn add_trial_torrent(
+                &self,
+                _downloader_id: &str,
+                _candidate: &ResourceCandidateRow,
+                selected_files: &[i64],
+            ) -> Result<String> {
+                self.captured_selected
+                    .lock()
+                    .unwrap()
+                    .push(selected_files.to_vec());
+                Ok("trial_selective_hash".into())
+            }
+            async fn delete_tasks(
+                &self,
+                _downloader_id: &str,
+                _hashes: &[String],
+                _delete_files: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn check_local_landing_dir(
+                &self,
+                _downloader_id: &str,
+                save_path: &str,
+            ) -> Result<LandingCheckResult> {
+                Ok(LandingCheckResult {
+                    readable: true,
+                    local_dir: save_path.to_owned(),
+                    reason: String::new(),
+                })
+            }
+            async fn stage_and_upload(
+                &self,
+                req: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
+                Ok(PtStageUploadOutcome {
+                    remote_path: format!("/Inbox/pt-{}", req.attempt_id),
+                    snapshot_id: 99,
+                    staged_file_count: 1,
+                    used_hardlink: true,
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 120,
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "人生切割术".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_media_seasons(
+                media_id,
+                &[MediaSeasonRow {
+                    media_item_id: media_id,
+                    season_number: 1,
+                    name: "Season 1".into(),
+                    episode_count: 4,
+                    air_date: "2022-02-18".into(),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        for ep in [2_i64, 4_i64] {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "tv".into(),
+                    season_number: 1,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: "2022-02-18".into(),
+                    status: "grabbed".into(),
+                    search_attempts: 0,
+                    current_file_path: String::new(),
+                    current_storage_id: String::new(),
+                    active_info_hash: "stalled_old_hash".into(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let wanted_ids: Vec<i64> = store
+            .list_wanted_items(sub_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+
+        // Seed alternative season-pack PT candidate
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-alt-pack".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Severance.S01.Complete.2160p.WEB-DL.H265.中字-AltGrp".into(),
+                download_url: "https://pt.example.org/download.php?id=99&passkey=abc".into(),
+                info_hash: "trial_selective_hash".into(),
+                tmdb_id: 95396,
+                size_bytes: 12_000_000_000,
+                seeders: Some(25),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let _old_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-old-stalled".into(),
+                units_json: serde_json::to_string(&wanted_ids).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "stalled_old_hash".into(),
+                status: "active".into(),
+                stalled_since: Some((now - ChronoDuration::minutes(30)).to_rfc3339()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut torrents = HashMap::new();
+        torrents.insert(
+            "stalled_old_hash".into(),
+            PtTorrentStatus {
+                info_hash: "stalled_old_hash".into(),
+                state: "stalledDL".into(),
+                progress: 0.01,
+                downloaded_bytes: 0,
+                download_speed: 0,
+                save_path: "/downloads/sev".into(),
+                ..Default::default()
+            },
+        );
+        let backend = SelectiveTrialPtBackend {
+            torrents: Mutex::new(torrents),
+            trial_files: vec![
+                PtTorrentFile {
+                    index: 0,
+                    name: "Severance.S01/Severance.S01E01.2160p.mkv".into(),
+                    size: 3_000_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 1,
+                    name: "Severance.S01/Severance.S01E02.2160p.mkv".into(),
+                    size: 3_000_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 2,
+                    name: "Severance.S01/Severance.S01E03.2160p.mkv".into(),
+                    size: 3_000_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 3,
+                    name: "Severance.S01/Severance.S01E04.2160p.mkv".into(),
+                    size: 3_000_000_000,
+                    ..Default::default()
+                },
+            ],
+            captured_selected: Mutex::new(Vec::new()),
+        };
+
+        let rep = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep.trial_started, 1);
+
+        let captured = backend.captured_selected.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![vec![1, 3]],
+            "start_parallel_trial_replacement must pass only wanted episode indices [1, 3]"
+        );
+
+        let attempts = store.list_subscription_attempts(sub_id, 20).await.unwrap();
+        let trial_att = attempts
+            .iter()
+            .find(|a| a.info_hash == "trial_selective_hash")
+            .expect("trial attempt must be persisted");
+        assert_eq!(trial_att.selected_files_json, "[1,3]");
     }
 }

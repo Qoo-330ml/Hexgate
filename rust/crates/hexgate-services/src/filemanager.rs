@@ -3166,7 +3166,13 @@ impl FileManagerService {
             .get_pending_deletion(id)
             .await?
             .ok_or_else(|| HexError::NotFound(format!("pending deletion {id} not found")))?;
-        let mut err_msg = String::new();
+        if item.status != "pending" {
+            return Err(HexError::InvalidInput(format!(
+                "cannot purge pending deletion in status {}",
+                item.status
+            )));
+        }
+        let mut remote_err: Option<HexError> = None;
         if !item.remote_file_id.trim().is_empty() {
             match self.resolve_driver(&item.driver_name) {
                 Ok(driver) => {
@@ -3174,23 +3180,29 @@ impl FileManagerService {
                         .delete_files(std::slice::from_ref(&item.remote_file_id))
                         .await
                     {
-                        err_msg = e.to_string();
+                        remote_err = Some(e);
                     } else {
                         self.invalidate_storage_cache_persistent(&item.driver_name)
                             .await;
                     }
                 }
                 Err(e) => {
-                    err_msg = e.to_string();
+                    remote_err = Some(e);
                 }
             }
         }
-        if !item.local_path.is_empty() && err_msg.is_empty() {
+        if let Some(err) = remote_err {
+            let err_msg = err.to_string();
+            store
+                .update_pending_deletion_status(id, "failed", &err_msg)
+                .await?;
+            return Err(err);
+        }
+        if !item.local_path.is_empty() {
             let _ = tokio::fs::remove_file(&item.local_path).await;
         }
-        let status = if err_msg.is_empty() { "purged" } else { "failed" };
         store
-            .update_pending_deletion_status(id, status, &err_msg)
+            .update_pending_deletion_status(id, "purged", "")
             .await
     }
 
@@ -4005,5 +4017,191 @@ mod tests {
         let after_clear = fm.list_with_cache("115:main115", "/Movies", false).await.unwrap();
         assert!(!after_clear.cached);
         assert_eq!(drv.list_calls.load(Ordering::SeqCst), calls_before + 2);
+    }
+
+    #[tokio::test]
+    async fn d2_p0_2_purge_single_deletion_guards_status_and_propagates_remote_error() {
+        struct ToggleDeleteDriver {
+            fail: AtomicBool,
+            delete_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl StorageDriver for ToggleDeleteDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, _path: &str) -> Result<VfsFile> {
+                unreachable!()
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("new".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                self.delete_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(HexError::Upstream {
+                        code: 500,
+                        message: "remote 115 delete failed".into(),
+                    });
+                }
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let drv = Arc::new(ToggleDeleteDriver {
+            fail: AtomicBool::new(true),
+            delete_calls: AtomicUsize::new(0),
+        });
+        let reg = DriverRegistry::new();
+        reg.register("115", drv.clone());
+        let fm = FileManagerService::new(reg, store.clone());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local_strm = tmp.path().join("movie.strm");
+        tokio::fs::write(&local_strm, "http://example.invalid/play")
+            .await
+            .unwrap();
+        let past = (Utc::now() - ChronoDuration::hours(1)).to_rfc3339();
+
+        // 1. Non-pending row ("restored") MUST be rejected with InvalidInput without touching driver or local file
+        let restored_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: "fid_restored".into(),
+                remote_path: "/restored.mkv".into(),
+                local_path: local_strm.to_string_lossy().to_string(),
+                size_bytes: 128,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.restore_pending_deletion(restored_id).await.unwrap();
+        let non_pending_err = fm.purge_single_deletion(restored_id).await.unwrap_err();
+        assert!(matches!(non_pending_err, HexError::InvalidInput(_)));
+        assert_eq!(drv.delete_calls.load(Ordering::SeqCst), 0);
+        assert!(local_strm.exists(), "local file must not be deleted for non-pending row");
+
+        // 2. Remote delete failure MUST mark row "failed", preserve local file, AND return Err
+        let fail_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: "fid_fail".into(),
+                remote_path: "/fail.mkv".into(),
+                local_path: local_strm.to_string_lossy().to_string(),
+                size_bytes: 128,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let remote_err = fm.purge_single_deletion(fail_id).await.unwrap_err();
+        assert!(remote_err.to_string().contains("remote 115 delete failed"));
+        let failed_row = store.get_pending_deletion(fail_id).await.unwrap().unwrap();
+        assert_eq!(failed_row.status, "failed");
+        assert!(failed_row.error_message.contains("remote 115 delete failed"));
+        assert!(local_strm.exists(), "local file must NOT be removed when remote delete fails");
+
+        // 3. Re-purging the now-"failed" row MUST be rejected by the pending status guard
+        assert!(matches!(
+            fm.purge_single_deletion(fail_id).await,
+            Err(HexError::InvalidInput(_))
+        ));
+
+        // 4. Missing driver MUST also mark row "failed" and return Err
+        let missing_drv_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "missing_driver".into(),
+                remote_file_id: "fid_missing".into(),
+                remote_path: "/missing.mkv".into(),
+                local_path: local_strm.to_string_lossy().to_string(),
+                size_bytes: 128,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(fm.purge_single_deletion(missing_drv_id).await.is_err());
+        let missing_row = store
+            .get_pending_deletion(missing_drv_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing_row.status, "failed");
+        assert!(!missing_row.error_message.is_empty());
+        assert!(local_strm.exists());
+
+        // 5. Pending row with succeeding driver purges remote + local and marks "purged"
+        drv.fail.store(false, Ordering::SeqCst);
+        let ok_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: "fid_ok".into(),
+                remote_path: "/ok.mkv".into(),
+                local_path: local_strm.to_string_lossy().to_string(),
+                size_bytes: 128,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.purge_single_deletion(ok_id).await.unwrap();
+        let purged_row = store.get_pending_deletion(ok_id).await.unwrap().unwrap();
+        assert_eq!(purged_row.status, "purged");
+        assert!(!local_strm.exists());
     }
 }

@@ -10,7 +10,7 @@ use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone as _, Utc};
 use hexgate_core::HexError;
 use hexgate_db::parse_compat_timestamp;
 use hexgate_services::{
@@ -588,6 +588,22 @@ impl FullCouponRow {
     }
 }
 
+/// Compute the local-timezone start of today (`00:00:00` local time) in UTC,
+/// matching Go `database.EmbyUserAccountExpired` (`expiryDate.Before(today)`).
+fn local_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    let local_now = now.with_timezone(&Local);
+    let naive_midnight = local_now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap_or_else(|| local_now.naive_local());
+    Local
+        .from_local_datetime(&naive_midnight)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive_midnight).latest())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or(now)
+}
+
 async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
     let uid = claims.emby_user_id.trim();
     let uname = if claims.user.trim().is_empty() {
@@ -694,11 +710,12 @@ async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Res
     };
 
     let now = Utc::now();
+    let today_start = local_day_start(now);
     let exp_dt = acct
         .expires_at
         .as_deref()
         .and_then(parse_compat_timestamp);
-    let is_expired = !acct.never_expires && exp_dt.is_some_and(|dt| dt <= now);
+    let is_expired = !acct.never_expires && exp_dt.is_some_and(|dt| dt < today_start);
     let days_left = if !acct.never_expires
         && !is_expired
         && let Some(dt) = exp_dt
@@ -4647,5 +4664,61 @@ mod tests {
         assert!(ids.contains(&"ref-conflict-1"));
         assert!(ids.contains(&"ref-failed-1"));
         assert!(!ids.contains(&"ref-ok-1"));
+    }
+
+    #[tokio::test]
+    async fn d5_p2_4_my_me_is_expired_aligns_with_local_day_start() {
+        let (_dir, state, app, _admin_tok) = setup_pay_test_app().await;
+        let now = Utc::now();
+        let today_start = local_day_start(now);
+
+        // 1. Account expiring at today's local midnight (`<= now`, NOT `< today_start`)
+        //    must NOT be shown as expired mid-day.
+        state
+            .services
+            .economy
+            .ensure_user_account("u-exp-today", "TodayUser")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0 WHERE emby_user_id = 'u-exp-today'",
+        )
+        .bind(today_start.to_rfc3339())
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let tok_today =
+            issue_user_token(&state.jwt_secret(), "u-exp-today", "TodayUser", 24).unwrap();
+        let (st1, res1) = send_json(&app, "GET", "/api/my/me", Some(&tok_today), None).await;
+        assert_eq!(st1, StatusCode::OK, "res1={res1}");
+        assert_eq!(
+            res1["data"]["is_expired"], false,
+            "membership expiring today must NOT be marked expired mid-day: {res1}"
+        );
+        assert!(res1["data"]["days_left"].as_i64().unwrap_or(0) >= 1);
+
+        // 2. Account expiring 1 second before today's local midnight (yesterday) IS expired.
+        let yesterday_end = today_start - ChronoDuration::seconds(1);
+        state
+            .services
+            .economy
+            .ensure_user_account("u-exp-yest", "YestUser")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0 WHERE emby_user_id = 'u-exp-yest'",
+        )
+        .bind(yesterday_end.to_rfc3339())
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let tok_yest =
+            issue_user_token(&state.jwt_secret(), "u-exp-yest", "YestUser", 24).unwrap();
+        let (st2, res2) = send_json(&app, "GET", "/api/my/me", Some(&tok_yest), None).await;
+        assert_eq!(st2, StatusCode::OK, "res2={res2}");
+        assert_eq!(res2["data"]["is_expired"], true);
+        assert_eq!(res2["data"]["days_left"], 0);
     }
 }

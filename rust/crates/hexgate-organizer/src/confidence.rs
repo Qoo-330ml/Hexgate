@@ -91,7 +91,32 @@ pub fn assess_match_confidence(
     media_type: &str,
     file_size: i64,
 ) -> MatchReviewAssessment {
+    assess_match_confidence_with_tmdb_configured(tmdb, parsed, media_type, file_size, false)
+}
+
+/// Comprehensive confidence & review gate assessment with explicit awareness of whether a TMDB
+/// client is configured. When `tmdb_configured` is `true` and `tmdb` is `None`, fail closed by
+/// marking `needs_review: true` so unmatched files are quarantined instead of moved into the
+/// production library.
+pub fn assess_match_confidence_with_tmdb_configured(
+    tmdb: Option<&TmdbMatch>,
+    parsed: &ParsedMedia,
+    media_type: &str,
+    file_size: i64,
+    tmdb_configured: bool,
+) -> MatchReviewAssessment {
     let Some(m) = tmdb else {
+        if tmdb_configured {
+            return MatchReviewAssessment {
+                confidence: CONFIDENCE_LOW.to_owned(),
+                needs_review: true,
+                review_reason: format!(
+                    "TMDB 未能匹配「{}」，已暂挂待人工复核以防误归档",
+                    parsed.title
+                ),
+                ambiguous_count: 0,
+            };
+        }
         return MatchReviewAssessment::default();
     };
 
@@ -200,5 +225,30 @@ mod tests {
         locked.confidence = CONFIDENCE_LOCKED.into();
         let assess3 = assess_match_confidence(Some(&locked), &p2, "movie", 4_000_000_000);
         assert!(!assess3.needs_review);
+    }
+
+    #[test]
+    fn unmatched_quarantines_only_when_tmdb_configured() {
+        let parsed = parse_media_filename("Unknown.Mystery.2025.1080p.mkv");
+        let offline = assess_match_confidence_with_tmdb_configured(
+            None,
+            &parsed,
+            "movie",
+            2_000_000_000,
+            false,
+        );
+        assert!(!offline.needs_review);
+        assert!(offline.confidence.is_empty());
+
+        let online = assess_match_confidence_with_tmdb_configured(
+            None,
+            &parsed,
+            "movie",
+            2_000_000_000,
+            true,
+        );
+        assert!(online.needs_review);
+        assert_eq!(online.confidence, CONFIDENCE_LOW);
+        assert!(online.review_reason.contains("TMDB 未能匹配"));
     }
 }

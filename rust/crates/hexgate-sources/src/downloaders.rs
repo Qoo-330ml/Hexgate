@@ -931,9 +931,27 @@ impl QBittorrentClient {
             )));
         }
 
+        let mut name = parsed_name;
+        if (magnet_url.is_some() || name.is_empty()) && !info_hash.is_empty() {
+            for attempt in 0..5 {
+                if let Ok(tasks) = self
+                    .list_tasks_filtered(Some(std::slice::from_ref(&info_hash)))
+                    .await
+                    && let Some(task) = tasks.into_iter().next()
+                    && !task.name.is_empty()
+                {
+                    name = task.name;
+                    break;
+                }
+                if attempt < 4 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+
         Ok(SubmitTorrentResult {
             info_hash,
-            name: parsed_name,
+            name,
             already_exists: false,
         })
     }
@@ -2018,7 +2036,11 @@ impl TransmissionClient {
                 has_patch = true;
             }
             if has_patch {
-                let _ = self.rpc("torrent-set", Value::Object(set_args)).await;
+                self.rpc("torrent-set", Value::Object(set_args))
+                    .await
+                    .map_err(|e| {
+                        HexError::upstream(format!("提交种子成功但应用标签/限速失败: {e}"))
+                    })?;
             }
             return Ok(SubmitTorrentResult {
                 info_hash: hash,
@@ -4219,5 +4241,117 @@ mod tests {
             tr.set_share_limits(&empty, &DownloaderShareLimits::default()).await,
             Err(HexError::InvalidInput(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn transmission_propagates_torrent_set_error_and_qb_polls_magnet_canonical_name() {
+        // 1. Transmission: torrent-add succeeds, torrent-set fails -> must propagate error!
+        let tr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tr_addr = tr_listener.local_addr().unwrap();
+        let tr_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = tr_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    let body = if req.contains("\"torrent-set\"") {
+                        r#"{"result":"permission denied on labels","arguments":{}}"#
+                    } else {
+                        r#"{"result":"success","arguments":{"torrent-added":{"id":42,"hashString":"0123456789abcdef0123456789abcdef01234567","name":"Dune"}}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tr = TransmissionClient::new("tr-err", format!("http://{tr_addr}"), "", "");
+        let err = tr
+            .add_url_with_options(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                &AddTorrentOptions {
+                    tags: vec!["hexgate".into()],
+                    download_limit: Some(500_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("torrent-set failure must be propagated");
+        assert!(
+            err.to_string().contains("应用标签/限速失败"),
+            "unexpected error: {err}"
+        );
+        tr_srv.abort();
+
+        // 2. qBittorrent: magnet submission polls /api/v2/torrents/info and returns canonical name
+        let qb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let qb_addr = qb_listener.local_addr().unwrap();
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let info_calls_srv = Arc::clone(&info_calls);
+        let qb_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = qb_listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&info_calls_srv);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (body, extra) = if path.starts_with("/api/v2/auth/login") {
+                        ("Ok.".to_owned(), "Set-Cookie: SID=test-sid; Path=/\r\n")
+                    } else if path.starts_with("/api/v2/torrents/add") {
+                        ("Ok.".to_owned(), "")
+                    } else if path.starts_with("/api/v2/torrents/info") {
+                        let c = calls.fetch_add(1, Ordering::SeqCst);
+                        // Call 0 = idempotent pre-check ([]), call 1 = first poll ([]), call 2 = canonical name!
+                        if c >= 2 {
+                            (
+                                json!([{
+                                    "hash": "0123456789abcdef0123456789abcdef01234567",
+                                    "name": "Dune.Part.Two.2024.2160p.REMUX",
+                                    "state": "downloading",
+                                    "progress": 0.01,
+                                    "total_size": 1000
+                                }])
+                                .to_string(),
+                                "",
+                            )
+                        } else {
+                            ("[]".to_owned(), "")
+                        }
+                    } else {
+                        ("Ok.".to_owned(), "")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let qb = QbittorrentClient::new("qb-mag", format!("http://{qb_addr}"), "admin", "pass");
+        let sub = qb
+            .add_url_with_options(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                &AddTorrentOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub.info_hash, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(sub.name, "Dune.Part.Two.2024.2160p.REMUX");
+        assert!(!sub.already_exists);
+        qb_srv.abort();
     }
 }

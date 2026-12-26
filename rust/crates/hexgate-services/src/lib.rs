@@ -365,6 +365,11 @@ mod tests {
     async fn emby_monitor_risk_groups_invites_and_segments_marks() {
         let db = Database::open_in_memory().await.unwrap();
         let monitor = EmbyMonitorService::new(db.store());
+        monitor.update_monitor_config(hexgate_core::config::EmbyMonitorConfig {
+            enabled: true,
+            action: "audit".into(),
+            ..Default::default()
+        });
         let s1 = ActivePlaybackSession {
             session_id: "s1".into(),
             user_id: "u1".into(),

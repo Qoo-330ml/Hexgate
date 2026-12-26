@@ -940,12 +940,6 @@ impl NotificationService {
             to_user.trim()
         };
 
-        let token = self.get_wechat_work_access_token(cfg).await?;
-        let endpoint = format!(
-            "{}/cgi-bin/message/send?access_token={}",
-            wechat_work_api_base(cfg),
-            urlencoding::encode(&token)
-        );
         let payload = if !safe.image.is_empty() {
             let url = if !safe.link.is_empty() {
                 safe.link.clone()
@@ -988,7 +982,7 @@ impl NotificationService {
             })
         };
 
-        self.post_wechat_work_json(&endpoint, &payload, "send wechat work app message")
+        self.post_wechat_work_message_with_retry(cfg, &payload, "send wechat work app message")
             .await
     }
 
@@ -1006,12 +1000,6 @@ impl NotificationService {
             .trim()
             .parse()
             .map_err(|_| HexError::Config("WeChat Work agent_id must be numeric".into()))?;
-        let token = self.get_wechat_work_access_token(cfg).await?;
-        let endpoint = format!(
-            "{}/cgi-bin/message/send?access_token={}",
-            wechat_work_api_base(cfg),
-            urlencoding::encode(&token)
-        );
         let safe_articles: Vec<WeChatWorkArticle> = articles
             .iter()
             .map(|a| WeChatWorkArticle {
@@ -1032,7 +1020,7 @@ impl NotificationService {
             "agentid": agent_id,
             "news": { "articles": safe_articles },
         });
-        self.post_wechat_work_json(&endpoint, &payload, "send wechat work news")
+        self.post_wechat_work_message_with_retry(cfg, &payload, "send wechat work news")
             .await
     }
 
@@ -1052,6 +1040,26 @@ impl NotificationService {
                 "企业微信应用企业ID、Secret 或 AgentId 未配置".into(),
             ));
         }
+        match self
+            .replace_wechat_work_app_menu_once(app, agent_id, menu_payload)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_wecom_token_invalid_err(&err) => {
+                self.invalidate_wechat_work_access_token(app);
+                self.replace_wechat_work_app_menu_once(app, agent_id, menu_payload)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn replace_wechat_work_app_menu_once(
+        &self,
+        app: &WeChatWorkAppNotificationConfig,
+        agent_id: &str,
+        menu_payload: &serde_json::Value,
+    ) -> Result<()> {
         let token = self.get_wechat_work_access_token(app).await?;
         let base = wechat_work_api_base(app);
         let query = format!(
@@ -1097,7 +1105,50 @@ impl NotificationService {
             .await
     }
 
-    /// Fetch and cache a WeChat Work app `access_token` per `(api_base, corp_id, secret)`.
+    fn wechat_work_token_cache_key(cfg: &WeChatWorkAppNotificationConfig) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            wechat_work_api_base(cfg),
+            cfg.corp_id.trim(),
+            cfg.agent_id.trim(),
+            cfg.secret.trim()
+        )
+    }
+
+    fn invalidate_wechat_work_access_token(&self, cfg: &WeChatWorkAppNotificationConfig) {
+        let cache_key = Self::wechat_work_token_cache_key(cfg);
+        self.wecom_tokens.remove(&cache_key);
+    }
+
+    async fn post_wechat_work_message_with_retry(
+        &self,
+        cfg: &WeChatWorkAppNotificationConfig,
+        payload: &serde_json::Value,
+        action: &str,
+    ) -> Result<()> {
+        let base = wechat_work_api_base(cfg);
+        let token = self.get_wechat_work_access_token(cfg).await?;
+        let endpoint = format!(
+            "{base}/cgi-bin/message/send?access_token={}",
+            urlencoding::encode(&token)
+        );
+        match self.post_wechat_work_json(&endpoint, payload, action).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_wecom_token_invalid_err(&err) => {
+                self.invalidate_wechat_work_access_token(cfg);
+                let fresh_token = self.get_wechat_work_access_token(cfg).await?;
+                let retry_endpoint = format!(
+                    "{base}/cgi-bin/message/send?access_token={}",
+                    urlencoding::encode(&fresh_token)
+                );
+                self.post_wechat_work_json(&retry_endpoint, payload, action)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetch and cache a WeChat Work app `access_token` per `(api_base, corp_id, agent_id, secret)`.
     pub async fn get_wechat_work_access_token(
         &self,
         cfg: &WeChatWorkAppNotificationConfig,
@@ -1105,7 +1156,7 @@ impl NotificationService {
         let base = wechat_work_api_base(cfg);
         let corp_id = cfg.corp_id.trim();
         let secret = cfg.secret.trim();
-        let cache_key = format!("{base}|{corp_id}|{secret}");
+        let cache_key = Self::wechat_work_token_cache_key(cfg);
         let now = Instant::now();
         if let Some(hit) = self.wecom_tokens.get(&cache_key)
             && now < hit.expires_at
@@ -1668,11 +1719,15 @@ pub fn canonical_notification_event(raw: &str) -> String {
 }
 
 /// Check `Notification.Events` whitelist using canonical Go event mapping
-/// (empty list allows all events; `"*"` / `"all"` matches all).
+/// (explicit empty list mutes all non-empty events, matching Go `notificationEventAllowed`;
+/// `"*"` / `"all"` matches all; empty `event` is always allowed).
 pub fn is_notification_event_enabled(cfg: &GoNotificationConfig, event: &str) -> bool {
     let ev = event.trim();
-    if ev.is_empty() || cfg.events.is_empty() {
+    if ev.is_empty() {
         return true;
+    }
+    if cfg.events.is_empty() {
+        return false;
     }
     let canonical_ev = canonical_notification_event(ev);
     cfg.events.iter().any(|allowed| {
@@ -1969,6 +2024,13 @@ fn sanitize_rich_message(msg: &RichNotificationMessage) -> RichNotificationMessa
     }
 }
 
+fn is_wecom_token_invalid_err(err: &HexError) -> bool {
+    matches!(
+        err,
+        HexError::Upstream { code, .. } if matches!(*code, 40001 | 40014 | 42001)
+    )
+}
+
 fn wechat_work_api_base(cfg: &WeChatWorkAppNotificationConfig) -> String {
     let base = cfg.proxy_url.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -2170,5 +2232,143 @@ mod tests {
         assert!(recorded[0].contains("/cgi-bin/gettoken"));
         assert!(recorded[1].contains("/cgi-bin/menu/delete?access_token=tok_menu_1&agentid=1000002"));
         assert!(recorded[2].contains("/cgi-bin/menu/create?access_token=tok_menu_1&agentid=1000002"));
+    }
+
+    #[test]
+    fn d5_p1_5_empty_events_mutes_all_while_wildcard_and_defaults_allow() {
+        let muted = GoNotificationConfig {
+            events: Vec::new(),
+            ..Default::default()
+        };
+        assert!(!is_notification_event_enabled(&muted, "playback"));
+        assert!(!is_notification_event_enabled(&muted, "system"));
+        assert!(!is_notification_event_enabled(&muted, "emby_risk"));
+        assert!(
+            is_notification_event_enabled(&muted, ""),
+            "empty event name matches Go notificationEventAllowed"
+        );
+
+        let wildcard = GoNotificationConfig {
+            events: vec!["*".into()],
+            ..Default::default()
+        };
+        assert!(is_notification_event_enabled(&wildcard, "playback"));
+        assert!(is_notification_event_enabled(&wildcard, "custom_event"));
+
+        let default_cfg = GoNotificationConfig::default();
+        for ev in [
+            "playback",
+            "strm",
+            "organizer",
+            "upload",
+            "resource_subscriber",
+            "account",
+            "emby",
+            "system",
+        ] {
+            assert!(is_notification_event_enabled(&default_cfg, ev));
+        }
+    }
+
+    #[tokio::test]
+    async fn d5_p1_6_wecom_invalidates_token_and_retries_once_on_40001_40014_42001() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let token_seq = Arc::new(AtomicUsize::new(0));
+        let send_seq = Arc::new(AtomicUsize::new(0));
+
+        let calls_srv = calls.clone();
+        let token_srv = token_seq.clone();
+        let send_srv = send_seq.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                calls_srv.lock().unwrap().push(first_line.clone());
+
+                let body = if first_line.contains("/cgi-bin/gettoken") {
+                    let seq = token_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    format!(
+                        r#"{{"errcode":0,"errmsg":"ok","access_token":"tok_{seq}","expires_in":7200}}"#
+                    )
+                } else if first_line.contains("/cgi-bin/message/send") {
+                    let s = send_srv.fetch_add(1, Ordering::SeqCst);
+                    match s {
+                        // 1st send: 42001 expired token -> must refresh & retry
+                        0 => r#"{"errcode":42001,"errmsg":"access_token expired"}"#.to_owned(),
+                        // 2nd send (retry with tok_2): success
+                        1 => r#"{"errcode":0,"errmsg":"ok"}"#.to_owned(),
+                        // 3rd send (cached tok_2): success without extra gettoken
+                        2 => r#"{"errcode":0,"errmsg":"ok"}"#.to_owned(),
+                        // 4th send: 40001 invalid credential -> must refresh & retry
+                        3 => r#"{"errcode":40001,"errmsg":"invalid credential"}"#.to_owned(),
+                        // 5th send (retry with tok_3): success
+                        4 => r#"{"errcode":0,"errmsg":"ok"}"#.to_owned(),
+                        // 6th send: 40014 invalid access_token -> must refresh & retry
+                        5 => r#"{"errcode":40014,"errmsg":"invalid access_token"}"#.to_owned(),
+                        // 7th send (retry with tok_4): success
+                        6 => r#"{"errcode":0,"errmsg":"ok"}"#.to_owned(),
+                        // 8th send: 40003 non-token error -> must NOT retry
+                        _ => r#"{"errcode":40003,"errmsg":"invalid userid"}"#.to_owned(),
+                    }
+                } else {
+                    r#"{"errcode":0,"errmsg":"ok"}"#.to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let svc = NotificationService::new();
+        let app = WeChatWorkAppNotificationConfig {
+            corp_id: "ww_retry_corp".into(),
+            secret: "ww_retry_sec".into(),
+            agent_id: "1000099".into(),
+            proxy_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let msg = RichNotificationMessage {
+            title: "Alert".into(),
+            content: "Body".into(),
+            ..Default::default()
+        };
+
+        // 42001 -> invalidate tok_1 -> fetch tok_2 -> retry succeeds
+        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        // Next send reuses cached tok_2 without calling gettoken
+        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        // 40001 -> invalidate tok_2 -> fetch tok_3 -> retry succeeds
+        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        // 40014 -> invalidate tok_3 -> fetch tok_4 -> retry succeeds
+        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        // 40003 -> non-token error must fail without retrying or fetching tok_5
+        let err = svc
+            .send_wechat_work_app_to(&app, "@all", &msg)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HexError::Upstream { code: 40003, .. }));
+
+        server.abort();
+
+        assert_eq!(token_seq.load(Ordering::SeqCst), 4);
+        assert_eq!(send_seq.load(Ordering::SeqCst), 8);
+        let recorded = calls.lock().unwrap();
+        assert!(recorded[1].contains("access_token=tok_1"));
+        assert!(recorded[3].contains("access_token=tok_2"));
+        assert!(recorded[4].contains("access_token=tok_2"));
     }
 }

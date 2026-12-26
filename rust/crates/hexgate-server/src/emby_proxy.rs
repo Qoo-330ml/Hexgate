@@ -146,7 +146,7 @@ pub fn emby_proxy_router(target_server_index: Option<usize>) -> Router<AppState>
     emby_proxy_router_for_target(target)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct UpstreamTarget {
     base_url: String,
     api_key: String,
@@ -2096,6 +2096,11 @@ fn rewrite_remaining_strm_urls_and_sign(
     changed
 }
 
+const EXPIRED_NOTICE_CLOUD_PATH: &str = "/Hexgate/账号过期提示.mp4";
+const EXPIRED_NOTICE_LOCAL_PATH: &str = "/hexgate/expired-notice.mp4";
+const EXPIRED_NOTICE_FILE_NAME: &str = "账号过期提示.mp4";
+const EXPIRED_NOTICE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn build_expired_notice_url_for_request(
     state: &AppState,
     client_headers: &HeaderMap,
@@ -2108,10 +2113,56 @@ fn build_expired_notice_url_for_request(
         .filter(|s| !s.is_empty())
     {
         let scheme = resolve_request_scheme(state, client_headers, peer_ip);
-        format!("{scheme}://{host}/hexgate/expired-notice.mp4")
+        format!("{scheme}://{host}{EXPIRED_NOTICE_LOCAL_PATH}")
     } else {
-        "/hexgate/expired-notice.mp4".to_owned()
+        EXPIRED_NOTICE_LOCAL_PATH.to_owned()
     }
+}
+
+/// D1-P2-4: Attempt fast/cached 115 cloud resolution of `Hexgate/账号过期提示.mp4`
+/// before falling back cleanly to local `/hexgate/expired-notice.mp4`
+/// (Go `resolveExpiredNoticeURL` parity). Never blocks long or errors.
+async fn resolve_expired_notice_url_for_request(
+    state: &AppState,
+    client_headers: &HeaderMap,
+    client_ip: &str,
+    peer_ip: Option<IpAddr>,
+) -> (String, String) {
+    let has_115 = state.pool115.primary_driver().is_some() || state.drivers.get("115").is_some();
+    if has_115 {
+        let route_ctx = PlaybackRouteContext {
+            emby_user_id: String::new(),
+            emby_user_name: String::new(),
+            emby_group_id: String::new(),
+            client_ip: client_ip.to_owned(),
+            user_agent: extract_user_agent(client_headers),
+        };
+        if let Ok(Ok(resolved)) = tokio::time::timeout(
+            EXPIRED_NOTICE_RESOLVE_TIMEOUT,
+            resolve_source_with_context(
+                state,
+                "115",
+                EXPIRED_NOTICE_CLOUD_PATH,
+                None,
+                &route_ctx,
+                false,
+            ),
+        )
+        .await
+            && !resolved.url.trim().is_empty()
+        {
+            let file_name = if resolved.file_name.trim().is_empty() {
+                EXPIRED_NOTICE_FILE_NAME.to_owned()
+            } else {
+                resolved.file_name
+            };
+            return (resolved.url, file_name);
+        }
+    }
+    (
+        build_expired_notice_url_for_request(state, client_headers, peer_ip),
+        EXPIRED_NOTICE_FILE_NAME.to_owned(),
+    )
 }
 
 async fn handle_playback_info_intercept(
@@ -2283,9 +2334,19 @@ async fn handle_playback_info_intercept(
             EmbyUserAccessStatus::Banned { reason, .. }
             | EmbyUserAccessStatus::Expired { reason, .. } => {
                 if is_expired_notice_enabled(&state) {
-                    let notice_url =
-                        build_expired_notice_url_for_request(&state, &headers, peer_ip);
-                    // P1-06: Rewrite ALL MediaSources so clients cannot switch versions to bypass expiry notice!
+                    let (notice_url, notice_file_name) = resolve_expired_notice_url_for_request(
+                        &state,
+                        &headers,
+                        &client_ip,
+                        peer_ip,
+                    )
+                    .await;
+                    // P1-06 + D1-P1-2 + D1-P2-4: Rewrite ALL MediaSources so clients cannot
+                    // switch versions to bypass expiry notice. `Path` gets the resolved notice
+                    // URL (cloud 115 URL when available, else local notice URL), while
+                    // `DirectStreamUrl` and non-empty `TranscodingUrl` MUST stay server-relative
+                    // `/hexgate/expired-notice.mp4` so Emby clients never prepend `serverBaseUrl`
+                    // onto an absolute `http://` URL!
                     if let Some(sources) =
                         doc.get_mut("MediaSources").and_then(Value::as_array_mut)
                     {
@@ -2293,7 +2354,7 @@ async fn handle_playback_info_intercept(
                             if let Some(obj) = ms.as_object_mut() {
                                 obj.insert(
                                     "DirectStreamUrl".into(),
-                                    Value::String(notice_url.clone()),
+                                    Value::String(EXPIRED_NOTICE_LOCAL_PATH.to_owned()),
                                 );
                                 obj.insert("Path".into(), Value::String(notice_url.clone()));
                                 if obj
@@ -2303,7 +2364,7 @@ async fn handle_playback_info_intercept(
                                 {
                                     obj.insert(
                                         "TranscodingUrl".into(),
-                                        Value::String(notice_url.clone()),
+                                        Value::String(EXPIRED_NOTICE_LOCAL_PATH.to_owned()),
                                     );
                                 }
                                 obj.insert("SupportsDirectStream".into(), Value::Bool(true));
@@ -2312,7 +2373,7 @@ async fn handle_playback_info_intercept(
                         }
                     }
                     if let Ok(cd) =
-                        HeaderValue::from_str(&build_content_disposition("账号过期提示.mp4"))
+                        HeaderValue::from_str(&build_content_disposition(&notice_file_name))
                     {
                         resp_headers.insert(CONTENT_DISPOSITION, cd);
                     }
@@ -2874,6 +2935,7 @@ async fn apply_cached_series_provider_ids(
 /// first request gets skip markers. On timeout or transient failure, enqueue async backfill.
 async fn fetch_segments_sync_for_cold_cache_with_budget(
     state: &AppState,
+    upstream: &UpstreamTarget,
     meta: &SegmentItemMeta,
     reason: &'static str,
     priority: i64,
@@ -2884,7 +2946,7 @@ async fn fetch_segments_sync_for_cold_cache_with_budget(
     }
     let seg_cfg = state.services.segments.config();
     if !seg_cfg.enabled || (!seg_cfg.introdb_enabled && !seg_cfg.is_todb_enabled()) {
-        enqueue_segment_backfill_nonblocking(state, meta.clone(), reason, priority);
+        enqueue_segment_backfill_nonblocking(state, upstream, meta.clone(), reason, priority);
         return false;
     }
 
@@ -2937,7 +2999,7 @@ async fn fetch_segments_sync_for_cold_cache_with_budget(
         Ok(((true, _), _)) => true,
         Ok(((false, true), _)) => false,
         Ok(((false, false), _)) | Err(_) => {
-            enqueue_segment_backfill_nonblocking(state, meta.clone(), reason, priority);
+            enqueue_segment_backfill_nonblocking(state, upstream, meta.clone(), reason, priority);
             false
         }
     }
@@ -2945,12 +3007,14 @@ async fn fetch_segments_sync_for_cold_cache_with_budget(
 
 async fn fetch_segments_sync_for_cold_cache(
     state: &AppState,
+    upstream: &UpstreamTarget,
     meta: &SegmentItemMeta,
     reason: &'static str,
     priority: i64,
 ) -> bool {
     fetch_segments_sync_for_cold_cache_with_budget(
         state,
+        upstream,
         meta,
         reason,
         priority,
@@ -3086,6 +3150,7 @@ fn can_enqueue_segment_backfill(meta: &SegmentItemMeta) -> bool {
 
 fn enqueue_segment_backfill_nonblocking(
     state: &AppState,
+    upstream: &UpstreamTarget,
     mut meta: SegmentItemMeta,
     reason: &'static str,
     priority: i64,
@@ -3093,30 +3158,60 @@ fn enqueue_segment_backfill_nonblocking(
     if !can_enqueue_segment_backfill(&meta) {
         return;
     }
+    let state_bg = state.clone();
+    let upstream_bg = upstream.clone();
     let seg_service = state.services.segments.clone();
     tokio::spawn(async move {
         if !meta.can_fetch_external() && !meta.series_id.trim().is_empty() {
-            let detail = EmbyItemDetail {
-                id: meta.item_id.clone(),
-                name: meta.episode_name.clone(),
-                item_type: meta.item_type.clone(),
-                series_id: meta.series_id.clone(),
-                series_name: meta.series_name.clone(),
-                parent_index_number: meta.season_number,
-                index_number: meta.episode_number,
-                ..Default::default()
-            };
-            if let Ok(resolved_ids) = seg_service.resolve_episode_external_ids(&detail).await {
-                if !resolved_ids.imdb_id.is_empty() {
-                    meta.imdb_id = resolved_ids.imdb_id;
+            // D1-P2-3: Resolve parent Series external IDs against the upstream Emby server that
+            // actually served this request (using upstream's URL & API key), rather than blindly
+            // querying the primary Emby server configured in `cfg.emby.url`.
+            if !upstream_bg.base_url.trim().is_empty() && !upstream_bg.api_key.trim().is_empty() {
+                apply_cached_series_provider_ids(&state_bg, &upstream_bg, &mut meta).await;
+                if meta.can_fetch_external() {
+                    meta.series_key.clear();
+                    meta.series_key = meta.canonical_series_key();
                 }
-                if resolved_ids.tmdb_id > 0 {
-                    meta.tmdb_id = resolved_ids.tmdb_id;
+            }
+            let primary_url = state_bg
+                .config
+                .read()
+                .emby
+                .url
+                .trim()
+                .trim_end_matches('/')
+                .to_owned();
+            let is_additional_server = !upstream_bg.base_url.trim().is_empty()
+                && !primary_url.is_empty()
+                && !upstream_bg
+                    .base_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(&primary_url);
+            if !meta.can_fetch_external() && !is_additional_server {
+                let detail = EmbyItemDetail {
+                    id: meta.item_id.clone(),
+                    name: meta.episode_name.clone(),
+                    item_type: meta.item_type.clone(),
+                    series_id: meta.series_id.clone(),
+                    series_name: meta.series_name.clone(),
+                    parent_index_number: meta.season_number,
+                    index_number: meta.episode_number,
+                    ..Default::default()
+                };
+                if let Ok(resolved_ids) = seg_service.resolve_episode_external_ids(&detail).await {
+                    if !resolved_ids.imdb_id.is_empty() {
+                        meta.imdb_id = resolved_ids.imdb_id;
+                    }
+                    if resolved_ids.tmdb_id > 0 {
+                        meta.tmdb_id = resolved_ids.tmdb_id;
+                    }
+                    if resolved_ids.tvdb_id > 0 {
+                        meta.tvdb_id = resolved_ids.tvdb_id;
+                    }
+                    meta.series_key.clear();
+                    meta.series_key = meta.canonical_series_key();
                 }
-                if resolved_ids.tvdb_id > 0 {
-                    meta.tvdb_id = resolved_ids.tvdb_id;
-                }
-                meta.series_key = meta.canonical_series_key();
             }
         }
         let worker = MediaSegmentBackfillWorker::new(seg_service);
@@ -3148,10 +3243,14 @@ fn spawn_segment_backfill_check(
                     && !meta.series_id.trim().is_empty());
             if needs {
                 if reason == "playback" && meta.can_fetch_external() {
-                    let _ =
-                        fetch_segments_sync_for_cold_cache(&state, &meta, reason, priority).await;
+                    let _ = fetch_segments_sync_for_cold_cache(
+                        &state, &upstream, &meta, reason, priority,
+                    )
+                    .await;
                 } else {
-                    enqueue_segment_backfill_nonblocking(&state, meta, reason, priority);
+                    enqueue_segment_backfill_nonblocking(
+                        &state, &upstream, meta, reason, priority,
+                    );
                 }
             }
         }
@@ -3216,7 +3315,7 @@ async fn handle_media_segments_intercept(
     {
         Ok((mut payload, mut resolved)) => {
             if resolved.needs_backfill {
-                if fetch_segments_sync_for_cold_cache(state, &meta, "playback", 100).await
+                if fetch_segments_sync_for_cold_cache(state, upstream, &meta, "playback", 100).await
                     && let Ok((fresh_payload, fresh_resolved)) = state
                         .services
                         .segments
@@ -3230,7 +3329,7 @@ async fn handle_media_segments_intercept(
                 && !meta.can_fetch_external()
                 && resolved.segments.is_empty()
             {
-                enqueue_segment_backfill_nonblocking(state, meta, "playback", 100);
+                enqueue_segment_backfill_nonblocking(state, upstream, meta, "playback", 100);
             }
             let mut resp = Json(payload).into_response();
             if let Ok(tag) = HeaderValue::from_str(&resolved.source_tag) {
@@ -3329,7 +3428,8 @@ async fn handle_item_chapters_intercept(
             && let Ok(mut resolved) = state.services.segments.resolve_for_item(&meta, &[]).await
         {
             if resolved.needs_backfill {
-                if fetch_segments_sync_for_cold_cache(state, &meta, "detail_view", 80).await
+                if fetch_segments_sync_for_cold_cache(state, upstream, &meta, "detail_view", 80)
+                    .await
                     && let Ok(fresh) = state.services.segments.resolve_for_item(&meta, &[]).await
                 {
                     resolved = fresh;
@@ -3338,7 +3438,7 @@ async fn handle_item_chapters_intercept(
                 && !meta.can_fetch_external()
                 && resolved.segments.is_empty()
             {
-                enqueue_segment_backfill_nonblocking(state, meta, "detail_view", 80);
+                enqueue_segment_backfill_nonblocking(state, upstream, meta, "detail_view", 80);
             }
             if inject_emby_chapters(&mut doc, &resolved.segments) {
                 injected = true;
@@ -3391,7 +3491,7 @@ async fn handle_item_chapters_intercept(
                         && !meta.can_fetch_external());
                 if needs_backfill && list_backfills_enqueued < MAX_LIST_BACKFILLS_PER_REQ {
                     list_backfills_enqueued += 1;
-                    enqueue_segment_backfill_nonblocking(state, meta, "episode_list", 40);
+                    enqueue_segment_backfill_nonblocking(state, upstream, meta, "episode_list", 40);
                 }
                 if inject_emby_chapters(item, &resolved.segments) {
                     injected = true;
@@ -3509,6 +3609,7 @@ async fn proxy_http_transparent(
     {
         rewrite_upstream_strm_redirect(
             state,
+            upstream,
             allowed_hosts,
             raw_loc,
             &method,
@@ -3576,6 +3677,7 @@ async fn proxy_http_transparent(
 #[allow(clippy::too_many_arguments)]
 async fn rewrite_upstream_strm_redirect(
     state: &AppState,
+    upstream: &UpstreamTarget,
     allowed_hosts: &[String],
     raw_loc: &str,
     method: &Method,
@@ -3611,17 +3713,67 @@ async fn rewrite_upstream_strm_redirect(
         return UpstreamRedirectOutcome::Unchanged;
     };
 
-    let emby_uid = extract_emby_user_id(client_headers, orig_uri.query()).unwrap_or_default();
+    // D1-P0-1: NEVER trust unverified client-supplied `uid` / `UserId` / `X-Lux-Playback-User-Id`
+    // hints for V2 routing or HMAC signing. Resolve `emby_uid` by verifying the request's Emby
+    // token against the upstream Emby server. Only when upstream Lux ALREADY validated a `luxpb_`
+    // temporary playback ticket (returning this 302 STRM redirect, while rejecting `/Users/Me`
+    // for `luxpb_` tickets) do we honor the Lux-bound `luxPlaybackUserId` parameter.
+    let claimed_uid = extract_emby_user_id(client_headers, orig_uri.query());
+    let emby_uid = if let Some(tok) = extract_emby_token(client_headers, orig_uri.query()) {
+        if let Some(verified) = verify_emby_token_for_upstream(
+            state,
+            &upstream.base_url,
+            &upstream.api_key,
+            &tok,
+            claimed_uid.as_deref(),
+            extract_emby_device_id(client_headers, orig_uri.query()).as_deref(),
+        )
+        .await
+        {
+            verified
+        } else if tok.starts_with("luxpb_") {
+            orig_uri
+                .query()
+                .and_then(|q| {
+                    url::form_urlencoded::parse(q.as_bytes()).find_map(|(k, v)| {
+                        let t = v.trim();
+                        if k.eq_ignore_ascii_case("luxplaybackuserid") && !t.is_empty() {
+                            Some(t.to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .or_else(|| {
+                    client_headers
+                        .get("x-lux-playback-user-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
 
     // 1. Enforce Emby user expiry & ban checks
     match check_emby_user_playback_access(state, &emby_uid).await {
         EmbyUserAccessStatus::Expired { .. } | EmbyUserAccessStatus::Banned { .. } => {
             if is_expired_notice_enabled(state) {
-                let notice_url =
-                    build_expired_notice_url_for_request(state, client_headers, peer_ip);
+                let (notice_url, notice_file_name) = resolve_expired_notice_url_for_request(
+                    state,
+                    client_headers,
+                    client_ip,
+                    peer_ip,
+                )
+                .await;
                 return UpstreamRedirectOutcome::RewriteRedirect {
                     location: notice_url,
-                    file_name: Some("账号过期提示.mp4".to_owned()),
+                    file_name: Some(notice_file_name),
                 };
             }
             return UpstreamRedirectOutcome::ReplaceResponse(
@@ -3771,6 +3923,19 @@ async fn rewrite_upstream_strm_redirect(
         );
         if let Ok(u) = Url::parse(&rebuilt) {
             loc_url = u;
+        }
+    }
+
+    if emby_uid.is_empty() && loc_url.query_pairs().any(|(k, _)| k.eq_ignore_ascii_case("uid")) {
+        let kept: Vec<(String, String)> = loc_url
+            .query_pairs()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("uid"))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let mut qp = loc_url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
         }
     }
 
@@ -5474,13 +5639,13 @@ mod tests {
             );
             assert_eq!(
                 ms["DirectStreamUrl"].as_str(),
-                Some(expected_notice),
-                "MediaSources[{i}].DirectStreamUrl must be rewritten to expired notice"
+                Some(EXPIRED_NOTICE_LOCAL_PATH),
+                "MediaSources[{i}].DirectStreamUrl must be server-relative expired notice path"
             );
             if let Some(tc) = ms.get("TranscodingUrl").and_then(Value::as_str) {
                 assert_eq!(
-                    tc, expected_notice,
-                    "MediaSources[{i}].TranscodingUrl must also be rewritten to expired notice"
+                    tc, EXPIRED_NOTICE_LOCAL_PATH,
+                    "MediaSources[{i}].TranscodingUrl must be server-relative expired notice path"
                 );
             }
         }
@@ -5525,6 +5690,7 @@ mod tests {
         let t0 = Instant::now();
         let ok = fetch_segments_sync_for_cold_cache_with_budget(
             &state,
+            &UpstreamTarget::default(),
             &meta,
             "playback",
             100,
@@ -5635,6 +5801,7 @@ mod tests {
         let orig_uri: Uri = "/Videos/88811/stream.mkv?luxPlaybackUserId=u-stat".parse().unwrap();
         let outcome = rewrite_upstream_strm_redirect(
             &state,
+            &UpstreamTarget::default(),
             &allowed,
             "http://192.168.10.50:2083/strm/api/302?storage=statdrv&path=%2FClip.mkv",
             &Method::GET,
@@ -6276,9 +6443,12 @@ mod tests {
         let expected_notice = "http://media.example.com:2083/hexgate/expired-notice.mp4";
         for ms in doc["MediaSources"].as_array().unwrap() {
             assert_eq!(ms["Path"].as_str(), Some(expected_notice));
-            assert_eq!(ms["DirectStreamUrl"].as_str(), Some(expected_notice));
+            assert_eq!(
+                ms["DirectStreamUrl"].as_str(),
+                Some(EXPIRED_NOTICE_LOCAL_PATH)
+            );
             if let Some(tc) = ms.get("TranscodingUrl").and_then(Value::as_str) {
-                assert_eq!(tc, expected_notice);
+                assert_eq!(tc, EXPIRED_NOTICE_LOCAL_PATH);
             }
         }
 
@@ -6340,6 +6510,434 @@ mod tests {
         assert_eq!(
             build_upstream_url("http://localhost/EMBY", &emby_uri).as_deref(),
             Some("http://localhost/EMBY/Items/1?a=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p0_1_rewrite_upstream_strm_redirect_rejects_unverified_spoofed_uid() {
+        // Mock upstream Emby server that only verifies token `tok-real-user` -> `real-user-1`
+        let mock_emby = axum::Router::new().route(
+            "/emby/Users/Me",
+            get(|headers: HeaderMap| async move {
+                let tok = headers
+                    .get("x-emby-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if tok == "tok-real-user" {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "Id": "real-user-1", "Name": "RealUser" })),
+                    )
+                        .into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.config.write().system.host = "192.168.10.50".into();
+
+        // Mark `vip-admin` as banned so if a spoofed `uid=vip-admin` were trusted it would also
+        // alter access control, and ensure fallback signing uses an unresolvable storage so we
+        // exercise step 3 (`sign_playback_url`).
+        state
+            .services
+            .economy
+            .ensure_user_account("vip-admin", "VipAdmin")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, updated_at) VALUES ('vip-admin', 'VipAdmin', 'abuse', 1, 'banned', '2026-01-01T00:00:00Z')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let upstream = UpstreamTarget {
+            base_url: format!("http://{addr}"),
+            api_key: "secret-admin-key".into(),
+        };
+        let allowed = resolve_standard_strm_hosts(&state, &EmbyProxyTarget::Primary);
+
+        // 1. Spoofed `?uid=vip-admin&UserId=vip-admin` + `X-Lux-Playback-User-Id: vip-admin` +
+        //    `X-Emby-Authorization` WITHOUT a valid upstream Emby token MUST NOT bind `vip-admin`
+        //    or mint an HMAC URL with `uid=vip-admin`!
+        let mut spoof_headers = HeaderMap::new();
+        spoof_headers.insert(HOST, HeaderValue::from_static("media.example.com:2083"));
+        spoof_headers.insert(
+            HeaderName::from_static("x-lux-playback-user-id"),
+            HeaderValue::from_static("vip-admin"),
+        );
+        spoof_headers.insert(
+            HeaderName::from_static("x-emby-authorization"),
+            HeaderValue::from_static(r#"MediaBrowser Client="Spoof", UserId="vip-admin", Token="invalid-tok""#),
+        );
+        let spoof_uri: Uri =
+            "/Videos/901/stream.mkv?uid=vip-admin&UserId=vip-admin".parse().unwrap();
+        let outcome = rewrite_upstream_strm_redirect(
+            &state,
+            &upstream,
+            &allowed,
+            "http://192.168.10.50:2083/strm/api/302?storage=missing_drv&path=%2FMovie.mkv&uid=vip-admin",
+            &Method::GET,
+            &spoof_headers,
+            "10.0.0.5",
+            None,
+            &spoof_uri,
+        )
+        .await;
+        match outcome {
+            UpstreamRedirectOutcome::RewriteRedirect { location, .. } => {
+                assert!(
+                    !location.contains("vip-admin"),
+                    "unverified spoofed uid must NEVER appear in signed redirect: {location}"
+                );
+                assert!(
+                    location.contains("sig="),
+                    "fallback redirect must still be HMAC signed: {location}"
+                );
+            }
+            other => panic!("expected RewriteRedirect fallback, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        // 2. With a valid upstream-verified Emby token, `rewrite_upstream_strm_redirect` binds the
+        //    verified user ID (`real-user-1`), ignoring the spoofed `vip-admin` hints!
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(HOST, HeaderValue::from_static("media.example.com:2083"));
+        valid_headers.insert(
+            HeaderName::from_static("x-emby-token"),
+            HeaderValue::from_static("tok-real-user"),
+        );
+        valid_headers.insert(
+            HeaderName::from_static("x-lux-playback-user-id"),
+            HeaderValue::from_static("vip-admin"),
+        );
+        let outcome_valid = rewrite_upstream_strm_redirect(
+            &state,
+            &upstream,
+            &allowed,
+            "http://192.168.10.50:2083/strm/api/302?storage=missing_drv&path=%2FMovie.mkv",
+            &Method::GET,
+            &valid_headers,
+            "10.0.0.5",
+            None,
+            &spoof_uri,
+        )
+        .await;
+        match outcome_valid {
+            UpstreamRedirectOutcome::RewriteRedirect { location, .. } => {
+                assert!(
+                    location.contains("uid=real-user-1"),
+                    "verified upstream Emby token must bind real-user-1: {location}"
+                );
+                assert!(
+                    !location.contains("vip-admin"),
+                    "spoofed vip-admin must not override verified user: {location}"
+                );
+            }
+            other => panic!("expected RewriteRedirect fallback, got {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    #[tokio::test]
+    async fn d1_p1_2_and_d1_p2_4_expired_notice_resolves_115_cloud_video_with_relative_direct_stream_url()
+    {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+
+        struct Notice115Driver;
+        #[async_trait]
+        impl StorageDriver for Notice115Driver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn list_dir(&self, dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                if dir_id == "dir_hexgate" {
+                    return Ok(vec![VfsFile {
+                        id: "fid_notice".into(),
+                        name: "账号过期提示.mp4".into(),
+                        path: "/Hexgate/账号过期提示.mp4".into(),
+                        size: 2048,
+                        is_dir: false,
+                        pick_code: "pc_notice_1".into(),
+                        ..Default::default()
+                    }]);
+                }
+                Ok(vec![])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/Hexgate" {
+                    return Ok(VfsFile {
+                        id: "dir_hexgate".into(),
+                        name: "Hexgate".into(),
+                        path: "/Hexgate".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn115.example.test/Hexgate/expired-notice-cloud.mp4".into(),
+                    file_name: "账号过期提示.mp4".into(),
+                    file_size: 2048,
+                    pick_code: "pc_notice_1".into(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let mock_emby = axum::Router::new().route(
+            "/emby/Items/cloud-exp-1/PlaybackInfo",
+            axum::routing::post(|| async {
+                Json(json!({
+                    "MediaSources": [{
+                        "Id": "ms-1",
+                        "Path": "http://127.0.0.1:2083/d/pickcode/pc_secret/Movie.mkv",
+                        "DirectStreamUrl": "/emby/Videos/cloud-exp-1/stream.mkv?MediaSourceId=ms-1",
+                        "TranscodingUrl": "/emby/Videos/cloud-exp-1/master.m3u8?MediaSourceId=ms-1"
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k-exp-cloud".into();
+        }
+        state.drivers.register("115", Arc::new(Notice115Driver));
+        state
+            .services
+            .economy
+            .ensure_user_account("u-exp-cloud", "ExpiredCloud")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .set_user_expiry("u-exp-cloud", Some("2020-01-01T00:00:00Z"), false)
+            .await
+            .unwrap();
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/cloud-exp-1/PlaybackInfo?IsPlayback=true&api_key=k-exp-cloud&UserId=u-exp-cloud")
+                    .header(HOST, "media.example.com:2083")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let ms = &doc["MediaSources"][0];
+        assert_eq!(
+            ms["Path"].as_str(),
+            Some("https://cdn115.example.test/Hexgate/expired-notice-cloud.mp4"),
+            "Path must use resolved 115 cloud expired-notice video URL when available"
+        );
+        assert_eq!(
+            ms["DirectStreamUrl"].as_str(),
+            Some(EXPIRED_NOTICE_LOCAL_PATH),
+            "DirectStreamUrl must stay server-relative so Emby clients never concatenate double http://"
+        );
+        assert_eq!(
+            ms["TranscodingUrl"].as_str(),
+            Some(EXPIRED_NOTICE_LOCAL_PATH),
+            "non-empty TranscodingUrl must stay server-relative"
+        );
+
+        // When 115 driver is unregistered, cleanly fall back to local expired-notice URL
+        state.drivers.unregister("115");
+        state.clear_non115_url_cache();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(HOST, HeaderValue::from_static("media.example.com:2083"));
+        let (fallback_url, fallback_name) =
+            resolve_expired_notice_url_for_request(&state, &hdrs, "127.0.0.1", None).await;
+        assert_eq!(
+            fallback_url,
+            "http://media.example.com:2083/hexgate/expired-notice.mp4"
+        );
+        assert_eq!(fallback_name, "账号过期提示.mp4");
+    }
+
+    #[tokio::test]
+    async fn d1_p2_3_additional_emby_server_segment_backfill_queries_request_upstream() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let additional_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let a_hits = additional_hits.clone();
+
+        let primary_emby = axum::Router::new().route(
+            "/emby/Items",
+            get(move || {
+                let h = p_hits.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "Items": [] }))
+                }
+            }),
+        );
+        let additional_emby = axum::Router::new().route(
+            "/emby/Items",
+            get(move |headers: HeaderMap| {
+                let h = a_hits.clone();
+                async move {
+                    let tok = headers
+                        .get("x-emby-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(tok, "add-server-key");
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "Items": [{
+                            "Id": "series-add-42",
+                            "Name": "Additional Server Show",
+                            "ProviderIds": {
+                                "Imdb": "tt9988776",
+                                "Tmdb": "554433"
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(p_listener, primary_emby).await;
+        });
+
+        let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_addr = a_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(a_listener, additional_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{p_addr}");
+            cfg.emby.api_key = "primary-key".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let additional_upstream = UpstreamTarget {
+            base_url: format!("http://{a_addr}"),
+            api_key: "add-server-key".into(),
+        };
+        let meta = SegmentItemMeta {
+            item_id: "ep-add-101".into(),
+            item_type: "Episode".into(),
+            series_id: "series-add-42".into(),
+            season_number: 1,
+            episode_number: 2,
+            ..Default::default()
+        };
+
+        enqueue_segment_backfill_nonblocking(&state, &additional_upstream, meta, "detail_view", 60);
+
+        let mut claimed = None;
+        for _ in 0..40 {
+            if let Ok(Some(row)) = state.store.claim_next_segment_backfill().await {
+                claimed = Some(row);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let row = claimed.expect("backfill row must be enqueued");
+        assert_eq!(row.item_id, "ep-add-101");
+        assert_eq!(row.imdb_id, "tt9988776");
+        assert_eq!(row.tmdb_id, 554433);
+        assert_eq!(
+            additional_hits.load(Ordering::SeqCst),
+            1,
+            "segment backfill must query the additional upstream Emby server"
+        );
+        assert_eq!(
+            primary_hits.load(Ordering::SeqCst),
+            0,
+            "segment backfill for additional Emby server must NOT query the primary Emby server"
         );
     }
 }

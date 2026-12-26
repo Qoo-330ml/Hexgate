@@ -196,6 +196,7 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
     let mut reader = Reader::from_str(xml);
 
     let mut out = Vec::new();
+    let mut saw_feed_root = false;
     let mut in_entry = false;
     let mut is_atom = false;
     let mut cur_tag = String::new();
@@ -227,6 +228,9 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 let local_tag = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
+                if matches!(local_tag.as_str(), "rss" | "feed" | "rdf") {
+                    saw_feed_root = true;
+                }
                 if local_tag == "item" || local_tag == "entry" {
                     in_entry = true;
                     is_atom = local_tag == "entry";
@@ -303,12 +307,15 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
                 }
             }
             Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_tag = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
+                if matches!(local_tag.as_str(), "rss" | "feed" | "rdf") {
+                    saw_feed_root = true;
+                }
                 if !in_entry {
                     buf.clear();
                     continue;
                 }
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                let local_tag = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
                 if local_tag == "enclosure" {
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
@@ -595,6 +602,11 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
             _ => {}
         }
         buf.clear();
+    }
+    if !saw_feed_root {
+        return Err(HexError::Parse(
+            "pt rss xml parse: missing <rss>/<feed>/<rdf> root element".into(),
+        ));
     }
     Ok(out)
 }
@@ -1029,9 +1041,44 @@ fn parse_attrs(tag_inner: &str) -> HashMap<String, String> {
 /// Parse Torznab or standard PT RSS XML into rich `SourceItem`s, extracting all `<torznab:attr>`
 /// attributes (`seeders`, `peers`/`leechers`, `size`, `downloadvolumefactor`, `hitandrun`, `imdbid`, `category`, `infohash`).
 pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceItem>> {
+    parse_torznab_rss_items_with_base(xml, provider, "", "", "")
+}
+
+/// Parse Torznab or NexusPHP PT RSS XML with optional site `base_url`, `download_hint`, and
+/// `download_path` template so relative URLs are resolved via `Url::join`, `details.php` links
+/// stay as `detail_url`, and missing `<enclosure>` download URLs are synthesized from numeric IDs.
+pub fn parse_torznab_rss_items_with_base(
+    xml: &str,
+    provider: &str,
+    base_url: &str,
+    download_hint: &str,
+    download_path: &str,
+) -> Result<Vec<SourceItem>> {
     let mut reader = Reader::from_str(xml);
 
+    let base_parsed = (!base_url.trim().is_empty())
+        .then(|| reqwest::Url::parse(base_url.trim()).ok())
+        .flatten();
+    let resolve_rel = |raw: &str| -> String {
+        let s = raw.trim();
+        if s.is_empty() {
+            return String::new();
+        }
+        if s.to_ascii_lowercase().starts_with("magnet:?") {
+            return s.to_owned();
+        }
+        if let Some(ref base) = base_parsed {
+            base.join(s)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| s.to_owned())
+        } else {
+            s.to_owned()
+        }
+    };
+    let hint_low = download_hint.trim().to_ascii_lowercase();
+
     let mut out = Vec::new();
+    let mut saw_feed_root = false;
     let mut in_item = false;
     let mut cur_tag = String::new();
 
@@ -1059,6 +1106,10 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_tag = tag.rsplit(':').next().unwrap_or(&tag);
+                if matches!(local_tag, "rss" | "feed" | "rdf") {
+                    saw_feed_root = true;
+                }
                 if tag == "item" {
                     in_item = true;
                     title.clear();
@@ -1112,11 +1163,15 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
                 }
             }
             Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_tag = tag.rsplit(':').next().unwrap_or(&tag);
+                if matches!(local_tag, "rss" | "feed" | "rdf") {
+                    saw_feed_root = true;
+                }
                 if !in_item {
                     buf.clear();
                     continue;
                 }
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 if tag == "enclosure" {
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
@@ -1213,11 +1268,67 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 if tag == "item" && in_item {
                     in_item = false;
-                    let dl_url = if !enclosure_url.trim().is_empty() {
-                        enclosure_url.trim().to_owned()
+                    let enc_trim = enclosure_url.trim();
+                    let link_trim = link.trim();
+                    let guid_trim = guid.trim();
+
+                    let mut dl_url = if !enc_trim.is_empty() {
+                        resolve_rel(enc_trim)
                     } else {
-                        link.trim().to_owned()
+                        String::new()
                     };
+                    let mut detail_url = String::new();
+                    if !link_trim.is_empty() {
+                        let resolved_link = resolve_rel(link_trim);
+                        let link_low = link_trim.to_ascii_lowercase();
+                        let is_details_page = link_low.contains("details.php");
+                        let is_download_link = link_low.starts_with("magnet:?")
+                            || (!hint_low.is_empty() && link_low.contains(&hint_low))
+                            || (hint_low.is_empty() && looks_like_torrent_download_url(link_trim));
+                        if is_download_link && !is_details_page {
+                            if dl_url.is_empty() {
+                                dl_url = resolved_link;
+                            }
+                        } else if !hint_low.is_empty() || is_details_page {
+                            detail_url = resolved_link;
+                        } else if dl_url.is_empty() {
+                            dl_url = resolved_link;
+                        } else if resolved_link != dl_url {
+                            detail_url = resolved_link;
+                        }
+                    }
+
+                    let ext_id = [detail_url.as_str(), dl_url.as_str(), link_trim, guid_trim]
+                        .into_iter()
+                        .find_map(|cand| re_torrent_id().captures(cand).map(|c| c[1].to_owned()))
+                        .unwrap_or_else(|| {
+                            if !guid_trim.is_empty() {
+                                guid_trim.to_owned()
+                            } else {
+                                dl_url.clone()
+                            }
+                        });
+
+                    let is_pure_digits =
+                        !ext_id.is_empty() && ext_id.bytes().all(|b| b.is_ascii_digit());
+                    if detail_url.is_empty() && is_pure_digits && base_parsed.is_some() {
+                        detail_url = resolve_rel(&format!("/details.php?id={ext_id}"));
+                    }
+                    if dl_url.is_empty() && is_pure_digits && base_parsed.is_some() {
+                        let dl_tpl = if !download_path.trim().is_empty() {
+                            download_path.trim()
+                        } else {
+                            "/download.php?id=%s"
+                        };
+                        if dl_tpl.contains("%s") {
+                            dl_url = resolve_rel(&dl_tpl.replace("%s", &ext_id));
+                        }
+                    }
+                    if detail_url.is_empty() && guid_trim.starts_with("http") && guid_trim != dl_url
+                    {
+                        detail_url = guid_trim.to_owned();
+                    }
+
                     let raw_title = clean_space(&title);
                     if !dl_url.is_empty() && !raw_title.is_empty() {
                         let (main_title, subtitle) = split_rss_title_and_subtitle(&raw_title);
@@ -1269,25 +1380,6 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
                         if info_hash.is_empty() && source_kind == "magnet" {
                             info_hash = extract_magnet_info_hash(&dl_url).unwrap_or_default();
                         }
-                        let ext_id = re_torrent_id()
-                            .captures(&link)
-                            .or_else(|| re_torrent_id().captures(&dl_url))
-                            .or_else(|| re_torrent_id().captures(&guid))
-                            .map(|c| c[1].to_owned())
-                            .unwrap_or_else(|| {
-                                if !guid.trim().is_empty() {
-                                    guid.trim().to_owned()
-                                } else {
-                                    dl_url.clone()
-                                }
-                            });
-                        let detail_url = if !link.trim().is_empty() && link.trim() != dl_url {
-                            link.trim().to_owned()
-                        } else if guid.trim().starts_with("http") {
-                            guid.trim().to_owned()
-                        } else {
-                            String::new()
-                        };
 
                         out.push(SourceItem {
                             external_id: ext_id,
@@ -1318,6 +1410,11 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
             _ => {}
         }
         buf.clear();
+    }
+    if !saw_feed_root {
+        return Err(HexError::Parse(
+            "torznab rss xml parse: missing <rss>/<feed>/<rdf> root element".into(),
+        ));
     }
     Ok(out)
 }
@@ -3508,11 +3605,20 @@ impl PtSource {
                 && let Some(loc) = resp.headers().get(reqwest::header::LOCATION)
                 && let Ok(loc_str) = loc.to_str()
             {
+                let loc_trimmed = loc_str.trim();
+                if loc_trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+                    return Ok((
+                        status.as_u16(),
+                        loc_trimmed.to_owned(),
+                        resp.headers().clone(),
+                        Vec::new(),
+                    ));
+                }
                 if hop >= 10 {
                     return Err(HexError::Network("stopped after 10 redirects".into()));
                 }
                 cur_url = cur_url
-                    .join(loc_str.trim())
+                    .join(loc_trimmed)
                     .map_err(|_| HexError::InvalidInput("invalid redirect url".into()))?;
                 continue;
             }
@@ -3932,7 +4038,18 @@ impl PtSource {
         }
 
         let xml = String::from_utf8_lossy(&raw);
-        let mut items = parse_torznab_rss_items(&xml, &self.preset.id)?;
+        let effective_base = if !self.base_url.trim().is_empty() {
+            self.base_url.as_str()
+        } else {
+            rss_url
+        };
+        let mut items = parse_torznab_rss_items_with_base(
+            &xml,
+            &self.preset.id,
+            effective_base,
+            &self.preset.selectors.download_hint,
+            &self.preset.download_path,
+        )?;
         let pk = self.effective_passkey_cached();
         for it in &mut items {
             if !it.download_url.is_empty()
@@ -4252,6 +4369,14 @@ impl PtSource {
 
         let trusted = self.is_trusted_origin(&dl_url);
         let (status, final_url, _hdrs, mut raw) = self.safe_get(&dl_url, trusted, &[]).await?;
+        if (300..400).contains(&status) && final_url.to_ascii_lowercase().starts_with("magnet:?") {
+            return Ok(SourcePayload {
+                kind: "magnet".into(),
+                info_hash: extract_magnet_info_hash(&final_url).unwrap_or_default(),
+                magnet: final_url,
+                ..Default::default()
+            });
+        }
         if status == 401 || status == 403 {
             return Err(HexError::Auth(format!("下载种子鉴权失败: HTTP {status}")));
         }
@@ -4275,7 +4400,17 @@ impl PtSource {
                         && !has_verification_challenge(&body_str)
                         && self.try_confirm_announcement(&final_url, &body_str).await.unwrap_or(false)
                     {
-                        let (s2, _, _, r2) = self.safe_get(&dl_url, true, &[]).await?;
+                        let (s2, u2, _, r2) = self.safe_get(&dl_url, true, &[]).await?;
+                        if (300..400).contains(&s2)
+                            && u2.to_ascii_lowercase().starts_with("magnet:?")
+                        {
+                            return Ok(SourcePayload {
+                                kind: "magnet".into(),
+                                info_hash: extract_magnet_info_hash(&u2).unwrap_or_default(),
+                                magnet: u2,
+                                ..Default::default()
+                            });
+                        }
                         if s2 < 400 && r2.len() <= MAX_TORRENT_BYTES {
                             raw = r2;
                             parse_torrent_metadata(&raw).map_err(|e| {
@@ -6348,6 +6483,125 @@ function download(ctx) {
         let r_form = post_src.checkin().await;
         assert!(r_form.ok, "GET simple attendance form must auto-submit and succeed: {:?}", r_form);
         assert_eq!(r_form.points_delta, 10);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pt_rss_root_validation_nexusphp_linktype_page_and_magnet_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Both parse_pt_rss_xml and parse_torznab_rss_items reject HTML/plain-text error pages
+        let html_page = "<html><body><h1>Login Required</h1></body></html>";
+        assert!(matches!(
+            parse_pt_rss_xml(html_page, "s1", "Site1"),
+            Err(HexError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_torznab_rss_items(html_page, "s1"),
+            Err(HexError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_torznab_rss_items("invalid passkey", "s1"),
+            Err(HexError::Parse(_))
+        ));
+
+        // 2. Mock server: NexusPHP linktype=page RSS with relative URLs + 302 -> magnet:? payload
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nexus_rss = r#"<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Dune.2024.2160p.WEB-DL[沙丘2]</title>
+            <link>details.php?id=88888&amp;hit=1</link>
+            <guid isPermaLink="false">88888</guid>
+          </item>
+          <item>
+            <title>Oppenheimer.2023.2160p.REMUX</title>
+            <link>details.php?id=99999&amp;hit=1</link>
+            <enclosure url="download.php?id=99999" length="5000000000" type="application/x-bittorrent" />
+          </item>
+        </channel></rss>"#;
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = if path.starts_with("/torrentrss.php") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            nexus_rss.len(),
+                            nexus_rss
+                        )
+                    } else if path == "/dl/step1" {
+                        "HTTP/1.1 302 Found\r\nLocation: /dl/step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    } else if path == "/dl/step2" {
+                        "HTTP/1.1 302 Found\r\nLocation: MAGNET:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=Redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = PtSource::from_config(PtSourceConfig {
+            id: "pt-linktype-test".into(),
+            base_url: format!("http://{addr}"),
+            rss_url: format!("http://{addr}/torrentrss.php?rows=50&linktype=page"),
+            passkey: "pk_secret_123".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let items = src
+            .fetch_rss_feed(
+                &format!("http://{addr}/torrentrss.php?rows=50&linktype=page"),
+                0,
+                10,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        // Item 1: no <enclosure>, relative details.php -> detail_url preserved & download.php synthesized with passkey
+        assert_eq!(
+            items[0].detail_url,
+            format!("http://{addr}/details.php?id=88888&hit=1")
+        );
+        assert_eq!(
+            items[0].download_url,
+            format!("http://{addr}/download.php?id=88888&passkey=pk_secret_123")
+        );
+        assert_eq!(items[0].external_id, "88888");
+        // Item 2: relative enclosure resolved via Url::join + passkey appended
+        assert_eq!(
+            items[1].detail_url,
+            format!("http://{addr}/details.php?id=99999&hit=1")
+        );
+        assert_eq!(
+            items[1].download_url,
+            format!("http://{addr}/download.php?id=99999&passkey=pk_secret_123")
+        );
+
+        // 3. 3xx -> magnet:? intercept in fetch_torrent_payload
+        let payload = src
+            .fetch_torrent_payload(&format!("http://{addr}/dl/step1"), "88888")
+            .await
+            .unwrap();
+        assert_eq!(payload.kind, "magnet");
+        assert_eq!(
+            payload.info_hash,
+            "abcdef0123456789abcdef0123456789abcdef01"
+        );
+        assert!(payload.magnet.to_ascii_lowercase().starts_with("magnet:?"));
 
         srv.abort();
     }

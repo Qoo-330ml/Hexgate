@@ -100,10 +100,10 @@ impl SourceItem {
         source_instance_id: &str,
         fallback_source_kind: &str,
     ) -> CandidateInput {
-        let sk = if self.source_kind.is_empty() {
+        let sk = if self.source_kind.trim().is_empty() {
             fallback_source_kind.to_owned()
         } else {
-            self.source_kind.clone()
+            self.source_kind
         };
         let fp_key = if !self.download_url.is_empty() {
             self.download_url.as_str()
@@ -146,6 +146,9 @@ impl SourceItem {
             seeders: self.seeders,
             hit_and_run: self.hit_and_run,
             download_factor: self.download_factor,
+            requires_unlock: self.requires_unlock,
+            unlock_cost: self.unlock_cost,
+            unlocked: self.unlocked,
         }
     }
 }
@@ -388,3 +391,44 @@ pub use tg_mtproto::{
     TgChannelKind, TgChannelTarget, TgGlobalSearchHit, TgMtprotoPageResult, TgQrAuthManager,
     TgQrAuthResponse, TgQrAuthResult, TgQrAuthStartParams,
 };
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn source_item_into_candidate_input_for_preserves_unlock_metadata_and_source_kind() {
+        let item = SourceItem {
+            external_id: "dian115:901:500".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            title: "Dune.2024.2160p".into(),
+            download_url: "https://m.dian115.com/s/901".into(),
+            published_at: 1_743_508_800,
+            requires_unlock: true,
+            unlock_cost: 25,
+            unlocked: false,
+            ..Default::default()
+        };
+        let cand = item.into_candidate_input_for("dian-inst-1", "dian115");
+        assert_eq!(cand.source_instance_id, "dian-inst-1");
+        assert_eq!(cand.source_kind, "cloud_share");
+        assert_eq!(cand.external_id, "dian115:901:500");
+        assert!(cand.requires_unlock);
+        assert_eq!(cand.unlock_cost, 25);
+        assert!(!cand.unlocked);
+        assert!(!cand.published_at.is_empty());
+
+        let fallback = SourceItem {
+            external_id: "ext-2".into(),
+            source_kind: "   ".into(),
+            title: "Fallback".into(),
+            ..Default::default()
+        };
+        let cand2 = fallback.into_candidate_input_for("inst-2", "pansou");
+        assert_eq!(cand2.source_kind, "pansou");
+        assert!(!cand2.requires_unlock);
+        assert_eq!(cand2.unlock_cost, 0);
+        assert!(!cand2.unlocked);
+    }
+}

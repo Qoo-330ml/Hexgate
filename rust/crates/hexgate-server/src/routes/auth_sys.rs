@@ -6307,17 +6307,26 @@ async fn shortcut_transfer(
     }
 }
 
+fn mask_shortcut_token(tok: &str) -> String {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() > 8 {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}****{tail}")
+    } else {
+        MASKED_SECRET_SENTINEL.to_owned()
+    }
+}
+
 async fn get_shortcut_token_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     // Strictly read from config.yaml (`system.shortcut_token`) — never fall back to SQLite.
     let tok = state.config.read().system.shortcut_token.trim().to_owned();
     let configured = !tok.is_empty();
-    let preview = if tok.len() > 8 {
-        format!("{}****{}", &tok[..4], &tok[tok.len() - 4..])
-    } else if configured {
-        MASKED_SECRET_SENTINEL.to_owned()
-    } else {
-        String::new()
-    };
+    let preview = mask_shortcut_token(&tok);
     api_ok(json!({
         "configured": configured,
         "masked": preview,
@@ -8736,5 +8745,36 @@ mod tests {
         // Missing credentials must fail with validation error
         let bad_cfg = WeChatWorkAppNotificationConfig::default();
         assert!(sync_wecom_menu_for_app(&state, &bad_cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn d1_p1_5_get_shortcut_token_status_masks_multibyte_utf8_safely() {
+        let (_dir, state, app, tok) = setup_app().await;
+
+        // 1. 9 multi-byte CJK chars (27 bytes): masks first 4 chars and last 4 chars without panic
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.system.shortcut_token = "密钥测试令牌字符串".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+        let (st1, _, bytes1) =
+            send_req(&app, "GET", "/api/shortcut/token", Some(&tok), &[], None).await;
+        assert_eq!(st1, StatusCode::OK);
+        let res1: Value = serde_json::from_slice(&bytes1).unwrap();
+        assert_eq!(res1["configured"], true);
+        assert_eq!(res1["masked"], "密钥测试****牌字符串");
+
+        // 2. 3 multi-byte CJK chars (9 bytes > 8 bytes, <= 8 chars): must NOT panic and must use sentinel
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.system.shortcut_token = "短密钥".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+        let (st2, _, bytes2) =
+            send_req(&app, "GET", "/api/shortcut/token", Some(&tok), &[], None).await;
+        assert_eq!(st2, StatusCode::OK);
+        let res2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(res2["configured"], true);
+        assert_eq!(res2["masked"], MASKED_SECRET_SENTINEL);
     }
 }

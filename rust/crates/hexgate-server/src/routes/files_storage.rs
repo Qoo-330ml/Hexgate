@@ -798,8 +798,67 @@ async fn delete_storage(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
-    state.drivers.unregister(&name);
-    api_ok(json!({ "deleted": name }))
+    let target = name.trim().to_owned();
+    if target.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "storage name is required");
+    }
+
+    let mut cfg = state.config_snapshot();
+    let mut removed_aliases: Vec<String> = vec![target.clone()];
+    let mut removed_count = 0usize;
+
+    cfg.plugins.instances.retain(|inst| {
+        if inst.normalized_category() != "storage" {
+            return true;
+        }
+        let id = inst.id.trim();
+        let inst_name = inst.name.trim();
+        let matches = (!id.is_empty() && id.eq_ignore_ascii_case(&target))
+            || (!inst_name.is_empty() && inst_name.eq_ignore_ascii_case(&target));
+        if matches {
+            if !id.is_empty() && !removed_aliases.iter().any(|a| a.eq_ignore_ascii_case(id)) {
+                removed_aliases.push(id.to_owned());
+            }
+            if !inst_name.is_empty()
+                && !removed_aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(inst_name))
+            {
+                removed_aliases.push(inst_name.to_owned());
+            }
+            removed_count += 1;
+            false
+        } else {
+            true
+        }
+    });
+
+    if removed_count > 0
+        && let Err(e) = state.persist_config(None, cfg)
+    {
+        return api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("persist config failed: {e}"),
+        );
+    }
+
+    for alias in &removed_aliases {
+        state.drivers.unregister(alias);
+        let _ = state.services.filemanager.clear_remote_cache(alias).await;
+    }
+    state.clear_non115_url_cache();
+    state.emby_source_cache.retain(|_, (cached_src, _)| {
+        let lower = cached_src.to_ascii_lowercase();
+        !removed_aliases.iter().any(|alias| {
+            let a = alias.to_ascii_lowercase();
+            lower.starts_with(&format!("path:{a}:")) || lower.starts_with(&format!("pc:{a}:"))
+        })
+    });
+
+    api_ok(json!({
+        "deleted": target,
+        "removed_config_instances": removed_count,
+    }))
 }
 
 // =============================================================================
@@ -5899,6 +5958,18 @@ async fn purge_single_deletion(
     let item_opt = state.store.get_pending_deletion(id).await.ok().flatten();
     match state.services.filemanager.purge_single_deletion(id).await {
         Ok(()) => {
+            // D2-P0-2: Confirm remote deletion actually transitioned the row to "purged"
+            // before removing any local STRM or cache artifacts.
+            if let Ok(Some(after)) = state.store.get_pending_deletion(id).await
+                && after.status != "purged"
+            {
+                let msg = if !after.error_message.trim().is_empty() {
+                    after.error_message
+                } else {
+                    format!("pending deletion {id} failed with status {}", after.status)
+                };
+                return api_err(StatusCode::BAD_GATEWAY, msg);
+            }
             let mut removed = Vec::new();
             if let Some(ref item) = item_opt {
                 removed = cleanup_purged_deletion_artifacts(&state, &cfg, item).await;
@@ -5918,7 +5989,15 @@ async fn purge_single_deletion(
                 "removed_strm_count": removed.len(),
             }))
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => {
+            let status = match e {
+                HexError::NotFound(_) => StatusCode::NOT_FOUND,
+                HexError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+                HexError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            api_err(status, e.to_string())
+        }
     }
 }
 
@@ -7904,5 +7983,255 @@ mod tests {
                 .is_none(),
             "cache row stored under canonical driver key must be deleted even when PendingDeletionRow used alias '115'"
         );
+    }
+
+    #[tokio::test]
+    async fn d2_p0_2_purge_single_deletion_propagates_error_and_preserves_artifacts_on_failure() {
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let strm_root = dir.path().join("strm");
+        std::fs::create_dir_all(&strm_root).unwrap();
+        let strm_file = strm_root.join("FailMovie.strm");
+        std::fs::write(&strm_file, "http://127.0.0.1:2083/d/openlist/FailMovie.mkv").unwrap();
+
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.emby.hexgate_strm_path = strm_root.to_string_lossy().into_owned();
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // Register a mock driver whose `delete_files` always returns an upstream error
+        struct FailingDeleteDriver;
+        #[async_trait]
+        impl StorageDriver for FailingDeleteDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "faildrv"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> HexResult<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> HexResult<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _m: Option<u8>,
+            ) -> HexResult<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> HexResult<DownloadInfo> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> HexResult<()> {
+                Ok(())
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn copy_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
+                Err(HexError::Upstream {
+                    code: 500,
+                    message: "remote delete 500".into(),
+                })
+            }
+            async fn list_changes(&self, _l: usize, _p: usize) -> HexResult<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _n: &str,
+            ) -> HexResult<UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn space_info(&self) -> HexResult<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+        state
+            .drivers
+            .register("faildrv", Arc::new(FailingDeleteDriver));
+
+        state
+            .store
+            .upsert_remote_file(&RemoteFileCacheRow {
+                driver_name: "faildrv".into(),
+                parent_path: "/".into(),
+                path: "/FailMovie.mkv".into(),
+                file_id: "fid_fail_1".into(),
+                parent_id: "0".into(),
+                name: "FailMovie.mkv".into(),
+                is_dir: false,
+                size: 1024,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let del_id = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "wash".into(),
+                driver_name: "faildrv".into(),
+                remote_file_id: "fid_fail_1".into(),
+                remote_path: "/FailMovie.mkv".into(),
+                local_path: strm_file.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: Utc::now().to_rfc3339(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let (st, res) = post_json(
+            &app,
+            &format!("/api/deletions/pending/{del_id}/purge"),
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert!(
+            !st.is_success(),
+            "remote delete failure must return non-200 HTTP error, got {st}: {res}"
+        );
+        assert!(
+            strm_file.exists(),
+            "local .strm artifact must NOT be removed when remote deletion failed"
+        );
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("faildrv", "/FailMovie.mkv")
+                .await
+                .unwrap()
+                .is_some(),
+            "remote file cache row must NOT be purged when remote deletion failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn d2_p2_2_delete_storage_persists_config_removal_and_clears_caches() {
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let cfg_path = dir.path().join("config.yaml");
+
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "openlist_del".into(),
+                name: "MyOpenList".into(),
+                category: "storage".into(),
+                plugin_type: "openlist".into(),
+                enabled: true,
+                base_url: "http://127.0.0.1:5244".into(),
+                ..Default::default()
+            });
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "keep_source".into(),
+                name: "KeepSource".into(),
+                category: "source".into(),
+                plugin_type: "pt".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        let drv = Arc::new(MockCloudDriver::new());
+        state.drivers.register("openlist_del", drv.clone());
+        state.drivers.register("MyOpenList", drv);
+        state
+            .store
+            .upsert_remote_file(&RemoteFileCacheRow {
+                driver_name: "openlist_del".into(),
+                parent_path: "/".into(),
+                path: "/Clip.mkv".into(),
+                file_id: "fid_clip".into(),
+                parent_id: "0".into(),
+                name: "Clip.mkv".into(),
+                is_dir: false,
+                size: 512,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state.emby_source_cache.insert(
+            "item-del-1".into(),
+            (
+                "path:openlist_del:/Clip.mkv".into(),
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            ),
+        );
+        state.emby_source_cache.insert(
+            "item-keep-1".into(),
+            (
+                "path:other_storage:/Keep.mkv".into(),
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            ),
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/delete-storage/openlist_del")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Unregistered in memory
+        assert!(state.drivers.get("openlist_del").is_none());
+        assert!(state.drivers.get("MyOpenList").is_none());
+
+        // Removed from live config and persisted atomically to config.yaml
+        let reloaded = HexgateConfig::load_from_file(&cfg_path).unwrap();
+        assert!(
+            !reloaded
+                .plugins
+                .instances
+                .iter()
+                .any(|i| i.id == "openlist_del"),
+            "deleted storage instance must be removed from persisted config.yaml"
+        );
+        assert!(
+            reloaded
+                .plugins
+                .instances
+                .iter()
+                .any(|i| i.id == "keep_source"),
+            "unrelated non-storage plugin instances must remain intact"
+        );
+
+        // Driver & STRM source caches cleared for the deleted storage only
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("openlist_del", "/Clip.mkv")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.emby_source_cache.get("item-del-1").is_none());
+        assert!(state.emby_source_cache.get("item-keep-1").is_some());
     }
 }

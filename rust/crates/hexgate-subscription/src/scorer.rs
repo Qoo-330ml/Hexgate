@@ -62,6 +62,12 @@ pub struct CandidateInput {
     pub seeders: Option<i32>,
     pub hit_and_run: Option<bool>,
     pub download_factor: Option<f64>,
+    #[serde(default)]
+    pub requires_unlock: bool,
+    #[serde(default)]
+    pub unlock_cost: i32,
+    #[serde(default)]
+    pub unlocked: bool,
 }
 
 impl From<&ResourceCandidateRow> for CandidateInput {
@@ -88,6 +94,9 @@ impl From<&ResourceCandidateRow> for CandidateInput {
             seeders: r.seeders.map(|s| s as i32),
             hit_and_run: r.hit_and_run,
             download_factor: r.download_factor,
+            requires_unlock: r.requires_unlock,
+            unlock_cost: r.unlock_cost.clamp(0, i32::MAX as i64) as i32,
+            unlocked: false,
         }
     }
 }

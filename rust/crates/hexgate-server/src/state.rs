@@ -54,7 +54,9 @@ use hexgate_sources::{
     TgQrAuthManager, TransmissionClient,
 };
 use hexgate_strm::{
-    resolve_strm_output_path, IncrementalSyncer, MediaServerNotifier, StrmGenerator, StrmRunOptions,
+    normalize_baseline_output_dir, resolve_account_key, resolve_strm_output_path,
+    scoped_baseline_task_key_for_task, IncrementalSyncer, MediaServerNotifier, StrmGenerator,
+    StrmRunOptions,
 };
 use hexgate_subscription::SubscriptionEngine;
 use hexgate_upload::{
@@ -1080,6 +1082,40 @@ fn looks_like_115_account_ref(raw: &str) -> bool {
     low.starts_with("cookie:uid:") || low.starts_with("uid:") || low.starts_with("115:")
 }
 
+fn resolve_strm_account_key_for_parts(
+    cfg: &HexgateConfig,
+    pool115: &Pool115,
+    task: &hexgate_core::StrmTaskConfig,
+    driver: &dyn StorageDriver,
+) -> String {
+    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+        let target_name = normalize_storage_id(&task.storage_name).trim().to_owned();
+        if !is_generic_115_driver_ref(&target_name)
+            && let Some(uid) = pool115.resolve_uid_by_account_ref(&target_name)
+        {
+            return format!("uid:{uid}");
+        }
+        let matched = if !is_generic_115_driver_ref(&target_name) {
+            cfg.cookies
+                .main_cookies
+                .iter()
+                .find(|a| a.enabled && a.name.trim().eq_ignore_ascii_case(&target_name))
+        } else {
+            cfg.cookies
+                .main_cookies
+                .iter()
+                .find(|a| a.enabled && !a.cookie.trim().is_empty())
+        };
+        if let Some(acct) = matched {
+            let qk = acct.quota_key();
+            if !qk.trim().is_empty() {
+                return qk;
+            }
+        }
+    }
+    resolve_account_key("", driver)
+}
+
 impl ServerPostUploadHook {
     fn default_115_driver(&self) -> Option<Arc<dyn StorageDriver>> {
         self.drivers
@@ -1418,7 +1454,25 @@ impl PostUploadHook for ServerPostUploadHook {
                     .get_binding_generation(&scope)
                     .await
                     .unwrap_or(1);
-                let opts = StrmRunOptions::default().with_system_host(cfg.system.host.clone());
+                let account_key = resolve_strm_account_key_for_parts(
+                    &cfg,
+                    &self.pool115,
+                    &task,
+                    driver.as_ref(),
+                );
+                let effective_output_dir = cfg.strm.effective_output_dir(&task);
+                let scoped_key = scoped_baseline_task_key_for_task(
+                    &account_key,
+                    &task.name,
+                    &task.path,
+                    &effective_output_dir,
+                );
+                let opts = StrmRunOptions {
+                    account_key: Some(account_key),
+                    baseline_task_key: Some(scoped_key),
+                    system_host: cfg.system.host.clone(),
+                    ..Default::default()
+                };
                 match self
                     .strm
                     .apply_targeted_paths_with_options(
@@ -3434,6 +3488,11 @@ impl AppState {
         Some(built)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_tmdb_client(&self, client: Arc<TmdbClient>) {
+        *self.tmdb_client.write() = Some(client);
+    }
+
     /// Return a shared cached `Arc<DoubanClient>`, reusing the existing client whenever
     /// `DoubanClient::matches_config` holds and rebuilding only when `system.proxy` changes.
     pub fn shared_douban_client(&self) -> Arc<DoubanClient> {
@@ -3527,6 +3586,8 @@ impl AppState {
         }
 
         let mut first_main_fp = String::new();
+        let mut first_main_quota_key = String::new();
+        let mut account_quota_keys: HashMap<String, String> = HashMap::new();
         for (idx, acct) in cfg.cookies.main_cookies.iter().enumerate() {
             if !acct.enabled || acct.cookie.trim().is_empty() {
                 continue;
@@ -3535,14 +3596,21 @@ impl AppState {
             if fp.is_empty() {
                 continue;
             }
+            let qk = acct.quota_key();
             if first_main_fp.is_empty() {
                 first_main_fp = fp.clone();
+                if !qk.trim().is_empty() {
+                    first_main_quota_key = qk.clone();
+                }
             }
             let name = if acct.name.trim().is_empty() {
                 format!("主账号 #{}", idx + 1)
             } else {
                 acct.name.trim().to_owned()
             };
+            if !qk.trim().is_empty() {
+                account_quota_keys.entry(name.clone()).or_insert(qk);
+            }
             account_fps.entry(name).or_insert(fp);
         }
 
@@ -3559,6 +3627,10 @@ impl AppState {
             } else {
                 acct.name.trim().to_owned()
             };
+            let qk = acct.quota_key();
+            if !qk.trim().is_empty() {
+                account_quota_keys.entry(name.clone()).or_insert(qk);
+            }
             account_fps.entry(name).or_insert(fp);
         }
 
@@ -3582,6 +3654,7 @@ impl AppState {
 
         let mut bumped: Vec<(String, i64)> = Vec::new();
         let mut bumped_driver_names: HashMap<String, i64> = HashMap::new();
+        let mut bumped_baseline_keys: Vec<String> = Vec::new();
 
         // 1. Reconcile global 115 scope (`115:global`)
         if !first_main_fp.is_empty()
@@ -3597,6 +3670,12 @@ impl AppState {
             && did_bump
         {
             bumped.push((BINDING_GENERATION_GLOBAL_SCOPE.to_owned(), new_gen));
+            if !first_main_quota_key.is_empty() {
+                bumped_driver_names
+                    .entry(first_main_quota_key.clone())
+                    .and_modify(|prev| *prev = (*prev).max(new_gen))
+                    .or_insert(new_gen);
+            }
         }
 
         // 2. Reconcile every configured 115 account scope (`115:account:<name>`)
@@ -3610,6 +3689,14 @@ impl AppState {
             {
                 bumped.push((scope, new_gen));
                 bumped_driver_names.insert(name.clone(), new_gen);
+                if let Some(qk) = account_quota_keys.get(name)
+                    && !qk.is_empty()
+                {
+                    bumped_driver_names
+                        .entry(qk.clone())
+                        .and_modify(|prev| *prev = (*prev).max(new_gen))
+                        .or_insert(new_gen);
+                }
             }
         }
 
@@ -3630,9 +3717,15 @@ impl AppState {
             } else {
                 first_main_fp.clone()
             };
+            let effective_output_dir = cfg.strm.effective_output_dir(task);
+            let binding_path = format!(
+                "{}::{}",
+                normalize_cloud_path(task.path.trim()),
+                normalize_baseline_output_dir(&effective_output_dir)
+            );
             if let Ok((new_gen, did_bump)) = self
                 .store
-                .ensure_and_check_binding_generation(&scope, &fp, task.path.trim(), reason)
+                .ensure_and_check_binding_generation(&scope, &fp, &binding_path, reason)
                 .await
                 && did_bump
             {
@@ -3642,6 +3735,33 @@ impl AppState {
                         .entry(drv.to_owned())
                         .and_modify(|prev| *prev = (*prev).max(new_gen))
                         .or_insert(new_gen);
+                }
+                let acct_key = if !drv.is_empty() && !is_generic_115_driver_ref(drv) {
+                    account_quota_keys
+                        .get(drv)
+                        .cloned()
+                        .or_else(|| {
+                            self.pool115
+                                .resolve_uid_by_account_ref(drv)
+                                .map(|uid| format!("uid:{uid}"))
+                        })
+                        .unwrap_or_else(|| drv.to_owned())
+                } else if !first_main_quota_key.is_empty() {
+                    first_main_quota_key.clone()
+                } else {
+                    drv.to_owned()
+                };
+                if !acct_key.is_empty() {
+                    bumped_driver_names
+                        .entry(acct_key.clone())
+                        .and_modify(|prev| *prev = (*prev).max(new_gen))
+                        .or_insert(new_gen);
+                    bumped_baseline_keys.push(scoped_baseline_task_key_for_task(
+                        &acct_key,
+                        &task.name,
+                        &task.path,
+                        &effective_output_dir,
+                    ));
                 }
             }
         }
@@ -3670,6 +3790,9 @@ impl AppState {
                     .store
                     .reset_cursor_for_generation(drv_name, *new_gen)
                     .await;
+            }
+            for baseline_key in &bumped_baseline_keys {
+                let _ = self.store.delete_strm_baseline(baseline_key).await;
             }
             self.pool115.clear_direct_cache();
 
@@ -7291,5 +7414,76 @@ mod tests {
         assert_eq!(go_hits.load(Ordering::SeqCst), 2);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave19_d2_p1_2_binding_reconcile_isolates_and_resets_scoped_strm_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let out_a = dir.path().join("strm_out_a");
+        let out_b = dir.path().join("strm_out_b");
+        let mut cfg = state.config.read().clone();
+        cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+            name: "main115".into(),
+            cookie: "UID=445566_A1_1700000000; CID=c; SEID=s; KID=k".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        cfg.strm.output_dir = out_a.to_string_lossy().into_owned();
+        cfg.strm.tasks = vec![hexgate_core::StrmTaskConfig {
+            name: String::new(),
+            enabled: true,
+            path: "/Movies".into(),
+            output_dir: out_a.to_string_lossy().into_owned(),
+            storage_name: "115".into(),
+            ..Default::default()
+        }];
+
+        // Initial reconcile records baseline binding for (root=/Movies, out=out_a)
+        let _ = state
+            .reconcile_all_115_binding_generations(&cfg, "initial")
+            .await;
+
+        let scoped_key_a = scoped_baseline_task_key_for_task(
+            "uid:445566",
+            "",
+            "/Movies",
+            &out_a.to_string_lossy(),
+        );
+        state
+            .store
+            .save_strm_baseline(&hexgate_db::StrmIncrementalBaselineRow {
+                task_key: scoped_key_a.clone(),
+                account_key: "uid:445566".into(),
+                root_path: "/Movies".into(),
+                output_dir: out_a.to_string_lossy().into_owned(),
+                binding_generation: 1,
+                cursor: "100".into(),
+                root_cid: "0".into(),
+                last_full_sync_at: chrono::Utc::now().to_rfc3339(),
+                snapshot_gzip: Some(Vec::new()),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.store.list_strm_baselines().await.unwrap().len(), 1);
+
+        // Changing output_dir on the STRM task bumps strm:task:0 and resets uid:445566 baselines
+        cfg.strm.tasks[0].output_dir = out_b.to_string_lossy().into_owned();
+        let bumped = state
+            .reconcile_all_115_binding_generations(&cfg, "output_dir_changed")
+            .await;
+        assert!(
+            bumped.iter().any(|(scope, _)| scope == "strm:task:0"),
+            "changing STRM task output_dir must bump strm:task:0 binding generation: {bumped:?}"
+        );
+        assert!(
+            state.store.list_strm_baselines().await.unwrap().is_empty(),
+            "stale uid:445566 scoped baseline must be purged on output_dir change"
+        );
     }
 }

@@ -26,9 +26,9 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::economy::{
-    adjust_granules_tx, calculate_points_discount, AdjustGranulesRequest, EconomyService,
-    OrderRefundedPointsEvent, BAN_REASON_EXPIRED_GRACE, TX_TYPE_ORDER_POINTS_HOLD,
-    TX_TYPE_ORDER_POINTS_UNHOLD,
+    adjust_granules_tx, calculate_points_discount, enable_emby_user_with_retry,
+    AdjustGranulesRequest, EconomyService, OrderRefundedPointsEvent, BAN_REASON_EXPIRED_GRACE,
+    TX_TYPE_ORDER_POINTS_HOLD, TX_TYPE_ORDER_POINTS_UNHOLD,
 };
 use crate::emby_client::EmbyHttpClient;
 use crate::notification::{NotificationService, RichNotificationPayload};
@@ -1861,11 +1861,7 @@ impl PaymentService {
 
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
-        let expire_secs = if payment_cfg.default_expire_seconds > 0 {
-            payment_cfg.default_expire_seconds.clamp(300, 7200)
-        } else {
-            1800
-        };
+        let expire_secs = payment_cfg.effective_expire_seconds();
         let expires_at = (now + ChronoDuration::seconds(expire_secs as i64)).to_rfc3339();
 
         let mut tx = self.store.begin_immediate().await?;
@@ -3095,26 +3091,46 @@ impl PaymentService {
         // Economy post-fulfillment settlement: grace reset, auto-unban, cashback, 10% invite rebate
         if !emby_user_id.trim().is_empty() && !matches!(kind_lc.as_str(), "points" | "granules") {
             let eco = self.economy_service();
-            if let Ok(settled) = eco
+            match eco
                 .on_order_fulfilled(order_id, &emby_user_id, &emby_user_name, amount_cents)
                 .await
-                && (settled.cashback_granules > 0
-                    || settled.invite_rebate_granules > 0
-                    || settled.auto_unbanned)
             {
-                self.record_event(
-                    order_id,
-                    EVENT_ECONOMY_SETTLED,
-                    "system",
-                    &format!(
-                        "积分联动结算完成（返积分 +{}，邀请首单返利 +{}，自动解封={}）",
-                        settled.cashback_granules,
-                        settled.invite_rebate_granules,
-                        settled.auto_unbanned
-                    ),
-                    &serde_json::to_string(&settled).unwrap_or_else(|_| "{}".into()),
-                )
-                .await;
+                Ok(settled) => {
+                    if settled.cashback_granules > 0
+                        || settled.invite_rebate_granules > 0
+                        || settled.auto_unbanned
+                    {
+                        self.record_event(
+                            order_id,
+                            EVENT_ECONOMY_SETTLED,
+                            "system",
+                            &format!(
+                                "积分联动结算完成（返积分 +{}，邀请首单返利 +{}，自动解封={}）",
+                                settled.cashback_granules,
+                                settled.invite_rebate_granules,
+                                settled.auto_unbanned
+                            ),
+                            &serde_json::to_string(&settled).unwrap_or_else(|_| "{}".into()),
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        order_id = %order_id,
+                        emby_user_id = %emby_user_id,
+                        error = %err,
+                        "economy post-fulfillment hook failed"
+                    );
+                    self.record_event(
+                        order_id,
+                        EVENT_ECONOMY_SETTLED,
+                        "system",
+                        &format!("积分联动结算失败: {err}"),
+                        "{}",
+                    )
+                    .await;
+                }
             }
         }
 
@@ -3239,6 +3255,15 @@ impl PaymentService {
         let mut new_exp_out: Option<String> = None;
 
         if !uid.is_empty() {
+            // D5-P1-8: Re-enable Emby account BEFORE committing local expiry extension so that
+            // transient Emby failures mark `grant_status = 'failed'` for reconciler retry without
+            // silently locking out a paid user or double-extending expiry on retry.
+            if let Some(client) = self.emby_client() {
+                enable_emby_user_with_retry(&client, uid)
+                    .await
+                    .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
+            }
+
             let mut tx = self.store.begin_immediate().await?;
             sqlx::query(
                 r#"INSERT OR IGNORE INTO emby_user_accounts
@@ -3298,10 +3323,6 @@ impl PaymentService {
             tx.commit()
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
-
-            if let Some(client) = self.emby_client() {
-                let _ = client.set_user_disabled(uid, false).await;
-            }
         }
 
         let result = json!({
@@ -3331,6 +3352,13 @@ impl PaymentService {
         let mut prev_never = false;
 
         if !uid.is_empty() {
+            // D5-P1-8: Ensure Emby re-enable succeeds before marking permanent fulfillment done.
+            if let Some(client) = self.emby_client() {
+                enable_emby_user_with_retry(&client, uid)
+                    .await
+                    .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
+            }
+
             let mut tx = self.store.begin_immediate().await?;
             sqlx::query(
                 r#"INSERT OR IGNORE INTO emby_user_accounts
@@ -3380,10 +3408,6 @@ impl PaymentService {
             tx.commit()
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
-
-            if let Some(client) = self.emby_client() {
-                let _ = client.set_user_disabled(uid, false).await;
-            }
         }
 
         Ok((
@@ -3572,50 +3596,70 @@ impl PaymentService {
     /// Close all unpaid orders whose `expires_at` timestamp is due, checking upstream gateway
     /// first (when configured) to prevent closing already-paid orders!
     pub async fn expire_unpaid_orders(&self, limit: i64) -> Result<usize> {
+        const PAGE_SIZE: i64 = 200;
         let now = Utc::now();
-        let candidates: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT order_id, expires_at, provider_order_id FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at != '' ORDER BY created_at ASC LIMIT ?",
-        )
-        .bind(limit.clamp(1, 500))
-        .fetch_all(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
-
+        let target = limit.clamp(1, 500) as usize;
         let xorpay = self.xorpay_client();
         let mut expired = 0usize;
-        for (order_id, expires_at, provider_order_id) in candidates {
-            if !hexgate_db::is_timestamp_due(&expires_at, now) {
-                continue;
+        let mut due_handled = 0usize;
+        let mut last_id = String::new();
+
+        while due_handled < target {
+            let candidates: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT order_id, expires_at, provider_order_id FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at != '' AND order_id > ? ORDER BY order_id ASC LIMIT ?",
+            )
+            .bind(&last_id)
+            .bind(PAGE_SIZE)
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+            if candidates.is_empty() {
+                break;
             }
-            if !provider_order_id.trim().is_empty()
-                && let Some(ref client) = xorpay
-                && let Ok(q) = client.query_order(&order_id).await
-                && q.status == REMOTE_STATUS_PAID
-            {
-                if let Ok(mark) = self
-                    .mark_order_paid_core(
-                        &order_id,
-                        &q.provider_order_id,
-                        None,
-                        false,
-                        Some("xorpay"),
-                        "query",
-                        &q.raw,
-                    )
-                    .await
-                    && mark.transitioned
-                    && !mark.manual_review
-                {
-                    let _ = self.grant_order(&order_id).await;
+            let batch_len = candidates.len();
+            for (order_id, expires_at, provider_order_id) in candidates {
+                last_id = order_id.clone();
+                if due_handled >= target {
+                    break;
                 }
-                continue;
+                if !hexgate_db::is_timestamp_due(&expires_at, now) {
+                    continue;
+                }
+                due_handled += 1;
+                if !provider_order_id.trim().is_empty()
+                    && let Some(ref client) = xorpay
+                    && let Ok(q) = client.query_order(&order_id).await
+                    && q.status == REMOTE_STATUS_PAID
+                {
+                    if let Ok(mark) = self
+                        .mark_order_paid_core(
+                            &order_id,
+                            &q.provider_order_id,
+                            None,
+                            false,
+                            Some("xorpay"),
+                            "query",
+                            &q.raw,
+                        )
+                        .await
+                        && mark.transitioned
+                        && !mark.manual_review
+                    {
+                        let _ = self.grant_order(&order_id).await;
+                    }
+                    continue;
+                }
+                if self
+                    .expire_order(&order_id, "system", "订单支付超时自动过期")
+                    .await
+                    .unwrap_or(false)
+                {
+                    expired += 1;
+                }
             }
-            if self
-                .expire_order(&order_id, "system", "订单支付超时自动过期")
-                .await
-                .unwrap_or(false)
-            {
-                expired += 1;
+            if (batch_len as i64) < PAGE_SIZE {
+                break;
             }
         }
         Ok(expired)
@@ -4846,68 +4890,87 @@ impl PaymentReconciler {
         let mut sum = ReconcileSummary::default();
         let xorpay = self.service.xorpay_client();
 
-        // 1. Overdue unpaid orders: query upstream first before expiring
-        let overdue: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT order_id, provider_order_id, expires_at FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at <> '' ORDER BY created_at ASC LIMIT 50",
-        )
-        .fetch_all(self.service.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+        // 1. Overdue unpaid orders: paginate keyset by `order_id` so >50 non-expired unpaid orders
+        // never starve expired ones (D5-P2-2); query upstream first before expiring.
+        const OVERDUE_PAGE_SIZE: i64 = 200;
+        const MAX_OVERDUE_PER_PASS: usize = 50;
+        let mut last_overdue_id = String::new();
+        while sum.expired_checked < MAX_OVERDUE_PER_PASS {
+            let overdue: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT order_id, provider_order_id, expires_at FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at <> '' AND order_id > ? ORDER BY order_id ASC LIMIT ?",
+            )
+            .bind(&last_overdue_id)
+            .bind(OVERDUE_PAGE_SIZE)
+            .fetch_all(self.service.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
 
-        for (order_id, provider_order_id, expires_at) in overdue {
-            if !hexgate_db::is_timestamp_due(&expires_at, now) {
-                continue;
+            if overdue.is_empty() {
+                break;
             }
-            sum.expired_checked += 1;
-            if !provider_order_id.trim().is_empty()
-                && let Some(ref client) = xorpay
-                && let Ok(q) = client.query_order(&order_id).await
-            {
-                if q.status == REMOTE_STATUS_FEE_ERROR {
-                    sum.fee_errors += 1;
-                    sum.detected_anomalies.push(PaymentAnomalyAlert {
-                        order_id: order_id.clone(),
-                        provider_order_id: q.provider_order_id.clone(),
-                        kind: "fee_error".into(),
-                        detail: format!(
-                            "上游支付金额不匹配（order_id={order_id}, provider_order_id={}）",
-                            q.provider_order_id
-                        ),
-                    });
+            let batch_len = overdue.len();
+            for (order_id, provider_order_id, expires_at) in overdue {
+                last_overdue_id = order_id.clone();
+                if sum.expired_checked >= MAX_OVERDUE_PER_PASS {
+                    break;
                 }
-                if q.status == REMOTE_STATUS_PAID {
-                    if let Ok(mark) = self
-                        .service
-                        .mark_order_paid_core(
-                            &order_id,
-                            &q.provider_order_id,
-                            None,
-                            false,
-                            Some("xorpay"),
-                            "query",
-                            &q.raw,
-                        )
-                        .await
-                        && mark.transitioned
-                        && !mark.manual_review
-                    {
-                        sum.paid_recovered += 1;
-                        let _ = self.service.grant_order(&order_id).await;
-                    }
+                if !hexgate_db::is_timestamp_due(&expires_at, now) {
                     continue;
                 }
+                sum.expired_checked += 1;
+                if !provider_order_id.trim().is_empty()
+                    && let Some(ref client) = xorpay
+                    && let Ok(q) = client.query_order(&order_id).await
+                {
+                    if q.status == REMOTE_STATUS_FEE_ERROR {
+                        sum.fee_errors += 1;
+                        sum.detected_anomalies.push(PaymentAnomalyAlert {
+                            order_id: order_id.clone(),
+                            provider_order_id: q.provider_order_id.clone(),
+                            kind: "fee_error".into(),
+                            detail: format!(
+                                "上游支付金额不匹配（order_id={order_id}, provider_order_id={}）",
+                                q.provider_order_id
+                            ),
+                        });
+                    }
+                    if q.status == REMOTE_STATUS_PAID {
+                        if let Ok(mark) = self
+                            .service
+                            .mark_order_paid_core(
+                                &order_id,
+                                &q.provider_order_id,
+                                None,
+                                false,
+                                Some("xorpay"),
+                                "query",
+                                &q.raw,
+                            )
+                            .await
+                            && mark.transitioned
+                            && !mark.manual_review
+                        {
+                            sum.paid_recovered += 1;
+                            let _ = self.service.grant_order(&order_id).await;
+                        }
+                        continue;
+                    }
+                }
+                if self
+                    .service
+                    .expire_order(
+                        &order_id,
+                        "reconciler",
+                        "订单支付超时自动过期并释放预占库存",
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    sum.expired_closed += 1;
+                }
             }
-            if self
-                .service
-                .expire_order(
-                    &order_id,
-                    "reconciler",
-                    "订单支付超时自动过期并释放预占库存",
-                )
-                .await
-                .unwrap_or(false)
-            {
-                sum.expired_closed += 1;
+            if (batch_len as i64) < OVERDUE_PAGE_SIZE {
+                break;
             }
         }
 
@@ -5878,5 +5941,316 @@ mod tests {
         assert_eq!(row.pay_status, "expired");
         let events = store.list_payment_events_by_order(&ord.order_id).await.unwrap();
         assert!(events.iter().any(|e| e.event_type == EVENT_EXPIRED));
+    }
+
+    #[tokio::test]
+    async fn d5_p1_8_renew_and_permanent_fulfillment_do_not_swallow_emby_reenable_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let fail_policy = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail_policy.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail_now = fail_flag.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("POST ")
+                        && first_line.contains("/Policy")
+                    {
+                        if fail_now {
+                            ("500 Internal Server Error", r#"{"error":"emby down"}"#)
+                        } else {
+                            ("204 No Content", "")
+                        }
+                    } else {
+                        ("200 OK", r#"{"Id":"u-pay","Policy":{"IsDisabled":true}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Some(EmbyConfig {
+                url: format!("http://{addr}"),
+                api_key: "test-key".into(),
+                ..Default::default()
+            }),
+            "https://shop.example.com",
+            b"d5-p1-8-secret",
+        )
+        .unwrap();
+        pay.set_notify_async_fulfill(false);
+        pay.seed_default_products().await.unwrap();
+
+        let eco = pay.economy_service();
+        eco.ensure_user_account("u-renew-fail", "renew_user")
+            .await
+            .unwrap();
+        eco.ensure_user_account("u-perm-fail", "perm_user")
+            .await
+            .unwrap();
+
+        let renew_ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-renew-fail".into(),
+                emby_user_name: "renew_user".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let perm_ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_permanent".into(),
+                emby_user_id: "u-perm-fail".into(),
+                emby_user_name: "perm_user".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE payment_orders SET pay_status = 'paid' WHERE order_id IN (?, ?)")
+            .bind(&renew_ord.order_id)
+            .bind(&perm_ord.order_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        // While Emby POST /Policy fails, both renew & permanent MUST return Err and mark grant_status='failed'
+        assert!(pay.grant_order(&renew_ord.order_id).await.is_err());
+        assert!(pay.grant_order(&perm_ord.order_id).await.is_err());
+        assert_eq!(
+            pay.get_order(&renew_ord.order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "failed"
+        );
+        assert_eq!(
+            pay.get_order(&perm_ord.order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "failed"
+        );
+        let (renew_exp_before,): (Option<String>,) = sqlx::query_as(
+            "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = 'u-renew-fail'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            renew_exp_before.is_none(),
+            "expiry must not be mutated before Emby re-enable succeeds"
+        );
+        let (perm_never_before,): (bool,) = sqlx::query_as(
+            "SELECT never_expires FROM emby_user_accounts WHERE emby_user_id = 'u-perm-fail'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!perm_never_before);
+
+        // Once Emby recovers, retry succeeds cleanly with grant_status='done'
+        fail_policy.store(false, Ordering::SeqCst);
+        assert!(pay.grant_order(&renew_ord.order_id).await.unwrap());
+        assert!(pay.grant_order(&perm_ord.order_id).await.unwrap());
+        assert_eq!(
+            pay.get_order(&renew_ord.order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "done"
+        );
+        assert_eq!(
+            pay.get_order(&perm_ord.order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "done"
+        );
+        let (renew_exp_after,): (Option<String>,) = sqlx::query_as(
+            "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = 'u-renew-fail'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(renew_exp_after.is_some());
+        let (perm_never_after,): (bool,) = sqlx::query_as(
+            "SELECT never_expires FROM emby_user_accounts WHERE emby_user_id = 'u-perm-fail'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(perm_never_after);
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn d5_p2_2_payment_expiry_scans_not_starved_by_non_expired_unpaid_orders() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"d5-p2-2-secret",
+        )
+        .unwrap();
+        pay.seed_default_products().await.unwrap();
+
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let future_exp = (now + ChronoDuration::hours(2)).to_rfc3339();
+        let past_exp = (now - ChronoDuration::hours(2)).to_rfc3339();
+
+        // Seed 60 non-expired unpaid orders sorting BEFORE the expired ones
+        for i in 0..60 {
+            sqlx::query(
+                r#"INSERT INTO payment_orders
+                   (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                    original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                    pay_status, grant_status, expires_at, created_at, updated_at)
+                   VALUES (?, 'prod_month', '月卡', 'plan_renew', 'u-scan', 'scanner',
+                           1500, 1500, 'epay', 'alipay', ?, 'unpaid', 'none', ?, ?, ?)"#,
+            )
+            .bind(format!("HX_A_{i:03}"))
+            .bind(format!("tok_a_{i:03}"))
+            .bind(&future_exp)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, expires_at, created_at, updated_at)
+               VALUES ('HX_Z_EXPIRED_1', 'prod_month', '月卡', 'plan_renew', 'u-scan', 'scanner',
+                       1500, 1500, 'epay', 'alipay', 'tok_z_exp_1', 'unpaid', 'none', ?, ?, ?)"#,
+        )
+        .bind(&past_exp)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 1. `expire_unpaid_orders(5)` MUST still find and expire `HX_Z_EXPIRED_1`
+        assert_eq!(pay.expire_unpaid_orders(5).await.unwrap(), 1);
+        assert_eq!(
+            pay.get_order("HX_Z_EXPIRED_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .pay_status,
+            "expired"
+        );
+
+        // 2. `PaymentReconciler::run_once` MUST still find and expire `HX_Z_EXPIRED_2` past 60 non-expired orders
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, expires_at, created_at, updated_at)
+               VALUES ('HX_Z_EXPIRED_2', 'prod_month', '月卡', 'plan_renew', 'u-scan', 'scanner',
+                       1500, 1500, 'epay', 'alipay', 'tok_z_exp_2', 'unpaid', 'none', ?, ?, ?)"#,
+        )
+        .bind(&past_exp)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let reconciler = PaymentReconciler::new(pay.clone());
+        let sum = reconciler.run_once().await.unwrap();
+        assert_eq!(sum.expired_checked, 1);
+        assert_eq!(sum.expired_closed, 1);
+        assert_eq!(
+            pay.get_order("HX_Z_EXPIRED_2")
+                .await
+                .unwrap()
+                .unwrap()
+                .pay_status,
+            "expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_p2_1_create_order_uses_effective_expire_seconds() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let mut pcfg = PaymentConfig {
+            enabled: true,
+            default_expire_seconds: 1800,
+            ..Default::default()
+        };
+        pcfg.xorpay.default_expire_seconds = 600;
+        let pay = PaymentService::with_config(
+            store,
+            pcfg,
+            None,
+            "https://shop.example.com",
+            b"d5-p2-1-secret",
+        )
+        .unwrap();
+        pay.seed_default_products().await.unwrap();
+
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-exp-cfg".into(),
+                emby_user_name: "exp_cfg_user".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let row = pay.get_order(&ord.order_id).await.unwrap().unwrap();
+        let created_dt = hexgate_db::parse_compat_timestamp(&row.created_at).unwrap();
+        let expires_dt = hexgate_db::parse_compat_timestamp(&row.expires_at).unwrap();
+        let delta_secs = (expires_dt - created_dt).num_seconds();
+        assert!(
+            (595..=605).contains(&delta_secs),
+            "expected ~600s from xorpay.default_expire_seconds via effective_expire_seconds(), got {delta_secs}s"
+        );
     }
 }

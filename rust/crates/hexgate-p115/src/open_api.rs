@@ -933,21 +933,34 @@ impl Open115Client {
         Ok(h)
     }
 
-    async fn maybe_proactive_refresh(&self) {
-        let should = {
+    fn has_refresh_token(&self) -> bool {
+        !self.tokens.read().refresh_token.trim().is_empty()
+    }
+
+    async fn maybe_proactive_refresh(&self) -> Result<()> {
+        let (empty_token, has_refresh, expiring_soon) = {
             let t = self.tokens.read();
-            if t.access_token.trim().is_empty() && !t.refresh_token.trim().is_empty() {
-                true
-            } else if t.obtained_at > 0 && t.expires_in > 0 {
+            let empty = t.access_token.trim().is_empty();
+            let has_rt = !t.refresh_token.trim().is_empty();
+            let soon = if t.obtained_at > 0 && t.expires_in > 0 {
                 let elapsed = chrono::Utc::now().timestamp() - t.obtained_at;
                 t.expires_in - elapsed < 300
             } else {
                 false
-            }
+            };
+            (empty, has_rt, soon)
         };
-        if should {
+        if empty_token {
+            if !has_refresh {
+                return Err(HexError::Auth(
+                    "115 open access_token and refresh_token are empty".into(),
+                ));
+            }
+            self.refresh_access_token().await?;
+        } else if expiring_soon && has_refresh {
             let _ = self.refresh_access_token().await;
         }
+        Ok(())
     }
 
     async fn authed_get_json_with_priority(
@@ -956,7 +969,7 @@ impl Open115Client {
         query: &[(&str, &str)],
         priority: RequestPriority,
     ) -> Result<Value> {
-        self.maybe_proactive_refresh().await;
+        self.maybe_proactive_refresh().await?;
         let url = format!("{}{path}", self.api_base);
         for attempt in 0..2 {
             self.pace_and_charge(priority).await?;
@@ -977,6 +990,26 @@ impl Open115Client {
                 .bytes()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
+            if attempt == 0 && self.has_refresh_token() && !is_waf_html_block(&body) {
+                let parsed_code = serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .map(|v| extract_open_json_code(&v))
+                    .unwrap_or(0);
+                let should_refresh = status == 401
+                    || (status == 403 && is_open_token_expired_code(parsed_code));
+                if should_refresh {
+                    self.trace_open_http(
+                        "GET",
+                        path,
+                        status,
+                        started,
+                        false,
+                        format!("attempt=1 status={status} code={parsed_code} refreshing"),
+                    );
+                    self.refresh_access_token().await?;
+                    continue;
+                }
+            }
             let json = match self.observe_upstream_result(parse_open_json(status, &body)) {
                 Ok(j) => j,
                 Err(err) => {
@@ -984,7 +1017,7 @@ impl Open115Client {
                     return Err(err);
                 }
             };
-            let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let code = extract_open_json_code(&json);
             self.trace_open_http(
                 "GET",
                 path,
@@ -993,7 +1026,7 @@ impl Open115Client {
                 code == 0,
                 format!("attempt={} code={code}", attempt + 1),
             );
-            if attempt == 0 && is_open_token_expired_code(code) {
+            if attempt == 0 && is_open_token_expired_code(code) && self.has_refresh_token() {
                 self.refresh_access_token().await?;
                 continue;
             }
@@ -1009,7 +1042,7 @@ impl Open115Client {
         user_agent: Option<&str>,
         priority: RequestPriority,
     ) -> Result<Value> {
-        self.maybe_proactive_refresh().await;
+        self.maybe_proactive_refresh().await?;
         let url = format!("{}{path}", self.api_base);
         let (body_bytes, content_type) = build_multipart_form_bytes(fields);
         for attempt in 0..2 {
@@ -1037,6 +1070,26 @@ impl Open115Client {
                 .bytes()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
+            if attempt == 0 && self.has_refresh_token() && !is_waf_html_block(&resp_body) {
+                let parsed_code = serde_json::from_slice::<Value>(&resp_body)
+                    .ok()
+                    .map(|v| extract_open_json_code(&v))
+                    .unwrap_or(0);
+                let should_refresh = status == 401
+                    || (status == 403 && is_open_token_expired_code(parsed_code));
+                if should_refresh {
+                    self.trace_open_http(
+                        "POST",
+                        path,
+                        status,
+                        started,
+                        false,
+                        format!("attempt=1 status={status} code={parsed_code} refreshing"),
+                    );
+                    self.refresh_access_token().await?;
+                    continue;
+                }
+            }
             let json = match self.observe_upstream_result(parse_open_json(status, &resp_body)) {
                 Ok(j) => j,
                 Err(err) => {
@@ -1044,7 +1097,7 @@ impl Open115Client {
                     return Err(err);
                 }
             };
-            let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let code = extract_open_json_code(&json);
             self.trace_open_http(
                 "POST",
                 path,
@@ -1053,7 +1106,7 @@ impl Open115Client {
                 code == 0,
                 format!("attempt={} code={code}", attempt + 1),
             );
-            if attempt == 0 && is_open_token_expired_code(code) {
+            if attempt == 0 && is_open_token_expired_code(code) && self.has_refresh_token() {
                 self.refresh_access_token().await?;
                 continue;
             }
@@ -1396,20 +1449,39 @@ impl Open115Client {
     }
 }
 
+fn is_waf_html_block(body: &[u8]) -> bool {
+    let preview_len = body.len().min(2048);
+    let preview = String::from_utf8_lossy(&body[..preview_len]);
+    let lower = preview.to_ascii_lowercase();
+    lower.contains("<html")
+        || lower.contains("<!doctype")
+        || lower.contains("errors.aliyun.com")
+        || preview.contains("访问被阻断")
+}
+
+fn extract_open_json_code(json: &Value) -> i64 {
+    for key in ["code", "errcode"] {
+        if let Some(v) = json.get(key) {
+            let parsed = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+            if let Some(n) = parsed
+                && n != 0
+            {
+                return n;
+            }
+        }
+    }
+    0
+}
+
 fn parse_open_json(status: u16, body: &[u8]) -> Result<Value> {
     if status == 405 || status == 429 {
         return Err(HexError::RateLimited(format!(
             "115 open api returned HTTP {status}"
         )));
     }
-    let preview_len = body.len().min(2048);
-    let preview = String::from_utf8_lossy(&body[..preview_len]);
-    let lower = preview.to_ascii_lowercase();
-    if lower.contains("<html")
-        || lower.contains("<!doctype")
-        || lower.contains("errors.aliyun.com")
-        || preview.contains("访问被阻断")
-    {
+    if is_waf_html_block(body) {
         return Err(HexError::RiskBlocked(format!(
             "115 open api returned WAF/HTML block page (HTTP {status})"
         )));
@@ -1430,7 +1502,7 @@ fn parse_open_json(status: u16, body: &[u8]) -> Result<Value> {
 
 fn check_open_ok(json: &Value) -> Result<()> {
     let state = json.get("state").and_then(Value::as_bool).unwrap_or(true);
-    let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let code = extract_open_json_code(json);
     if state && code == 0 {
         return Ok(());
     }
@@ -2097,6 +2169,151 @@ mod tests {
         assert!(
             budgets.snapshot("uid:refresh_rl").background_blocked,
             "HTTP 200 rate-limit during refresh must trigger budget cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn refreshes_on_http_401_and_string_encoded_codes_and_propagates_empty_token_error() {
+        use axum::http::StatusCode;
+
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let ic = info_calls.clone();
+        let down_calls = Arc::new(AtomicUsize::new(0));
+        let dc = down_calls.clone();
+        let refresh_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rf = refresh_fail.clone();
+
+        let app = Router::new()
+            .route(
+                "/open/user/info",
+                get(move || {
+                    let ic = ic.clone();
+                    async move {
+                        let n = ic.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "state": false, "code": 401, "message": "unauthorized" })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "state": true,
+                                    "code": 0,
+                                    "data": { "user_id": 9001, "user_name": "Refreshed401" }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/open/ufile/downurl",
+                post(move || {
+                    let dc = dc.clone();
+                    async move {
+                        let n = dc.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "state": false,
+                                    "errcode": "40140125",
+                                    "message": "string token expired"
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "state": true,
+                                    "code": 0,
+                                    "data": {
+                                        "1": {
+                                            "file_name": "Retry.mkv",
+                                            "file_size": 4096,
+                                            "url": { "url": "https://cdn.115.com/retry.mkv" }
+                                        }
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/open/refreshToken",
+                post(move || {
+                    let rf = rf.clone();
+                    async move {
+                        if rf.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "state": false,
+                                    "code": 40140119,
+                                    "message": "refresh token invalid"
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "state": true,
+                                    "code": 0,
+                                    "data": {
+                                        "access_token": "fresh_at",
+                                        "refresh_token": "fresh_rt",
+                                        "expires_in": 7200
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        // 1. HTTP 401 triggers refresh + single retry
+        let client_401 = Open115Client::new("stale_at", "valid_rt")
+            .unwrap()
+            .with_base_urls(&base, &base, &base);
+        let info = client_401.get_user_info().await.unwrap();
+        assert_eq!(info.user_id, "9001");
+        assert_eq!(info.user_name, "Refreshed401");
+        assert_eq!(info_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client_401.current_tokens().access_token, "fresh_at");
+
+        // 2. String-encoded errcode "40140125" triggers refresh + single retry on POST
+        let client_str = Open115Client::new("stale_at_2", "valid_rt_2")
+            .unwrap()
+            .with_base_urls(&base, &base, &base);
+        let dl = client_str.download_url("pc_retry", "TestUA").await.unwrap();
+        assert_eq!(dl.file_name, "Retry.mkv");
+        assert_eq!(down_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Empty access_token propagates refresh failure instead of swallowing and sending empty Bearer
+        refresh_fail.store(true, Ordering::SeqCst);
+        let calls_before = info_calls.load(Ordering::SeqCst);
+        let client_empty = Open115Client::new("", "broken_rt")
+            .unwrap()
+            .with_base_urls(&base, &base, &base);
+        let err = client_empty.get_user_info().await.unwrap_err();
+        assert!(
+            matches!(err, HexError::Auth(_)),
+            "expected Auth error from failed empty-token refresh, got {err:?}"
+        );
+        assert_eq!(
+            info_calls.load(Ordering::SeqCst),
+            calls_before,
+            "must NOT send /open/user/info when empty-token proactive refresh fails"
         );
     }
 }

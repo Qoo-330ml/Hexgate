@@ -16,8 +16,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::bencode::extract_magnet_info_hash;
 use crate::{
-    configure_http_client, make_fingerprint, DiagnoseCheck, ResourceSource, SearchQuery,
-    SourceDiagnoseResult, SourceItem, SourceItemsResponse,
+    configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceDiagnoseResult,
+    SourceItem, SourceItemsResponse,
 };
 
 fn re_pwd_param() -> &'static Regex {
@@ -645,26 +645,7 @@ impl ResourceSource for PanSouSource {
         let items = self.search_items(query, &[], 0).await?;
         Ok(items
             .into_iter()
-            .map(|it| CandidateInput {
-                fingerprint: make_fingerprint("pansou", &it.download_url),
-                source_instance_id: self.id.clone(),
-                source_kind: "pansou".into(),
-                provider: it.provider,
-                category: it.category,
-                external_id: it.external_id,
-                title: it.title,
-                subtitle: it.subtitle,
-                tmdb_id: it.tmdb_id,
-                imdb_id: it.imdb_id,
-                douban_id: it.douban_id,
-                download_url: it.download_url,
-                receive_code: it.receive_code,
-                ed2k: it.ed2k,
-                info_hash: it.info_hash,
-                files_hint: it.files_hint,
-                size_bytes: it.size_bytes,
-                ..Default::default()
-            })
+            .map(|it| it.into_candidate_input_for(&self.id, "pansou"))
             .collect())
     }
 
@@ -929,5 +910,62 @@ mod tests {
             .unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(*seen_methods.lock().unwrap(), vec!["POST", "GET", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn pansou_search_preserves_source_kind_published_at_and_instance_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "data": {
+                        "results": [
+                            {
+                                "title": "Dune 2024 4K",
+                                "datetime": "2025-04-01T12:00:00Z",
+                                "links": [
+                                    {
+                                        "url": "https://115cdn.com/s/sw3keepkind?password=abcd",
+                                        "note": "Dune 115"
+                                    },
+                                    {
+                                        "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune",
+                                        "type": "magnet",
+                                        "note": "Dune Magnet"
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let src = PanSouSource::new("ps-inst-42", format!("http://{addr}"), "");
+        let cands = src
+            .search(&SearchQuery {
+                keyword: "Dune".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].source_instance_id, "ps-inst-42");
+        assert_eq!(cands[0].source_kind, "cloud_share");
+        assert!(!cands[0].published_at.is_empty());
+        assert_eq!(cands[1].source_instance_id, "ps-inst-42");
+        assert_eq!(cands[1].source_kind, "magnet");
+        assert!(!cands[1].published_at.is_empty());
     }
 }

@@ -374,11 +374,12 @@ impl AnimeRssSource {
             .await
             .map_err(|e| HexError::Network(format!("读取 RSS 内容失败: {e}")))?;
 
-        let raw_items = parse_anime_rss_items(&xml, self.site)?;
+        let raw_items = parse_anime_rss_items_with_author(&xml, self.site)?;
         let raw_count = raw_items.len();
         let filtered: Vec<SourceItem> = raw_items
             .into_iter()
-            .filter(|it| self.matches_filter(&it.title, &it.subtitle))
+            .filter(|(it, author)| self.matches_filter(&it.title, author))
+            .map(|(it, _)| it)
             .collect();
 
         if (!etag.is_empty() || !last_modified.is_empty())
@@ -607,9 +608,20 @@ fn parse_flexible_pubdate(raw: &str) -> i64 {
 /// and Nyaa `<nyaa:seeders>/<nyaa:leechers>/<nyaa:infoHash>/<nyaa:size>/<nyaa:categoryId>`,
 /// and marking all public anime BT items with `download_factor = Some(0.0)` & `hit_and_run = Some(false)`.
 pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceItem>> {
+    Ok(parse_anime_rss_items_with_author(xml, site)?
+        .into_iter()
+        .map(|(it, _)| it)
+        .collect())
+}
+
+fn parse_anime_rss_items_with_author(
+    xml: &str,
+    site: AnimeSite,
+) -> Result<Vec<(SourceItem, String)>> {
     let mut reader = Reader::from_str(xml);
 
     let mut out = Vec::new();
+    let mut saw_feed_root = false;
     let mut in_item = false;
     let mut in_torrent = false;
     let mut cur_tag = String::new();
@@ -619,10 +631,11 @@ pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceIte
     let mut link = String::new();
     let mut author = String::new();
     let mut pub_date = String::new();
+    let mut cur_category = String::new();
     let mut categories: Vec<String> = Vec::new();
     let mut enclosures: Vec<(String, i64, String)> = Vec::new();
     let mut torrent_link = String::new();
-    let mut torrent_len: i64 = 0;
+    let mut torrent_len_str = String::new();
     let mut torrent_pubdate = String::new();
     let mut nyaa_seeders = String::new();
     let mut nyaa_leechers = String::new();
@@ -633,9 +646,13 @@ pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceIte
 
     let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        let text_chunk: Option<String> = match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let raw_name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_name = raw_name.rsplit(':').next().unwrap_or(&raw_name);
+                if matches!(local_name, "rss" | "feed" | "rdf") {
+                    saw_feed_root = true;
+                }
                 if raw_name == "item" {
                     in_item = true;
                     in_torrent = false;
@@ -644,10 +661,11 @@ pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceIte
                     link.clear();
                     author.clear();
                     pub_date.clear();
+                    cur_category.clear();
                     categories.clear();
                     enclosures.clear();
                     torrent_link.clear();
-                    torrent_len = 0;
+                    torrent_len_str.clear();
                     torrent_pubdate.clear();
                     nyaa_seeders.clear();
                     nyaa_leechers.clear();
@@ -660,114 +678,56 @@ pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceIte
                         in_torrent = true;
                     } else if raw_name == "enclosure" {
                         enclosures.push(extract_enclosure(&e));
+                    } else if raw_name == "category" && !in_torrent {
+                        cur_category.clear();
                     }
                     cur_tag = raw_name;
                 }
+                None
             }
             Ok(Event::Empty(e)) => {
-                if in_item {
-                    let raw_name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                    if raw_name == "enclosure" {
-                        enclosures.push(extract_enclosure(&e));
-                    }
+                let raw_name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_name = raw_name.rsplit(':').next().unwrap_or(&raw_name);
+                if matches!(local_name, "rss" | "feed" | "rdf") {
+                    saw_feed_root = true;
                 }
+                if in_item && raw_name == "enclosure" {
+                    enclosures.push(extract_enclosure(&e));
+                }
+                None
             }
-            Ok(Event::Text(e)) => {
-                if in_item {
-                    let raw = e.decode().unwrap_or_default();
-                    let txt = quick_xml::escape::unescape(&raw)
+            Ok(Event::Text(e)) if in_item => {
+                let raw = e.decode().unwrap_or_default();
+                Some(
+                    quick_xml::escape::unescape(&raw)
                         .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| raw.into_owned());
-                    if in_torrent {
-                        match cur_tag.as_str() {
-                            "link" => torrent_link.push_str(&txt),
-                            "contentlength" => {
-                                if let Ok(n) = txt.trim().parse::<i64>()
-                                    && n > 0
-                                {
-                                    torrent_len = n;
-                                }
-                            }
-                            "pubdate" => torrent_pubdate.push_str(&txt),
-                            _ => {}
-                        }
-                    } else {
-                        match cur_tag.as_str() {
-                            "title" => title.push_str(&txt),
-                            "guid" => guid.push_str(&txt),
-                            "link" => link.push_str(&txt),
-                            "author" => author.push_str(&txt),
-                            "pubdate" => pub_date.push_str(&txt),
-                            "category" => {
-                                let t = txt.trim();
-                                if !t.is_empty() {
-                                    categories.push(t.to_owned());
-                                }
-                            }
-                            "nyaa:seeders" | "seeders" => nyaa_seeders.push_str(&txt),
-                            "nyaa:leechers" | "leechers" => nyaa_leechers.push_str(&txt),
-                            "nyaa:infohash" | "infohash" => nyaa_infohash.push_str(&txt),
-                            "nyaa:categoryid" | "categoryid" => nyaa_cat_id.push_str(&txt),
-                            "nyaa:category" => nyaa_cat.push_str(&txt),
-                            "nyaa:size" => nyaa_size.push_str(&txt),
-                            _ => {}
-                        }
-                    }
-                }
+                        .unwrap_or_else(|_| raw.into_owned()),
+                )
             }
-            Ok(Event::GeneralRef(e)) => {
-                if in_item {
-                    let resolved = match e.resolve_char_ref() {
-                        Ok(Some(ch)) => ch.to_string(),
-                        _ => match e.decode().unwrap_or_default().as_ref() {
-                            "amp" => "&".to_owned(),
-                            "lt" => "<".to_owned(),
-                            "gt" => ">".to_owned(),
-                            "quot" => "\"".to_owned(),
-                            "apos" => "'".to_owned(),
-                            other => format!("&{other};"),
-                        },
-                    };
-                    if in_torrent {
-                        match cur_tag.as_str() {
-                            "link" => torrent_link.push_str(&resolved),
-                            "pubdate" => torrent_pubdate.push_str(&resolved),
-                            _ => {}
-                        }
-                    } else {
-                        match cur_tag.as_str() {
-                            "title" => title.push_str(&resolved),
-                            "guid" => guid.push_str(&resolved),
-                            "link" => link.push_str(&resolved),
-                            "author" => author.push_str(&resolved),
-                            "pubdate" => pub_date.push_str(&resolved),
-                            "category" => {
-                                if let Some(last) = categories.last_mut() {
-                                    last.push_str(&resolved);
-                                } else {
-                                    categories.push(resolved);
-                                }
-                            }
-                            "nyaa:category" => nyaa_cat.push_str(&resolved),
-                            "nyaa:size" => nyaa_size.push_str(&resolved),
-                            _ => {}
-                        }
-                    }
-                }
+            Ok(Event::GeneralRef(e)) if in_item => {
+                let resolved = match e.resolve_char_ref() {
+                    Ok(Some(ch)) => ch.to_string(),
+                    _ => match e.decode().unwrap_or_default().as_ref() {
+                        "amp" => "&".to_owned(),
+                        "lt" => "<".to_owned(),
+                        "gt" => ">".to_owned(),
+                        "quot" => "\"".to_owned(),
+                        "apos" => "'".to_owned(),
+                        other => format!("&{other};"),
+                    },
+                };
+                Some(resolved)
             }
-            Ok(Event::CData(e)) => {
-                if in_item {
-                    let txt = String::from_utf8_lossy(&e);
-                    if cur_tag == "title" {
-                        title.push_str(&txt);
-                    } else if cur_tag == "link" && !in_torrent {
-                        link.push_str(&txt);
-                    }
-                }
-            }
+            Ok(Event::CData(e)) if in_item => Some(String::from_utf8_lossy(&e).into_owned()),
             Ok(Event::End(e)) => {
                 let raw_name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if raw_name == "torrent" {
+                if raw_name == "category" && in_item && !in_torrent {
+                    let t = cur_category.trim();
+                    if !t.is_empty() {
+                        categories.push(t.to_owned());
+                    }
+                    cur_category.clear();
+                } else if raw_name == "torrent" {
                     in_torrent = false;
                 } else if raw_name == "item" && in_item {
                     in_item = false;
@@ -804,6 +764,7 @@ pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceIte
                     }
 
                     if !title_trim.is_empty() && !dl_url.is_empty() {
+                        let torrent_len = torrent_len_str.trim().parse::<i64>().unwrap_or(0).max(0);
                         if size_bytes <= 0 && torrent_len > 0 {
                             size_bytes = torrent_len;
                         }
@@ -857,41 +818,78 @@ pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceIte
                             format!("{}-{}", site.id(), hex::encode(&h.finalize()[..8]))
                         };
 
-                        let subtitle = if !author.trim().is_empty() {
-                            author.trim().to_owned()
+                        let author_trim = author.trim().to_owned();
+                        let subtitle = if !author_trim.is_empty() {
+                            author_trim.clone()
                         } else {
                             nyaa_cat.trim().to_owned()
                         };
 
                         let category = infer_anime_category(site, &nyaa_cat_id, &categories);
 
-                        out.push(SourceItem {
-                            external_id,
-                            source_kind: source_kind.into(),
-                            provider: site.id().into(),
-                            category,
-                            title: title_trim,
-                            subtitle,
-                            detail_url,
-                            download_url: dl_url,
-                            info_hash,
-                            size_bytes,
-                            seeders,
-                            leechers,
-                            published_at,
-                            download_factor: Some(0.0),
-                            hit_and_run: Some(false),
-                            ..Default::default()
-                        });
+                        out.push((
+                            SourceItem {
+                                external_id,
+                                source_kind: source_kind.into(),
+                                provider: site.id().into(),
+                                category,
+                                title: title_trim,
+                                subtitle,
+                                detail_url,
+                                download_url: dl_url,
+                                info_hash,
+                                size_bytes,
+                                seeders,
+                                leechers,
+                                published_at,
+                                download_factor: Some(0.0),
+                                hit_and_run: Some(false),
+                                ..Default::default()
+                            },
+                            author_trim,
+                        ));
                     }
                 }
                 cur_tag.clear();
+                None
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(HexError::Parse(format!("rss xml parse: {e}"))),
-            _ => {}
+            _ => None,
+        };
+
+        if let Some(txt) = text_chunk {
+            if in_torrent {
+                match cur_tag.as_str() {
+                    "link" => torrent_link.push_str(&txt),
+                    "contentlength" => torrent_len_str.push_str(&txt),
+                    "pubdate" => torrent_pubdate.push_str(&txt),
+                    _ => {}
+                }
+            } else {
+                match cur_tag.as_str() {
+                    "title" => title.push_str(&txt),
+                    "guid" => guid.push_str(&txt),
+                    "link" => link.push_str(&txt),
+                    "author" => author.push_str(&txt),
+                    "pubdate" => pub_date.push_str(&txt),
+                    "category" => cur_category.push_str(&txt),
+                    "nyaa:seeders" | "seeders" => nyaa_seeders.push_str(&txt),
+                    "nyaa:leechers" | "leechers" => nyaa_leechers.push_str(&txt),
+                    "nyaa:infohash" | "infohash" => nyaa_infohash.push_str(&txt),
+                    "nyaa:categoryid" | "categoryid" => nyaa_cat_id.push_str(&txt),
+                    "nyaa:category" => nyaa_cat.push_str(&txt),
+                    "nyaa:size" => nyaa_size.push_str(&txt),
+                    _ => {}
+                }
+            }
         }
         buf.clear();
+    }
+    if !saw_feed_root {
+        return Err(HexError::Parse(
+            "rss xml parse: missing <rss>/<feed>/<rdf> root element".into(),
+        ));
     }
     Ok(out)
 }
@@ -1197,5 +1195,104 @@ mod tests {
             items[0].detail_url,
             "https://example.org/view?id=10&passkey=secret123"
         );
+    }
+
+    #[test]
+    fn anime_rss_rejects_html_error_pages_and_parses_dmhy_cdata_author_and_category() {
+        // 1. HTML error / challenge page (HTTP 200) must fail with Parse error
+        let html_err = "<html><head><title>Just a moment...</title></head><body>Blocked</body></html>";
+        assert!(matches!(
+            parse_anime_rss_items(html_err, AnimeSite::Dmhy),
+            Err(HexError::Parse(_))
+        ));
+        assert!(matches!(
+            parse_anime_rss_items("plain text error", AnimeSite::Mikan),
+            Err(HexError::Parse(_))
+        ));
+
+        // 2. DMHY CDATA in <author>, <category>, <guid>, <pubDate>, and split entity in <category>
+        let dmhy_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title><![CDATA[[LoliHouse] 葬送的芙莉莲 - 01]]></title>
+            <link><![CDATA[https://share.dmhy.org/topics/view/12345.html]]></link>
+            <author><![CDATA[LoliHouse]]></author>
+            <category><![CDATA[特攝]]>&amp;日劇</category>
+            <guid><![CDATA[dmhy-guid-12345]]></guid>
+            <pubDate><![CDATA[2025-03-01T12:00:00Z]]></pubDate>
+            <enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" type="application/x-bittorrent" />
+          </item>
+        </channel></rss>"#;
+        let items = parse_anime_rss_items(dmhy_xml, AnimeSite::Dmhy).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].subtitle, "LoliHouse");
+        assert_eq!(items[0].category, "tv");
+        assert_eq!(items[0].external_id, "dmhy-guid-12345");
+        assert!(items[0].published_at > 0);
+    }
+
+    #[tokio::test]
+    async fn anime_subgroups_and_exclude_keywords_do_not_match_nyaa_category_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nyaa_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa"><channel>
+          <item>
+            <title>[SubsPlease] Frieren - 01 (1080p).mkv</title>
+            <link>https://nyaa.si/download/99.torrent</link>
+            <guid isPermaLink="true">https://nyaa.si/view/99</guid>
+            <nyaa:categoryId>1_4</nyaa:categoryId>
+            <nyaa:category>Anime - Raw</nyaa:category>
+          </item>
+        </channel></rss>"#;
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    nyaa_xml.len(),
+                    nyaa_xml
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // exclude_keywords=["raw"] must NOT exclude item whose title has no "raw" even though nyaa:category is "Anime - Raw"
+        let src_ex = AnimeRssSource::from_config(AnimeRssConfig {
+            id: "nyaa-ex".into(),
+            site: AnimeSite::Nyaa,
+            base_url: format!("http://{addr}"),
+            exclude_keywords: vec!["raw".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let res_ex = src_ex.fetch_feed(0, 10).await.unwrap();
+        assert_eq!(res_ex.items.len(), 1);
+        assert_eq!(res_ex.items[0].subtitle, "Anime - Raw");
+
+        // subgroups=["raw"] must NOT false-match nyaa:category="Anime - Raw"
+        let src_sg = AnimeRssSource::from_config(AnimeRssConfig {
+            id: "nyaa-sg".into(),
+            site: AnimeSite::Nyaa,
+            base_url: format!("http://{addr}"),
+            subgroups: vec!["raw".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let res_sg = src_sg.fetch_feed(0, 10).await.unwrap();
+        assert!(
+            res_sg.items.is_empty(),
+            "subgroups must match strictly against title + author, not nyaa:category"
+        );
+
+        srv.abort();
     }
 }

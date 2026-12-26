@@ -510,6 +510,20 @@ fn normalize_search_window_days(days: Option<i64>) -> i64 {
     }
 }
 
+fn escape_sql_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn push_system_log_filters(
     qb: &mut QueryBuilder<Sqlite>,
     levels: &[String],
@@ -548,14 +562,15 @@ fn push_system_log_filters(
     if let (Some(term), Some(cutoff)) = (search, search_cutoff_iso)
         && !term.is_empty()
     {
-        let pat = format!("%{term}%");
+        let escaped = escape_sql_like_literal(term);
+        let pat = format!("%{escaped}%");
         qb.push(" AND created_at >= ");
         qb.push_bind(cutoff.to_string());
         qb.push(" AND (message LIKE ");
         qb.push_bind(pat.clone());
-        qb.push(" OR metadata LIKE ");
+        qb.push(" ESCAPE '\\' OR metadata LIKE ");
         qb.push_bind(pat);
-        qb.push(")");
+        qb.push(" ESCAPE '\\')");
     }
 }
 
@@ -973,10 +988,7 @@ impl Store {
             qb.push_bind(m.to_ascii_uppercase());
         }
         if let Some(prefix) = path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
-            let escaped = prefix
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
+            let escaped = escape_sql_like_literal(prefix);
             qb.push(" AND url LIKE ");
             qb.push_bind(format!("{escaped}%"));
             qb.push(" ESCAPE '\\'");
@@ -1025,14 +1037,15 @@ impl Store {
                 qb.push_bind(ok);
             }
             if let Some(v) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let like = format!("%{v}%");
+                let escaped = escape_sql_like_literal(v);
+                let like = format!("%{escaped}%");
                 qb.push(" AND (url LIKE ");
                 qb.push_bind(like.clone());
-                qb.push(" OR error_msg LIKE ");
+                qb.push(" ESCAPE '\\' OR error_msg LIKE ");
                 qb.push_bind(like.clone());
-                qb.push(" OR extra LIKE ");
+                qb.push(" ESCAPE '\\' OR extra LIKE ");
                 qb.push_bind(like);
-                qb.push(")");
+                qb.push(" ESCAPE '\\')");
             }
             if let Some(v) = q.start_time.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 qb.push(" AND created_at >= ");
@@ -1505,5 +1518,139 @@ impl Store {
         }
 
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    #[tokio::test]
+    async fn system_and_api_log_search_escapes_sql_like_wildcards() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let now = Utc::now().to_rfc3339();
+
+        // System logs: literal '%' and '_' and '\' vs wildcard lookalikes
+        store
+            .insert_system_logs_batch_timed(&[
+                (
+                    SystemLogEntry {
+                        level: "info".into(),
+                        category: "strm".into(),
+                        message: "progress reached 100% done".into(),
+                        metadata: String::new(),
+                    },
+                    now.clone(),
+                ),
+                (
+                    SystemLogEntry {
+                        level: "info".into(),
+                        category: "strm".into(),
+                        message: "progress reached 1000 items".into(),
+                        metadata: String::new(),
+                    },
+                    now.clone(),
+                ),
+                (
+                    SystemLogEntry {
+                        level: "warn".into(),
+                        category: "upload".into(),
+                        message: "key foo_bar failed".into(),
+                        metadata: String::new(),
+                    },
+                    now.clone(),
+                ),
+                (
+                    SystemLogEntry {
+                        level: "warn".into(),
+                        category: "upload".into(),
+                        message: "key fooXbar failed".into(),
+                        metadata: String::new(),
+                    },
+                    now.clone(),
+                ),
+            ])
+            .await
+            .unwrap();
+
+        let pct_page = store
+            .query_system_logs(SystemLogQuery {
+                search: Some("100%".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pct_page.total, 1);
+        assert_eq!(pct_page.entries.len(), 1);
+        assert!(pct_page.entries[0].message.contains("100%"));
+
+        let underscore_page = store
+            .query_system_logs(SystemLogQuery {
+                search: Some("foo_bar".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(underscore_page.total, 1);
+        assert_eq!(underscore_page.entries.len(), 1);
+        assert!(underscore_page.entries[0].message.contains("foo_bar"));
+
+        // API request logs: literal '%' and '_' in url / error_msg
+        let make_api = |url: &str, err: &str| ApiRequestLogEntry {
+            event_type: "http".into(),
+            category: "api".into(),
+            method: "GET".into(),
+            url: url.into(),
+            status_code: 200,
+            driver_type: "115".into(),
+            account_name: "main".into(),
+            duration_ms: 12,
+            is_success: true,
+            error_msg: err.into(),
+            request_size: 0,
+            response_size: 0,
+            client_ip: "127.0.0.1".into(),
+            extra: String::new(),
+        };
+        store
+            .insert_api_request_log(&make_api("/api/files?q=50%25", "disk 50% full"))
+            .await
+            .unwrap();
+        store
+            .insert_api_request_log(&make_api("/api/files?q=5000", "disk 5000mb"))
+            .await
+            .unwrap();
+        store
+            .insert_api_request_log(&make_api("/api/v1/api_key", ""))
+            .await
+            .unwrap();
+        store
+            .insert_api_request_log(&make_api("/api/v1/apiXkey", ""))
+            .await
+            .unwrap();
+
+        let (api_pct, api_pct_total) = store
+            .query_api_request_logs(&ApiRequestLogQuery {
+                search: Some("50%".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(api_pct_total, 1);
+        assert_eq!(api_pct.len(), 1);
+        assert!(api_pct[0].error_msg.contains("50%"));
+
+        let (api_und, api_und_total) = store
+            .query_api_request_logs(&ApiRequestLogQuery {
+                search: Some("api_key".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(api_und_total, 1);
+        assert_eq!(api_und.len(), 1);
+        assert!(api_und[0].url.contains("api_key"));
     }
 }

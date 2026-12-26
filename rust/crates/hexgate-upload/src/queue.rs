@@ -585,6 +585,10 @@ fn format_system_time_rfc3339(t: Option<SystemTime>) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn is_task_busy_error(err: &HexError) -> bool {
+    matches!(err, HexError::InvalidInput(msg) if msg.contains("正在运行中"))
+}
+
 struct UploadProgressTracker {
     task_index: usize,
     run_id: u64,
@@ -1199,16 +1203,46 @@ impl UploadQueue {
             )));
         }
 
+        let filter = UploadTaskFilter::from_task(&self.filters, task);
+        let canon_root = std::fs::canonicalize(&local_root).unwrap_or_else(|_| local_root.clone());
         let mut seen = HashSet::new();
         let mut files = Vec::new();
         for p in paths {
-            if !p.starts_with(&local_root) || !seen.insert(p.clone()) {
+            let normalized_p = if p.starts_with(&local_root) {
+                p.clone()
+            } else if let Ok(canon_p) = std::fs::canonicalize(p)
+                && let Ok(rel) = canon_p.strip_prefix(&canon_root)
+            {
+                local_root.join(rel)
+            } else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&normalized_p).await else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
                 continue;
             }
-            if let Ok(meta) = fs::symlink_metadata(p).await
-                && meta.file_type().is_file()
-            {
-                files.push(p.clone());
+            if meta.file_type().is_file() {
+                if !is_manifest_file(&normalized_p) && seen.insert(normalized_p.clone()) {
+                    files.push(normalized_p);
+                }
+            } else if meta.file_type().is_dir() {
+                if let Ok(rel) = normalized_p.strip_prefix(&local_root) {
+                    let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_slash.is_empty() && filter.should_skip_dir(&rel_slash) {
+                        continue;
+                    }
+                }
+                if let Ok(expanded) =
+                    collect_local_files_under(&local_root, &normalized_p, &filter).await
+                {
+                    for f in expanded {
+                        if seen.insert(f.clone()) {
+                            files.push(f);
+                        }
+                    }
+                }
             }
         }
         files.sort();
@@ -3553,8 +3587,16 @@ async fn collect_local_files_filtered(
     root: &Path,
     filter: &UploadTaskFilter,
 ) -> Result<Vec<PathBuf>> {
+    collect_local_files_under(root, root, filter).await
+}
+
+async fn collect_local_files_under(
+    root: &Path,
+    start_dir: &Path,
+    filter: &UploadTaskFilter,
+) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![start_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let mut rd = fs::read_dir(&dir).await?;
         while let Ok(Some(entry)) = rd.next_entry().await {
@@ -4713,5 +4755,52 @@ mod tests {
 
         active_tracker.finish(false, None);
         assert!(!queue.is_task_running(7));
+    }
+
+    #[tokio::test]
+    async fn run_task_for_paths_expands_directory_entries_respecting_exclude_dirs() {
+        let db = Database::open_in_memory().await.unwrap();
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2);
+        let tmp = tempfile::tempdir().unwrap();
+
+        let moved_dir = tmp.path().join("MovedRelease");
+        let sub_dir = moved_dir.join("Extras");
+        let ignored_dir = moved_dir.join("Samples");
+        tokio::fs::create_dir_all(&sub_dir).await.unwrap();
+        tokio::fs::create_dir_all(&ignored_dir).await.unwrap();
+        tokio::fs::write(moved_dir.join("Movie.mkv"), b"movie-payload")
+            .await
+            .unwrap();
+        tokio::fs::write(sub_dir.join("Featurette.mkv"), b"extra-payload")
+            .await
+            .unwrap();
+        tokio::fs::write(ignored_dir.join("Sample.mkv"), b"sample-payload")
+            .await
+            .unwrap();
+
+        let task = UploadTaskConfig {
+            name: "dir-expand-task".into(),
+            local_dir: tmp.path().to_string_lossy().into_owned(),
+            remote_dir: "/Movies".into(),
+            exclude_dirs: vec!["Samples".into()],
+            enabled: true,
+            ..Default::default()
+        };
+        let driver = Arc::new(MockUploadDriver::new());
+
+        let summary = queue
+            .run_task_for_paths_with_options(
+                driver.clone(),
+                &task,
+                &[moved_dir],
+                1,
+                UploadRunOptions::default().with_task_index(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.uploaded_rapid + summary.uploaded_oss, 2);
+        let mut names = driver.uploaded_names.lock().unwrap().clone();
+        names.sort();
+        assert_eq!(names, vec!["Featurette.mkv", "Movie.mkv"]);
     }
 }

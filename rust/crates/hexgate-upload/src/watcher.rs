@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use hexgate_core::{
     normalize_dir_rule_list, normalize_ext_list, HexError, Result, StorageDriver, UploadTaskConfig,
 };
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -28,6 +29,92 @@ struct PendingFileState {
     dirty_during_check: bool,
 }
 
+async fn collect_regular_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(mut rd) = tokio::fs::read_dir(&cur).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && !is_manifest_file(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn enqueue_pending_file(
+    pending: &Arc<Mutex<HashMap<PathBuf, PendingFileState>>>,
+    path: PathBuf,
+    now: Instant,
+) {
+    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get_mut(&path) {
+        Some(st) => {
+            st.last_event_at = now;
+            if st.checking {
+                st.dirty_during_check = true;
+            }
+        }
+        None => {
+            guard.insert(
+                path,
+                PendingFileState {
+                    last_event_at: now,
+                    checking: false,
+                    dirty_during_check: false,
+                },
+            );
+        }
+    }
+}
+
+fn is_path_matching_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    if roots.iter().any(|r| r == path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return roots.iter().any(|r| {
+            r == &canon || std::fs::canonicalize(r).is_ok_and(|cr| cr == canon)
+        });
+    }
+    false
+}
+
+fn is_dir_expansion_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+    )
+}
+
+fn merge_deferred_batch(
+    deferred: &mut BTreeMap<usize, WatchTriggerBatch>,
+    mut batch: WatchTriggerBatch,
+) {
+    if let Some(existing) = deferred.get_mut(&batch.task_index) {
+        let mut merged: BTreeSet<PathBuf> = existing.paths.iter().cloned().collect();
+        merged.extend(batch.paths.drain(..));
+        existing.paths = merged.into_iter().collect();
+        existing.task_name = batch.task_name;
+        existing.generate_strm = batch.generate_strm;
+        existing.strm_task_index = batch.strm_task_index;
+    } else {
+        deferred.insert(batch.task_index, batch);
+    }
+}
+
 /// Filesystem watcher with race-free, non-blocking per-path debounce and `(size, mtime)` stability
 /// verification. If a file continues receiving writes while stability is checked, it is re-armed
 /// instead of being dropped.
@@ -41,17 +128,19 @@ impl DirectoryWatcher {
         dir: impl AsRef<Path>,
         stability_delay: Duration,
     ) -> Result<(Self, mpsc::Receiver<PathBuf>)> {
-        let (raw_tx, mut raw_rx) = mpsc::channel::<PathBuf>(1024);
+        let (raw_tx, mut raw_rx) = mpsc::channel::<(PathBuf, bool)>(1024);
         let (ready_tx, ready_rx) = mpsc::channel::<PathBuf>(1024);
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
+        let watch_root = dir.as_ref().to_path_buf();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res
                 && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
             {
+                let expand_dirs = is_dir_expansion_event(&event.kind);
                 for p in event.paths {
                     if !is_manifest_file(&p) {
-                        let _ = raw_tx.try_send(p);
+                        let _ = raw_tx.try_send((p, expand_dirs));
                     }
                 }
             }
@@ -59,7 +148,7 @@ impl DirectoryWatcher {
         .map_err(|e| HexError::Other(format!("create fs watcher failed: {e}")))?;
 
         watcher
-            .watch(dir.as_ref(), RecursiveMode::Recursive)
+            .watch(&watch_root, RecursiveMode::Recursive)
             .map_err(|e| HexError::Other(format!("watch dir failed: {e}")))?;
 
         let pending: Arc<Mutex<HashMap<PathBuf, PendingFileState>>> =
@@ -79,27 +168,28 @@ impl DirectoryWatcher {
                             break;
                         }
                     }
-                    maybe_path = raw_rx.recv() => {
-                        let Some(path) = maybe_path else {
+                    maybe_item = raw_rx.recv() => {
+                        let Some((path, expand_dirs)) = maybe_item else {
                             break;
                         };
-                        let now = Instant::now();
-                        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                        match guard.get_mut(&path) {
-                            Some(st) => {
-                                st.last_event_at = now;
-                                if st.checking {
-                                    st.dirty_during_check = true;
-                                }
-                            }
-                            None => {
-                                guard.insert(path, PendingFileState {
-                                    last_event_at: now,
-                                    checking: false,
-                                    dirty_during_check: false,
+                        if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
+                            && meta.is_dir()
+                        {
+                            if expand_dirs
+                                && !is_path_matching_any_root(&path, std::slice::from_ref(&watch_root))
+                            {
+                                let pending_ref = pending.clone();
+                                tokio::spawn(async move {
+                                    let files = collect_regular_files_in_dir(&path).await;
+                                    let now = Instant::now();
+                                    for f in files {
+                                        enqueue_pending_file(&pending_ref, f, now);
+                                    }
                                 });
                             }
+                            continue;
                         }
+                        enqueue_pending_file(&pending, path, Instant::now());
                     }
                     _ = ticker.tick() => {
                         let now = Instant::now();
@@ -380,7 +470,7 @@ impl UploadWatcherController {
         tasks: Vec<UploadTaskConfig>,
         config: UploadWatcherConfig,
     ) -> Result<(Self, mpsc::Receiver<WatchTriggerBatch>)> {
-        let (raw_tx, mut raw_rx) = mpsc::channel::<PathBuf>(2048);
+        let (raw_tx, mut raw_rx) = mpsc::channel::<(PathBuf, bool)>(2048);
         let (batch_tx, batch_rx) = mpsc::channel::<WatchTriggerBatch>(256);
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
@@ -388,9 +478,10 @@ impl UploadWatcherController {
             if let Ok(event) = res
                 && matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_))
             {
+                let expand_dirs = is_dir_expansion_event(&event.kind);
                 for p in event.paths {
                     if !is_manifest_file(&p) {
-                        let _ = raw_tx.try_send(p);
+                        let _ = raw_tx.try_send((p, expand_dirs));
                     }
                 }
             }
@@ -433,27 +524,34 @@ impl UploadWatcherController {
                             break;
                         }
                     }
-                    maybe_path = raw_rx.recv() => {
-                        let Some(path) = maybe_path else {
+                    maybe_item = raw_rx.recv() => {
+                        let Some((path, expand_dirs)) = maybe_item else {
                             break;
                         };
-                        let now = Instant::now();
-                        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                        match guard.get_mut(&path) {
-                            Some(st) => {
-                                st.last_event_at = now;
-                                if st.checking {
-                                    st.dirty_during_check = true;
+                        if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
+                            && meta.is_dir()
+                        {
+                            if expand_dirs {
+                                let roots: Vec<PathBuf> = watched_dirs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .iter()
+                                    .cloned()
+                                    .collect();
+                                if !is_path_matching_any_root(&path, &roots) {
+                                    let pending_ref = pending.clone();
+                                    tokio::spawn(async move {
+                                        let files = collect_regular_files_in_dir(&path).await;
+                                        let now = Instant::now();
+                                        for f in files {
+                                            enqueue_pending_file(&pending_ref, f, now);
+                                        }
+                                    });
                                 }
                             }
-                            None => {
-                                guard.insert(path, PendingFileState {
-                                    last_event_at: now,
-                                    checking: false,
-                                    dirty_during_check: false,
-                                });
-                            }
+                            continue;
                         }
+                        enqueue_pending_file(&pending, path, Instant::now());
                     }
                     Some(first_stable) = stable_rx.recv() => {
                         let mut stabilized = vec![first_stable];
@@ -619,6 +717,82 @@ impl UploadWatcherController {
         let resolve_driver = Arc::new(resolve_driver);
         let mut stop_rx = controller.stop_tx.subscribe();
         tokio::spawn(async move {
+            let mut deferred: BTreeMap<usize, WatchTriggerBatch> = BTreeMap::new();
+            let mut in_flight: HashSet<usize> = HashSet::new();
+            let (done_tx, mut done_rx) = mpsc::unbounded_channel::<usize>();
+            let (requeue_tx, mut requeue_rx) = mpsc::unbounded_channel::<WatchTriggerBatch>();
+            let mut retry_tick = tokio::time::interval(Duration::from_millis(150));
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let dispatch_batch = |batch: WatchTriggerBatch,
+                                  deferred: &mut BTreeMap<usize, WatchTriggerBatch>,
+                                  in_flight: &mut HashSet<usize>| {
+                if in_flight.contains(&batch.task_index) || queue.is_task_running(batch.task_index)
+                {
+                    info!(
+                        task_index = batch.task_index,
+                        task = %batch.task_name,
+                        paths = batch.paths.len(),
+                        "upload task is busy; requeuing watched batch until running task completes"
+                    );
+                    merge_deferred_batch(deferred, batch);
+                    return;
+                }
+                let task_opt = {
+                    let specs = specs_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    specs
+                        .iter()
+                        .find(|s| s.index == batch.task_index)
+                        .or_else(|| specs.iter().find(|s| s.name == batch.task_name))
+                        .map(|s| s.config.clone())
+                };
+                let Some(task) = task_opt else {
+                    return;
+                };
+                let Some(driver) = (resolve_driver)(&task) else {
+                    warn!(
+                        task_index = batch.task_index,
+                        task = %task.name,
+                        "upload watcher triggered but driver resolver returned None"
+                    );
+                    return;
+                };
+                let task_index = batch.task_index;
+                in_flight.insert(task_index);
+                let queue_c = queue.clone();
+                let done_tx_c = done_tx.clone();
+                let requeue_tx_c = requeue_tx.clone();
+                tokio::spawn(async move {
+                    let opts = UploadRunOptions::default().with_task_index(task_index);
+                    match queue_c
+                        .run_task_for_paths_with_options(driver, &task, &batch.paths, 0, opts)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = done_tx_c.send(task_index);
+                        }
+                        Err(e) if crate::queue::is_task_busy_error(&e) => {
+                            info!(
+                                task_index,
+                                task = %task.name,
+                                paths = batch.paths.len(),
+                                "upload task became busy concurrently; requeuing watched batch"
+                            );
+                            let _ = requeue_tx_c.send(batch);
+                        }
+                        Err(e) => {
+                            warn!(
+                                task_index,
+                                task = %task.name,
+                                error = %e,
+                                "watched upload batch execution failed"
+                            );
+                            let _ = done_tx_c.send(task_index);
+                        }
+                    }
+                });
+            };
+
             loop {
                 tokio::select! {
                     biased;
@@ -627,40 +801,43 @@ impl UploadWatcherController {
                             break;
                         }
                     }
+                    Some(requeued) = requeue_rx.recv() => {
+                        in_flight.remove(&requeued.task_index);
+                        merge_deferred_batch(&mut deferred, requeued);
+                    }
+                    Some(finished_idx) = done_rx.recv() => {
+                        in_flight.remove(&finished_idx);
+                        if let Some(next_batch) = deferred.remove(&finished_idx) {
+                            dispatch_batch(next_batch, &mut deferred, &mut in_flight);
+                        }
+                    }
                     maybe_batch = rx.recv() => {
                         let Some(batch) = maybe_batch else {
                             break;
                         };
-                        let task_opt = {
-                            let specs = specs_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            specs
-                                .iter()
-                                .find(|s| s.index == batch.task_index)
-                                .or_else(|| specs.iter().find(|s| s.name == batch.task_name))
-                                .map(|s| s.config.clone())
-                        };
-                        let Some(task) = task_opt else {
-                            continue;
-                        };
-                        let Some(driver) = (resolve_driver)(&task) else {
-                            warn!(
-                                task_index = batch.task_index,
-                                task = %task.name,
-                                "upload watcher triggered but driver resolver returned None"
-                            );
-                            continue;
-                        };
-                        let opts = UploadRunOptions::default().with_task_index(batch.task_index);
-                        if let Err(e) = queue
-                            .run_task_for_paths_with_options(driver, &task, &batch.paths, 0, opts)
-                            .await
-                        {
-                            warn!(
-                                task_index = batch.task_index,
-                                task = %task.name,
-                                error = %e,
-                                "watched upload batch execution failed"
-                            );
+                        if deferred.contains_key(&batch.task_index) {
+                            let idx = batch.task_index;
+                            merge_deferred_batch(&mut deferred, batch);
+                            if !in_flight.contains(&idx)
+                                && !queue.is_task_running(idx)
+                                && let Some(ready) = deferred.remove(&idx)
+                            {
+                                dispatch_batch(ready, &mut deferred, &mut in_flight);
+                            }
+                        } else {
+                            dispatch_batch(batch, &mut deferred, &mut in_flight);
+                        }
+                    }
+                    _ = retry_tick.tick() => {
+                        let ready_indices: Vec<usize> = deferred
+                            .keys()
+                            .copied()
+                            .filter(|&idx| !in_flight.contains(&idx) && !queue.is_task_running(idx))
+                            .collect();
+                        for idx in ready_indices {
+                            if let Some(ready) = deferred.remove(&idx) {
+                                dispatch_batch(ready, &mut deferred, &mut in_flight);
+                            }
                         }
                     }
                 }
@@ -1032,6 +1209,238 @@ mod tests {
         assert_eq!(prog.uploaded_files, 1);
         assert!(!prog.running);
 
+        controller.stop().await;
+    }
+
+    #[tokio::test]
+    async fn controller_expands_atomically_moved_directory_into_file_batch() {
+        let staging = tempfile::tempdir().unwrap();
+        let watch_dir = tempfile::tempdir().unwrap();
+
+        let src_album = staging.path().join("AtomicAlbum");
+        tokio::fs::create_dir_all(src_album.join("Season01"))
+            .await
+            .unwrap();
+        tokio::fs::write(src_album.join("Season01/E01.mkv"), b"episode-one")
+            .await
+            .unwrap();
+        tokio::fs::write(src_album.join("Season01/E02.mkv"), b"episode-two")
+            .await
+            .unwrap();
+
+        let cfg = UploadWatcherConfig {
+            debounce: Duration::from_millis(120),
+            stability_probe: Duration::from_millis(40),
+            filters: UploadFilterRules::default(),
+        };
+        let task = UploadTaskConfig {
+            name: "atomic-dir-task".into(),
+            local_dir: watch_dir.path().to_string_lossy().into_owned(),
+            remote_dir: "/Atomic".into(),
+            enabled: true,
+            watch: true,
+            ..Default::default()
+        };
+        let (controller, mut rx) = UploadWatcherController::start(vec![task], cfg).unwrap();
+
+        // Atomically move an already-populated folder into the watched root
+        tokio::fs::rename(&src_album, watch_dir.path().join("AtomicAlbum"))
+            .await
+            .unwrap();
+
+        let mut seen = HashSet::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        while seen.len() < 2 {
+            tokio::select! {
+                Some(batch) = rx.recv() => {
+                    for p in batch.paths {
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            seen.insert(name.to_owned());
+                        }
+                    }
+                }
+                _ = &mut deadline => break,
+            }
+        }
+        assert!(
+            seen.contains("E01.mkv") && seen.contains("E02.mkv"),
+            "atomic folder move must expand contained files into pending queue, got: {seen:?}"
+        );
+        controller.stop().await;
+    }
+
+    #[tokio::test]
+    async fn start_with_queue_requeues_batch_when_task_is_busy_instead_of_dropping() {
+        use async_trait::async_trait;
+        use hexgate_core::{
+            BehaviorEvent, DownloadInfo, EventBus, SpaceInfo, UploadOutcome, VfsFile, VfsKind,
+        };
+        use hexgate_db::Database;
+
+        struct DelayedDriver {
+            uploaded: Arc<Mutex<Vec<String>>>,
+            first_delay: Duration,
+        }
+        #[async_trait]
+        impl StorageDriver for DelayedDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "busy-drv"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: format!("cid:{path}"),
+                    name: "dir".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("cid:{n}"))
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                if remote_name == "initial.mkv" {
+                    tokio::time::sleep(self.first_delay).await;
+                }
+                let len = tokio::fs::metadata(local_path).await?.len() as i64;
+                self.uploaded.lock().unwrap().push(remote_name.to_owned());
+                Ok(UploadOutcome {
+                    rapid: false,
+                    file_name: remote_name.to_owned(),
+                    file_size: len,
+                    sha1: String::new(),
+                    remote_dir_id: remote_dir_id.to_owned(),
+                    pick_code: Some(format!("pc:{remote_name}")),
+                })
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2);
+        let watch_dir = tempfile::tempdir().unwrap();
+        let initial_file = watch_dir.path().join("initial.mkv");
+        tokio::fs::write(&initial_file, b"initial-video")
+            .await
+            .unwrap();
+
+        let uploaded = Arc::new(Mutex::new(Vec::new()));
+        let drv: Arc<dyn StorageDriver> = Arc::new(DelayedDriver {
+            uploaded: uploaded.clone(),
+            first_delay: Duration::from_millis(500),
+        });
+
+        let task = UploadTaskConfig {
+            name: "busy-watched-task".into(),
+            local_dir: watch_dir.path().to_string_lossy().into_owned(),
+            remote_dir: "/BusyWatched".into(),
+            enabled: true,
+            watch: true,
+            ..Default::default()
+        };
+
+        let cfg = UploadWatcherConfig {
+            debounce: Duration::from_millis(80),
+            stability_probe: Duration::from_millis(30),
+            filters: UploadFilterRules::default(),
+        };
+        let drv_c = drv.clone();
+        let controller = UploadWatcherController::start_with_queue(
+            vec![task.clone()],
+            cfg,
+            queue.clone(),
+            move |_| Some(drv_c.clone()),
+        )
+        .unwrap();
+
+        // Start an overlapping run on task_index = 0 so the task is actively busy
+        let q_c = queue.clone();
+        let t_c = task.clone();
+        let d_c = drv.clone();
+        let busy_run = tokio::spawn(async move {
+            q_c.run_task_for_paths_with_options(
+                d_c,
+                &t_c,
+                &[initial_file],
+                1,
+                UploadRunOptions::default().with_task_index(0),
+            )
+            .await
+        });
+
+        for _ in 0..40 {
+            if queue.is_task_running(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(queue.is_task_running(0), "initial run must be busy");
+
+        // Drop a new file WHILE task 0 is busy; its stabilized batch must be requeued, not dropped!
+        tokio::fs::write(
+            watch_dir.path().join("arrived_while_busy.mkv"),
+            b"requeued-video",
+        )
+        .await
+        .unwrap();
+
+        busy_run.await.unwrap().unwrap();
+
+        let mut got_requeued = false;
+        for _ in 0..50 {
+            if uploaded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "arrived_while_busy.mkv")
+            {
+                got_requeued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            got_requeued,
+            "stabilized batch arriving during busy task must be requeued and uploaded, got: {:?}",
+            uploaded.lock().unwrap()
+        );
         controller.stop().await;
     }
 }

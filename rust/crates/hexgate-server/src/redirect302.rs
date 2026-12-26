@@ -1022,8 +1022,14 @@ pub(crate) async fn resolve_source_with_context(
         1
     };
 
-    // 1. Direct 115 pool resolution via Stage 1 `resolve_download_with_groups` (multi-group V2 routing)
-    let mut resolved_pc = pick_code.filter(|s| !s.trim().is_empty());
+    // 1. Direct 115 pool resolution via Stage 1 `resolve_download_with_groups` (multi-group V2 routing).
+    // D1-P1-6: Guard with `is_115` so non-115 storage requests carrying a `pick_code` parameter
+    // are NEVER misrouted to `pool115`.
+    let mut resolved_pc = if is_115 {
+        pick_code.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
     if resolved_pc.is_none() && is_115 && !path.is_empty() {
         let normalized = hexgate_core::normalize_cloud_path(path);
         if let Ok(Some(pc)) = state
@@ -1035,7 +1041,9 @@ pub(crate) async fn resolve_source_with_context(
         }
     }
 
-    if let Some(pc) = resolved_pc {
+    if is_115
+        && let Some(pc) = resolved_pc
+    {
         let req = StreamRequest {
             path: path.to_owned(),
             pick_code: Some(pc),
@@ -1915,6 +1923,11 @@ async fn resolve_json_impl(
         Err(rej) => return rejection_to_response(rej),
     };
 
+    let effective_path = identity
+        .normalized_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path);
     let trusted = state.config.read().system.trusted_proxies.clone();
     let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
     let user_agent = extract_user_agent(&headers);
@@ -1928,8 +1941,15 @@ async fn resolve_json_impl(
     }
     .with_groups(&user_groups);
 
-    match resolve_source_with_context(&state, storage, path, pick_code, &route_ctx, q.force_refresh)
-        .await
+    match resolve_source_with_context(
+        &state,
+        storage,
+        effective_path,
+        pick_code,
+        &route_ctx,
+        q.force_refresh,
+    )
+    .await
     {
         Ok(res) => Json(ResolveResponse::from(res)).into_response(),
         Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
@@ -2798,5 +2818,275 @@ mod tests {
             "follower must not stall for 30s when leader exits early, took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn d1_p1_6_non115_storage_with_pick_code_routes_to_specified_driver_not_pool115() {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use hexgate_db::Database;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OpenListMockDriver {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl StorageDriver for OpenListMockDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "openlist"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "ol_f1".into(),
+                    name: "Show.mkv".into(),
+                    path: "/Show.mkv".into(),
+                    size: 4096,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/" {
+                    return Ok(VfsFile {
+                        id: "/".into(),
+                        name: "/".into(),
+                        path: "/".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DownloadInfo {
+                    url: "https://cdn.openlist.test/Show.mkv".into(),
+                    file_name: "Show.mkv".into(),
+                    file_size: 4096,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        state.drivers.register(
+            "openlist",
+            Arc::new(OpenListMockDriver {
+                calls: calls.clone(),
+            }),
+        );
+
+        let ctx = PlaybackRouteContext {
+            user_agent: "TestUA".into(),
+            ..Default::default()
+        };
+        let res = resolve_source_with_context(
+            &state,
+            "openlist",
+            "/Show.mkv",
+            Some("pc_should_not_hit_115".into()),
+            &ctx,
+            false,
+        )
+        .await
+        .expect("non-115 storage with pick_code must route to openlist driver, not pool115");
+        assert_eq!(res.url, "https://cdn.openlist.test/Show.mkv");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn d1_p2_2_api_v1_resolve_respects_normalized_path_for_double_encoded_hmac() {
+        use async_trait::async_trait;
+        use axum::http::Request;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use hexgate_db::Database;
+        use tower::ServiceExt;
+
+        struct ExactPathDriver;
+        #[async_trait]
+        impl StorageDriver for ExactPathDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "normdrv"
+            }
+            async fn list_dir(&self, dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                if dir_id == "dir_movies" {
+                    return Ok(vec![VfsFile {
+                        id: "fid_norm".into(),
+                        name: "Test.mkv".into(),
+                        path: "/Movies/Test.mkv".into(),
+                        size: 2048,
+                        is_dir: false,
+                        ..Default::default()
+                    }]);
+                }
+                Ok(vec![])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "dir_movies".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn.norm.test/Movies/Test.mkv".into(),
+                    file_name: "Test.mkv".into(),
+                    file_size: 2048,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.drivers.register("normdrv", Arc::new(ExactPathDriver));
+
+        // Sign canonical `/Movies/Test.mkv`, then send double-encoded `%252FMovies%252FTest.mkv`
+        // to `/api/v1/resolve` so Axum decodes one layer to `%2FMovies%2FTest.mkv` while
+        // `verify_playback_hmac` recovers `identity.normalized_path = Some("/Movies/Test.mkv")`.
+        let signed = crate::auth::sign_playback_url(
+            &state.strm_sign_secret_bytes(),
+            "http://127.0.0.1:2083/strm/api/302?storage=normdrv&path=%2FMovies%2FTest.mkv",
+            "",
+            300,
+        );
+        let parsed = Url::parse(&signed).unwrap();
+        let exp = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "exp")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        let sig = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "sig")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+
+        let app = axum::Router::new()
+            .route("/api/v1/resolve", axum::routing::get(resolve_json_get))
+            .with_state(state);
+        let uri = format!(
+            "/api/v1/resolve?storage=normdrv&path=%252FMovies%252FTest.mkv&exp={exp}&sig={sig}"
+        );
+        let resp = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["url"], "https://cdn.norm.test/Movies/Test.mkv");
     }
 }

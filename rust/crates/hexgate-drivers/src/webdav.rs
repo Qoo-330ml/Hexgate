@@ -877,34 +877,66 @@ impl StorageDriver for WebDavDriver {
     ) -> Result<UploadOutcome> {
         let clean = validate_entry_name(remote_name)?;
         let dst = normalize_cloud_path(&format!("{}/{clean}", normalize_cloud_path(remote_dir_id)));
-        let url = self.url_for_path_with_slash(&dst, false);
-        let (body, size) = stream_file_body(local_path).await?;
+        let initial_url = self.url_for_path_with_slash(&dst, false);
+        let orig_parsed = reqwest::Url::parse(&initial_url)
+            .map_err(|e| HexError::InvalidInput(format!("invalid webdav url {initial_url}: {e}")))?;
+        let mut cur_url = orig_parsed.clone();
+        let mut include_auth = true;
+        const MAX_UPLOAD_REDIRECTS: usize = 5;
 
-        let mut req = self
-            .stream_http
-            .put(&url)
-            .header("Content-Length", size.to_string())
-            .body(body);
-        if let Some(auth) = self.auth_header() {
-            req = req.header("Authorization", auth);
+        for hop in 0..=MAX_UPLOAD_REDIRECTS {
+            let (body, size) = stream_file_body(local_path).await?;
+            let mut req = self
+                .stream_http
+                .put(cur_url.clone())
+                .header("Content-Length", size.to_string())
+                .body(body);
+            if include_auth && let Some(auth) = self.auth_header() {
+                req = req.header("Authorization", auth);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| HexError::Network(format!("webdav PUT {dst}: {e}")))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 307 | 308) {
+                let Some(loc) = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(map_webdav_status("PUT", &dst, status));
+                };
+                if hop == MAX_UPLOAD_REDIRECTS {
+                    return Err(HexError::Network(format!(
+                        "webdav PUT {dst} stopped after {MAX_UPLOAD_REDIRECTS} redirects"
+                    )));
+                }
+                let next_url = cur_url
+                    .join(loc)
+                    .map_err(|e| HexError::Network(format!("webdav redirect url: {e}")))?;
+                if should_strip_auth(&orig_parsed, &next_url) {
+                    include_auth = false;
+                }
+                cur_url = next_url;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(map_webdav_status("PUT", &dst, status));
+            }
+            self.cache.clear();
+            return Ok(UploadOutcome {
+                rapid: false,
+                file_name: clean,
+                file_size: size as i64,
+                sha1: String::new(),
+                remote_dir_id: normalize_cloud_path(remote_dir_id),
+                pick_code: Some(dst),
+            });
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("webdav PUT {dst}: {e}")))?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(map_webdav_status("PUT", &dst, status));
-        }
-        self.cache.clear();
-        Ok(UploadOutcome {
-            rapid: false,
-            file_name: clean,
-            file_size: size as i64,
-            sha1: String::new(),
-            remote_dir_id: normalize_cloud_path(remote_dir_id),
-            pick_code: Some(dst),
-        })
+        Err(HexError::Network(format!("webdav PUT {dst} redirect loop")))
     }
 
     async fn list_changes(&self, _offset: usize, _limit: usize) -> Result<Vec<BehaviorEvent>> {
@@ -1239,5 +1271,79 @@ mod tests {
         assert!(dl.headers.is_empty());
         assert!(!dl.requires_proxy_headers());
         assert!(!dl.requires_proxy_for_client_ua("Infuse/8.0"));
+    }
+
+    #[tokio::test]
+    async fn upload_file_follows_307_308_redirects_reopens_stream_and_strips_cross_origin_auth() {
+        // 1. Same-origin relative 307 -> 201 preserves Authorization and delivers full payload
+        let same_origin_body = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sob = same_origin_body.clone();
+        let same_origin_auth = Arc::new(std::sync::Mutex::new(None::<String>));
+        let soa = same_origin_auth.clone();
+        let same_server = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("PUT", "/dav/video.mkv") => MockResponse::text(307, "text/plain", "")
+                .with_header("Location", "/storage/final/video.mkv"),
+            ("PUT", "/storage/final/video.mkv") => {
+                *soa.lock().unwrap() = req.headers.get("authorization").cloned();
+                sob.lock().unwrap().extend_from_slice(&req.body);
+                MockResponse::text(201, "text/plain", "")
+            }
+            _ => MockResponse::text(404, "text/plain", "unexpected"),
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fpath = tmp.path().join("video.mkv");
+        let payload = b"webdav-redirected-upload-payload-bytes";
+        tokio::fs::write(&fpath, payload).await.unwrap();
+
+        let drv_same = WebDavDriver::new_with_config(WebDavConfig {
+            name: "dav-307".into(),
+            base_url: format!("{}/dav", same_server.base_url),
+            token: "dav-secret".into(),
+            ..Default::default()
+        });
+        let out = drv_same.upload_file(&fpath, "/", "video.mkv").await.unwrap();
+        assert_eq!(out.file_size, payload.len() as i64);
+        assert_eq!(same_origin_body.lock().unwrap().as_slice(), payload);
+        assert_eq!(
+            same_origin_auth.lock().unwrap().as_deref(),
+            Some("Bearer dav-secret")
+        );
+
+        // 2. Cross-origin 308 -> 201 strips Authorization header on target server
+        let target_body = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let tb = target_body.clone();
+        let target_saw_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tsa = target_saw_auth.clone();
+        let target_server = MockServer::start(move |req| {
+            if req.headers.contains_key("authorization") {
+                tsa.store(true, Ordering::SeqCst);
+            }
+            tb.lock().unwrap().extend_from_slice(&req.body);
+            MockResponse::text(201, "text/plain", "")
+        })
+        .await;
+
+        let target_put_url = format!("{}/bucket/video.mkv", target_server.base_url);
+        let origin_server = MockServer::start(move |_req| {
+            MockResponse::text(308, "text/plain", "")
+                .with_header("Location", target_put_url.clone())
+        })
+        .await;
+
+        let drv_cross = WebDavDriver::new_with_config(WebDavConfig {
+            name: "dav-308-cross".into(),
+            base_url: origin_server.base_url.clone(),
+            token: "top-secret".into(),
+            ..Default::default()
+        });
+        let out2 = drv_cross.upload_file(&fpath, "/", "video.mkv").await.unwrap();
+        assert_eq!(out2.file_size, payload.len() as i64);
+        assert_eq!(target_body.lock().unwrap().as_slice(), payload);
+        assert!(
+            !target_saw_auth.load(Ordering::SeqCst),
+            "cross-origin 308 upload redirect must strip Authorization"
+        );
     }
 }

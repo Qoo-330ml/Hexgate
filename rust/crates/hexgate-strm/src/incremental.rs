@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use hexgate_core::{
-    build_ext_set, BehaviorEvent, Result, StorageDriver, StrmConfig, StrmTaskConfig, VfsFile,
+    build_ext_set, normalize_cloud_path, BehaviorEvent, Result, StorageDriver, StrmConfig,
+    StrmTaskConfig, VfsFile,
 };
 use hexgate_db::Store;
 use serde::{Deserialize, Serialize};
@@ -109,6 +111,76 @@ pub fn scoped_baseline_task_key(account_key: &str, task_name: &str) -> String {
     }
 }
 
+/// Normalize a local STRM output directory path for stable baseline identity comparisons
+/// (matching Go `filepath.Clean(strings.TrimSpace(outputDir))`).
+pub fn normalize_baseline_output_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let is_abs = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|&p| p != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Build a path-isolated baseline key combining account, task name, normalized `root_path`,
+/// and normalized `output_dir` so empty/duplicate task names or edited paths never collide.
+pub fn scoped_baseline_task_key_for_task(
+    account_key: &str,
+    task_name: &str,
+    root_path: &str,
+    output_dir: &str,
+) -> String {
+    let acct = account_key.trim();
+    let name = task_name.trim();
+    let norm_root = normalize_cloud_path(root_path);
+    let norm_out = normalize_baseline_output_dir(output_dir);
+    format!("{acct}::{name}::{norm_root}::{norm_out}")
+}
+
+fn baseline_matches_task_paths(
+    loaded: &LoadedBaseline,
+    expected_root_path: &str,
+    expected_output_dir: &str,
+) -> bool {
+    let loaded_root_raw = loaded.snapshot.root_path.trim();
+    if loaded_root_raw.is_empty() {
+        return false;
+    }
+    let loaded_root = normalize_cloud_path(loaded_root_raw);
+    let expected_root = normalize_cloud_path(expected_root_path);
+    if loaded_root != expected_root {
+        return false;
+    }
+    let loaded_out = normalize_baseline_output_dir(&loaded.output_dir);
+    let expected_out = normalize_baseline_output_dir(expected_output_dir);
+    loaded_out == expected_out
+}
+
 /// Resolve the effective account key from caller input and driver identity (never falls back to
 /// hardcoded `"primary"` when the driver exposes a real account name).
 pub fn resolve_account_key(requested: &str, driver: &dyn StorageDriver) -> String {
@@ -192,6 +264,13 @@ fn task_belongs_to_account(task: &StrmTaskConfig, target: &AccountSyncTarget) ->
     sname.eq_ignore_ascii_case(target.account_name.trim())
         || sname.eq_ignore_ascii_case(target.account_key.trim())
         || sname.eq_ignore_ascii_case(target.driver.account_name().trim())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaselineKeyScope {
+    Legacy,
+    Scoped,
+    PathIsolated,
 }
 
 /// True incremental 115 `/behavior/detail` syncer matching Go `IncrementalSync`:
@@ -294,14 +373,61 @@ impl IncrementalSyncer {
         &self,
         account_key: &str,
         driver_account_name: &str,
-        task_name: &str,
-        use_scoped_key: bool,
+        task: &StrmTaskConfig,
+        output_dir: &str,
+        key_scope: BaselineKeyScope,
     ) -> Result<(String, Option<LoadedBaseline>)> {
-        let scoped_key = scoped_baseline_task_key(account_key, task_name);
-        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, &scoped_key).await? {
-            return Ok((scoped_key, Some(loaded)));
+        let trimmed_name = task.name.trim();
+        let root_path = task.path.as_str();
+        let path_key =
+            scoped_baseline_task_key_for_task(account_key, trimmed_name, root_path, output_dir);
+        let force_path_key =
+            key_scope == BaselineKeyScope::PathIsolated || trimmed_name.is_empty();
+
+        // 1. Always check the path-isolated key first.
+        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, &path_key).await? {
+            if baseline_matches_task_paths(&loaded, root_path, output_dir) {
+                return Ok((path_key, Some(loaded)));
+            }
+            warn!(
+                task = trimmed_name,
+                account = account_key,
+                stored_root = %loaded.snapshot.root_path,
+                current_root = %normalize_cloud_path(root_path),
+                stored_output_dir = %loaded.output_dir,
+                current_output_dir = %normalize_baseline_output_dir(output_dir),
+                "STRM task root_path/output_dir changed; invalidating stale baseline"
+            );
+            let _ = self.store.delete_strm_baseline(&path_key).await;
+            return Ok((path_key, None));
         }
-        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, task_name).await? {
+
+        // When task name is empty or duplicated across tasks with different paths,
+        // NEVER fall back to shared name-only keys to avoid cross-task baseline collision.
+        if force_path_key {
+            return Ok((path_key, None));
+        }
+
+        let use_scoped_key = key_scope == BaselineKeyScope::Scoped;
+        let scoped_key = scoped_baseline_task_key(account_key, trimmed_name);
+        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, &scoped_key).await? {
+            if baseline_matches_task_paths(&loaded, root_path, output_dir) {
+                return Ok((scoped_key, Some(loaded)));
+            }
+            warn!(
+                task = trimmed_name,
+                account = account_key,
+                stored_root = %loaded.snapshot.root_path,
+                current_root = %normalize_cloud_path(root_path),
+                stored_output_dir = %loaded.output_dir,
+                current_output_dir = %normalize_baseline_output_dir(output_dir),
+                "STRM task root_path/output_dir changed; invalidating stale scoped baseline"
+            );
+            let _ = self.store.delete_strm_baseline(&scoped_key).await;
+            return Ok((scoped_key, None));
+        }
+
+        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, trimmed_name).await? {
             let stored_acct = loaded.account_key.trim();
             let compatible = stored_acct.is_empty()
                 || stored_acct.eq_ignore_ascii_case(account_key)
@@ -310,15 +436,29 @@ impl IncrementalSyncer {
                 let save_key = if use_scoped_key {
                     scoped_key
                 } else {
-                    task_name.to_owned()
+                    trimmed_name.to_owned()
                 };
-                return Ok((save_key, Some(loaded)));
+                if baseline_matches_task_paths(&loaded, root_path, output_dir) {
+                    return Ok((save_key, Some(loaded)));
+                }
+                warn!(
+                    task = trimmed_name,
+                    account = account_key,
+                    stored_root = %loaded.snapshot.root_path,
+                    current_root = %normalize_cloud_path(root_path),
+                    stored_output_dir = %loaded.output_dir,
+                    current_output_dir = %normalize_baseline_output_dir(output_dir),
+                    "STRM task root_path/output_dir changed; invalidating stale legacy baseline"
+                );
+                let _ = self.store.delete_strm_baseline(trimmed_name).await;
+                return Ok((save_key, None));
             }
         }
+
         let target_key = if use_scoped_key {
             scoped_key
         } else {
-            task_name.to_owned()
+            trimmed_name.to_owned()
         };
         Ok((target_key, None))
     }
@@ -542,15 +682,52 @@ impl IncrementalSyncer {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let mut task_name_counts: HashMap<String, usize> = HashMap::new();
+        for t in &enabled_tasks {
+            let n = t.name.trim();
+            if !n.is_empty() {
+                *task_name_counts.entry(n.to_owned()).or_insert(0) += 1;
+            }
+        }
+        for t in &global_cfg.tasks {
+            let n = t.name.trim();
+            if !n.is_empty() {
+                let global_count = global_cfg
+                    .tasks
+                    .iter()
+                    .filter(|other| other.name.trim() == n)
+                    .count();
+                let entry = task_name_counts.entry(n.to_owned()).or_insert(0);
+                if global_count > *entry {
+                    *entry = global_count;
+                }
+            }
+        }
+
         for task in enabled_tasks {
             let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
             let task = &effective_task;
+            let eff_output_dir = effective_output_dir(task, global_cfg);
+            let isolate_by_paths = task.name.trim().is_empty()
+                || task_name_counts
+                    .get(task.name.trim())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+            let key_scope = if isolate_by_paths {
+                BaselineKeyScope::PathIsolated
+            } else if use_scoped_baseline_key {
+                BaselineKeyScope::Scoped
+            } else {
+                BaselineKeyScope::Legacy
+            };
             let (baseline_key, loaded_meta) = self
                 .load_task_baseline(
                     account_key,
                     driver.account_name(),
-                    &task.name,
-                    use_scoped_baseline_key,
+                    task,
+                    &eff_output_dir,
+                    key_scope,
                 )
                 .await?;
 
@@ -2154,5 +2331,231 @@ mod tests {
             *driver.scanned_roots.lock().unwrap(),
             vec!["/Movies".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn baseline_invalidated_when_root_path_or_output_dir_changes() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+        let out_a = tempfile::tempdir().unwrap();
+        let out_b = tempfile::tempdir().unwrap();
+        let cfg = StrmConfig::default();
+        let driver = Arc::new(MockIncrementalDriver::new("acct1"));
+
+        let task_v1 = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: out_a.path().to_string_lossy().into_owned(),
+            enabled: true,
+            ..Default::default()
+        };
+        generator
+            .run_task(driver.clone(), &cfg, &task_v1, 1)
+            .await
+            .unwrap();
+        driver.scan_calls.store(0, Ordering::SeqCst);
+        driver.scanned_roots.lock().unwrap().clear();
+        store
+            .upsert_life_event_state("acct1", 1, "id:10", 0, "")
+            .await
+            .unwrap();
+
+        // 1. Edit task.path (/Movies -> /Movies4K): stale baseline must be rejected -> full rescan!
+        let task_v2 = StrmTaskConfig {
+            path: "/Movies4K".into(),
+            ..task_v1.clone()
+        };
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 11,
+            event_type: 2,
+            file_id: "f_4k".into(),
+            parent_id: "cid-other".into(),
+            file_name: "Dune4K.mkv".into(),
+            pick_code: "pc_4k".into(),
+            update_time: 1_700_000_011,
+            ..Default::default()
+        }];
+        let rep_root = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, std::slice::from_ref(&task_v2))
+            .await
+            .unwrap();
+        assert!(
+            rep_root.triggered_full_fallback,
+            "changing root_path must invalidate baseline and trigger full rescan"
+        );
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *driver.scanned_roots.lock().unwrap(),
+            vec!["/Movies4K".to_owned()]
+        );
+
+        // 2. Edit task.output_dir (out_a -> out_b): stale baseline must be rejected -> full rescan!
+        driver.scan_calls.store(0, Ordering::SeqCst);
+        driver.scanned_roots.lock().unwrap().clear();
+        let task_v3 = StrmTaskConfig {
+            output_dir: out_b.path().to_string_lossy().into_owned(),
+            ..task_v2
+        };
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 12,
+            event_type: 2,
+            file_id: "f_4k_2".into(),
+            parent_id: "cid-other".into(),
+            file_name: "BladeRunner.mkv".into(),
+            pick_code: "pc_br".into(),
+            update_time: 1_700_000_012,
+            ..Default::default()
+        }];
+        let rep_out = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, &[task_v3])
+            .await
+            .unwrap();
+        assert!(
+            rep_out.triggered_full_fallback,
+            "changing output_dir must invalidate baseline and trigger full rescan"
+        );
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            out_b.path().join("Demo.strm").exists(),
+            "full rescan must populate the new output_dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_empty_task_names_have_isolated_baselines_by_paths() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+        let out_a = tempfile::tempdir().unwrap();
+        let out_b = tempfile::tempdir().unwrap();
+        let cfg = StrmConfig::default();
+        let driver = Arc::new(MockIncrementalDriver::new("acct1"));
+
+        // Two tasks with duplicate name "shared" and different root_path + output_dir
+        let tasks = vec![
+            StrmTaskConfig {
+                name: "shared".into(),
+                path: "/Movies".into(),
+                output_dir: out_a.path().to_string_lossy().into_owned(),
+                enabled: true,
+                ..Default::default()
+            },
+            StrmTaskConfig {
+                name: "shared".into(),
+                path: "/TV".into(),
+                output_dir: out_b.path().to_string_lossy().into_owned(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        store
+            .upsert_life_event_state("acct1", 1, "id:10", 0, "")
+            .await
+            .unwrap();
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 11,
+            event_type: 2,
+            file_id: "f_init".into(),
+            parent_id: "cid-1".into(),
+            file_name: "Init.mkv".into(),
+            pick_code: "pc_init".into(),
+            update_time: 1_700_000_011,
+            ..Default::default()
+        }];
+
+        // First sync builds separate isolated baselines for both tasks
+        let rep1 = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
+            .await
+            .unwrap();
+        assert!(rep1.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 2);
+
+        let key_a = scoped_baseline_task_key_for_task(
+            "acct1",
+            "shared",
+            "/Movies",
+            &out_a.path().to_string_lossy(),
+        );
+        let key_b = scoped_baseline_task_key_for_task(
+            "acct1",
+            "shared",
+            "/TV",
+            &out_b.path().to_string_lossy(),
+        );
+        assert_ne!(key_a, key_b);
+        assert!(load_baseline_snapshot_with_meta(&store, &key_a)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(load_baseline_snapshot_with_meta(&store, &key_b)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Subsequent incremental event uses BOTH isolated baselines with ZERO full rescans!
+        driver.scan_calls.store(0, Ordering::SeqCst);
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 12,
+            event_type: 2,
+            file_id: "f_inc".into(),
+            parent_id: "cid-1".into(),
+            file_name: "Episode01.mkv".into(),
+            pick_code: "pc_ep1".into(),
+            update_time: 1_700_000_012,
+            ..Default::default()
+        }];
+        let rep2 = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
+            .await
+            .unwrap();
+        assert!(
+            !rep2.triggered_full_fallback,
+            "duplicate-named tasks must not overwrite each other's baselines"
+        );
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert!(out_a.path().join("Episode01.strm").exists());
+        assert!(!out_b.path().join("Episode01.strm").exists());
+
+        // Empty-name task also persists and reuses an isolated baseline cleanly
+        let out_empty = tempfile::tempdir().unwrap();
+        let unnamed = vec![StrmTaskConfig {
+            name: String::new(),
+            path: "/Anime".into(),
+            output_dir: out_empty.path().to_string_lossy().into_owned(),
+            enabled: true,
+            ..Default::default()
+        }];
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 13,
+            event_type: 2,
+            file_id: "f_an1".into(),
+            parent_id: "cid-99".into(),
+            file_name: "Anime01.mkv".into(),
+            pick_code: "pc_an1".into(),
+            update_time: 1_700_000_013,
+            ..Default::default()
+        }];
+        let rep_empty = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, &unnamed)
+            .await
+            .unwrap();
+        assert!(rep_empty.triggered_full_fallback);
+        let key_empty = scoped_baseline_task_key_for_task(
+            "acct1",
+            "",
+            "/Anime",
+            &out_empty.path().to_string_lossy(),
+        );
+        assert!(load_baseline_snapshot_with_meta(&store, &key_empty)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

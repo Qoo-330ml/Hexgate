@@ -893,7 +893,7 @@ impl ResourceSource for RemoteSourceClient {
             Ok(rich
                 .items
                 .into_iter()
-                .map(|item| item.into_candidate_input(&self.plugin_id))
+                .map(|item| item.into_candidate_input_for(&self.instance_id, &self.plugin_id))
                 .collect())
         })
     }
@@ -1989,6 +1989,18 @@ mod tests {
             .expect("source search_rich");
         assert_eq!(search_res.items.len(), 1);
         assert_eq!(search_res.items[0].title, "Result for Dune");
+
+        // D4-P1-8: `RemoteSourceClient::search` must preserve `source_instance_id`.
+        let candidates = source
+            .search(&SearchQuery {
+                keyword: "Dune".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("source search");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].source_instance_id, "src-inst-1");
+        assert_eq!(candidates[0].title, "Result for Dune");
 
         let feed_res = source.fetch_feed(0, 10).await.expect("source fetch_feed");
         assert_eq!(feed_res.items.len(), 1);

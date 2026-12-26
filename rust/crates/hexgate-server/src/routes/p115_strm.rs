@@ -34,7 +34,7 @@ use hexgate_services::{normalize_storage_id, HexPoolStmCandidate};
 use hexgate_sources::extract_magnet_info_hash;
 use hexgate_strm::{
     check_strm_ready, resolve_account_key, resolve_effective_task_for_driver,
-    scoped_baseline_task_key, AccountSyncTarget, StrmRunOptions, StrmRunReport,
+    scoped_baseline_task_key_for_task, AccountSyncTarget, StrmRunOptions, StrmRunReport,
 };
 use hexgate_upload::{
     is_retryable_upload_record, TaskKind, TaskStatus, UploadRetryOptions, UploadRunOptions,
@@ -4017,7 +4017,12 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
 
     let effective_output_dir = effective_strm_output_dir(&effective_task, &strm_cfg);
     let account_key = resolve_strm_account_key(&state, &effective_task, driver.as_ref());
-    let scoped_key = scoped_baseline_task_key(&account_key, &effective_task.name);
+    let scoped_key = scoped_baseline_task_key_for_task(
+        &account_key,
+        &effective_task.name,
+        &effective_task.path,
+        &effective_output_dir,
+    );
 
     let bg_state = state.clone();
     let bg_task_name = task_name.clone();
@@ -4553,7 +4558,22 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                                 .get_binding_generation(&scope)
                                 .await
                                 .unwrap_or(1);
+                            let strm_account_key = resolve_strm_account_key(
+                                &bg_state,
+                                &effective_strm_task,
+                                strm_drv.as_ref(),
+                            );
+                            let strm_effective_out =
+                                effective_strm_output_dir(&effective_strm_task, &strm_cfg);
+                            let strm_scoped_key = scoped_baseline_task_key_for_task(
+                                &strm_account_key,
+                                &effective_strm_task.name,
+                                &effective_strm_task.path,
+                                &strm_effective_out,
+                            );
                             let strm_opts = StrmRunOptions {
+                                account_key: Some(strm_account_key),
+                                baseline_task_key: Some(strm_scoped_key),
                                 system_host: system_host.clone(),
                                 ..Default::default()
                             };
@@ -5062,24 +5082,22 @@ async fn life_events_reset(
     let before_count = baselines_before.len() as u64;
 
     if !target_task.is_empty() {
-        let suffix = format!("::{target_task}");
+        let suffix_lower = format!("::{}", target_task.to_ascii_lowercase());
         for row in &baselines_before {
+            let key_lower = row.task_key.to_ascii_lowercase();
             let matches_task = row.task_key.eq_ignore_ascii_case(target_task)
-                || row.task_key.ends_with(&suffix);
-            let matches_acct = target_key.is_empty()
-                || row.account_key.eq_ignore_ascii_case(target_key)
+                || key_lower.ends_with(&suffix_lower)
                 || row
                     .task_key
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}::", target_key.to_ascii_lowercase()));
+                    .split("::")
+                    .nth(1)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(target_task));
+            let matches_acct = target_key.is_empty()
+                || row.account_key.eq_ignore_ascii_case(target_key)
+                || key_lower.starts_with(&format!("{}::", target_key.to_ascii_lowercase()));
             if matches_task && matches_acct {
                 let _ = state.store.delete_strm_baseline(&row.task_key).await;
             }
-        }
-        if !target_key.is_empty()
-            && let Err(e) = state.store.reset_life_event_state(target_key).await
-        {
-            return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     } else if !target_key.is_empty() {
         if let Err(e) = state.store.reset_life_event_state(target_key).await {
@@ -6471,11 +6489,19 @@ mod tests {
         let snap = state.runtime_tasks.get("strm:0").unwrap();
         assert_eq!(snap.current_item, global_out.to_string_lossy());
 
-        // Verify incremental baseline was persisted under scoped baseline_task_key (`uid:778899::MoviesTask`)
+        // Verify incremental baseline was persisted under path-isolated scoped_baseline_task_key_for_task
         let baselines = state.store.list_strm_baselines().await.unwrap();
         assert_eq!(baselines.len(), 1);
         assert_eq!(baselines[0].account_key, "uid:778899");
-        assert_eq!(baselines[0].task_key, "uid:778899::MoviesTask");
+        assert_eq!(
+            baselines[0].task_key,
+            scoped_baseline_task_key_for_task(
+                "uid:778899",
+                "MoviesTask",
+                "/Movies",
+                &global_out.to_string_lossy(),
+            )
+        );
         assert_eq!(baselines[0].output_dir, global_out.to_string_lossy());
     }
 
@@ -7173,5 +7199,136 @@ mod tests {
             calls_after_a,
             "canonical driver key must hit cache across alias '115' and 'main115'"
         );
+    }
+
+    #[tokio::test]
+    async fn wave19_d2_p1_2_manual_strm_isolates_empty_task_names_and_reset_clears_4part_key() {
+        let (dir, state, app, tok) = setup().await;
+        let out_a = dir.path().join("out_movies_a");
+        let out_b = dir.path().join("out_movies_b");
+        std::fs::create_dir_all(&out_a).unwrap();
+        std::fs::create_dir_all(&out_b).unwrap();
+
+        state
+            .drivers
+            .register("115", Arc::new(MockRetryableDriver { name: "115".into() }));
+        {
+            let mut cfg = state.config.write();
+            cfg.system.host = "127.0.0.1".into();
+            cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "main115".into(),
+                cookie: "UID=889900_A1_1700000000; CID=c; SEID=s; KID=k".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+            cfg.strm.tasks = vec![
+                StrmTaskConfig {
+                    name: String::new(),
+                    enabled: true,
+                    path: "/Movies".into(),
+                    output_dir: out_a.to_string_lossy().into_owned(),
+                    storage_name: "115".into(),
+                    ..Default::default()
+                },
+                StrmTaskConfig {
+                    name: String::new(),
+                    enabled: true,
+                    path: "/Movies".into(),
+                    output_dir: out_b.to_string_lossy().into_owned(),
+                    storage_name: "115".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+
+        // Run task #0 and wait for completion
+        let (st0, raw0) =
+            call_api_raw(&app, "POST", "/api/tasks/strm/0/run", Some(&tok), None).await;
+        assert_eq!(st0, StatusCode::OK, "raw0={raw0}");
+        for _ in 0..40 {
+            if !state.runtime_tasks.is_kind_running(TaskKind::Strm) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!state.runtime_tasks.is_kind_running(TaskKind::Strm));
+
+        // Run task #1 (also empty name, different output_dir) and wait for completion
+        let (st1, raw1) =
+            call_api_raw(&app, "POST", "/api/tasks/strm/1/run", Some(&tok), None).await;
+        assert_eq!(st1, StatusCode::OK, "raw1={raw1}");
+        for _ in 0..40 {
+            if !state.runtime_tasks.is_kind_running(TaskKind::Strm) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!state.runtime_tasks.is_kind_running(TaskKind::Strm));
+
+        // Both baselines must coexist under distinct path-isolated 4-part keys (no collision!)
+        let baselines = state.store.list_strm_baselines().await.unwrap();
+        assert_eq!(baselines.len(), 2, "baselines={baselines:?}");
+        let expected_a = scoped_baseline_task_key_for_task(
+            "uid:889900",
+            "",
+            "/Movies",
+            &out_a.to_string_lossy(),
+        );
+        let expected_b = scoped_baseline_task_key_for_task(
+            "uid:889900",
+            "",
+            "/Movies",
+            &out_b.to_string_lossy(),
+        );
+        assert_ne!(expected_a, expected_b);
+        let keys: HashSet<String> = baselines.iter().map(|b| b.task_key.clone()).collect();
+        assert!(keys.contains(&expected_a));
+        assert!(keys.contains(&expected_b));
+
+        // Named 4-part baseline must also be cleared cleanly by POST /api/strm/life-events/reset { task_name }
+        let named_key = scoped_baseline_task_key_for_task(
+            "uid:889900",
+            "AnimeTask",
+            "/Anime",
+            &out_a.to_string_lossy(),
+        );
+        state
+            .store
+            .save_strm_baseline(&StrmIncrementalBaselineRow {
+                task_key: named_key.clone(),
+                account_key: "uid:889900".into(),
+                root_path: "/Anime".into(),
+                output_dir: out_a.to_string_lossy().into_owned(),
+                binding_generation: 1,
+                cursor: "10".into(),
+                root_cid: "0".into(),
+                last_full_sync_at: Utc::now().to_rfc3339(),
+                snapshot_gzip: Some(Vec::new()),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let (st_reset, raw_reset) = call_api_raw(
+            &app,
+            "POST",
+            "/api/strm/life-events/reset",
+            Some(&tok),
+            Some(json!({ "account_key": "uid:889900", "task_name": "AnimeTask" })),
+        )
+        .await;
+        assert_eq!(st_reset, StatusCode::OK, "raw_reset={raw_reset}");
+        let j_reset: Value = serde_json::from_str(&raw_reset).unwrap();
+        assert_eq!(j_reset["baselines_cleared"], 1);
+        let remaining_keys: HashSet<String> = state
+            .store
+            .list_strm_baselines()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| b.task_key)
+            .collect();
+        assert!(!remaining_keys.contains(&named_key));
+        assert!(remaining_keys.contains(&expected_a));
+        assert!(remaining_keys.contains(&expected_b));
     }
 }
