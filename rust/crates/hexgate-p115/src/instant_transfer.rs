@@ -121,6 +121,21 @@ pub struct InstantTransferStats {
     pub personal_bindings: usize,
 }
 
+type InstantInflightSender =
+    broadcast::Sender<std::result::Result<InstantTransferResult, String>>;
+
+struct InstantInflightGuard {
+    map: Arc<DashMap<String, (u64, InstantInflightSender)>>,
+    key: String,
+    gen_id: u64,
+}
+
+impl Drop for InstantInflightGuard {
+    fn drop(&mut self) {
+        self.map.remove_if(&self.key, |_, (g, _)| *g == self.gen_id);
+    }
+}
+
 /// Cross-account 115 Instant Transfer manager (`transfer_mode="on"`):
 /// - V2 4-tier guest routing (P1 -> P2 -> P3a -> P3b) with idle-first & LRU sorting
 /// - Automatic `status=7` Range SHA-1 secondary verification handshake
@@ -131,8 +146,8 @@ pub struct InstantTransferManager {
     guest_last_used: Arc<Mutex<HashMap<String, Instant>>>,
     active_playback: Arc<DashMap<String, Instant>>,
     redirect_cache: Arc<DashMap<String, CachedInstantRedirect>>,
-    inflight:
-        Arc<DashMap<String, broadcast::Sender<std::result::Result<InstantTransferResult, String>>>>,
+    inflight: Arc<DashMap<String, (u64, InstantInflightSender)>>,
+    inflight_gen: Arc<std::sync::atomic::AtomicU64>,
     target_dir: Arc<Mutex<String>>,
     default_cache_ttl: Duration,
     playback_lease_ttl: Duration,
@@ -158,6 +173,7 @@ impl InstantTransferManager {
             active_playback: Arc::new(DashMap::new()),
             redirect_cache: Arc::new(DashMap::new()),
             inflight: Arc::new(DashMap::new()),
+            inflight_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             target_dir: Arc::new(Mutex::new(target_dir)),
             default_cache_ttl: default_cache_ttl.max(Duration::from_secs(30)),
             playback_lease_ttl: Duration::from_secs(8),
@@ -385,22 +401,44 @@ impl InstantTransferManager {
                 cache_key.clone()
             };
 
-            if let Some(existing) = self.inflight.get(&flight_key) {
-                let mut rx = existing.value().subscribe();
-                drop(existing);
-                if let Ok(res) = rx.recv().await {
-                    match res {
-                        Ok(ok) => return Ok(ok),
-                        Err(e) => {
-                            failures.push(format!("{}: {e}", guest.name));
-                            continue;
+            // Atomic singleflight coalescing with RAII Drop guard so cancelled leaders never deadlock waiters.
+            let (tx, gen_id) = loop {
+                match self.inflight.entry(flight_key.clone()) {
+                    dashmap::mapref::entry::Entry::Occupied(occ) => {
+                        let mut rx = occ.get().1.subscribe();
+                        drop(occ);
+                        match rx.recv().await {
+                            Ok(Ok(ok)) => return Ok(ok),
+                            Ok(Err(e)) => {
+                                failures.push(format!("{}: {e}", guest.name));
+                                break (None, 0u64);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                // Previous leader was cancelled/dropped; retry atomic leader election.
+                                continue;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         }
                     }
+                    dashmap::mapref::entry::Entry::Vacant(vac) => {
+                        let (tx, _) = broadcast::channel(16);
+                        let gen_id = self
+                            .inflight_gen
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        vac.insert((gen_id, tx.clone()));
+                        break (Some(tx), gen_id);
+                    }
                 }
-            }
+            };
 
-            let (tx, _) = broadcast::channel(16);
-            self.inflight.insert(flight_key.clone(), tx.clone());
+            let Some(tx) = tx else {
+                continue;
+            };
+            let _flight_guard = InstantInflightGuard {
+                map: self.inflight.clone(),
+                key: flight_key.clone(),
+                gen_id,
+            };
 
             let attempt = self
                 .resolve_for_single_guest(
@@ -415,8 +453,6 @@ impl InstantTransferManager {
                     &cache_key,
                 )
                 .await;
-
-            self.inflight.remove(&flight_key);
 
             match attempt {
                 Ok(res) => {

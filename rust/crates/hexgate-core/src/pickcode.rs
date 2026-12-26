@@ -28,6 +28,11 @@ pub fn pick_code_to_id(pick_code: &str) -> Result<i64> {
     if pick_code.is_empty() {
         return Ok(0);
     }
+    if !pick_code.is_ascii() {
+        return Err(HexError::InvalidInput(format!(
+            "non-ASCII pickCode rejected: {pick_code}"
+        )));
+    }
     let (prefix, cipher_start) = if pick_code.starts_with('f') {
         if pick_code.len() < 6 {
             return Err(HexError::InvalidInput(format!(
@@ -66,7 +71,14 @@ pub fn pick_code_to_id(pick_code: &str) -> Result<i64> {
 }
 
 pub fn pick_code_to_id_string(pick_code: &str) -> Option<String> {
-    pick_code_to_id(pick_code).ok().map(|id| id.to_string())
+    let trimmed = pick_code.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    pick_code_to_id(trimmed)
+        .ok()
+        .filter(|&id| id > 0)
+        .map(|id| id.to_string())
 }
 
 #[cfg(test)]
@@ -89,6 +101,13 @@ mod tests {
         assert!(pick_code_to_id("z12345").is_err());
         assert!(pick_code_to_id("fa12").is_err());
         assert!(pick_code_to_id("a!xxxx").is_err());
+        // Non-ASCII UTF-8 must return Err instead of panicking on byte slice boundaries
+        assert!(pick_code_to_id("f中xxxx").is_err());
+        assert!(pick_code_to_id("中文pickcode").is_err());
+        // Empty or zero-decoded pickcode must not map to root dir "0"
+        assert!(pick_code_to_id_string("").is_none());
+        assert!(pick_code_to_id_string("   ").is_none());
+        assert!(pick_code_to_id_string("fd55555555abcd").is_none());
     }
 
     #[test]

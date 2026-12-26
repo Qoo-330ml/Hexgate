@@ -606,6 +606,21 @@ impl EconomyService {
         .ok()
         .flatten()
         .and_then(|v| v.trim().parse::<i64>().ok());
+        // Strictly allow self-unban ONLY when the user has an active grace-exhaustion ban.
+        // Never allow self-unban for admin_manual bans, concurrent_ip risk bans, or unbanned users.
+        let active_grace_ban: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 AND reason = 'expired_grace_exhausted' LIMIT 1",
+        )
+        .bind(emby_user_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if active_grace_ban.is_none() {
+            return Err(HexError::InvalidInput(
+                "self-unban is only permitted for accounts banned due to expired grace period".into(),
+            ));
+        }
+
         let cost = configured_cost.unwrap_or(default_cost_granules).max(0);
         let balance = if cost > 0 {
             self.store
@@ -632,7 +647,7 @@ impl EconomyService {
         .execute(self.store.pool())
         .await;
         let _ = sqlx::query(
-            "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ?",
+            "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = 'expired_grace_exhausted'",
         )
         .bind(&now)
         .bind(&now)
@@ -640,6 +655,96 @@ impl EconomyService {
         .execute(self.store.pool())
         .await;
         Ok(balance)
+    }
+
+    /// Compensating refund when Emby policy sync fails after `self_unban`.
+    pub async fn revert_self_unban(
+        &self,
+        emby_user_id: &str,
+        default_cost_granules: i64,
+    ) -> Result<i64> {
+        let configured_cost: Option<i64> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM economy_settings WHERE key = 'unban_cost_granules'",
+        )
+        .fetch_optional(self.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<i64>().ok());
+        let cost = configured_cost.unwrap_or(default_cost_granules).max(0);
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = 0, updated_at = ? WHERE emby_user_id = ?",
+        )
+        .bind(&now)
+        .bind(emby_user_id)
+        .execute(self.store.pool())
+        .await;
+        let _ = sqlx::query(
+            "UPDATE emby_user_ban_states SET active = 1, cleared_at = '', updated_at = ? WHERE emby_user_id = ? AND reason = 'expired_grace_exhausted'",
+        )
+        .bind(&now)
+        .bind(emby_user_id)
+        .execute(self.store.pool())
+        .await;
+        if cost > 0 {
+            self.store
+                .apply_wallet_delta(
+                    emby_user_id,
+                    cost,
+                    "unban_refund",
+                    "Emby 解封同步失败退回积分",
+                    "system",
+                    &format!("unban-refund:{emby_user_id}:{}", Uuid::now_v7()),
+                )
+                .await
+        } else {
+            Ok(self
+                .ensure_user_account(emby_user_id, emby_user_id)
+                .await?
+                .granules)
+        }
+    }
+
+    /// Charge granules for a user-generated Emby invite code (rejects banned users).
+    pub async fn charge_for_user_invite(
+        &self,
+        emby_user_id: &str,
+        default_cost_granules: i64,
+    ) -> Result<(i64, i64)> {
+        let active_ban: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
+        )
+        .bind(emby_user_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if active_ban.is_some() {
+            return Err(HexError::InvalidInput(
+                "banned accounts cannot generate invite codes".into(),
+            ));
+        }
+        let configured_cost: Option<i64> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM economy_settings WHERE key = 'invite_code_cost'",
+        )
+        .fetch_optional(self.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<i64>().ok());
+        let cost = configured_cost.unwrap_or(default_cost_granules).max(1);
+        let balance = self
+            .store
+            .apply_wallet_delta(
+                emby_user_id,
+                -cost,
+                "invite_create",
+                "兑换邀请码扣除积分",
+                emby_user_id,
+                &format!("invite-create:{emby_user_id}:{}", Uuid::now_v7()),
+            )
+            .await?;
+        Ok((cost, balance))
     }
 
     // -------------------------------------------------------------------------
@@ -662,27 +767,81 @@ impl EconomyService {
                 "per_claim_granules and max_claims must be positive".into(),
             ));
         }
+        if max_claims > 1_000 {
+            return Err(HexError::InvalidInput(
+                "max_claims cannot exceed 1000".into(),
+            ));
+        }
+        let total = per_claim_granules
+            .checked_mul(max_claims)
+            .ok_or_else(|| HexError::InvalidInput("red-packet total overflows i64".into()))?;
+        if total > 10_000_000 {
+            return Err(HexError::InvalidInput(
+                "red-packet total exceeds maximum allowed granules".into(),
+            ));
+        }
         let code = if code.trim().is_empty() {
             format!("RP{}", Uuid::now_v7().simple().to_string()[..8].to_ascii_uppercase())
         } else {
             code.trim().to_owned()
         };
-        let total = per_claim_granules * max_claims;
-        if creator_type == "user" && !creator_user_id.is_empty() {
-            self.store
-                .apply_wallet_delta(
-                    creator_user_id,
-                    -total,
-                    "redpacket_create",
-                    &format!("发红包 {code}"),
-                    creator_user_id,
-                    &format!("rp-create:{code}"),
-                )
-                .await?;
-        }
 
         let id = format!("cpn_{}", &Uuid::now_v7().simple().to_string()[..12]);
         let now = Utc::now().to_rfc3339();
+
+        // Atomic single transaction: debit creator + insert coupon so duplicate codes never burn points.
+        let mut tx = self
+            .store
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        if creator_type == "user" && !creator_user_id.is_empty() {
+            let deducted = sqlx::query(
+                "UPDATE emby_user_accounts SET granules = granules - ?, updated_at = ? WHERE emby_user_id = ? AND granules >= ?",
+            )
+            .bind(total)
+            .bind(&now)
+            .bind(creator_user_id)
+            .bind(total)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if deducted.rows_affected() == 0 {
+                return Err(HexError::InvalidInput(
+                    "insufficient granules to create red packet".into(),
+                ));
+            }
+            let (balance_after,): (i64,) = sqlx::query_as(
+                "SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(creator_user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+            let tx_id = format!("tx_{}", Uuid::now_v7().simple());
+            sqlx::query(
+                r#"INSERT INTO wallet_transactions
+                   (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
+                    description, ref_id, idempotency_key, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'redpacket_create', ?, ?, ?, ?)"#,
+            )
+            .bind(&tx_id)
+            .bind(creator_user_id)
+            .bind(creator_user_id)
+            .bind(-total)
+            .bind(balance_after)
+            .bind(format!("发红包 {code}"))
+            .bind(&id)
+            .bind(format!("rp-create:{creator_user_id}:{id}"))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        }
+
         sqlx::query(
             r#"INSERT INTO points_coupons
                (id, code, title, creator_type, creator_emby_user_id, creator_name, split_mode,
@@ -703,17 +862,22 @@ impl EconomyService {
         .bind(note)
         .bind(&now)
         .bind(&now)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+        .map_err(|e| HexError::InvalidInput(format!("failed to create red packet: {e}")))?;
 
-        sqlx::query_as(
+        let row = sqlx::query_as(
             "SELECT id, code, title, creator_type, creator_emby_user_id, creator_name, split_mode, total_granules, remaining_granules, per_claim_granules, max_claims, claimed_count, expires_at, enabled, note, created_at FROM points_coupons WHERE id = ?",
         )
         .bind(&id)
-        .fetch_one(self.store.pool())
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| HexError::Other(e.to_string()))
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(row)
     }
 
     pub async fn list_coupons(&self, creator_filter: Option<&str>) -> Result<Vec<PointsCouponRow>> {

@@ -311,6 +311,65 @@ mod tests {
         let (st, _) = send_json(&app, "GET", "/api/does-not-exist", Some(&admin_tok), None).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
 
+        // Previously unauthenticated integration endpoints must fail closed (503 when unconfigured)
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/share-transfer",
+            None,
+            Some(serde_json::json!({"share_code":"sw1"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let (st, _) = send_json(&app, "GET", "/api/shortcut/search?q=dune", None, None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let (st, _) = send_json(&app, "GET", "/api/pt/extension/ping", None, None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/hexpool/callback/challenge",
+            None,
+            Some(serde_json::json!({"sha1":"AA","sign_check":"0-1"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event",
+            None,
+            Some(serde_json::json!({"session_id":"s1","user_id":"u1","user_name":"u1","item_name":"m","client":"web","device_name":"d","remote_ip":"1.1.1.1"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Organizer/unknown task type must NOT silently fall through to STRM execution
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/tasks/organizer/0/run",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send_json(
+            &app,
+            "GET",
+            "/api/tasks/unknown_kind",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Self-unban must reject unbanned users, and user invite creation must require points
+        let (st, _) = send_json(&app, "POST", "/api/my/unban", Some(&user_tok), None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send_json(&app, "POST", "/api/my/invites", Some(&user_tok), None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
         // Go-compatible /api/session payload for admin token
         let (st, sess) = send_json(&app, "GET", "/api/session", Some(&admin_tok), None).await;
         assert_eq!(st, StatusCode::OK);
@@ -594,18 +653,34 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        // Forged amount_cents=1 must be ignored in favor of authoritative DB product price (1500)
-        let (st, order) = send_json(
+        // Unauthenticated order creation targeting a user ID or spending points must be rejected (401)
+        let (st, _) = send_json(
             &app,
             "POST",
             "/api/public/pay/orders",
             None,
             Some(serde_json::json!({
                 "product_id": prod_id,
+                "emby_user_id": "emby-99",
+                "provider": "epay",
+                "pay_type": "alipay"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Forged amount_cents=1 and forged emby_user_id must be ignored in favor of DB price & JWT identity
+        let (st, order) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            Some(&user_tok),
+            Some(serde_json::json!({
+                "product_id": prod_id,
                 "product_name": "FORGED",
                 "product_type": "renew",
-                "emby_user_id": "emby-99",
-                "emby_user_name": "trinity",
+                "emby_user_id": "victim-user",
+                "emby_user_name": "victim",
                 "amount_cents": 1,
                 "provider": "epay",
                 "pay_type": "alipay"
@@ -627,7 +702,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
-        let (st, _) = send_json(
+        let (st, fetched_order) = send_json(
             &app,
             "GET",
             &format!("/api/public/pay/orders/{order_id}?query_token={query_token}"),
@@ -636,6 +711,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(fetched_order["emby_user_id"], "emby-99");
 
         // Payment callback fails closed (503) when secret is unconfigured
         let (st, _) = send_json(

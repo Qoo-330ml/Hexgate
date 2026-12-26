@@ -14,6 +14,22 @@ pub struct LocalFsDriver {
     root: PathBuf,
 }
 
+fn validate_single_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(HexError::InvalidInput(format!(
+            "invalid file or directory name: {name}"
+        )));
+    }
+    Ok(())
+}
+
 impl LocalFsDriver {
     pub fn new(name: impl Into<String>, root: impl Into<PathBuf>) -> Self {
         Self {
@@ -22,17 +38,71 @@ impl LocalFsDriver {
         }
     }
 
+    fn canonical_root(&self) -> PathBuf {
+        std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone())
+    }
+
+    fn verify_within_root(&self, candidate: &Path) -> Result<()> {
+        let canon_root = self.canonical_root();
+        // Walk up until we find an existing ancestor to resolve symlinks safely.
+        let mut probe = candidate.to_path_buf();
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) if p != probe => probe = p.to_path_buf(),
+                _ => break,
+            }
+        }
+        if probe.exists() {
+            let canon_probe = std::fs::canonicalize(&probe)
+                .map_err(|e| HexError::InvalidInput(format!("cannot resolve local path: {e}")))?;
+            if !canon_probe.starts_with(&canon_root) {
+                return Err(HexError::InvalidInput(
+                    "path escapes configured root directory".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_local(&self, cloud_path: &str) -> Result<PathBuf> {
+        if cloud_path.contains('\0')
+            || cloud_path
+                .replace('\\', "/")
+                .split('/')
+                .any(|seg| seg == "..")
+        {
+            return Err(HexError::InvalidInput("path traversal rejected".into()));
+        }
         let norm = normalize_cloud_path(cloud_path);
         let rel = norm.trim_start_matches('/');
         if rel.split('/').any(|s| s == "..") {
             return Err(HexError::InvalidInput("path traversal rejected".into()));
         }
-        Ok(if rel.is_empty() {
+        let resolved = if rel.is_empty() {
             self.root.clone()
         } else {
             self.root.join(rel)
-        })
+        };
+        self.verify_within_root(&resolved)?;
+        Ok(resolved)
+    }
+
+    fn resolve_non_root(&self, cloud_path: &str) -> Result<PathBuf> {
+        let lp = self.resolve_local(cloud_path)?;
+        if lp == self.root {
+            return Err(HexError::InvalidInput(
+                "operation on root directory is forbidden".into(),
+            ));
+        }
+        let canon_root = self.canonical_root();
+        if let Ok(canon_lp) = std::fs::canonicalize(&lp)
+            && canon_lp == canon_root
+        {
+            return Err(HexError::InvalidInput(
+                "operation on root directory is forbidden".into(),
+            ));
+        }
+        Ok(lp)
     }
 }
 
@@ -135,8 +205,11 @@ impl StorageDriver for LocalFsDriver {
     }
 
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+        validate_single_name(name)?;
+        let parent = self.resolve_local(parent_id)?;
+        let lp = parent.join(name);
+        self.verify_within_root(&lp)?;
         let child = normalize_cloud_path(&format!("{parent_id}/{name}"));
-        let lp = self.resolve_local(&child)?;
         fs::create_dir_all(&lp).await?;
         Ok(child)
     }
@@ -145,9 +218,11 @@ impl StorageDriver for LocalFsDriver {
         let dst_dir = self.resolve_local(dst_dir_id)?;
         fs::create_dir_all(&dst_dir).await?;
         for id in file_ids {
-            let src = self.resolve_local(id)?;
+            let src = self.resolve_non_root(id)?;
             if let Some(name) = src.file_name() {
-                fs::rename(&src, dst_dir.join(name)).await?;
+                let dst = dst_dir.join(name);
+                self.verify_within_root(&dst)?;
+                fs::rename(&src, dst).await?;
             }
         }
         Ok(())
@@ -155,9 +230,12 @@ impl StorageDriver for LocalFsDriver {
 
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
         for (old_id, new_name) in renames {
-            let src = self.resolve_local(old_id)?;
+            validate_single_name(new_name)?;
+            let src = self.resolve_non_root(old_id)?;
             if let Some(parent) = src.parent() {
-                fs::rename(&src, parent.join(new_name)).await?;
+                let dst = parent.join(new_name);
+                self.verify_within_root(&dst)?;
+                fs::rename(&src, dst).await?;
             }
         }
         Ok(())
@@ -165,7 +243,7 @@ impl StorageDriver for LocalFsDriver {
 
     async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
         for id in file_ids {
-            let lp = self.resolve_local(id)?;
+            let lp = self.resolve_non_root(id)?;
             if lp.is_dir() {
                 fs::remove_dir_all(&lp).await?;
             } else if lp.exists() {
@@ -181,9 +259,11 @@ impl StorageDriver for LocalFsDriver {
         remote_dir_id: &str,
         remote_name: &str,
     ) -> Result<UploadOutcome> {
+        validate_single_name(remote_name)?;
         let dst_dir = self.resolve_local(remote_dir_id)?;
         fs::create_dir_all(&dst_dir).await?;
         let dst = dst_dir.join(remote_name);
+        self.verify_within_root(&dst)?;
         let bytes = fs::copy(local_path, &dst).await? as i64;
         let pick = normalize_cloud_path(&format!("{remote_dir_id}/{remote_name}"));
         Ok(UploadOutcome {
@@ -202,5 +282,43 @@ impl StorageDriver for LocalFsDriver {
 
     async fn space_info(&self) -> Result<SpaceInfo> {
         Ok(SpaceInfo::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_traversal_absolute_rename_and_root_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "hexgate_local_sec_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).await.unwrap();
+        let sample = root.join("movie.mkv");
+        fs::write(&sample, b"video").await.unwrap();
+        let drv = LocalFsDriver::new("local", &root);
+
+        // Traversal in raw path rejected before normalization
+        assert!(drv.resolve_local("/../etc/passwd").is_err());
+        assert!(drv.mkdir("/", "..").await.is_err());
+        assert!(drv.mkdir("/", "a/b").await.is_err());
+
+        // Absolute or traversal target in batch_rename rejected
+        let mut bad_rename = HashMap::new();
+        bad_rename.insert("/movie.mkv".into(), "/tmp/pwned.mkv".into());
+        assert!(drv.batch_rename(&bad_rename).await.is_err());
+        bad_rename.insert("/movie.mkv".into(), "../escape.mkv".into());
+        assert!(drv.batch_rename(&bad_rename).await.is_err());
+
+        // Root directory deletion forbidden
+        assert!(drv.delete_files(&["/".into()]).await.is_err());
+        assert!(sample.exists());
+
+        let _ = fs::remove_dir_all(&root).await;
     }
 }

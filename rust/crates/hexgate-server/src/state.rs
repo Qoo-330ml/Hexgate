@@ -1,6 +1,6 @@
 //! Shared application state powering both standalone `hexgate-rs` and in-process Lux embedding.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -15,7 +15,8 @@ use hexgate_strm::{IncrementalSyncer, MediaServerNotifier, StrmGenerator};
 use hexgate_subscription::SubscriptionEngine;
 use hexgate_upload::UploadQueue;
 use parking_lot::RwLock;
-use uuid::Uuid;
+use rand::rngs::OsRng;
+use rand::RngCore;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -36,17 +37,51 @@ pub struct AppState {
     pub services: ServicesHub,
     pub sources: Arc<DashMap<String, Arc<dyn ResourceSource>>>,
     pub downloaders: Arc<DashMap<String, Arc<dyn DownloaderClient>>>,
-    pub jwt_secret: String,
+    jwt_secret: Arc<RwLock<String>>,
+}
+
+fn resolve_or_persist_jwt_secret(config_path: &Path, configured: &str) -> Result<String> {
+    if let Ok(env_secret) = std::env::var("JWT_SECRET") {
+        let trimmed = env_secret.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let trimmed_cfg = configured.trim();
+    if !trimmed_cfg.is_empty() {
+        return Ok(trimmed_cfg.to_owned());
+    }
+
+    let secret_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let secret_file = secret_dir.join(".jwt_secret");
+    if let Ok(existing) = std::fs::read_to_string(&secret_file) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 16 {
+            return Ok(trimmed.to_owned());
+        }
+    }
+
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let generated = hex::encode(bytes);
+    let _ = std::fs::create_dir_all(secret_dir);
+    if std::fs::write(&secret_file, format!("{generated}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(generated)
 }
 
 impl AppState {
     pub async fn initialize(config_path: PathBuf, db: Database) -> Result<Self> {
         let cfg = HexgateConfig::load_or_default(&config_path)?;
-        let jwt_secret = if cfg.server.jwt_secret.trim().is_empty() {
-            format!("hx-{}", Uuid::new_v4().simple())
-        } else {
-            cfg.server.jwt_secret.clone()
-        };
+        let jwt_secret = resolve_or_persist_jwt_secret(&config_path, &cfg.server.jwt_secret)?;
 
         let store = db.store();
         let logs = LogBatcher::spawn(store.clone());
@@ -80,11 +115,15 @@ impl AppState {
             services,
             sources: Arc::new(DashMap::new()),
             downloaders: Arc::new(DashMap::new()),
-            jwt_secret,
+            jwt_secret: Arc::new(RwLock::new(jwt_secret)),
         };
 
         state.sync_runtime_from_config()?;
         Ok(state)
+    }
+
+    pub fn jwt_secret(&self) -> String {
+        self.jwt_secret.read().clone()
     }
 
     /// Hot-reload 115 pool and primary storage driver registrations from current config.
@@ -141,6 +180,9 @@ impl AppState {
 
     pub fn save_config(&self, next: HexgateConfig) -> Result<()> {
         next.save_to_file(&self.config_path)?;
+        if !next.server.jwt_secret.trim().is_empty() {
+            *self.jwt_secret.write() = next.server.jwt_secret.trim().to_owned();
+        }
         *self.config.write() = next;
         self.sync_runtime_from_config()?;
         Ok(())

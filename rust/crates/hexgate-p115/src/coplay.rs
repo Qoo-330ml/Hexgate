@@ -299,6 +299,38 @@ impl CoPlayManager {
                 notify,
                 result_slot,
             } => {
+                // RAII cancellation guard: if this task is dropped/cancelled mid-copy,
+                // evict the Initializing placeholder and wake all waiting requests.
+                struct CoPlayInitGuard {
+                    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+                    session_key: String,
+                    notify: Arc<Notify>,
+                    result_slot: Arc<Mutex<Option<std::result::Result<CoPlaySession, String>>>>,
+                    disarmed: bool,
+                }
+                impl Drop for CoPlayInitGuard {
+                    fn drop(&mut self) {
+                        if !self.disarmed {
+                            {
+                                let mut res = self.result_slot.lock();
+                                if res.is_none() {
+                                    *res = Some(Err("coplay session initialization cancelled".into()));
+                                }
+                            }
+                            self.sessions.lock().remove(&self.session_key);
+                            self.notify.notify_waiters();
+                        }
+                    }
+                }
+
+                let mut init_guard = CoPlayInitGuard {
+                    sessions: self.sessions.clone(),
+                    session_key: session_key.clone(),
+                    notify: notify.clone(),
+                    result_slot: result_slot.clone(),
+                    disarmed: false,
+                };
+
                 let copy_res = self
                     .ensure_copy(drv, &clean_source_path, slot, source)
                     .await;
@@ -318,12 +350,14 @@ impl CoPlayManager {
                         self.sessions
                             .lock()
                             .insert(session_key, SessionEntry::Ready(ready.clone()));
+                        init_guard.disarmed = true;
                         notify.notify_waiters();
                         Ok(ready)
                     }
                     Err(err) => {
                         *result_slot.lock() = Some(Err(err.to_string()));
                         self.sessions.lock().remove(&session_key);
+                        init_guard.disarmed = true;
                         notify.notify_waiters();
                         Err(err)
                     }

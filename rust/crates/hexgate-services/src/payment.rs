@@ -252,7 +252,7 @@ impl PaymentService {
         &self,
         product_id: &str,
         points_to_use: i64,
-        points_per_yuan: i64,
+        fallback_points_per_yuan: i64,
     ) -> Result<DiscountPreview> {
         let row: Option<(i64,)> = sqlx::query_as(
             "SELECT price_cents FROM payment_products WHERE id = ? AND deleted_at IS NULL",
@@ -263,17 +263,31 @@ impl PaymentService {
         .map_err(|e| HexError::Other(e.to_string()))?;
         let (orig_cents,) =
             row.ok_or_else(|| HexError::NotFound(format!("product not found: {product_id}")))?;
-        let rate = points_per_yuan.max(1);
-        let max_discount_cents = (orig_cents / 2).max(0);
-        let requested_cents = (points_to_use.max(0) * 100) / rate;
+        let configured_rate: Option<i64> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM economy_settings WHERE key = 'points_per_yuan'",
+        )
+        .fetch_optional(self.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<i64>().ok());
+        let rate = i128::from(
+            configured_rate
+                .unwrap_or(fallback_points_per_yuan)
+                .max(1),
+        );
+        let max_discount_cents = i128::from((orig_cents / 2).max(0));
+        let requested_cents = (i128::from(points_to_use.max(0)) * 100) / rate;
         let discount_cents = requested_cents.min(max_discount_cents);
-        let actual_points = (discount_cents * rate + 99) / 100;
+        let actual_points = ((discount_cents * rate + 99) / 100)
+            .min(i128::from(i64::MAX)) as i64;
+        let discount_cents_i64 = discount_cents as i64;
         Ok(DiscountPreview {
             product_id: product_id.to_owned(),
             original_amount_cents: orig_cents,
             points_used: actual_points,
-            points_discount_cents: discount_cents,
-            payable_cents: (orig_cents - discount_cents).max(1),
+            points_discount_cents: discount_cents_i64,
+            payable_cents: (orig_cents - discount_cents_i64).max(1),
         })
     }
 
@@ -380,10 +394,13 @@ impl PaymentService {
             .unwrap_or(100)
             .max(1);
 
-            let max_discount_cents = (product.price_cents / 2).max(0);
-            let requested_cents = (req.points_used * 100) / rate;
-            discount_cents = requested_cents.min(max_discount_cents);
-            actual_points = (discount_cents * rate + 99) / 100;
+            let rate_i128 = i128::from(rate);
+            let max_discount_cents = i128::from((product.price_cents / 2).max(0));
+            let requested_cents = (i128::from(req.points_used.max(0)) * 100) / rate_i128;
+            let discount_i128 = requested_cents.min(max_discount_cents);
+            discount_cents = discount_i128 as i64;
+            actual_points = ((discount_i128 * rate_i128 + 99) / 100)
+                .min(i128::from(i64::MAX)) as i64;
 
             if actual_points > 0 {
                 let deducted = sqlx::query(
@@ -1041,8 +1058,9 @@ pub fn verify_epay_signature(
     secret: &str,
     provided_sign: &str,
 ) -> bool {
-    let expected = sign_epay_params(params, secret);
-    expected.eq_ignore_ascii_case(provided_sign.trim())
+    let expected = sign_epay_params(params, secret).to_ascii_lowercase();
+    let provided = provided_sign.trim().to_ascii_lowercase();
+    constant_time_eq(expected.as_bytes(), provided.as_bytes())
 }
 
 /// Standard XorPay callback MD5 signature: `md5(aoid + order_id + pay_price + pay_time + app_secret)`.
@@ -1067,6 +1085,8 @@ pub fn verify_xorpay_signature(
     app_secret: &str,
     provided_sign: &str,
 ) -> bool {
-    sign_xorpay_callback(aoid, order_id, pay_price, pay_time, app_secret)
-        .eq_ignore_ascii_case(provided_sign.trim())
+    let expected =
+        sign_xorpay_callback(aoid, order_id, pay_price, pay_time, app_secret).to_ascii_lowercase();
+    let provided = provided_sign.trim().to_ascii_lowercase();
+    constant_time_eq(expected.as_bytes(), provided.as_bytes())
 }

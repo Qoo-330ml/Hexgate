@@ -197,7 +197,11 @@ impl StrmGenerator {
             }
         }
 
-        // 5. Safe orphan cleanup with deletion circuit breaker
+        // 5. Safe orphan cleanup with multi-layer circuit breaker (matches Go strm_cleanup.go):
+        //    - Never clean when scan had errors or remote returned zero files
+        //    - Coverage guard: require >= 80% retention on non-trivial libraries (>= 5 files)
+        //    - Per-run hard cap: refuse automatic deletion if > 50 orphans in a single pass
+        //    - Symlink escape guard: canonicalize and confirm every target stays strictly inside output_root
         if task.clean_orphans {
             let existing_strms = collect_local_strm_files(&output_root).await?;
             let orphans: Vec<PathBuf> = existing_strms
@@ -206,22 +210,43 @@ impl StrmGenerator {
                 .cloned()
                 .collect();
 
-            // Safety guard: refuse bulk deletion if >50% of a non-trivial library would vanish
-            if existing_strms.len() >= 10
-                && !orphans.is_empty()
-                && (orphans.len() * 2 > existing_strms.len())
-            {
-                report.orphan_guard_triggered = true;
-                warn!(
-                    task = %task.name,
-                    existing = existing_strms.len(),
-                    orphans = orphans.len(),
-                    "orphan deletion guard triggered (>50% removal), skipping deletion"
-                );
-            } else {
-                for p in orphans {
-                    if fs::remove_file(&p).await.is_ok() {
-                        report.orphans_deleted += 1;
+            if !orphans.is_empty() {
+                let retained = existing_strms.len().saturating_sub(orphans.len());
+                let low_coverage =
+                    existing_strms.len() >= 5 && (retained * 100 < existing_strms.len() * 80);
+                let over_cap = orphans.len() > 50;
+                let scan_unhealthy = !report.errors.is_empty() || report.total_remote_files == 0;
+
+                if scan_unhealthy || low_coverage || over_cap {
+                    report.orphan_guard_triggered = true;
+                    warn!(
+                        task = %task.name,
+                        existing = existing_strms.len(),
+                        orphans = orphans.len(),
+                        remote = report.total_remote_files,
+                        errors = report.errors.len(),
+                        "orphan deletion guard triggered, skipping deletion"
+                    );
+                } else {
+                    let canon_root = std::fs::canonicalize(&output_root)
+                        .unwrap_or_else(|_| output_root.clone());
+                    for p in orphans {
+                        let Ok(meta) = fs::symlink_metadata(&p).await else {
+                            continue;
+                        };
+                        if !meta.file_type().is_file() {
+                            continue;
+                        }
+                        let Ok(canon_p) = std::fs::canonicalize(&p) else {
+                            continue;
+                        };
+                        if !canon_p.starts_with(&canon_root) || canon_p == canon_root {
+                            warn!(path = %p.display(), "skipping orphan outside output_root");
+                            continue;
+                        }
+                        if fs::remove_file(&canon_p).await.is_ok() {
+                            report.orphans_deleted += 1;
+                        }
                     }
                 }
             }

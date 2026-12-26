@@ -209,13 +209,11 @@ impl HexPoolService {
             .await?
             .ok_or_else(|| HexError::NotFound(format!("sha1 not in allowlist: {}", req.sha1)))?;
 
-        let pick_code = if !published.pick_code.is_empty() {
-            published.pick_code.clone()
-        } else {
-            req.pick_code.clone()
-        };
+        let pick_code = published.pick_code.trim().to_owned();
         if pick_code.is_empty() {
-            return Err(HexError::InvalidInput("missing pick_code for challenge".into()));
+            return Err(HexError::InvalidInput(
+                "published item missing trusted pick_code".into(),
+            ));
         }
 
         let stream = self
@@ -238,20 +236,42 @@ impl HexPoolService {
             builder = builder.header(k, v);
         }
 
-        let resp = builder
+        let mut resp = builder
             .send()
             .await
             .map_err(|e| HexError::Network(format!("hexpool range fetch failed: {e}")))?;
-        if !resp.status().is_success() {
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
-                message: "range fetch failed".into(),
+                message: format!(
+                    "expected HTTP 206 Partial Content for range fetch, got {}",
+                    resp.status()
+                ),
             });
         }
-        let body = resp
-            .bytes()
+        let max_bytes = span as usize;
+        if let Some(cl) = resp.content_length()
+            && cl > span
+        {
+            return Err(HexError::Upstream {
+                code: 206,
+                message: format!("range response Content-Length {cl} exceeds requested span {span}"),
+            });
+        }
+        let mut body = Vec::with_capacity(max_bytes.min(1024 * 1024));
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| HexError::Network(format!("hexpool range read failed: {e}")))?;
+            .map_err(|e| HexError::Network(format!("hexpool range read failed: {e}")))?
+        {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(HexError::Upstream {
+                    code: 206,
+                    message: format!("range response exceeded requested span ({max_bytes} bytes)"),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
         let sign_val = sha1_upper_hex(&body);
 
         let _ = self

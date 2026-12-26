@@ -15,7 +15,7 @@ use hexgate_services::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{issue_user_token, AdminAuth, UserAuth};
+use crate::auth::{decode_token, extract_bearer_header, issue_user_token, AdminAuth, UserAuth};
 use crate::routes::api_err;
 use crate::state::AppState;
 
@@ -209,7 +209,7 @@ async fn user_portal_login(
     {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    match issue_user_token(&state.jwt_secret, &emby_user.id, &emby_user.name, 72) {
+    match issue_user_token(&state.jwt_secret(), &emby_user.id, &emby_user.name, 72) {
         Ok(token) => Json(json!({
             "token": token,
             "emby_user_id": emby_user.id,
@@ -288,36 +288,93 @@ async fn my_redeem_by_id(
 }
 
 async fn my_unban(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
-    let balance = match state.services.economy.self_unban(&claims.sub, 50).await {
+    let fee_granules: i64 = state
+        .services
+        .economy
+        .get_settings()
+        .await
+        .ok()
+        .and_then(|m| m.get("unban_fee_granules").and_then(|s| s.parse::<i64>().ok()))
+        .filter(|&v| v > 0)
+        .unwrap_or(50);
+
+    let balance = match state
+        .services
+        .economy
+        .self_unban(&claims.sub, fee_granules)
+        .await
+    {
         Ok(b) => b,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
-    // Best-effort Emby policy re-enable when Emby server is configured
+    // When Emby is configured, read full user Policy first, flip ONLY IsDisabled=false, and POST
+    // back using X-Emby-Token header so existing permissions/folders are never wiped.
+    // On upstream failure, atomically revert the unban and refund granules.
     let (emby_url, emby_api_key) = {
         let cfg = state.config.read();
-        (cfg.emby.url.trim().to_owned(), cfg.emby.api_key.trim().to_owned())
+        (
+            cfg.emby.url.trim().to_owned(),
+            cfg.emby.api_key.trim().to_owned(),
+        )
     };
     let mut emby_synced = false;
     if !emby_url.is_empty() && !emby_api_key.is_empty() {
-        let url = format!(
-            "{}/emby/Users/{}/Policy?api_key={}",
-            emby_url.trim_end_matches('/'),
-            urlencoding::encode(&claims.sub),
-            urlencoding::encode(&emby_api_key)
-        );
+        let base = emby_url.trim_end_matches('/');
+        let uid = urlencoding::encode(&claims.sub);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
-        if let Ok(resp) = client
-            .post(&url)
-            .json(&json!({ "IsDisabled": false }))
-            .send()
-            .await
-            && resp.status().is_success()
-        {
-            emby_synced = true;
+
+        let sync_res: Result<(), String> = async {
+            let user_resp = client
+                .get(format!("{base}/emby/Users/{uid}"))
+                .header("X-Emby-Token", &emby_api_key)
+                .send()
+                .await
+                .map_err(|e| format!("emby get user failed: {e}"))?;
+            if !user_resp.status().is_success() {
+                return Err(format!("emby get user status {}", user_resp.status()));
+            }
+            let user_json: Value = user_resp
+                .json()
+                .await
+                .map_err(|e| format!("emby user JSON decode failed: {e}"))?;
+            let mut policy = user_json
+                .get("Policy")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .ok_or_else(|| "emby user response missing Policy object".to_owned())?;
+            policy.insert("IsDisabled".into(), Value::Bool(false));
+
+            let post_resp = client
+                .post(format!("{base}/emby/Users/{uid}/Policy"))
+                .header("X-Emby-Token", &emby_api_key)
+                .json(&Value::Object(policy))
+                .send()
+                .await
+                .map_err(|e| format!("emby update policy failed: {e}"))?;
+            if !post_resp.status().is_success() {
+                return Err(format!("emby update policy status {}", post_resp.status()));
+            }
+            Ok(())
+        }
+        .await;
+
+        match sync_res {
+            Ok(()) => emby_synced = true,
+            Err(err_msg) => {
+                let _ = state
+                    .services
+                    .economy
+                    .revert_self_unban(&claims.sub, fee_granules)
+                    .await;
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("emby unban sync failed (points refunded): {err_msg}"),
+                );
+            }
         }
     }
 
@@ -361,6 +418,16 @@ async fn my_list_invites(UserAuth(claims): UserAuth, State(state): State<AppStat
 }
 
 async fn my_create_invite(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
+    let (charged, _balance) = match state
+        .services
+        .economy
+        .charge_for_user_invite(&claims.sub, 200)
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
     match state
         .services
         .monitor
@@ -368,7 +435,21 @@ async fn my_create_invite(UserAuth(claims): UserAuth, State(state): State<AppSta
         .await
     {
         Ok(inv) => Json(inv).into_response(),
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => {
+            if charged > 0 {
+                let _ = state
+                    .services
+                    .economy
+                    .admin_airdrop(
+                        std::slice::from_ref(&claims.sub),
+                        charged,
+                        "invite create failed refund",
+                        "system",
+                    )
+                    .await;
+            }
+            api_err(StatusCode::BAD_REQUEST, e.to_string())
+        }
     }
 }
 
@@ -651,8 +732,30 @@ async fn public_preview_discount(
 
 async fn public_create_order(
     State(state): State<AppState>,
-    Json(req): Json<CreateOrderRequest>,
+    headers: HeaderMap,
+    Json(mut req): Json<CreateOrderRequest>,
 ) -> Response {
+    let user_claims = extract_bearer_header(&headers)
+        .and_then(|tok| decode_token(&state.jwt_secret(), &tok).ok())
+        .filter(|c| c.role == "user" && !c.emby_user_id.trim().is_empty());
+
+    match user_claims {
+        Some(claims) => {
+            // Bind identity strictly to the authenticated JWT so callers cannot forge another
+            // user's emby_user_id or spend another user's granules.
+            req.emby_user_id = claims.emby_user_id;
+            req.emby_user_name = claims.user;
+        }
+        None => {
+            if req.points_used > 0 || !req.emby_user_id.trim().is_empty() {
+                return api_err(
+                    StatusCode::UNAUTHORIZED,
+                    "user portal authentication required to bind emby_user_id or spend points",
+                );
+            }
+        }
+    }
+
     match state.services.payment.create_order(&req).await {
         Ok(order) => Json(order).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),

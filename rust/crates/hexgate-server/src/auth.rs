@@ -34,6 +34,18 @@ pub fn hash_password(plain: &str) -> Result<String, String> {
         .map_err(|e| format!("argon2 hash error: {e}"))
 }
 
+/// Constant-time byte comparison to prevent timing side-channels on secrets/tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Supports both Argon2 PHC hashes (`$argon2...`) and legacy plaintext config passwords.
 pub fn verify_password(plain: &str, stored: &str) -> bool {
     if stored.starts_with("$argon2") {
@@ -44,7 +56,7 @@ pub fn verify_password(plain: &str, stored: &str) -> bool {
             .verify_password(plain.as_bytes(), &parsed)
             .is_ok()
     } else {
-        !stored.is_empty() && plain == stored
+        !stored.is_empty() && constant_time_eq(plain.as_bytes(), stored.as_bytes())
     }
 }
 
@@ -107,8 +119,8 @@ pub fn decode_token(secret: &str, token: &str) -> Result<JwtClaims, String> {
     .map_err(|e| format!("jwt decode error: {e}"))
 }
 
-fn extract_bearer_or_query(parts: &Parts) -> Option<String> {
-    if let Some(auth) = parts.headers.get(header::AUTHORIZATION)
+pub fn extract_bearer_header(headers: &axum::http::HeaderMap) -> Option<String> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION)
         && let Ok(s) = auth.to_str()
         && let Some(tok) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer "))
     {
@@ -117,7 +129,18 @@ fn extract_bearer_or_query(parts: &Parts) -> Option<String> {
             return Some(t.to_owned());
         }
     }
-    if let Some(query) = parts.uri.query() {
+    None
+}
+
+fn extract_bearer_or_query(parts: &Parts) -> Option<String> {
+    if let Some(tok) = extract_bearer_header(&parts.headers) {
+        return Some(tok);
+    }
+    // Only allow ?token= query authentication on SSE (/api/events), where browser EventSource
+    // cannot send custom Authorization headers.
+    if parts.uri.path() == "/api/events"
+        && let Some(query) = parts.uri.query()
+    {
         for pair in query.split('&') {
             if let Some(val) = pair.strip_prefix("token=")
                 && !val.is_empty()
@@ -150,7 +173,7 @@ impl FromRequestParts<AppState> for AdminAuth {
                 Json(json!({ "error": "missing bearer token" })),
             )
         })?;
-        let claims = decode_token(&state.jwt_secret, &token).map_err(|_| {
+        let claims = decode_token(&state.jwt_secret(), &token).map_err(|_| {
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "invalid or expired token" })),
@@ -183,7 +206,7 @@ impl FromRequestParts<AppState> for UserAuth {
                 Json(json!({ "error": "missing bearer token" })),
             )
         })?;
-        let claims = decode_token(&state.jwt_secret, &token).map_err(|_| {
+        let claims = decode_token(&state.jwt_secret(), &token).map_err(|_| {
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "invalid or expired token" })),

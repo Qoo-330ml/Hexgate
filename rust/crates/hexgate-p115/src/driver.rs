@@ -293,16 +293,38 @@ impl Driver115 {
             return chrome_fetch().await;
         }
 
+        // Cancel-safe guard: if android_fetch is dropped/cancelled mid-probe, rollback probe state immediately.
+        struct ProbeGuard<'a> {
+            health: &'a AndroidApiHealth,
+            attempt: AndroidAttempt,
+            disarmed: bool,
+        }
+        impl Drop for ProbeGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    self.health.rollback_probe(self.attempt);
+                }
+            }
+        }
+        let mut probe_guard = ProbeGuard {
+            health,
+            attempt,
+            disarmed: false,
+        };
+
         match android_fetch().await {
             Ok(info) if !info.url.trim().is_empty() => {
+                probe_guard.disarmed = true;
                 health.record_success();
                 Ok(info)
             }
             Ok(_) => {
+                probe_guard.disarmed = true;
                 health.record_failure(now);
                 chrome_fetch().await
             }
             Err(android_err) => {
+                probe_guard.disarmed = true;
                 if is_115_security_or_rate_limit(&android_err)
                     || is_115_account_or_file_fatal(&android_err)
                 {
@@ -514,18 +536,20 @@ impl StorageDriver for Driver115 {
         file_type: Option<u8>,
     ) -> Result<Vec<VfsFile>> {
         let norm_root = normalize_cloud_path(root_path);
-        let dir_pickcode = if dir_id == "0" {
-            String::new()
-        } else {
-            self.resolve_dir_pickcode(dir_id).await.unwrap_or_default()
-        };
-
-        let folders = if !dir_pickcode.is_empty() {
-            self.pace_and_charge(RequestPriority::Background, false).await?;
-            self.handle_upstream_error(self.client.download_dir_folders(&dir_pickcode).await)
-                .unwrap_or_default()
-        } else {
+        let folders = if dir_id == "0" {
             Vec::new()
+        } else {
+            // Never silently degrade to empty folder map on error: missing subfolders would
+            // flatten all child paths to root and trigger catastrophic STRM orphan deletion.
+            let dir_pickcode = self.resolve_dir_pickcode(dir_id).await?;
+            if dir_pickcode.is_empty() {
+                return Err(HexError::Upstream {
+                    code: -1,
+                    message: format!("115 directory {dir_id} returned empty pick_code for downfolders"),
+                });
+            }
+            self.pace_and_charge(RequestPriority::Background, false).await?;
+            self.handle_upstream_error(self.client.download_dir_folders(&dir_pickcode).await)?
         };
 
         let dir_map = Self::build_dir_path_map(dir_id, &norm_root, &folders);
@@ -564,7 +588,9 @@ impl StorageDriver for Driver115 {
 
     async fn resolve_download(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo> {
         let now = Instant::now();
-        let res = Self::fetch_download_with_fallback(
+        // Note: both branches already invoke `self.handle_upstream_error` which records
+        // rate-limit/risk cooldown once; do not double-charge cooldown at the outer layer.
+        Self::fetch_download_with_fallback(
             &self.android_health,
             now,
             || async {
@@ -580,13 +606,7 @@ impl StorageDriver for Driver115 {
                 self.handle_upstream_error(self.client.download_with_ua(pick_code, user_agent).await)
             },
         )
-        .await;
-        if let Err(ref e) = res
-            && is_115_security_or_rate_limit(e)
-        {
-            self.budgets.record_rate_limit(&self.quota_key);
-        }
-        res
+        .await
     }
 
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {

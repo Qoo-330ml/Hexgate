@@ -57,7 +57,24 @@ impl From<StreamResolution> for ResolveResponse {
     }
 }
 
-/// Check whether `peer_ip` matches any configured trusted proxy entry (single IP, IPv4/IPv6 CIDR, or `*`).
+fn is_private_range_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00) // fc00::/7 ULA
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80) // fe80::/10 link-local
+        }
+    }
+}
+
+/// Check whether `peer_ip` matches any configured trusted proxy entry (single IP, IPv4/IPv6 CIDR,
+/// `private_ranges`, or `*`).
 pub fn ip_matches_trusted_proxies(peer_ip: IpAddr, trusted_proxies: &[String]) -> bool {
     for raw in trusted_proxies {
         let entry = raw.trim();
@@ -65,6 +82,9 @@ pub fn ip_matches_trusted_proxies(peer_ip: IpAddr, trusted_proxies: &[String]) -
             continue;
         }
         if entry == "*" {
+            return true;
+        }
+        if entry.eq_ignore_ascii_case("private_ranges") && is_private_range_ip(peer_ip) {
             return true;
         }
         if let Some((net_str, prefix_str)) = entry.split_once('/') {
@@ -105,33 +125,43 @@ pub fn ip_matches_trusted_proxies(peer_ip: IpAddr, trusted_proxies: &[String]) -
 
 /// Extract the true client IP with strict trusted-proxy enforcement:
 /// - Never trusts `X-Forwarded-For` / `X-Real-IP` when `trusted_proxies` is empty or the TCP peer
-///   is not inside `trusted_proxies` (prevents IP spoofing of pool stickiness & rate limits).
+///   is not inside `trusted_proxies`.
+/// - Walks `X-Forwarded-For` from **right to left**, peeling only hops that match `trusted_proxies`,
+///   and returns the first untrusted valid IP (prevents client-supplied leftmost XFF spoofing).
 pub fn extract_client_ip(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     trusted_proxies: &[String],
 ) -> String {
+    let wildcard_all = trusted_proxies.iter().any(|p| p.trim() == "*");
     let trust_forwarded = !trusted_proxies.is_empty()
         && match peer_ip {
             Some(ip) => ip_matches_trusted_proxies(ip, trusted_proxies),
-            None => trusted_proxies.iter().any(|p| p.trim() == "*"),
+            None => wildcard_all,
         };
 
     if trust_forwarded {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let valid_ips: Vec<IpAddr> = xff
                 .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return first.to_owned();
-        }
-        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            let trimmed = xri.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
+                .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                .collect();
+            if !valid_ips.is_empty() {
+                if wildcard_all {
+                    return valid_ips[0].to_string();
+                }
+                for ip in valid_ips.iter().rev() {
+                    if !ip_matches_trusted_proxies(*ip, trusted_proxies) {
+                        return ip.to_string();
+                    }
+                }
+                return valid_ips[0].to_string();
             }
+        }
+        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+            && let Ok(ip) = xri.trim().parse::<IpAddr>()
+        {
+            return ip.to_string();
         }
     }
     peer_ip.map(|ip| ip.to_string()).unwrap_or_default()
@@ -482,6 +512,22 @@ mod tests {
         assert_eq!(
             extract_client_ip(Some(exact_proxy), &headers, &trusted),
             "198.51.100.42"
+        );
+    }
+
+    #[test]
+    fn peels_xff_right_to_left_blocking_leftmost_spoof_and_supports_private_ranges() {
+        let mut headers = HeaderMap::new();
+        // Attacker spoofed "1.2.3.4", real client is "198.51.100.88", behind 2 private proxies
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 198.51.100.88, 172.16.0.5"),
+        );
+        let peer: IpAddr = "192.168.1.10".parse().unwrap();
+        let trusted = vec!["private_ranges".into()];
+        assert_eq!(
+            extract_client_ip(Some(peer), &headers, &trusted),
+            "198.51.100.88"
         );
     }
 }

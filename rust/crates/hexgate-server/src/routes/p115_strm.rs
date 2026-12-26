@@ -372,11 +372,25 @@ async fn list_tasks_by_type(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(task_type): Path<String>,
-) -> Json<Value> {
+) -> Response {
     let cfg = state.config.read();
     match task_type.as_str() {
-        "upload" => Json(json!({ "type": "upload", "tasks": cfg.upload.tasks })),
-        _ => Json(json!({ "type": task_type, "tasks": cfg.strm.tasks })),
+        "strm" => Json(json!({ "type": "strm", "tasks": cfg.strm.tasks })).into_response(),
+        "upload" => Json(json!({ "type": "upload", "tasks": cfg.upload.tasks })).into_response(),
+        "organizer" | "organize" => Json(json!({
+            "type": "organizer",
+            "tasks": [{
+                "name": "default",
+                "movie_target_dir": cfg.organizer.movie_target_dir,
+                "tv_target_dir": cfg.organizer.tv_target_dir,
+                "anime_target_dir": cfg.organizer.anime_target_dir,
+            }]
+        }))
+        .into_response(),
+        _ => api_err(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported task type: {task_type}"),
+        ),
     }
 }
 
@@ -446,8 +460,16 @@ async fn run_indexed_task(
     Path((task_type, index)): Path<(String, usize)>,
 ) -> Response {
     match task_type.as_str() {
+        "strm" => run_strm_task_inner(state, index).await,
         "upload" => run_upload_task_inner(state, index).await,
-        _ => run_strm_task_inner(state, index).await,
+        "organizer" | "organize" => api_err(
+            StatusCode::BAD_REQUEST,
+            "use POST /api/organizer/run with an explicit source_dir to trigger organizer",
+        ),
+        _ => api_err(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported task type: {task_type}"),
+        ),
     }
 }
 

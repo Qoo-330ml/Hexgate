@@ -510,18 +510,52 @@ impl OssUploader {
                     }
                 }
             }
-            file.seek(SeekFrom::Start(chunk.offset))?;
-            let mut buf = vec![0u8; chunk.size as usize];
-            file.read_exact(&mut buf)?;
+            let mut cloned = file.try_clone()?;
+            let offset = chunk.offset;
+            let size = chunk.size as usize;
+            let buf = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                cloned.seek(SeekFrom::Start(offset))?;
+                let mut b = vec![0u8; size];
+                cloned.read_exact(&mut b)?;
+                Ok(b)
+            })
+            .await
+            .map_err(|e| HexError::Other(format!("multipart read join error: {e}")))??;
 
-            match self
-                .upload_part(&creds, params, &upload_id, chunk.part_number, buf)
-                .await
-            {
-                Ok(etag) => completed.push((chunk.part_number, etag)),
-                Err(e) => {
+            // Retry transient per-part failures up to 3 attempts with exponential backoff before aborting.
+            let mut last_err = None;
+            let mut uploaded_etag = None;
+            for attempt in 0..3u32 {
+                match self
+                    .upload_part(&creds, params, &upload_id, chunk.part_number, buf.clone())
+                    .await
+                {
+                    Ok(etag) => {
+                        uploaded_etag = Some(etag);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            // Refresh STS token once on retry in case credentials expired mid-upload.
+                            if let Ok(next) = refresh_creds().await {
+                                creds = next;
+                                token_at = std::time::Instant::now();
+                            }
+                            let backoff_ms = 500u64 * (1u64 << attempt);
+                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        }
+                    }
+                }
+            }
+
+            match uploaded_etag {
+                Some(etag) => completed.push((chunk.part_number, etag)),
+                None => {
                     self.abort_multipart(&creds, params, &upload_id).await;
-                    return Err(e);
+                    return Err(last_err.unwrap_or_else(|| {
+                        HexError::Other(format!("multipart part {} failed", chunk.part_number))
+                    }));
                 }
             }
         }

@@ -1,7 +1,8 @@
 //! Storages, unified multi-driver file manager, share transfers, and delayed pending deletions.
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -9,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::AdminAuth;
-use crate::routes::api_err;
+use crate::routes::{api_err, verify_webhook_or_admin};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -338,6 +339,8 @@ struct ShareTransferReq {
     receive_code: String,
     #[serde(default)]
     target_dir: String,
+    #[serde(default, alias = "key", alias = "token")]
+    api_key: String,
 }
 
 async fn files_share_transfer(
@@ -363,15 +366,45 @@ async fn files_share_transfer(
 
 async fn public_share_transfer_get(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(req): Query<ShareTransferReq>,
 ) -> Response {
-    public_share_transfer_post(State(state), Json(req)).await
+    if let Err(resp) = verify_webhook_or_admin(&state, &headers, Some(&req.api_key)) {
+        return resp;
+    }
+    match state
+        .services
+        .filemanager
+        .share_transfer(
+            &req.storage,
+            &req.share_code,
+            &req.receive_code,
+            &req.target_dir,
+        )
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
 }
 
 async fn public_share_transfer_post(
     State(state): State<AppState>,
-    Json(req): Json<ShareTransferReq>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
+    let req: ShareTransferReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            if let Err(resp) = verify_webhook_or_admin(&state, &headers, None) {
+                return resp;
+            }
+            return api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("invalid share-transfer payload: {e}"));
+        }
+    };
+    if let Err(resp) = verify_webhook_or_admin(&state, &headers, Some(&req.api_key)) {
+        return resp;
+    }
     match state
         .services
         .filemanager

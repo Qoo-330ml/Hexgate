@@ -1,7 +1,8 @@
 //! Emby/Lux monitor, risk events, users/expiry/groups, invites & media segments (intro/credits).
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::AdminAuth;
-use crate::routes::api_err;
+use crate::routes::{api_err, verify_webhook_or_admin};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -97,10 +98,25 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
+#[derive(Deserialize, Default)]
+struct WebhookKeyQuery {
+    #[serde(default, alias = "key", alias = "token")]
+    api_key: String,
+}
+
 async fn emby_webhook_event(
     State(state): State<AppState>,
-    Json(session): Json<ActivePlaybackSession>,
+    headers: HeaderMap,
+    Query(q): Query<WebhookKeyQuery>,
+    body: Bytes,
 ) -> Response {
+    if let Err(resp) = verify_webhook_or_admin(&state, &headers, Some(&q.api_key)) {
+        return resp;
+    }
+    let session: ActivePlaybackSession = match serde_json::from_slice(&body) {
+        Ok(s) => s,
+        Err(e) => return api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("invalid session payload: {e}")),
+    };
     match state.services.monitor.record_playback(session, 3).await {
         Ok(alert) => Json(json!({ "recorded": true, "risk_alert": alert })).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

@@ -1,18 +1,21 @@
 //! HexPool collaborative rapid-assist, PT custom adapters & browser extension sync, OpenAPI & MCP.
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use hexgate_db::{CustomPtAdapterRow, HexPoolPublishedFileRow};
 use hexgate_services::ChallengeRequest;
+use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::Sha256;
 use uuid::Uuid;
 
-use crate::auth::AdminAuth;
-use crate::routes::api_err;
+use crate::auth::{constant_time_eq, extract_bearer_header, AdminAuth};
+use crate::routes::{api_err, load_stored_token};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -74,8 +77,60 @@ pub fn routes() -> Router<AppState> {
 
 async fn hexpool_challenge(
     State(state): State<AppState>,
-    Json(req): Json<ChallengeRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
+    let secret = state.config.read().system.webhook_api_key.trim().to_owned();
+    if secret.is_empty() {
+        return api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hexpool callback secret (system.webhook_api_key) is not configured",
+        );
+    }
+
+    let ts_raw = headers
+        .get("x-hexpool-timestamp")
+        .or_else(|| headers.get("x-timestamp"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    let Ok(ts) = ts_raw.parse::<i64>() else {
+        return api_err(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid X-HexPool-Timestamp",
+        );
+    };
+    let now = chrono::Utc::now().timestamp();
+    if (now - ts).abs() > 300 {
+        return api_err(StatusCode::UNAUTHORIZED, "expired hexpool challenge timestamp");
+    }
+
+    let sig_raw = headers
+        .get("x-hexpool-signature")
+        .or_else(|| headers.get("x-signature"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    let sig_hex = sig_raw.strip_prefix("sha256=").unwrap_or(sig_raw).to_ascii_lowercase();
+    if sig_hex.is_empty() {
+        return api_err(StatusCode::UNAUTHORIZED, "missing X-HexPool-Signature");
+    }
+
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "invalid hmac key");
+    };
+    mac.update(ts_raw.as_bytes());
+    mac.update(b"\n");
+    mac.update(&body);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    if !constant_time_eq(sig_hex.as_bytes(), expected.as_bytes()) {
+        return api_err(StatusCode::UNAUTHORIZED, "invalid hexpool HMAC signature");
+    }
+
+    let req: ChallengeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("invalid challenge JSON: {e}")),
+    };
     match state.services.hexpool.answer_challenge(&req).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -168,11 +223,42 @@ async fn hexpool_logs(_auth: AdminAuth, State(state): State<AppState>) -> Respon
 // PT Sites, Custom Adapters & Browser Extension
 // =============================================================================
 
-async fn pt_ext_ping() -> Json<Value> {
-    Json(json!({ "ok": true, "engine": "hexgate-rs" }))
+async fn verify_pt_extension_token(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let expected = match load_stored_token(state, "pt_extension", "token").await? {
+        Some(tok) => tok,
+        None => {
+            return Err(api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PT browser extension token is not configured",
+            ));
+        }
+    };
+    let presented = headers
+        .get("x-sync-token")
+        .or_else(|| headers.get("x-extension-token"))
+        .or_else(|| headers.get("x-api-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| extract_bearer_header(headers));
+    match presented {
+        Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(api_err(StatusCode::UNAUTHORIZED, "invalid PT extension token")),
+    }
 }
 
-async fn pt_ext_sites(State(state): State<AppState>) -> Response {
+async fn pt_ext_ping(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = verify_pt_extension_token(&state, &headers).await {
+        return resp;
+    }
+    Json(json!({ "ok": true, "engine": "hexgate-rs" })).into_response()
+}
+
+async fn pt_ext_sites(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = verify_pt_extension_token(&state, &headers).await {
+        return resp;
+    }
     match state.store.list_custom_pt_adapters().await {
         Ok(rows) => Json(json!({ "sites": rows })).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -181,8 +267,12 @@ async fn pt_ext_sites(State(state): State<AppState>) -> Response {
 
 async fn pt_ext_push_cookies(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
+    if let Err(resp) = verify_pt_extension_token(&state, &headers).await {
+        return resp;
+    }
     match state
         .store
         .put_user_preference("pt_extension", "latest_cookies", &payload.to_string())

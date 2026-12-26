@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,7 @@ use sha1::Sha1;
 
 use crate::crypto::{digest, ec115::EcdhCipher, m115};
 use crate::oss::{
-    OSS_DEFAULT_ENDPOINT, OSS_MULTIPART_THRESHOLD, OssCredentials, OssUploadParams, OssUploader,
+    OSS_MULTIPART_THRESHOLD, OssCredentials, OssUploadParams, OssUploader,
 };
 
 pub const UA_DEFAULT: &str = "Mozilla/5.0";
@@ -222,6 +222,7 @@ pub struct UploadInitResult {
 #[derive(Clone)]
 pub struct Pan115Client {
     http: reqwest::Client,
+    oss_http: reqwest::Client,
     cred: Arc<RwLock<Option<Credential>>>,
     upload_meta: Arc<RwLock<UploadSessionMeta>>,
     app_ver: Arc<RwLock<String>>,
@@ -235,17 +236,28 @@ impl Pan115Client {
             .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(16)
             .user_agent(UA_115_DISK);
+        // Dedicated OSS uploader client: no short whole-request timeout so large objects/parts
+        // never abort prematurely on home broadband connections.
+        let mut oss_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_max_idle_per_host(8);
         if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
             let proxy_obj = reqwest::Proxy::all(p)
                 .map_err(|e| HexError::Config(format!("invalid proxy {p}: {e}")))?;
-            builder = builder.proxy(proxy_obj);
+            builder = builder.proxy(proxy_obj.clone());
+            oss_builder = oss_builder.proxy(proxy_obj);
         }
         let http = builder
             .build()
             .map_err(|e| HexError::Network(format!("failed to build HTTP client: {e}")))?;
+        let oss_http = oss_builder
+            .build()
+            .map_err(|e| HexError::Network(format!("failed to build OSS HTTP client: {e}")))?;
 
         Ok(Self {
             http,
+            oss_http,
             cred: Arc::new(RwLock::new(None)),
             upload_meta: Arc::new(RwLock::new(UploadSessionMeta::default())),
             app_ver: Arc::new(RwLock::new(DEFAULT_APP_VER.to_owned())),
@@ -1662,10 +1674,16 @@ impl Pan115Client {
         dir_id: &str,
         remote_name: &str,
     ) -> Result<UploadOutcome> {
-        let mut file = std::fs::File::open(local_path)?;
-        let dig = digest::compute_digest(&mut file)?;
-        file.seek(SeekFrom::Start(0))?;
+        // Compute full-file SHA-1 digest on a blocking thread so large media files never stall Tokio workers.
+        let path_for_hash = local_path.to_path_buf();
+        let dig = tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::open(&path_for_hash)?;
+            digest::compute_digest(&mut file)
+        })
+        .await
+        .map_err(|e| HexError::Other(format!("digest task join error: {e}")))??;
 
+        let mut file = std::fs::File::open(local_path)?;
         let init = self
             .rapid_upload_init(dig.size, remote_name, dir_id, &dig.quick_id, Some(&mut file))
             .await?;
@@ -1691,13 +1709,18 @@ impl Pan115Client {
         })?;
 
         let creds = self.get_oss_token().await?;
-        let uploader = OssUploader::new(self.http.clone(), OSS_DEFAULT_ENDPOINT);
+        let oss_host = self
+            .oss_endpoint()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        let uploader = OssUploader::new(self.oss_http.clone(), oss_host);
 
-        file.seek(SeekFrom::Start(0))?;
         let simple_put_limit = OSS_MULTIPART_THRESHOLD.min(128 * 1024 * 1024);
         if dig.size <= simple_put_limit {
-            let mut body = Vec::with_capacity(dig.size as usize);
-            file.read_to_end(&mut body)?;
+            let path_for_read = local_path.to_path_buf();
+            let body = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
+                .await
+                .map_err(|e| HexError::Other(format!("file read task join error: {e}")))??;
             let _ = uploader.put_object(&creds, &oss_params, body).await?;
         } else {
             let client_ref = self.clone();

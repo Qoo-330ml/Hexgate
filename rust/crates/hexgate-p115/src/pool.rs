@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -26,6 +26,9 @@ const MAX_CACHE_ENTRIES: usize = 4096;
 const MIN_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const PLAYBACK_LEASE_TTL: Duration = Duration::from_secs(8);
+
+type InflightSender = broadcast::Sender<std::result::Result<StreamResolution, String>>;
+type InflightMap = Arc<DashMap<String, (u64, InflightSender)>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolEntryConfig {
@@ -122,7 +125,8 @@ pub struct Pool115 {
     default_cache_ttl: Arc<RwLock<Duration>>,
     sticky_map: Arc<DashMap<String, StickyBinding>>,
     url_cache: Arc<DashMap<String, CachedDownload>>,
-    inflight: Arc<DashMap<String, broadcast::Sender<std::result::Result<StreamResolution, String>>>>,
+    inflight: InflightMap,
+    inflight_gen: Arc<AtomicU64>,
     coplay: CoPlayManager,
     coplay_enabled: Arc<AtomicBool>,
     transfer_mode: Arc<RwLock<String>>,
@@ -140,6 +144,7 @@ impl Pool115 {
             sticky_map: Arc::new(DashMap::new()),
             url_cache: Arc::new(DashMap::new()),
             inflight: Arc::new(DashMap::new()),
+            inflight_gen: Arc::new(AtomicU64::new(1)),
             coplay: CoPlayManager::default(),
             coplay_enabled: Arc::new(AtomicBool::new(false)),
             transfer_mode: Arc::new(RwLock::new("off".to_owned())),
@@ -395,29 +400,34 @@ impl Pool115 {
             return Ok(res);
         }
 
-        // Atomic singleflight coalescing via DashMap::entry (eliminates get/insert TOCTOU race).
-        let leader_tx = match self.inflight.entry(cache_key.clone()) {
-            Entry::Occupied(occ) => {
-                let mut rx = occ.get().subscribe();
-                drop(occ);
-                if let Ok(result) = rx.recv().await {
-                    return result.map_err(HexError::Other);
+        // Atomic singleflight coalescing via DashMap::entry + generation ID (eliminates get/insert & leader-drop races).
+        let (leader_tx, gen_id) = loop {
+            match self.inflight.entry(cache_key.clone()) {
+                Entry::Occupied(occ) => {
+                    let mut rx = occ.get().1.subscribe();
+                    drop(occ);
+                    match rx.recv().await {
+                        Ok(result) => return result.map_err(HexError::Other),
+                        Err(broadcast::error::RecvError::Closed)
+                        | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // Leader dropped unexpectedly; atomically compete for next leadership.
+                            continue;
+                        }
+                    }
                 }
-                // Leader dropped unexpectedly; retry via fresh entry.
-                let (tx, _) = broadcast::channel(16);
-                self.inflight.insert(cache_key.clone(), tx.clone());
-                tx
-            }
-            Entry::Vacant(vac) => {
-                let (tx, _) = broadcast::channel(16);
-                vac.insert(tx.clone());
-                tx
+                Entry::Vacant(vac) => {
+                    let (tx, _) = broadcast::channel(16);
+                    let gen_id = self.inflight_gen.fetch_add(1, Ordering::Relaxed);
+                    vac.insert((gen_id, tx.clone()));
+                    break (tx, gen_id);
+                }
             }
         };
 
         let _guard = InflightGuard {
             map: self.inflight.clone(),
             key: cache_key.clone(),
+            gen_id,
         };
 
         let resolve_result = entry
@@ -461,13 +471,14 @@ impl Pool115 {
 }
 
 struct InflightGuard {
-    map: Arc<DashMap<String, broadcast::Sender<std::result::Result<StreamResolution, String>>>>,
+    map: InflightMap,
     key: String,
+    gen_id: u64,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.map.remove(&self.key);
+        self.map.remove_if(&self.key, |_, (g, _)| *g == self.gen_id);
     }
 }
 
@@ -679,17 +690,30 @@ mod tests {
     }
 
     #[test]
-    fn inflight_guard_removes_key_on_drop() {
+    fn inflight_guard_removes_key_on_drop_only_for_matching_gen() {
         let map = Arc::new(DashMap::new());
-        let (tx, _) = broadcast::channel(4);
-        map.insert("k1".to_owned(), tx);
+        let (tx1, _) = broadcast::channel(4);
+        map.insert("k1".to_owned(), (1u64, tx1));
         {
             let _guard = InflightGuard {
                 map: map.clone(),
                 key: "k1".to_owned(),
+                gen_id: 1,
             };
             assert!(map.contains_key("k1"));
         }
         assert!(!map.contains_key("k1"));
+
+        // If a newer leader replaced gen 1 with gen 2, dropping old guard 1 must NOT remove gen 2
+        let (tx2, _) = broadcast::channel(4);
+        map.insert("k2".to_owned(), (2u64, tx2));
+        {
+            let _stale_guard = InflightGuard {
+                map: map.clone(),
+                key: "k2".to_owned(),
+                gen_id: 1,
+            };
+        }
+        assert!(map.contains_key("k2"));
     }
 }

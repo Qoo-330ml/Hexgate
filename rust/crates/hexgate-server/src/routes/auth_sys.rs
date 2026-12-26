@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,8 +17,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::auth::{issue_token, verify_password, AdminAuth};
-use crate::routes::api_err;
+use crate::auth::{constant_time_eq, extract_bearer_header, issue_token, verify_password, AdminAuth};
+use crate::routes::{api_err, load_stored_token};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -77,7 +77,7 @@ async fn admin_login(State(state): State<AppState>, Json(req): Json<LoginReq>) -
     if req.username != expected_user || !verify_password(&req.password, &expected_pass) {
         return api_err(StatusCode::UNAUTHORIZED, "invalid credentials");
     }
-    match issue_token(&state.jwt_secret, &req.username, "admin", 72) {
+    match issue_token(&state.jwt_secret(), &req.username, "admin", 72) {
         Ok(token) => Json(json!({
             "token": token,
             "user": req.username,
@@ -363,12 +363,50 @@ async fn lookup_ip(
 struct ShortcutSearchQuery {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    token: String,
+}
+
+async fn verify_shortcut_token(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_or_body_token: &str,
+) -> Result<(), Response> {
+    let expected = match load_stored_token(state, "system", "shortcut_token").await? {
+        Some(tok) => tok,
+        None => {
+            return Err(api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shortcut token is not configured",
+            ));
+        }
+    };
+    let presented = headers
+        .get("x-shortcut-token")
+        .or_else(|| headers.get("x-api-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| extract_bearer_header(headers))
+        .or_else(|| {
+            let t = query_or_body_token.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+    match presented {
+        Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(api_err(StatusCode::UNAUTHORIZED, "invalid shortcut token")),
+    }
 }
 
 async fn shortcut_search(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<ShortcutSearchQuery>,
-) -> Json<Value> {
+) -> Response {
+    if let Err(resp) = verify_shortcut_token(&state, &headers, &q.token).await {
+        return resp;
+    }
     let query = SearchQuery {
         keyword: q.q,
         ..Default::default()
@@ -380,7 +418,7 @@ async fn shortcut_search(
             results.extend(items);
         }
     }
-    Json(json!({ "count": results.len(), "items": results }))
+    Json(json!({ "count": results.len(), "items": results })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -392,12 +430,18 @@ struct ShareTransferReq {
     receive_code: String,
     #[serde(default)]
     target_dir: String,
+    #[serde(default)]
+    token: String,
 }
 
 async fn shortcut_transfer(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ShareTransferReq>,
 ) -> Response {
+    if let Err(resp) = verify_shortcut_token(&state, &headers, &req.token).await {
+        return resp;
+    }
     match state
         .services
         .filemanager

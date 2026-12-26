@@ -143,9 +143,10 @@ impl UploadQueue {
         let min_bytes = task.min_size_mb * 1024 * 1024;
         let remote_base = normalize_cloud_path(&task.remote_dir);
 
-        // Cache remote directory IDs + existing file sizes per dir to avoid redundant API calls
+        // Cache remote directory IDs + existing (size, sha1) per dir to avoid redundant API calls
         let mut dir_id_cache: HashMap<String, String> = HashMap::new();
-        let mut remote_files_cache: HashMap<String, HashMap<String, i64>> = HashMap::new();
+        let mut remote_files_cache: HashMap<String, HashMap<String, (i64, String)>> =
+            HashMap::new();
 
         for local_file in files {
             if self.filters.should_ignore_file(&local_file) {
@@ -202,20 +203,35 @@ impl UploadQueue {
                 if let Ok(entries) = driver.list_dir(&remote_dir_id).await {
                     for e in entries {
                         if !e.is_dir {
-                            existing.insert(e.name, e.size);
+                            existing.insert(e.name, (e.size, e.sha1));
                         }
                     }
                 }
                 remote_files_cache.insert(remote_dir_id.clone(), existing);
             }
             if let Some(existing) = remote_files_cache.get(&remote_dir_id)
-                && existing.get(&file_name).copied() == Some(meta.len() as i64) {
-                    summary.skipped_existing += 1;
-                    if task.delete_after_upload {
-                        let _ = fs::remove_file(&local_file).await;
+                && let Some((remote_size, remote_sha1)) = existing.get(&file_name)
+                && *remote_size == meta.len() as i64
+            {
+                summary.skipped_existing += 1;
+                // Only delete local file when remote SHA-1 is present and matches local SHA-1.
+                if task.delete_after_upload && !remote_sha1.trim().is_empty() {
+                    if let Ok(local_sha1) = compute_local_file_sha1(&local_file).await
+                        && local_sha1.eq_ignore_ascii_case(remote_sha1.trim())
+                    {
+                        let _ = safe_delete_unchanged(&local_file, meta.len(), meta.modified().ok()).await;
+                    } else {
+                        warn!(
+                            path = %local_file.display(),
+                            "skipping delete_after_upload on remote dedup hit: SHA-1 mismatch"
+                        );
                     }
-                    continue;
                 }
+                continue;
+            }
+
+            let initial_len = meta.len();
+            let initial_mtime = meta.modified().ok();
 
             let _permit = self
                 .semaphore
@@ -265,11 +281,11 @@ impl UploadQueue {
                     );
 
                     if task.delete_after_upload
-                        && let Err(e) = fs::remove_file(&local_file).await {
-                            warn!(path = %local_file.display(), error = %e, "delete after upload failed");
+                        && let Err(e) = safe_delete_unchanged(&local_file, initial_len, initial_mtime).await {
+                            warn!(path = %local_file.display(), error = %e, "delete after upload skipped/failed");
                         }
                     if let Some(map) = remote_files_cache.get_mut(&remote_dir_id) {
-                        map.insert(file_name, outcome.file_size);
+                        map.insert(file_name, (outcome.file_size, outcome.sha1));
                     }
                 }
                 Err(e) => {
@@ -357,17 +373,25 @@ impl UploadQueue {
         let remote_dir_id = ensure_remote_dir(&driver, &mut dir_cache, &remote_dir_path).await?;
 
         if let Ok(entries) = driver.list_dir(&remote_dir_id).await
-            && entries
+            && let Some(matched) = entries
                 .iter()
-                .any(|e| !e.is_dir && e.name == file_name && e.size == meta.len() as i64)
-            {
-                let deleted_local = if task.delete_after_upload {
-                    fs::remove_file(local_file).await.is_ok()
+                .find(|e| !e.is_dir && e.name == file_name && e.size == meta.len() as i64)
+        {
+            let deleted_local = if task.delete_after_upload && !matched.sha1.trim().is_empty() {
+                if let Ok(local_sha1) = compute_local_file_sha1(local_file).await
+                    && local_sha1.eq_ignore_ascii_case(matched.sha1.trim())
+                {
+                    safe_delete_unchanged(local_file, meta.len(), meta.modified().ok())
+                        .await
+                        .is_ok()
                 } else {
                     false
-                };
-                return Ok(UploadJobResult {
-                    local_path: local_file.to_string_lossy().into_owned(),
+                }
+            } else {
+                false
+            };
+            return Ok(UploadJobResult {
+                local_path: local_file.to_string_lossy().into_owned(),
                     remote_path: remote_full_path,
                     file_size: meta.len() as i64,
                     rapid: true,
@@ -407,7 +431,9 @@ impl UploadQueue {
             })
             .await;
         let deleted_local = if task.delete_after_upload {
-            fs::remove_file(local_file).await.is_ok()
+            safe_delete_unchanged(local_file, meta.len(), meta.modified().ok())
+                .await
+                .is_ok()
         } else {
             false
         };
@@ -559,6 +585,53 @@ async fn collect_local_files(root: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
+}
+
+async fn compute_local_file_sha1(path: &Path) -> Result<String> {
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        use sha1::{Digest as _, Sha1};
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(&path_owned)?;
+        let mut hasher = Sha1::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode_upper(hasher.finalize()))
+    })
+    .await
+    .map_err(|e| HexError::Other(format!("sha1 blocking task failed: {e}")))?
+}
+
+async fn safe_delete_unchanged(
+    path: &Path,
+    expected_len: u64,
+    expected_mtime: Option<std::time::SystemTime>,
+) -> Result<()> {
+    let cur = fs::metadata(path).await?;
+    if cur.len() != expected_len {
+        return Err(HexError::InvalidInput(format!(
+            "refusing to delete {}: file size changed ({} -> {})",
+            path.display(),
+            expected_len,
+            cur.len()
+        )));
+    }
+    if let (Some(exp), Ok(cur_mt)) = (expected_mtime, cur.modified())
+        && cur_mt != exp
+    {
+        return Err(HexError::InvalidInput(format!(
+            "refusing to delete {}: file mtime changed during upload",
+            path.display()
+        )));
+    }
+    fs::remove_file(path).await?;
+    Ok(())
 }
 
 #[cfg(test)]

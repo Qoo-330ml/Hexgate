@@ -33,6 +33,73 @@ pub(crate) fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
+/// Verify an external webhook/automation API key (`system.webhook_api_key`) in constant time,
+/// or accept a valid Admin JWT bearer token. Fails closed (503) if `webhook_api_key` is unconfigured
+/// and no valid Admin JWT was presented.
+pub(crate) fn verify_webhook_or_admin(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    query_key: Option<&str>,
+) -> Result<(), Response> {
+    if let Some(bearer) = crate::auth::extract_bearer_header(headers)
+        && let Ok(claims) = crate::auth::decode_token(&state.jwt_secret(), &bearer)
+        && claims.role == "admin"
+    {
+        return Ok(());
+    }
+
+    let expected = state.config.read().system.webhook_api_key.trim().to_owned();
+    if expected.is_empty() {
+        return Err(api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webhook_api_key is not configured",
+        ));
+    }
+
+    let presented = headers
+        .get("x-api-key")
+        .or_else(|| headers.get("x-webhook-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| crate::auth::extract_bearer_header(headers))
+        .or_else(|| {
+            query_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+
+    match presented {
+        Some(k) if crate::auth::constant_time_eq(k.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err(api_err(StatusCode::UNAUTHORIZED, "invalid or missing API key")),
+    }
+}
+
+/// Load a JSON-stored integration token from `user_preferences(scope, key)` (`{"token":"..."}`).
+pub(crate) async fn load_stored_token(
+    state: &AppState,
+    scope: &str,
+    key: &str,
+) -> Result<Option<String>, Response> {
+    match state.store.get_user_preference(scope, key).await {
+        Ok(Some(row)) => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&row.value_json).unwrap_or(serde_json::Value::Null);
+            let tok = parsed
+                .get("token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Ok(tok)
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
 async fn api_not_found() -> Response {
     api_err(StatusCode::NOT_FOUND, "api route not found")
 }
