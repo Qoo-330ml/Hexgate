@@ -20,7 +20,6 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::trusted_proxy::{parse_trusted_proxy_prefixes, resolve_client_ip, IpPrefix};
 use hexgate_core::HexgateConfig;
-use hexgate_db::is_timestamp_due;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use parking_lot::Mutex;
@@ -947,12 +946,13 @@ pub async fn check_emby_user_playback_access(
         };
     }
 
-    // 4. Check expiry timestamp (`never_expires == 0` and `expires_at <= now`)
-    if never_expires == 0
-        && let Some(ref exp_str) = expires_at
-        && !exp_str.trim().is_empty()
-        && is_timestamp_due(exp_str, Utc::now())
-    {
+    // 4. Check expiry date (`never_expires == 0` and local expiry date < today, Go parity)
+    if is_emby_account_expired(
+        expires_at.as_deref(),
+        never_expires != 0,
+        chrono::Local::now(),
+    ) {
+        let exp_str = expires_at.as_deref().unwrap_or("");
         return EmbyUserAccessStatus::Expired {
             user_id: resolved_uid,
             user_name: resolved_name,
@@ -976,6 +976,31 @@ pub async fn check_emby_user_playback_access(
         user_name: resolved_name,
         group_id,
     }
+}
+
+/// Determine whether an Emby user account has expired according to Go `EmbyUserAccountExpired`
+/// (`internal/database/emby_user_account_store.go`), `economy.rs` grace worker, and `/api/my/me`:
+/// an account expiring today (local calendar date) remains valid for the entire day; it is only
+/// expired once `expiry_local_date < today_local_date`.
+pub fn is_emby_account_expired(
+    expires_at: Option<&str>,
+    never_expires: bool,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> bool {
+    if never_expires {
+        return false;
+    }
+    let Some(raw) = expires_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let today = now_local.date_naive();
+    if raw.len() == 10
+        && let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+    {
+        return date < today;
+    }
+    hexgate_db::parse_compat_timestamp(raw)
+        .is_some_and(|dt| dt.with_timezone(&chrono::Local).date_naive() < today)
 }
 
 fn is_safe_emby_user_id(uid: &str) -> bool {
@@ -2994,6 +3019,105 @@ mod tests {
         assert!(
             !state.emby_token_cache.contains_key("earliest-sentinel"),
             "earliest-expiring entry must have been evicted to make room for new token"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave25_d1_emby_account_expiry_matches_local_calendar_date() {
+        use chrono::{Local, TimeZone};
+
+        // Pick a local midday timestamp so "earlier today" and "yesterday" are unambiguous.
+        let today = Local::now().date_naive();
+        let midday_naive = today.and_hms_opt(12, 0, 0).unwrap();
+        let now_local = Local
+            .from_local_datetime(&midday_naive)
+            .single()
+            .unwrap_or_else(Local::now);
+        let earlier_today_rfc3339 = Local
+            .from_local_datetime(&today.and_hms_opt(0, 5, 0).unwrap())
+            .single()
+            .unwrap_or(now_local)
+            .to_rfc3339();
+        let today_date_str = today.format("%Y-%m-%d").to_string();
+        let yesterday = today.pred_opt().unwrap();
+        let yesterday_date_str = yesterday.format("%Y-%m-%d").to_string();
+        let yesterday_rfc3339 = Local
+            .from_local_datetime(&yesterday.and_hms_opt(23, 55, 0).unwrap())
+            .single()
+            .unwrap_or_else(|| now_local - ChronoDuration::days(1))
+            .to_rfc3339();
+
+        // Same local calendar date remains valid all day (even if timestamp hour is earlier today)
+        assert!(
+            !is_emby_account_expired(Some(&earlier_today_rfc3339), false, now_local),
+            "earlier-today RFC3339 timestamp must NOT be considered expired on the same local day"
+        );
+        assert!(
+            !is_emby_account_expired(Some(&today_date_str), false, now_local),
+            "today bare YYYY-MM-DD must NOT be considered expired"
+        );
+        // Yesterday is expired unless never_expires is set
+        assert!(
+            is_emby_account_expired(Some(&yesterday_date_str), false, now_local),
+            "yesterday bare YYYY-MM-DD must be expired"
+        );
+        assert!(
+            is_emby_account_expired(Some(&yesterday_rfc3339), false, now_local),
+            "yesterday RFC3339 timestamp must be expired"
+        );
+        assert!(
+            !is_emby_account_expired(Some(&yesterday_date_str), true, now_local),
+            "never_expires=true must override expired date"
+        );
+
+        // End-to-end DB check via check_emby_user_playback_access
+        let base_tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let now_iso = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO emby_user_accounts
+               (emby_user_id, emby_user_name, display_name, enabled, never_expires, expires_at, created_at, updated_at)
+               VALUES (?, ?, ?, 1, 0, ?, ?, ?)"#,
+        )
+        .bind("u-today")
+        .bind("TodayUser")
+        .bind("TodayUser")
+        .bind(&today_date_str)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"INSERT INTO emby_user_accounts
+               (emby_user_id, emby_user_name, display_name, enabled, never_expires, expires_at, created_at, updated_at)
+               VALUES (?, ?, ?, 1, 0, ?, ?, ?)"#,
+        )
+        .bind("u-yesterday")
+        .bind("YesterdayUser")
+        .bind("YesterdayUser")
+        .bind(&yesterday_date_str)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let status_today = check_emby_user_playback_access(&state, "u-today").await;
+        assert!(
+            matches!(status_today, EmbyUserAccessStatus::Allowed { .. }),
+            "user expiring today must be Allowed for 302 playback, got: {status_today:?}"
+        );
+        let status_yesterday = check_emby_user_playback_access(&state, "u-yesterday").await;
+        assert!(
+            matches!(status_yesterday, EmbyUserAccessStatus::Expired { .. }),
+            "user expired yesterday must be Expired for 302 playback, got: {status_yesterday:?}"
         );
     }
 }

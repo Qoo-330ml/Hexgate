@@ -550,9 +550,12 @@ async fn test_storage(
         let state_dir = (!req.id.trim().is_empty())
             .then(|| state.data_dir().join("plugins").join("state"));
 
-        // External UDS storage plugin override if running for this type
-        if let Some(ext) = state.plugin_host.get_running_plugin(canonical_type)
-            && ext.category == "storage"
+        // External UDS storage plugin override if known for this type (supports self-healing
+        // restart via RemoteVfsDriver -> PluginHost::ensure_client even if process crashed/stopped).
+        if state
+            .plugin_host
+            .resolve_external_category(canonical_type)
+            .is_some_and(|cat| cat.eq_ignore_ascii_case("storage"))
         {
             let cfg_json = json!({
                 "id": inst.id,
@@ -10911,6 +10914,43 @@ mod tests {
         assert!(
             err3.contains("://bad-global-proxy"),
             "expected fallback to cfg.system.proxy, got: {err3}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave25_d4_test_storage_routes_stopped_external_uds_storage_plugin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let drivers_dir = state.data_dir().join("plugins").join("drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+        let bin_path = drivers_dir.join("hexgate-driver-customvfs");
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Plugin process is NOT running, yet `test_storage` must recognize it via
+        // `resolve_external_category` and attempt RemoteVfsDriver (NOT reject as unsupported type).
+        let (st, body) = post_json(
+            &app,
+            "/api/storages/test",
+            Some(&tok),
+            json!({
+                "type": "customvfs",
+                "storage": "customvfs-probe",
+                "base_url": "https://storage.example.org"
+            }),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_GATEWAY,
+            "stopped external UDS storage plugin must route to RemoteVfsDriver instead of 400 unsupported, got: {body}"
+        );
+        let err_msg = body["error"].as_str().unwrap_or_default();
+        assert!(
+            !err_msg.contains("不支持的存储类型"),
+            "must not fall through to unsupported storage type error: {err_msg}"
         );
     }
 }

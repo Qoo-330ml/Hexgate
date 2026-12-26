@@ -3733,10 +3733,7 @@ impl AppState {
         plugin_id: &str,
     ) -> Value {
         let global_proxy = self.config.read().system.proxy.clone();
-        let category_hint = self
-            .plugin_host
-            .get_running_plugin(plugin_id)
-            .map(|s| s.category);
+        let category_hint = self.plugin_host.resolve_external_category(plugin_id);
         build_remote_plugin_instance_json(
             inst,
             effective_id,
@@ -5046,7 +5043,9 @@ impl AppState {
             .pool115
             .sync_cookies_config(&cfg.cookies, proxy.as_deref())?;
 
-        // Explicitly synchronize configured 115 daily_budget onto the shared budget registry
+        // Explicitly synchronize configured 115 daily_budget onto the shared budget registry,
+        // including resetting previously positive caps back to 0 (unlimited) on hot-reload.
+        let mut desired_budgets: HashMap<String, u64> = HashMap::new();
         for acc in cfg
             .cookies
             .main_cookies
@@ -5059,9 +5058,13 @@ impl AppState {
             } else {
                 cfg.cookies.daily_budget
             };
-            if eff_budget > 0 {
-                self.budgets.set_daily_budget(&acc.quota_key(), eff_budget);
-            }
+            desired_budgets
+                .entry(acc.quota_key())
+                .and_modify(|cur| *cur = (*cur).max(eff_budget))
+                .or_insert(eff_budget);
+        }
+        for (quota_key, eff_budget) in desired_budgets {
+            self.budgets.set_daily_budget(&quota_key, eff_budget);
         }
 
         // Keep STRM generator system host & proxy, plugin installer live proxy, playback guards & metadata clients synchronized
@@ -10175,5 +10178,93 @@ UnixServer(sock, Handler).serve_forever()
         }
         state.sync_runtime_from_config().unwrap();
         assert_eq!(state.strm.system_proxy(), None);
+    }
+
+    #[tokio::test]
+    async fn wave25_d6_sync_runtime_resets_daily_budget_to_zero_and_d4_resolves_stopped_external_source_proxy() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+
+        // 1. D6-P2-1: daily_budget 100 -> 0 hot-reload must reset budget registry back to 0 (unlimited)
+        let acc_cookie = "UID=998877_A1_1; CID=cid1; SEID=seid1";
+        let mut main_acc = hexgate_core::CookieAccount {
+            name: "main_budget_test".into(),
+            cookie: acc_cookie.into(),
+            enabled: true,
+            daily_budget: 100,
+            ..Default::default()
+        };
+        let quota_key = main_acc.quota_key();
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.daily_budget = 0;
+            cfg.cookies.main_cookies = vec![main_acc.clone()];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let cap_before = state
+            .budgets
+            .list_snapshots()
+            .into_iter()
+            .find(|s| s.account_name == quota_key)
+            .map(|s| s.daily_budget);
+        assert_eq!(cap_before, Some(100));
+
+        // Now reset both account & global daily_budget to 0 (unlimited)
+        main_acc.daily_budget = 0;
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.daily_budget = 0;
+            cfg.cookies.main_cookies = vec![main_acc];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let cap_after = state
+            .budgets
+            .list_snapshots()
+            .into_iter()
+            .find(|s| s.account_name == quota_key)
+            .map(|s| s.daily_budget);
+        assert_eq!(
+            cap_after,
+            Some(0),
+            "sync_runtime_from_config must reset daily_budget back to 0 when cap is cleared"
+        );
+
+        // 2. D4-P2-1: Stopped/crashed external source plugin still inherits system.proxy
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let sources_dir = state.data_dir().join("plugins").join("sources");
+            std::fs::create_dir_all(&sources_dir).unwrap();
+            let bin_path = sources_dir.join("hexgate-source-customext");
+            std::fs::write(&bin_path, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            {
+                let mut cfg = state.config.write();
+                cfg.system.proxy = "http://127.0.0.1:7890".into();
+            }
+            let inst = PluginInstanceConfig {
+                id: "inst-customext-1".into(),
+                name: "CustomExt".into(),
+                plugin_type: "customext".into(),
+                category: String::new(),
+                enabled: true,
+                base_url: "https://indexer.example.org".into(),
+                ..Default::default()
+            };
+            let payload =
+                state.build_remote_plugin_instance_config_json(&inst, &inst.id, "customext");
+            assert_eq!(
+                payload["extra"]["proxy_url"].as_str(),
+                Some("http://127.0.0.1:7890"),
+                "stopped/crashed external source plugin must still inherit system.proxy via resolve_external_category, got: {payload}"
+            );
+        }
     }
 }

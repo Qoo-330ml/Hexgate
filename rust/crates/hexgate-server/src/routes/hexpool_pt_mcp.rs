@@ -4926,17 +4926,38 @@ fn effective_rss_url_for_instance(inst: &PluginInstanceConfig) -> (String, Strin
     (String::new(), "web".to_owned())
 }
 
-fn build_pt_rss_http_client(state: &AppState, inst: &PluginInstanceConfig) -> reqwest::Client {
-    let global_proxy = state.config.read().system.proxy.clone();
-    let proxy = {
-        let p = pt_extra_str(inst, "proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            let p2 = pt_extra_str(inst, "proxy");
-            if !p2.is_empty() { p2 } else { global_proxy }
-        }
+fn effective_proxy_for_pt_rss(
+    inst: &PluginInstanceConfig,
+    target_url: &str,
+    global_proxy: &str,
+) -> Option<String> {
+    let p = pt_extra_str(inst, "proxy_url");
+    if !p.is_empty() {
+        return Some(p);
+    }
+    let p2 = pt_extra_str(inst, "proxy");
+    if !p2.is_empty() {
+        return Some(p2);
+    }
+    let effective_target = if !target_url.trim().is_empty() {
+        target_url.trim()
+    } else {
+        inst.base_url.trim()
     };
+    if crate::state::is_private_or_local_base_url(effective_target) {
+        return Some("direct".to_owned());
+    }
+    let gp = global_proxy.trim();
+    (!gp.is_empty()).then(|| gp.to_owned())
+}
+
+fn build_pt_rss_http_client(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+    target_url: &str,
+) -> reqwest::Client {
+    let global_proxy = state.config.read().system.proxy.clone();
+    let effective_proxy = effective_proxy_for_pt_rss(inst, target_url, &global_proxy);
     let ua = pt_extra_str(inst, "user_agent");
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
     if inst.insecure_tls {
@@ -4945,19 +4966,7 @@ fn build_pt_rss_http_client(state: &AppState, inst: &PluginInstanceConfig) -> re
     if !ua.is_empty() {
         builder = builder.user_agent(ua);
     }
-    let p_trimmed = proxy.trim();
-    if !p_trimmed.is_empty() {
-        match p_trimmed.to_ascii_lowercase().as_str() {
-            "direct" | "none" | "off" => {
-                builder = builder.no_proxy();
-            }
-            _ => {
-                if let Ok(pr) = reqwest::Proxy::all(p_trimmed) {
-                    builder = builder.proxy(pr);
-                }
-            }
-        }
-    }
+    builder = hexgate_drivers::apply_optional_proxy(builder, effective_proxy.as_deref());
     builder.build().unwrap_or_default()
 }
 
@@ -5390,7 +5399,7 @@ async fn pt_rss_run(
             continue;
         }
 
-        let client = build_pt_rss_http_client(&state, inst);
+        let client = build_pt_rss_http_client(&state, inst, &rss_url);
         match fetch_pt_rss_feed(
             &client,
             &rss_url,
@@ -9347,6 +9356,17 @@ pub(crate) fn convert_source_payload_to_downloader_payload(
     Err(HexError::Parse(format!("{label}返回的种子载荷为空")))
 }
 
+fn effective_proxy_for_generic_torrent_fetch<'a>(
+    target_url: &str,
+    global_proxy: &'a str,
+) -> Option<&'a str> {
+    if crate::state::is_private_or_local_base_url(target_url) {
+        return Some("direct");
+    }
+    let gp = global_proxy.trim();
+    (!gp.is_empty()).then_some(gp)
+}
+
 async fn fetch_downloader_torrent_payload(
     state: &AppState,
     source_id: &str,
@@ -9423,15 +9443,8 @@ async fn fetch_downloader_torrent_payload(
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20));
-    if !global_proxy.is_empty()
-        && !matches!(
-            global_proxy.to_ascii_lowercase().as_str(),
-            "direct" | "none" | "off"
-        )
-        && let Ok(proxy) = reqwest::Proxy::all(&global_proxy)
-    {
-        builder = builder.proxy(proxy);
-    }
+    let eff_proxy = effective_proxy_for_generic_torrent_fetch(trimmed, &global_proxy);
+    builder = hexgate_drivers::apply_optional_proxy(builder, eff_proxy);
     let client = builder
         .build()
         .map_err(|e| HexError::Network(format!("构建下载种子 HTTP 客户端失败: {e}")))?;
@@ -20152,5 +20165,124 @@ function download(ctx) {
         assert_eq!(merged_state.sites["pt-site-a"].total_keepalives, 2);
         assert_eq!(merged_state.sites["pt-site-a"].last_keepalive_status, "ok");
         assert!(merged_state.sites.contains_key("pt-site-c"));
+    }
+
+    #[tokio::test]
+    async fn wave25_d2_pt_rss_and_generic_torrent_fetch_bypass_proxy_for_local_urls() {
+        let mut inst = PluginInstanceConfig {
+            id: "pt-local-rss".into(),
+            name: "LocalPT".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://public.pt.example".into(),
+            ..Default::default()
+        };
+
+        // 1. Local/private RSS URL must bypass global proxy with explicit "direct"
+        assert_eq!(
+            effective_proxy_for_pt_rss(
+                &inst,
+                "http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab",
+                "http://198.51.100.10:7890"
+            )
+            .as_deref(),
+            Some("direct")
+        );
+        assert_eq!(
+            effective_proxy_for_pt_rss(
+                &inst,
+                "http://192.168.1.50:8080/rss.xml",
+                "http://198.51.100.10:7890"
+            )
+            .as_deref(),
+            Some("direct")
+        );
+        // Public RSS URL inherits global proxy
+        assert_eq!(
+            effective_proxy_for_pt_rss(
+                &inst,
+                "https://tracker.example.com/rss.php",
+                "http://198.51.100.10:7890"
+            )
+            .as_deref(),
+            Some("http://198.51.100.10:7890")
+        );
+        // Instance-level proxy_url overrides local bypass when explicitly configured
+        inst.extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://10.0.0.2:7890".into()),
+        );
+        assert_eq!(
+            effective_proxy_for_pt_rss(
+                &inst,
+                "http://127.0.0.1:9117/rss",
+                "http://198.51.100.10:7890"
+            )
+            .as_deref(),
+            Some("http://10.0.0.2:7890")
+        );
+
+        // 2. Generic torrent fetch: private/local URLs force "direct", public respects global proxy & "direct"
+        assert_eq!(
+            effective_proxy_for_generic_torrent_fetch(
+                "http://127.0.0.1:8080/download.torrent",
+                "http://198.51.100.10:7890"
+            ),
+            Some("direct")
+        );
+        assert_eq!(
+            effective_proxy_for_generic_torrent_fetch(
+                "https://tracker.example.com/download.torrent",
+                "direct"
+            ),
+            Some("direct")
+        );
+        assert_eq!(
+            effective_proxy_for_generic_torrent_fetch(
+                "https://tracker.example.com/download.torrent",
+                "http://198.51.100.10:7890"
+            ),
+            Some("http://198.51.100.10:7890")
+        );
+
+        // 3. End-to-end check: fetching from localhost succeeds even with unreachable global proxy configured
+        let app = Router::new().route(
+            "/local.torrent",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(
+                        header::LOCATION,
+                        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                    )],
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, state, _, _) = setup_test_app().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "http://127.0.0.1:1".into();
+        }
+        let fetched = fetch_downloader_torrent_payload(
+            &state,
+            "",
+            "",
+            &format!("http://{addr}/local.torrent"),
+        )
+        .await
+        .expect("local torrent URL must bypass unreachable global system.proxy");
+        match fetched {
+            DownloaderFetchedPayload::Magnet { info_hash, .. } => {
+                assert_eq!(info_hash, "0123456789abcdef0123456789abcdef01234567");
+            }
+            _ => panic!("expected Magnet redirect"),
+        }
     }
 }

@@ -4881,8 +4881,8 @@ fn inject_system_proxy_into_action_params(state: &AppState, plugin_id: &str, par
     }
     let is_source = state
         .plugin_host
-        .get_running_plugin(plugin_id)
-        .is_some_and(|s| s.category.eq_ignore_ascii_case("source"))
+        .resolve_external_category(plugin_id)
+        .is_some_and(|c| c.eq_ignore_ascii_case("source"))
         || infer_plugin_category(plugin_id) == "source";
     if !is_source {
         return;
@@ -15664,5 +15664,37 @@ srv.serve_forever()
             .get("pt-apikey-only")
             .expect("pt-apikey-only persisted after checkin");
         assert_eq!(rec_ck.last_checkin_status, "no_cookie");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave25_d4_inject_system_proxy_resolves_stopped_external_source_plugin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, state, _, _) = test_app_and_token().await;
+        let sources_dir = state.data_dir().join("plugins").join("sources");
+        std::fs::create_dir_all(&sources_dir).unwrap();
+        let bin_path = sources_dir.join("hexgate-source-extsrc");
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "http://127.0.0.1:7890".into();
+        }
+
+        let mut params = json!({ "base_url": "https://ext.example.org" });
+        inject_system_proxy_into_action_params(&state, "extsrc", &mut params);
+        assert_eq!(
+            params["proxy_url"].as_str(),
+            Some("http://127.0.0.1:7890"),
+            "stopped external source plugin must receive system.proxy injection, got: {params}"
+        );
+        assert_eq!(params["_proxy_source"].as_str(), Some("system"));
+
+        // Private/local base_url must still skip system.proxy injection
+        let mut local_params = json!({ "base_url": "http://127.0.0.1:9117" });
+        inject_system_proxy_into_action_params(&state, "extsrc", &mut local_params);
+        assert!(local_params.get("proxy_url").is_none());
     }
 }

@@ -3974,6 +3974,7 @@ impl EconomyService {
                 true
             };
             if emby_ok {
+                let mut concurrent_non_grace_ban: Option<String> = None;
                 match self.store.begin_immediate().await {
                     Ok(mut unban_tx) => {
                         let cleared = sqlx::query(
@@ -4018,7 +4019,21 @@ impl EconomyService {
                                     }
                                 }
                             }
-                            Ok(_) => {}
+                            Ok(_) => {
+                                // D5-P2-1: If a concurrent non-grace ban (e.g. admin_manual /
+                                // risk_* / refund_revoked) replaced the grace ban during Emby I/O,
+                                // detect it inside the transaction and re-disable Emby immediately.
+                                let active_other: Option<String> = sqlx::query_scalar(
+                                    "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 AND reason != ? LIMIT 1",
+                                )
+                                .bind(uid)
+                                .bind(BAN_REASON_EXPIRED_GRACE)
+                                .fetch_optional(&mut *unban_tx)
+                                .await
+                                .ok()
+                                .flatten();
+                                concurrent_non_grace_ban = active_other;
+                            }
                             Err(e) => {
                                 tracing::warn!(
                                     order_id = %order_id,
@@ -4037,6 +4052,18 @@ impl EconomyService {
                             "on_order_fulfilled failed to begin immediate transaction for residual grace unban; continuing cashback/invite settlement"
                         );
                     }
+                }
+                if let Some(other_reason) = concurrent_non_grace_ban
+                    && let Some(client) = self.emby_client()
+                    && let Err(e) = client.set_user_disabled(uid, true).await
+                {
+                    tracing::warn!(
+                        order_id = %order_id,
+                        emby_user_id = %uid,
+                        active_ban_reason = %other_reason,
+                        error = %e,
+                        "on_order_fulfilled failed to re-disable Emby user after concurrent non-grace ban escalation"
+                    );
                 }
             }
         }
@@ -9385,6 +9412,176 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(manual_active, 1);
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave25_d5_on_order_fulfilled_redisables_emby_on_concurrent_non_grace_escalation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let store_srv = store.clone();
+        let policy_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_srv = policy_calls.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = store_srv.clone();
+                let calls = calls_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_part = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                        .unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let uid = path
+                        .strip_prefix("/Users/")
+                        .and_then(|s| s.split('/').next())
+                        .and_then(|s| s.split('?').next())
+                        .unwrap_or("")
+                        .to_owned();
+                    let (status, body) =
+                        if first_line.starts_with("POST ") && path.contains("/Policy") {
+                            let is_disabled = serde_json::from_str::<serde_json::Value>(&body_part)
+                                .ok()
+                                .and_then(|v| v.get("IsDisabled").and_then(|b| b.as_bool()))
+                                .unwrap_or(false);
+                            calls.lock().unwrap().push((uid.clone(), is_disabled));
+                            if uid == "u-race-esc" && !is_disabled {
+                                // Simulate concurrent admin_manual ban escalation right as Emby
+                                // enable completes, before unban_tx executes.
+                                let ts = Utc::now().to_rfc3339();
+                                let _ = sqlx::query(
+                                    "UPDATE emby_user_ban_states SET reason = 'admin_manual', active = 1, cleared_at = NULL, updated_at = ? WHERE emby_user_id = 'u-race-esc'",
+                                )
+                                .bind(&ts)
+                                .execute(st.pool())
+                                .await;
+                            }
+                            ("204 No Content", "")
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"Id":"u-race-esc","Policy":{"IsDisabled":true}}"#,
+                            )
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let eco = EconomyService::with_emby(
+            store.clone(),
+            EmbyConfig {
+                url: format!("http://{addr}"),
+                api_key: "test-key".into(),
+                ..Default::default()
+            },
+        );
+        eco.save_economy_settings(&EconomySettings {
+            enabled: true,
+            points_per_yuan: 10,
+            cashback_rate_pct: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        eco.ensure_user_account("u-race-esc", "race_esc")
+            .await
+            .unwrap();
+        let now_iso = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = 0, updated_at = ? WHERE emby_user_id = 'u-race-esc'",
+        )
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('u-race-esc', 'race_esc', ?, 1, 'grace', ?, ?, NULL)",
+        )
+        .bind(BAN_REASON_EXPIRED_GRACE)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let res = eco
+            .on_order_fulfilled("ord-w25-race", "u-race-esc", "race_esc", 10_000)
+            .await
+            .unwrap();
+        assert!(!res.auto_unbanned);
+
+        let (enabled,): (bool,) = sqlx::query_as(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'u-race-esc'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!enabled, "local account must stay disabled");
+
+        let (reason, active): (String, i64) = sqlx::query_as(
+            "SELECT reason, active FROM emby_user_ban_states WHERE emby_user_id = 'u-race-esc'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(reason, "admin_manual");
+        assert_eq!(active, 1);
+
+        let calls = policy_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("u-race-esc".to_owned(), false),
+                ("u-race-esc".to_owned(), true),
+            ],
+            "must re-disable Emby immediately after concurrent non-grace ban escalation"
+        );
 
         mock_server.abort();
     }

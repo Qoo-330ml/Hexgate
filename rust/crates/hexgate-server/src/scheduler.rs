@@ -7677,6 +7677,8 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 expected_name: &str,
                 candidate_title: &str,
                 submitted_at: i64,
+                pre_existing_hashes: &HashSet<String>,
+                already_exists: bool,
             ) -> Option<String> {
                 let norm_expected = expected_name.trim().to_ascii_lowercase();
                 let norm_title = candidate_title.trim().to_ascii_lowercase();
@@ -7688,6 +7690,14 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         task.hash.trim()
                     };
                     if eff_hash.is_empty() {
+                        continue;
+                    }
+                    let eff_hash_lc = eff_hash.to_ascii_lowercase();
+                    let is_pre_existing = pre_existing_hashes.contains(&eff_hash_lc);
+                    // D3-P1-2: When our submit created a new torrent (`!already_exists`), strictly
+                    // exclude every hash that was already present in the downloader beforehand so
+                    // we can never hijack an unrelated trial/subscription torrent.
+                    if !already_exists && is_pre_existing {
                         continue;
                     }
                     if task.added_at > 0 && task.added_at < submitted_at - 60 {
@@ -7715,18 +7725,26 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                 || norm_title.contains(&task_name_lc)));
                     let recent = task.added_at >= submitted_at - 10;
 
-                    if !(has_trial_tag || name_matches || (has_hexgate_tag && recent)) {
+                    if already_exists {
+                        // Existing torrent must match by name; never guess solely by tags.
+                        if !name_matches {
+                            continue;
+                        }
+                    } else if !(name_matches || (has_trial_tag && recent)) {
                         continue;
                     }
                     let mut score = 0u8;
-                    if has_trial_tag {
-                        score += 4;
+                    if name_matches {
+                        score += 6;
                     }
-                    if has_hexgate_tag {
+                    if !is_pre_existing {
+                        score += 3;
+                    }
+                    if has_trial_tag {
                         score += 2;
                     }
-                    if name_matches {
-                        score += 3;
+                    if has_hexgate_tag {
+                        score += 1;
                     }
                     if recent {
                         score += 1;
@@ -7776,6 +7794,20 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 paused: paused_for_selection,
                 ..Default::default()
             };
+            let pre_existing_hashes: HashSet<String> = dl
+                .list_tasks()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|t| {
+                    let h = if !t.info_hash.trim().is_empty() {
+                        t.info_hash.trim()
+                    } else {
+                        t.hash.trim()
+                    };
+                    (!h.is_empty()).then(|| h.to_ascii_lowercase())
+                })
+                .collect();
             let submitted_at = Utc::now().timestamp();
 
             let (sub_res, payload_hash) = if download_url
@@ -7840,6 +7872,8 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                             &sub_res.name,
                             &candidate_title,
                             submitted_at,
+                            &pre_existing_hashes,
+                            already_exists,
                         )
                     {
                         hash = found;
@@ -8055,8 +8089,36 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
             let dl = resolve_downloader(&state, &downloader_id).ok_or_else(|| {
                 HexError::NotFound(format!("downloader not found: {downloader_id}"))
             })?;
-            let _ = dl.set_file_selection(&info_hash, &selected).await?;
-            Ok(())
+            let selected_set: HashSet<usize> = selected.iter().copied().collect();
+            let mut last_err: Option<String> = None;
+            for attempt in 0..5usize {
+                match dl.set_file_selection(&info_hash, &selected).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        if let Ok(Some(detail)) =
+                            dl.get_task_detail(&info_hash, true, false, false).await
+                            && !detail.files.is_empty()
+                            && detail
+                                .files
+                                .iter()
+                                .all(|f| f.selected == selected_set.contains(&f.index))
+                        {
+                            return Ok(());
+                        }
+                        last_err = Some("set_file_selection returned false".into());
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                    }
+                }
+                if attempt < 4 {
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                }
+            }
+            Err(HexError::Other(format!(
+                "trial torrent file selection failed for {info_hash} on {downloader_id}: {}",
+                last_err.unwrap_or_else(|| "selection unconfirmed".into())
+            )))
         })
     }
 
@@ -12730,6 +12792,12 @@ async fn cleanup_caches_and_strm_for_purged_deletion(
                 .delete_remote_file_by_remote_id(drv_key, item.remote_file_id.trim())
                 .await;
         }
+    }
+    if !item.remote_file_id.trim().is_empty() {
+        let _ = state
+            .store
+            .delete_file_by_fid(item.remote_file_id.trim())
+            .await;
     }
 
     // 3. Remove associated local `.strm` (or explicitly targeted local) files under strict safe-deletion guardrails.
@@ -22891,6 +22959,19 @@ mod tests {
                     .unwrap()
                     .push((url.to_owned(), opts.clone()));
                 let ih = if self.return_empty_hash.load(Ordering::SeqCst) {
+                    let mut guard = self.tasks.lock().unwrap();
+                    if guard.is_empty() {
+                        let recovered_hash = "fedcba9876543210fedcba9876543210fedcba98";
+                        guard.push(hexgate_sources::DownloaderTask {
+                            hash: recovered_hash.into(),
+                            info_hash: recovered_hash.into(),
+                            name: "RecoveredTrialShow".into(),
+                            tags: vec!["Hexgate".into(), "trial".into()],
+                            category: "hexgate".into(),
+                            added_at: Utc::now().timestamp(),
+                            ..Default::default()
+                        });
+                    }
                     String::new()
                 } else {
                     hexgate_sources::extract_magnet_info_hash(url).unwrap_or_default()
@@ -23023,20 +23104,13 @@ mod tests {
         );
         assert!(deleted.lock().unwrap().is_empty());
 
-        // 4. Empty info_hash returned by downloader is recovered via list_tasks() polling.
+        // 4. Empty info_hash returned by downloader is recovered via list_tasks() polling
+        //    (task appears in downloader AFTER submit, not in pre-existing snapshot).
         resumed.lock().unwrap().clear();
+        tasks.lock().unwrap().clear();
         already_exists.store(false, Ordering::SeqCst);
         return_empty_hash.store(true, Ordering::SeqCst);
         let recovered_hash = "fedcba9876543210fedcba9876543210fedcba98";
-        tasks.lock().unwrap().push(hexgate_sources::DownloaderTask {
-            hash: recovered_hash.into(),
-            info_hash: recovered_hash.into(),
-            name: "RecoveredTrialShow".into(),
-            tags: vec!["Hexgate".into(), "trial".into()],
-            category: "hexgate".into(),
-            added_at: Utc::now().timestamp(),
-            ..Default::default()
-        });
         let cand_no_hash = ResourceCandidateRow {
             title: "RecoveredTrialShow".into(),
             download_url: "magnet:?dn=RecoveredTrialShow".into(),
@@ -23190,6 +23264,219 @@ mod tests {
         assert!(
             !rows.contains(&(999999, 1, 99)),
             "genuinely stale episode row must be pruned on full sync; rows={rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave25_d3_trial_hash_excludes_preexisting_and_apply_selection_rejects_false() {
+        use hexgate_sources::{
+            downloaders::SubmitTorrentResult, AddTorrentOptions, DownloaderClient, DownloaderFile,
+            DownloaderTask,
+        };
+        use hexgate_subscription::orchestrator::PtDeliveryBackend;
+
+        struct PreExistingMockDl {
+            tasks: Arc<parking_lot::Mutex<Vec<DownloaderTask>>>,
+            selection_ok: std::sync::atomic::AtomicBool,
+            select_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl DownloaderClient for PreExistingMockDl {
+            fn id(&self) -> &str {
+                "dl-w25-trial"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> hexgate_core::Result<Vec<DownloaderTask>> {
+                Ok(self.tasks.lock().clone())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn get_task_detail(
+                &self,
+                _hash: &str,
+                _include_files: bool,
+                _include_trackers: bool,
+                _include_peers: bool,
+            ) -> hexgate_core::Result<Option<DownloaderTask>> {
+                Ok(Some(DownloaderTask {
+                    hash: "new-trial-hash".into(),
+                    info_hash: "new-trial-hash".into(),
+                    files: vec![
+                        DownloaderFile {
+                            index: 0,
+                            name: "S01E01.mkv".into(),
+                            size: 1_000_000,
+                            progress: 0.0,
+                            priority: 1,
+                            selected: true,
+                        },
+                        DownloaderFile {
+                            index: 1,
+                            name: "S01E02.mkv".into(),
+                            size: 1_000_000,
+                            progress: 0.0,
+                            priority: 1,
+                            selected: true,
+                        },
+                    ],
+                    ..Default::default()
+                }))
+            }
+            async fn add_url_with_options(
+                &self,
+                _url: &str,
+                _opts: &AddTorrentOptions,
+            ) -> hexgate_core::Result<SubmitTorrentResult> {
+                // Simulate qBittorrent returning empty info_hash with no new task visible yet
+                Ok(SubmitTorrentResult {
+                    info_hash: String::new(),
+                    name: String::new(),
+                    already_exists: false,
+                })
+            }
+            async fn add_torrent_bytes(
+                &self,
+                _bytes: &[u8],
+                _opts: &AddTorrentOptions,
+            ) -> hexgate_core::Result<SubmitTorrentResult> {
+                Ok(SubmitTorrentResult {
+                    info_hash: String::new(),
+                    name: String::new(),
+                    already_exists: false,
+                })
+            }
+            async fn set_file_selection(
+                &self,
+                _hash: &str,
+                _selected_indices: &[usize],
+            ) -> hexgate_core::Result<bool> {
+                self.select_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(self.selection_ok.load(std::sync::atomic::Ordering::SeqCst))
+            }
+            async fn pause(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                _hashes: &[String],
+                _delete_files: bool,
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let now_ts = Utc::now().timestamp();
+        let mock_dl = Arc::new(PreExistingMockDl {
+            tasks: Arc::new(parking_lot::Mutex::new(vec![DownloaderTask {
+                hash: "unrelated-preexisting-trial".into(),
+                info_hash: "unrelated-preexisting-trial".into(),
+                name: "Unrelated.Other.Show.S01".into(),
+                category: "hexgate".into(),
+                tags: vec!["Hexgate".into(), "trial".into()],
+                added_at: now_ts,
+                ..Default::default()
+            }])),
+            selection_ok: std::sync::atomic::AtomicBool::new(false),
+            select_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        state
+            .downloaders
+            .insert("dl-w25-trial".into(), mock_dl.clone());
+
+        let backend = ServerPtDeliveryBackend {
+            state: state.clone(),
+        };
+        let cand = hexgate_db::ResourceCandidateRow {
+            title: "Brand.New.Target.Show.S01".into(),
+            download_url: "magnet:?xt=urn:btmh:unknown".into(),
+            ..Default::default()
+        };
+
+        // 1. D3-P1-2: Pre-existing unrelated trial torrent must NEVER be hijacked as our new hash!
+        let submit = backend
+            .add_trial_torrent("dl-w25-trial", &cand, &[], 0)
+            .await
+            .unwrap();
+        assert!(
+            submit.info_hash.is_empty(),
+            "pre-existing unrelated trial torrent must be excluded; got: {}",
+            submit.info_hash
+        );
+
+        // 2. D3-P1-3: apply_trial_file_selection must return Err when set_file_selection returns false
+        let sel_err = backend
+            .apply_trial_file_selection("dl-w25-trial", "new-trial-hash", &[0])
+            .await;
+        assert!(
+            sel_err.is_err(),
+            "apply_trial_file_selection must return Err on Ok(false)"
+        );
+        assert_eq!(
+            mock_dl
+                .select_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "apply_trial_file_selection must retry up to 5 times"
+        );
+
+        // 3. D1-P2-2: delayed purge cleanup cleans `files` table by `remote_file_id` even on pure pickcode
+        state
+            .store
+            .upsert_file(&hexgate_db::FileRow {
+                fid: "fid-delayed-pc-1".into(),
+                name: "DelayedPurePickCode.mkv".into(),
+                path: "/Movies/DelayedPurePickCode.mkv".into(),
+                pick_code: "pc_delayed_1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let cfg = state.config.read().clone();
+        let item = hexgate_db::PendingDeletionRow {
+            id: 1,
+            source: "emby_webhook".into(),
+            driver_name: "open_primary".into(),
+            remote_file_id: "fid-delayed-pc-1".into(),
+            remote_path: "pickcode:pc_delayed_1".into(),
+            local_path: String::new(),
+            size_bytes: 0,
+            reason: "emby_delete".into(),
+            status: "purged".into(),
+            purge_after: String::new(),
+            error_message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let _ = cleanup_caches_and_strm_for_purged_deletion(&state, &cfg, &item, &[]).await;
+        assert!(
+            state
+                .store
+                .get_file_by_path("/Movies/DelayedPurePickCode.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "delayed purge must clean `files` table by remote_file_id for pure pickcode deletions"
         );
     }
 }

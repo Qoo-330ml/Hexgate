@@ -5028,12 +5028,16 @@ async fn submit_links(
                 ..Default::default()
             };
 
+            let mut torrent_name_hint = hint.title.clone();
             let submit_res = if dl_url.to_ascii_lowercase().starts_with("magnet:?") {
                 dl.add_url_with_options(&dl_url, &opts).await
             } else {
                 match fetch_torrent_payload_bytes(&state, "", "", &dl_url).await {
                     Ok(FetchedTorrentPayload::Torrent { bytes, meta }) => {
                         info_hash = meta.info_hash.to_ascii_lowercase();
+                        if !meta.name.trim().is_empty() {
+                            torrent_name_hint = meta.name.clone();
+                        }
                         match dl.add_torrent_bytes(&bytes, &opts).await {
                             Ok(r) => Ok(r),
                             Err(HexError::Unsupported(_))
@@ -5056,20 +5060,33 @@ async fn submit_links(
 
             match submit_res {
                 Ok(res) => {
-                    if !res.info_hash.trim().is_empty() {
-                        info_hash = res.info_hash.trim().to_ascii_lowercase();
-                    } else if info_hash.is_empty()
-                        && let Some(ih) = extract_magnet_info_hash(&dl_url)
-                    {
-                        info_hash = ih.to_ascii_lowercase();
+                    let name_hints: Vec<&str> = [res.name.as_str(), torrent_name_hint.as_str()]
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    let resolved_hash = resolve_submitted_torrent_hash(
+                        &dl,
+                        &res.info_hash,
+                        &info_hash,
+                        &dl_url,
+                        None,
+                        &name_hints,
+                    )
+                    .await;
+                    if !resolved_hash.is_empty() {
+                        info_hash = resolved_hash;
                     }
-                    if !selected_file_indices.is_empty() && !info_hash.is_empty() {
-                        let _ = dl
-                            .set_file_selection(&info_hash, &selected_file_indices)
-                            .await;
-                        if !req.paused {
-                            let _ = dl.resume(std::slice::from_ref(&info_hash)).await;
-                        }
+                    if !selected_file_indices.is_empty()
+                        && let Err(err_msg) = apply_pt_file_selection_with_retry(
+                            &dl,
+                            &info_hash,
+                            &selected_file_indices,
+                            res.already_exists,
+                            !req.paused,
+                        )
+                        .await
+                    {
+                        return api_err(StatusCode::BAD_GATEWAY, err_msg);
                     }
                     // P0-5 + P1-25: Register downloader media hint instead of pre-enqueueing a
                     // `snapshot_id == 0` pipeline job before BT download completes!
@@ -14851,6 +14868,11 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             batch.remote_path.clone()
         };
 
+        let per_unit_part_followup: HashMap<i64, bool> = per_wanted_part_state
+            .iter()
+            .map(|(&wid, (_, followup_pending, _))| (wid, *followup_pending))
+            .collect();
+
         let input = DeliveryDispatchRecordInput {
             subscription_id: sub_id,
             units: batch.units.clone(),
@@ -14877,6 +14899,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             owned_by_hexgate: Some(batch.owned_by_hexgate),
             active_part_nums: Vec::new(),
             part_followup_pending: any_followup_pending,
+            per_unit_part_followup,
             create_pipeline_job_for_cloud: is_instant_cloud && batch.snapshot_id > 0,
         };
         match orchestrator
@@ -22687,6 +22710,48 @@ mod tests {
             deleted,
             vec![(vec![partial_hash], true)],
             "newly added paused torrent (!already_exists) must be cleaned up via delete(hash, true)"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave25_d3_link_submit_selection_failure_never_resumes_and_cleans_owned_torrent() {
+        let (_dir, state, app, token) = setup().await;
+        let dl = Arc::new(Wave24MockDownloader::new("dl-w25-link", false, true));
+        state.downloaders.insert("dl-w25-link".into(), dl.clone());
+
+        let hash = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&dn=Wave25SeasonPack");
+
+        let (st, resp) = call_api(
+            &app,
+            "POST",
+            "/api/link/submit",
+            &token,
+            Some(json!({
+                "input": magnet,
+                "target": "downloader",
+                "downloader_id": "dl-w25-link",
+                "paused": false,
+                "selected_file_indices": [0, 2]
+            })),
+        )
+        .await;
+        assert!(
+            !st.is_success(),
+            "link submit must fail when selective file selection fails, got: st={st} resp={resp}"
+        );
+        assert!(
+            dl.resumed.lock().unwrap().is_empty(),
+            "link submit must NEVER resume torrent when selection fails"
+        );
+        assert_eq!(
+            *dl.deleted.lock().unwrap(),
+            vec![(vec![hash.to_owned()], true)],
+            "link submit must clean up newly added paused torrent on selection failure"
+        );
+        assert!(
+            dl.select_calls.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+            "link submit must retry set_file_selection"
         );
     }
 }

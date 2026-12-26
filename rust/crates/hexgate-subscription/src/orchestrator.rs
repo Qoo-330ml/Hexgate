@@ -1384,6 +1384,11 @@ pub struct DeliveryDispatchRecordInput {
     pub active_part_nums: Vec<i32>,
     #[serde(default)]
     pub part_followup_pending: bool,
+    /// Per-wanted-unit part-followup flag keyed by `wanted.id`. When non-empty, overrides the
+    /// batch-level `part_followup_pending` flag per unit so mixed batches containing both
+    /// variety part-followup units and upgrade units preserve `overwrite_existing` for upgrades.
+    #[serde(default)]
+    pub per_unit_part_followup: HashMap<i64, bool>,
     /// Create a locked [`MediaPipelineJobRow`] immediately for instant cloud transfers (`cloud_share` / `hexpool_rapid`).
     #[serde(default = "default_true_bool")]
     pub create_pipeline_job_for_cloud: bool,
@@ -1818,6 +1823,21 @@ impl PostDeliveryOrchestrator {
             prev_sels.push(prev_sel);
         }
 
+        let resolve_unit_followup =
+            |wanted_id: i64, prev_sel: &WantedSelectionState| -> bool {
+                if !input.per_unit_part_followup.is_empty() {
+                    input
+                        .per_unit_part_followup
+                        .get(&wanted_id)
+                        .copied()
+                        .unwrap_or(false)
+                } else if input.part_followup_pending || !input.active_part_nums.is_empty() {
+                    input.part_followup_pending
+                } else {
+                    prev_sel.part_followup_pending
+                }
+            };
+
         let batch_has_non_followup_upgrade =
             if matched_units.is_empty() && input.per_unit_upgrade.is_empty() {
                 input.is_upgrade && !input.part_followup_pending
@@ -1827,13 +1847,7 @@ impl PostDeliveryOrchestrator {
                     .zip(prev_sels.iter())
                     .any(|(u, prev_sel)| {
                         let (unit_is_upgrade, _, _, _) = resolve_unit_upgrade(u.id);
-                        let unit_followup = if input.part_followup_pending
-                            || !input.active_part_nums.is_empty()
-                        {
-                            input.part_followup_pending
-                        } else {
-                            prev_sel.part_followup_pending
-                        };
+                        let unit_followup = resolve_unit_followup(u.id, prev_sel);
                         unit_is_upgrade && !unit_followup
                     })
             };
@@ -1870,13 +1884,14 @@ impl PostDeliveryOrchestrator {
         for (mut u, prev_sel) in matched_units.into_iter().zip(prev_sels) {
             let (unit_is_upgrade, unit_from_storage, unit_from_path, unit_from_quality) =
                 resolve_unit_upgrade(u.id);
+            let unit_followup = resolve_unit_followup(u.id, &prev_sel);
             let prev_path = u.current_file_path.clone();
             let prev_storage = u.current_storage_id.clone();
 
             u.status = wanted_status.clone();
             u.active_info_hash = active_marker.clone();
             u.current_storage_id = target_storage.clone();
-            if !input.remote_path.trim().is_empty() && !unit_is_upgrade {
+            if !input.remote_path.trim().is_empty() && !unit_is_upgrade && !unit_followup {
                 u.current_file_path = input.remote_path.trim().to_owned();
             }
             u.search_attempts += 1;
@@ -1930,7 +1945,13 @@ impl PostDeliveryOrchestrator {
             } else if input.target_quality.is_some() && next_sel.current_quality.is_none() {
                 next_sel.current_quality = input.target_quality.clone();
             }
-            if input.part_followup_pending || !input.active_part_nums.is_empty() {
+            if !input.per_unit_part_followup.is_empty() {
+                next_sel.part_followup_pending = unit_followup;
+                if unit_followup && !input.active_part_nums.is_empty() {
+                    next_sel.active_part_nums =
+                        merge_unique_parts(&next_sel.active_part_nums, &input.active_part_nums);
+                }
+            } else if input.part_followup_pending || !input.active_part_nums.is_empty() {
                 next_sel.part_followup_pending = input.part_followup_pending;
                 next_sel.active_part_nums =
                     merge_unique_parts(&next_sel.active_part_nums, &input.active_part_nums);
@@ -2866,13 +2887,36 @@ impl PostDeliveryOrchestrator {
                 .await
             {
                 Ok(res) if !res.info_hash.trim().is_empty() => res,
-                _ => return Ok(false),
+                Ok(_) => {
+                    tracing::warn!(
+                        subscription_id = sub.id,
+                        candidate_title = %alt.title,
+                        "parallel trial replacement returned empty info_hash; trying next candidate"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        subscription_id = sub.id,
+                        candidate_title = %alt.title,
+                        error = %err,
+                        "parallel trial replacement submit failed; trying next candidate"
+                    );
+                    continue;
+                }
             };
             let new_hash = submit_res.info_hash.trim().to_ascii_lowercase();
             // D3-P2-2: Guard against submitting a trial whose resolved info_hash matches the
-            // stalled original torrent (avoid creating a duplicate trial row or deleting orig).
+            // stalled original torrent; continue trying subsequent ranked candidates instead of
+            // aborting replacement.
             if !new_hash.is_empty() && new_hash.eq_ignore_ascii_case(&old_att.info_hash) {
-                return Ok(false);
+                tracing::warn!(
+                    subscription_id = sub.id,
+                    info_hash = %new_hash,
+                    candidate_title = %alt.title,
+                    "parallel trial replacement resolved to stalled original info_hash; skipping to next candidate"
+                );
+                continue;
             }
 
             if selected_files.is_empty()
@@ -2880,18 +2924,67 @@ impl PostDeliveryOrchestrator {
                     .get_torrent(&old_att.downloader_id, &new_hash, true)
                     .await
                 && !task.files.is_empty()
-                && let Ok(plan) =
-                    select_pt_torrent_files_for_wanted(&media, &seasons, &units, &task.files)
-                && !plan.selected_file_indexes.is_empty()
             {
-                let _ = backend
-                    .apply_trial_file_selection(
-                        &old_att.downloader_id,
-                        &new_hash,
-                        &plan.selected_file_indexes,
-                    )
-                    .await;
-                selected_files = plan.selected_file_indexes;
+                let live_has_video = task.files.iter().any(|f| is_video_file(&f.name));
+                let live_selected =
+                    select_pt_torrent_files_for_wanted(&media, &seasons, &units, &task.files)
+                        .ok()
+                        .map(|plan| plan.selected_file_indexes)
+                        .unwrap_or_default();
+                if live_has_video && live_selected.is_empty() {
+                    let _ = self
+                        .store
+                        .record_subscription_activity(&SubscriptionActivityRow {
+                            subscription_id: sub.id,
+                            event_type: "pt_file_mismatch".into(),
+                            summary: format!(
+                                "并行试用候选实时元数据含视频文件（共 {} 个）但挑集结果为空，已清理并跳过：{}",
+                                task.files.len(),
+                                alt.title
+                            ),
+                            ..Default::default()
+                        })
+                        .await;
+                    if !submit_res.already_exists {
+                        let _ = backend
+                            .delete_tasks(
+                                &old_att.downloader_id,
+                                std::slice::from_ref(&new_hash),
+                                true,
+                            )
+                            .await;
+                    }
+                    continue;
+                }
+                if !live_selected.is_empty() {
+                    if let Err(err) = backend
+                        .apply_trial_file_selection(
+                            &old_att.downloader_id,
+                            &new_hash,
+                            &live_selected,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            subscription_id = sub.id,
+                            info_hash = %new_hash,
+                            candidate_title = %alt.title,
+                            error = %err,
+                            "parallel trial post-submit file selection failed; cleaning up owned torrent and trying next candidate"
+                        );
+                        if !submit_res.already_exists {
+                            let _ = backend
+                                .delete_tasks(
+                                    &old_att.downloader_id,
+                                    std::slice::from_ref(&new_hash),
+                                    true,
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
+                    selected_files = live_selected;
+                }
             }
             let selected_files_json =
                 serde_json::to_string(&selected_files).unwrap_or_else(|_| "[]".into());
@@ -3420,15 +3513,16 @@ impl PostDeliveryOrchestrator {
         self.store.save_subscription_attempt(att).await?;
 
         for mut u in active_units {
-            u.status = "organizing".into();
-            u.current_storage_id = target_storage.clone();
-            if !outcome.remote_path.is_empty() {
-                u.current_file_path = outcome.remote_path.clone();
-            }
-            self.store.upsert_wanted_item(&u).await?;
             let mut sel = load_wanted_selection_state(&self.store, u.id)
                 .await?
                 .unwrap_or_default();
+            u.status = "organizing".into();
+            u.current_storage_id = target_storage.clone();
+            if !outcome.remote_path.is_empty() && !sel.upgrade_pending && !sel.part_followup_pending
+            {
+                u.current_file_path = outcome.remote_path.clone();
+            }
+            self.store.upsert_wanted_item(&u).await?;
             sel.active_attempt_id = Some(att.id);
             sel.pipeline_job_id = Some(job_id);
             save_wanted_selection_state(&self.store, u.id, Some(&sel)).await?;
@@ -9980,5 +10074,544 @@ mod tests {
                 .status,
             "active"
         );
+    }
+
+    #[tokio::test]
+    async fn wave25_d3_mixed_followup_and_upgrade_preserves_overwrite_and_library_paths() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 25001,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Mixed Show".into(),
+                original_title: "Mixed Show".into(),
+                year: 2025,
+                status: "Returning Series".into(),
+                release_date: "2025-01-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "episode".into(),
+                season_number: 1,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2025-01-01".into(),
+                status: "fulfilled".into(),
+                search_attempts: 0,
+                current_file_path: "/Media/TV/Mixed Show/S01E01.Part1.mkv".into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "episode".into(),
+                season_number: 1,
+                episode_number: 2,
+                in_scope: true,
+                air_date: "2025-01-08".into(),
+                status: "fulfilled".into(),
+                search_attempts: 0,
+                current_file_path: "/Media/TV/Mixed Show/S01E02.1080p.mkv".into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let seeded = store.list_wanted_items(sub_id).await.unwrap();
+        let e1_id = seeded
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 1)
+            .unwrap()
+            .id;
+        let e2_id = seeded
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 2)
+            .unwrap()
+            .id;
+
+        let mut per_unit_upgrade = HashMap::new();
+        per_unit_upgrade.insert(
+            e2_id,
+            UnitUpgradeMeta {
+                is_upgrade: true,
+                upgrade_from_storage_id: "115-main".into(),
+                upgrade_from_file_path: "/Media/TV/Mixed Show/S01E02.1080p.mkv".into(),
+                upgrade_from_quality: None,
+            },
+        );
+        let mut per_unit_part_followup = HashMap::new();
+        per_unit_part_followup.insert(e1_id, true);
+        per_unit_part_followup.insert(e2_id, false);
+
+        let rec = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    units: vec![(1, 1), (1, 2)],
+                    wanted_ids: vec![e1_id, e2_id],
+                    delivery_channel: "cloud_share".into(),
+                    candidate_fingerprint: "fp-w25-mix".into(),
+                    target_storage_id: "115-main".into(),
+                    remote_path: "/HexGate收件箱/batch_1".into(),
+                    is_upgrade: true,
+                    per_unit_upgrade,
+                    part_followup_pending: true,
+                    per_unit_part_followup,
+                    active_part_nums: vec![2],
+                    create_pipeline_job_for_cloud: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
+        let job = store
+            .get_media_pipeline_job(rec.pipeline_job_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            job.overwrite_existing,
+            "mixed batch containing both a followup unit and an upgrade unit must preserve overwrite_existing=true"
+        );
+
+        let items = store.list_wanted_items(sub_id).await.unwrap();
+        let w1 = items.iter().find(|w| w.id == e1_id).unwrap();
+        let w2 = items.iter().find(|w| w.id == e2_id).unwrap();
+        assert_eq!(
+            w1.current_file_path, "/Media/TV/Mixed Show/S01E01.Part1.mkv",
+            "followup unit must preserve existing library file path rather than inbox dir"
+        );
+        assert_eq!(
+            w2.current_file_path, "/Media/TV/Mixed Show/S01E02.1080p.mkv",
+            "upgrade unit must preserve existing library file path rather than inbox dir"
+        );
+
+        let sel1 = load_wanted_selection_state(&store, e1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let sel2 = load_wanted_selection_state(&store, e2_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sel1.part_followup_pending);
+        assert!(!sel2.part_followup_pending);
+        assert!(sel2.upgrade_pending);
+
+        // Also verify handle_completed_pt_attempt preserves current_file_path for upgrade/followup
+        let pt_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                units_json: serde_json::to_string(&vec![e1_id, e2_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "pt_done_hash_w25".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        struct CompletedPtBackend;
+        #[async_trait]
+        impl PtDeliveryBackend for CompletedPtBackend {
+            async fn get_torrent(
+                &self,
+                _: &str,
+                hash: &str,
+                _: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(Some(PtTorrentStatus {
+                    info_hash: hash.to_owned(),
+                    state: "uploading".into(),
+                    progress: 1.0,
+                    save_path: "/downloads/show".into(),
+                    ..Default::default()
+                }))
+            }
+            async fn add_trial_torrent(
+                &self,
+                _: &str,
+                _: &ResourceCandidateRow,
+                _: &[i64],
+                _: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                unreachable!()
+            }
+            async fn delete_tasks(&self, _: &str, _: &[String], _: bool) -> Result<()> {
+                Ok(())
+            }
+            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+                Ok(LandingCheckResult {
+                    readable: true,
+                    local_dir: "/downloads/show".into(),
+                    reason: String::new(),
+                })
+            }
+            async fn stage_and_upload(
+                &self,
+                _: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
+                Ok(PtStageUploadOutcome {
+                    remote_path: "/HexGate收件箱/pt_attempt_w25".into(),
+                    snapshot_id: 99,
+                    staged_file_count: 2,
+                    used_hardlink: true,
+                })
+            }
+        }
+        let rep = orch
+            .poll_pt_attempts(&CompletedPtBackend, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(rep.staged_uploaded, 1);
+        let items_after_pt = store.list_wanted_items(sub_id).await.unwrap();
+        assert_eq!(
+            items_after_pt
+                .iter()
+                .find(|w| w.id == e1_id)
+                .unwrap()
+                .current_file_path,
+            "/Media/TV/Mixed Show/S01E01.Part1.mkv",
+            "handle_completed_pt_attempt must not overwrite part_followup library path with inbox"
+        );
+        assert_eq!(
+            items_after_pt
+                .iter()
+                .find(|w| w.id == e2_id)
+                .unwrap()
+                .current_file_path,
+            "/Media/TV/Mixed Show/S01E02.1080p.mkv",
+            "handle_completed_pt_attempt must not overwrite upgrade library path with inbox"
+        );
+        assert_eq!(
+            store
+                .get_subscription_attempt(pt_att_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .remote_path,
+            "/HexGate收件箱/pt_attempt_w25"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave25_d3_trial_replacement_continues_on_error_same_hash_mismatch_and_selection_fail() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 25002,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Trial Fallback Drama".into(),
+                original_title: "Trial Fallback Drama".into(),
+                year: 2025,
+                status: "Returning Series".into(),
+                release_date: "2025-01-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "episode".into(),
+                season_number: 1,
+                episode_number: 3,
+                in_scope: true,
+                air_date: "2025-01-15".into(),
+                status: "grabbed".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: "orig_stalled_hash".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let u1_id = store.list_wanted_items(sub_id).await.unwrap()[0].id;
+
+        // Candidate 1 (highest quality_vector 2160p REMUX): add_trial_torrent errors
+        // Candidate 2 (2160p WEB-DL): resolves to same hash as orig_stalled_hash
+        // Candidate 3 (2160p WEBRip): post-submit live files contain video but mismatch wanted S01E03 -> clean & continue
+        // Candidate 4 (1080p REMUX): post-submit live files match S01E03, apply_trial_file_selection fails -> clean & continue
+        // Candidate 5 (1080p WEB-DL): post-submit live files match S01E03 and selection succeeds -> trial created!
+        let specs = [
+            ("c1", "Trial.Fallback.Drama.S01E03.2160p.REMUX.H265.中字", 200),
+            ("c2", "Trial.Fallback.Drama.S01E03.2160p.WEB-DL.H265.中字", 150),
+            ("c3", "Trial.Fallback.Drama.S01E03.2160p.WEBRip.H265.中字", 100),
+            ("c4", "Trial.Fallback.Drama.S01E03.1080p.REMUX.H265.中字", 60),
+            ("c5", "Trial.Fallback.Drama.S01E03.1080p.WEB-DL.H265.中字", 30),
+        ];
+        for (fp, title, seeders) in specs {
+            store
+                .upsert_resource_candidate(&ResourceCandidateRow {
+                    fingerprint: fp.into(),
+                    source_instance_id: "pt-1".into(),
+                    source_kind: "pt".into(),
+                    provider: "pt".into(),
+                    title: title.into(),
+                    download_url: format!("magnet:?xt=urn:btih:{fp}"),
+                    tmdb_id: 25002,
+                    info_hash: String::new(),
+                    size_bytes: 5_000_000_000,
+                    seeders: Some(seeders),
+                    hit_and_run: Some(false),
+                    observed_at: now.to_rfc3339(),
+                    last_seen_at: now.to_rfc3339(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        let old_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "orig_fp".into(),
+                units_json: serde_json::to_string(&vec![u1_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "orig_stalled_hash".into(),
+                status: "active".into(),
+                created_at: (now - ChronoDuration::minutes(40)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut old_att = store
+            .get_subscription_attempt(old_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        struct FallbackTrialBackend {
+            submitted: Mutex<Vec<String>>,
+            deleted: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl PtDeliveryBackend for FallbackTrialBackend {
+            async fn get_torrent(
+                &self,
+                _: &str,
+                info_hash: &str,
+                _: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                let files = match info_hash {
+                    "hash_c3_mismatch" => vec![PtTorrentFile {
+                        index: 0,
+                        name: "Trial.Fallback.Drama.S01E09.2160p.mkv".into(),
+                        size: 2_000_000_000,
+                        selected: true,
+                        progress: 0.0,
+                    }],
+                    "hash_c4_selfail" | "hash_c5_ok" => vec![
+                        PtTorrentFile {
+                            index: 0,
+                            name: "Trial.Fallback.Drama.S01E03.1080p.mkv".into(),
+                            size: 1_500_000_000,
+                            selected: true,
+                            progress: 0.0,
+                        },
+                        PtTorrentFile {
+                            index: 1,
+                            name: "Trial.Fallback.Drama.S01E04.1080p.mkv".into(),
+                            size: 1_500_000_000,
+                            selected: true,
+                            progress: 0.0,
+                        },
+                    ],
+                    _ => Vec::new(),
+                };
+                Ok(Some(PtTorrentStatus {
+                    info_hash: info_hash.to_owned(),
+                    state: "downloading".into(),
+                    files,
+                    ..Default::default()
+                }))
+            }
+            async fn add_trial_torrent(
+                &self,
+                _: &str,
+                cand: &ResourceCandidateRow,
+                _: &[i64],
+                _: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push(cand.fingerprint.clone());
+                match cand.fingerprint.as_str() {
+                    "c1" => Err(HexError::Other("dead tracker".into())),
+                    "c2" => Ok(TrialTorrentSubmitResult {
+                        info_hash: "orig_stalled_hash".into(),
+                        already_exists: true,
+                    }),
+                    "c3" => Ok(TrialTorrentSubmitResult {
+                        info_hash: "hash_c3_mismatch".into(),
+                        already_exists: false,
+                    }),
+                    "c4" => Ok(TrialTorrentSubmitResult {
+                        info_hash: "hash_c4_selfail".into(),
+                        already_exists: false,
+                    }),
+                    "c5" => Ok(TrialTorrentSubmitResult {
+                        info_hash: "hash_c5_ok".into(),
+                        already_exists: false,
+                    }),
+                    other => Err(HexError::Other(format!("unexpected {other}"))),
+                }
+            }
+            async fn apply_trial_file_selection(
+                &self,
+                _: &str,
+                info_hash: &str,
+                _: &[i64],
+            ) -> Result<()> {
+                if info_hash == "hash_c4_selfail" {
+                    return Err(HexError::Other("selection rpc failed".into()));
+                }
+                Ok(())
+            }
+            async fn delete_tasks(&self, _: &str, hashes: &[String], _: bool) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+                unreachable!()
+            }
+            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+                unreachable!()
+            }
+        }
+
+        let backend = FallbackTrialBackend {
+            submitted: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+        };
+        let sub = store.get_subscription(sub_id).await.unwrap().unwrap();
+        let started = orch
+            .start_parallel_trial_replacement(&mut old_att, &sub, &backend, now)
+            .await
+            .unwrap();
+        assert!(
+            started,
+            "must continue past submit failure, same-hash, mismatch, and selection failure to succeed on c5"
+        );
+        assert_eq!(
+            *backend.submitted.lock().unwrap(),
+            vec!["c1", "c2", "c3", "c4", "c5"],
+            "must iterate through all higher-ranked failing/mismatched candidates in order before c5"
+        );
+        let deleted = backend.deleted.lock().unwrap().clone();
+        assert_eq!(
+            deleted,
+            vec!["hash_c3_mismatch".to_owned(), "hash_c4_selfail".to_owned()],
+            "owned mismatched and selection-failed live torrents must be deleted, never orig_stalled_hash"
+        );
+        let attempts = store.list_subscription_attempts(sub_id, 20).await.unwrap();
+        let trial = attempts
+            .iter()
+            .find(|a| a.status == "trial")
+            .expect("trial attempt must be created for c5");
+        assert_eq!(trial.info_hash, "hash_c5_ok");
+        assert_eq!(trial.selected_files_json, "[0]");
     }
 }

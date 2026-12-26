@@ -968,23 +968,25 @@ fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
+fn collect_strm_allowed_roots(state: &AppState) -> Vec<PathBuf> {
+    let cfg = state.config.read();
+    let mut out = Vec::new();
+    if !cfg.strm.output_dir.trim().is_empty() {
+        out.push(PathBuf::from(cfg.strm.output_dir.trim()));
+    }
+    if !cfg.emby.hexgate_strm_path.trim().is_empty() {
+        out.push(PathBuf::from(cfg.emby.hexgate_strm_path.trim()));
+    }
+    for t in &cfg.strm.tasks {
+        if !t.output_dir.trim().is_empty() {
+            out.push(PathBuf::from(t.output_dir.trim()));
+        }
+    }
+    out
+}
+
 fn is_path_within_strm_dirs(state: &AppState, candidate: &Path) -> bool {
-    let dirs: Vec<PathBuf> = {
-        let cfg = state.config.read();
-        let mut out = Vec::new();
-        if !cfg.strm.output_dir.trim().is_empty() {
-            out.push(PathBuf::from(cfg.strm.output_dir.trim()));
-        }
-        if !cfg.emby.hexgate_strm_path.trim().is_empty() {
-            out.push(PathBuf::from(cfg.emby.hexgate_strm_path.trim()));
-        }
-        for t in &cfg.strm.tasks {
-            if !t.output_dir.trim().is_empty() {
-                out.push(PathBuf::from(t.output_dir.trim()));
-            }
-        }
-        out
-    };
+    let dirs = collect_strm_allowed_roots(state);
     let Some(clean_cand) = canonicalize_best_effort(candidate) else {
         return false;
     };
@@ -1868,11 +1870,17 @@ async fn cleanup_caches_after_immediate_delete(
     }
     let fid = remote_file_id.trim();
     if !fid.is_empty() {
+        let _ = state.store.delete_file_by_fid(fid).await;
         for key in &driver_keys {
             let _ = state
                 .store
                 .delete_remote_file_by_remote_id(key, fid)
                 .await;
+        }
+    }
+    for key in &driver_keys {
+        if !key.trim().is_empty() {
+            let _ = state.services.filemanager.clear_remote_cache(key).await;
         }
     }
     if !drv_trimmed.is_empty() && !is_generic_115_driver_alias(drv_trimmed) {
@@ -2892,36 +2900,114 @@ async fn emby_webhook_event(
     // Linkage 3: Media Delete Event -> Safe STRM & Cloud Delayed Deletion Queue
     // -------------------------------------------------------------------------
     if is_delete_event(&event_name) {
+        let hexgate_path = emby_path_to_hexgate(&emby_cfg, &emby_path);
+
+        // D1-P2-1: Clean matching movie IMDb shadow markers (`user_preferences`) on delete webhook,
+        // covering both TMDB+IMDb movies and IMDb-only movies (`tmdb_id == 0`).
+        let mut stale_movie_imdbs: HashSet<String> = HashSet::new();
         if !item_id.is_empty() {
+            if let Ok(rows) = sqlx::query_as::<_, (String,)>(
+                "SELECT series_id FROM emby_shadow_episodes WHERE season_number = 0 AND episode_number = 0 AND item_id = ?",
+            )
+            .bind(&item_id)
+            .fetch_all(state.store.pool())
+            .await
+            {
+                for (sid,) in rows {
+                    let norm = normalize_imdb_id(&sid);
+                    if !norm.is_empty() {
+                        stale_movie_imdbs.insert(norm);
+                    }
+                }
+            }
             let _ = state
                 .store
                 .delete_emby_shadow_episodes_by_item_id(&item_id)
                 .await;
         }
-        let hexgate_path = emby_path_to_hexgate(&emby_cfg, &emby_path);
         if !emby_path.is_empty() || !hexgate_path.is_empty() {
+            if let Ok(rows) = sqlx::query_as::<_, (String,)>(
+                "SELECT series_id FROM emby_shadow_episodes WHERE season_number = 0 AND episode_number = 0 AND (path = ? OR path = ?)",
+            )
+            .bind(&emby_path)
+            .bind(&hexgate_path)
+            .fetch_all(state.store.pool())
+            .await
+            {
+                for (sid,) in rows {
+                    let norm = normalize_imdb_id(&sid);
+                    if !norm.is_empty() {
+                        stale_movie_imdbs.insert(norm);
+                    }
+                }
+            }
             let _ = sqlx::query("DELETE FROM emby_shadow_episodes WHERE path = ? OR path = ?")
                 .bind(&emby_path)
                 .bind(&hexgate_path)
                 .execute(state.store.pool())
                 .await;
         }
+        if let Ok(pref_rows) = sqlx::query_as::<_, (String, String)>(
+            "SELECT pref_key, value_json FROM user_preferences WHERE user_key = ?",
+        )
+        .bind(EMBY_SHADOW_MOVIE_IMDB_USER_KEY)
+        .fetch_all(state.store.pool())
+        .await
+        {
+            for (pref_key, pref_val) in pref_rows {
+                let mut should_delete = stale_movie_imdbs.contains(&pref_key);
+                if !should_delete
+                    && let Ok(val) = serde_json::from_str::<Value>(&pref_val)
+                {
+                    let pref_item_id = val
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let pref_path = val
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if (!item_id.is_empty() && pref_item_id == item_id)
+                        || (!emby_path.is_empty() && pref_path == emby_path)
+                        || (!hexgate_path.is_empty() && pref_path == hexgate_path)
+                    {
+                        should_delete = true;
+                    }
+                }
+                if should_delete {
+                    let _ = sqlx::query(
+                        "DELETE FROM user_preferences WHERE user_key = ? AND pref_key = ?",
+                    )
+                    .bind(EMBY_SHADOW_MOVIE_IMDB_USER_KEY)
+                    .bind(&pref_key)
+                    .execute(state.store.pool())
+                    .await;
+                }
+            }
+        }
 
         if emby_cfg.delete_sync_enabled && !hexgate_path.is_empty() {
             let local_path = PathBuf::from(&hexgate_path);
-            let within_strm = is_path_within_strm_dirs(&state, &local_path);
-            let is_strm_file = local_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
+            let allowed_strm_roots = collect_strm_allowed_roots(&state);
+            let safe_local_opt =
+                crate::state::resolve_safe_local_deletion_path(&local_path, &allowed_strm_roots);
+            let safe_strm_path = safe_local_opt.filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+            });
 
             // Strictly require `delete_remote_115_enabled` BEFORE touching remote cloud files or
             // enqueuing `pending_deletions`, and ALWAYS resolve the real cloud target from the
-            // local `.strm` file (NEVER put Emby `item_id` into `remote_file_id`!).
-            if emby_cfg.delete_remote_115_enabled {
-                if within_strm && is_strm_file && local_path.is_file() {
+            // canonical, symlink-rejected local `.strm` file (NEVER put Emby `item_id` into
+            // `remote_file_id`!).
+            if let Some(safe_local_path) = safe_strm_path {
+                let safe_local_str = safe_local_path.to_string_lossy().into_owned();
+                if emby_cfg.delete_remote_115_enabled {
                     if let Some(mut cloud) =
-                        resolve_cloud_deletion_target_from_strm(&state, &local_path).await
+                        resolve_cloud_deletion_target_from_strm(&state, &safe_local_path).await
                     {
                         let driver_opt =
                             enrich_cloud_deletion_target_from_driver(&state, &mut cloud).await;
@@ -2944,7 +3030,7 @@ async fn emby_webhook_event(
                                 driver_name: cloud.driver_name.clone(),
                                 remote_file_id: cloud.remote_file_id.clone(),
                                 remote_path: remote_path_val.clone(),
-                                local_path: hexgate_path.clone(),
+                                local_path: safe_local_str.clone(),
                                 size_bytes: cloud.size_bytes,
                                 reason: format!("emby:{event_name}"),
                                 status: "pending".into(),
@@ -2958,7 +3044,7 @@ async fn emby_webhook_event(
                                     "mode": "delayed",
                                     "pending_deletion_id": id,
                                     "purge_after": purge_after,
-                                    "local_path": hexgate_path,
+                                    "local_path": safe_local_str,
                                     "local_removed": false,
                                     "driver_name": cloud.driver_name,
                                     "remote_file_id": cloud.remote_file_id,
@@ -2989,14 +3075,14 @@ async fn emby_webhook_event(
                                     warn!(
                                         item_id = %item_id,
                                         driver_name = %cloud.driver_name,
-                                        local_path = %hexgate_path,
+                                        local_path = %safe_local_str,
                                         "{err_msg}; keeping local STRM"
                                     );
                                     state.emit_system_log(
                                         "warn",
                                         "emby",
                                         format!(
-                                            "Emby 立即删片跳过：无法解析云端文件 ID，保留本地 STRM: {hexgate_path}"
+                                            "Emby 立即删片跳过：无法解析云端文件 ID，保留本地 STRM: {safe_local_str}"
                                         ),
                                         Some(json!({
                                             "item_id": item_id,
@@ -3008,7 +3094,7 @@ async fn emby_webhook_event(
                                     delete_action = Some(json!({
                                         "mode": "delete_remote_failed",
                                         "remote_deleted": false,
-                                        "local_path": hexgate_path,
+                                        "local_path": safe_local_str,
                                         "local_removed": false,
                                         "driver_name": cloud.driver_name,
                                         "remote_file_id": remote_fid,
@@ -3027,11 +3113,11 @@ async fn emby_webhook_event(
                                             )
                                             .await;
                                             let local_removed =
-                                                tokio::fs::remove_file(&local_path).await.is_ok();
+                                                tokio::fs::remove_file(&safe_local_path).await.is_ok();
                                             delete_action = Some(json!({
                                                 "mode": "deleted_remote_immediately",
                                                 "remote_deleted": true,
-                                                "local_path": hexgate_path,
+                                                "local_path": safe_local_str,
                                                 "local_removed": local_removed,
                                                 "driver_name": cloud.driver_name,
                                                 "remote_file_id": remote_fid,
@@ -3041,7 +3127,7 @@ async fn emby_webhook_event(
                                                 "info",
                                                 "emby",
                                                 format!(
-                                                    "Emby 删片已立即删除云端文件并清理本地 STRM: {hexgate_path}"
+                                                    "Emby 删片已立即删除云端文件并清理本地 STRM: {safe_local_str}"
                                                 ),
                                                 Some(json!({
                                                     "item_id": item_id,
@@ -3065,7 +3151,7 @@ async fn emby_webhook_event(
                                                 "warn",
                                                 "emby",
                                                 format!(
-                                                    "Emby 立即删片云端删除失败，已保留本地 STRM: {hexgate_path} ({err_msg})"
+                                                    "Emby 立即删片云端删除失败，已保留本地 STRM: {safe_local_str} ({err_msg})"
                                                 ),
                                                 Some(json!({
                                                     "item_id": item_id,
@@ -3078,7 +3164,7 @@ async fn emby_webhook_event(
                                             delete_action = Some(json!({
                                                 "mode": "delete_remote_failed",
                                                 "remote_deleted": false,
-                                                "local_path": hexgate_path,
+                                                "local_path": safe_local_str,
                                                 "local_removed": false,
                                                 "driver_name": cloud.driver_name,
                                                 "remote_file_id": remote_fid,
@@ -3096,14 +3182,14 @@ async fn emby_webhook_event(
                                 warn!(
                                     item_id = %item_id,
                                     driver_name = %cloud.driver_name,
-                                    local_path = %hexgate_path,
+                                    local_path = %safe_local_str,
                                     "{err_msg}; keeping local STRM"
                                 );
                                 state.emit_system_log(
                                     "warn",
                                     "emby",
                                     format!(
-                                        "Emby 立即删片失败：存储驱动不可用（{}），已保留本地 STRM: {hexgate_path}",
+                                        "Emby 立即删片失败：存储驱动不可用（{}），已保留本地 STRM: {safe_local_str}",
                                         cloud.driver_name
                                     ),
                                     Some(json!({
@@ -3117,7 +3203,7 @@ async fn emby_webhook_event(
                                 delete_action = Some(json!({
                                     "mode": "delete_remote_failed",
                                     "remote_deleted": false,
-                                    "local_path": hexgate_path,
+                                    "local_path": safe_local_str,
                                     "local_removed": false,
                                     "driver_name": cloud.driver_name,
                                     "remote_file_id": cloud.remote_file_id,
@@ -3129,35 +3215,41 @@ async fn emby_webhook_event(
                     } else {
                         warn!(
                             item_id = %item_id,
-                            local_path = %hexgate_path,
+                            local_path = %safe_local_str,
                             "Emby delete webhook skipped remote deletion: failed to resolve cloud file from STRM"
                         );
                         if !emby_cfg.delayed_delete_enabled {
                             delete_action = Some(json!({
                                 "mode": "delete_remote_failed",
                                 "remote_deleted": false,
-                                "local_path": hexgate_path,
+                                "local_path": safe_local_str,
                                 "local_removed": false,
                                 "error": "failed to resolve cloud file from STRM",
                             }));
                         }
                     }
+                } else {
+                    // Remote cloud deletion is disabled: clean up ONLY the local `.strm` file
+                    // regardless of `delayed_delete_enabled`, NEVER touching `pending_deletions`.
+                    let removed = tokio::fs::remove_file(&safe_local_path).await.is_ok();
+                    delete_action = Some(json!({
+                        "mode": "immediate_strm",
+                        "local_path": safe_local_str,
+                        "removed": removed,
+                        "local_removed": removed,
+                    }));
+                    state.emit_system_log(
+                        "info",
+                        "emby",
+                        format!("Emby 删片已同步清理本地 STRM: {safe_local_str}"),
+                        Some(json!({ "item_id": item_id, "removed": removed })),
+                    );
                 }
-            } else if within_strm && is_strm_file && local_path.is_file() {
-                // Remote cloud deletion is disabled: clean up ONLY the local `.strm` file
-                // regardless of `delayed_delete_enabled`, NEVER touching `pending_deletions`.
-                let removed = tokio::fs::remove_file(&local_path).await.is_ok();
-                delete_action = Some(json!({
-                    "mode": "immediate_strm",
-                    "local_path": hexgate_path,
-                    "removed": removed,
-                    "local_removed": removed,
-                }));
-                state.emit_system_log(
-                    "info",
-                    "emby",
-                    format!("Emby 删片已同步清理本地 STRM: {hexgate_path}"),
-                    Some(json!({ "item_id": item_id, "removed": removed })),
+            } else {
+                warn!(
+                    item_id = %item_id,
+                    local_path = %hexgate_path,
+                    "Emby delete webhook rejected local path by safe STRM deletion guardrail"
                 );
             }
         }
@@ -4311,6 +4403,7 @@ async fn sync_emby_shadow_episodes_parity_locked(
 
     // Process Movies (season_number = 0, episode_number = 0 for StoreEmbyShadowLookup movie dedupe)
     let mut movies_synced = 0usize;
+    let mut seen_movie_imdbs: HashSet<String> = HashSet::new();
     for mv in movies {
         if let Some(cache_val) = resolve_shadow_item_path_cache_value(
             state,
@@ -4340,6 +4433,7 @@ async fn sync_emby_shadow_episodes_parity_locked(
         }
         movies_synced += 1;
         if !movie_imdb.is_empty() {
+            seen_movie_imdbs.insert(movie_imdb.clone());
             let payload = json!({
                 "item_id": mv.id,
                 "tmdb_id": movie_tmdb,
@@ -4400,11 +4494,32 @@ async fn sync_emby_shadow_episodes_parity_locked(
     }
 
     let stale = if effective_full {
-        state
+        let stale_ep = state
             .store
             .delete_stale_emby_shadow_episodes(&sync_started_iso)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        // D1-P2-1: Prune stale movie IMDb shadow markers in `user_preferences` on full sync.
+        if let Ok(existing_imdbs) = sqlx::query_as::<_, (String,)>(
+            "SELECT pref_key FROM user_preferences WHERE user_key = ?",
+        )
+        .bind(EMBY_SHADOW_MOVIE_IMDB_USER_KEY)
+        .fetch_all(state.store.pool())
+        .await
+        {
+            for (imdb_key,) in existing_imdbs {
+                if !seen_movie_imdbs.contains(&imdb_key) {
+                    let _ = sqlx::query(
+                        "DELETE FROM user_preferences WHERE user_key = ? AND pref_key = ?",
+                    )
+                    .bind(EMBY_SHADOW_MOVIE_IMDB_USER_KEY)
+                    .bind(&imdb_key)
+                    .execute(state.store.pool())
+                    .await;
+                }
+            }
+        }
+        stale_ep
     } else {
         0
     };
@@ -5203,14 +5318,11 @@ async fn ignore_client_candidate(
 // =============================================================================
 
 fn compute_is_expired(expires_at: Option<&str>, never_expires: bool, now: chrono::DateTime<Utc>) -> bool {
-    if never_expires {
-        return false;
-    }
-    expires_at
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(hexgate_db::parse_compat_timestamp)
-        .is_some_and(|dt| dt <= now)
+    crate::auth::is_emby_account_expired(
+        expires_at,
+        never_expires,
+        now.with_timezone(&chrono::Local),
+    )
 }
 
 fn emby_user_avatar_proxy_url(user_id: &str, primary_image_tag: &str) -> String {
@@ -11616,6 +11728,292 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "files table row must be cleaned by delete_file_by_path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave25_d1_webhook_delete_guardrails_reject_symlinks_traversal_and_root() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let strm_root = dir.path().join("strm");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&strm_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let real_strm = strm_root.join("RealMovie.strm");
+        std::fs::write(&real_strm, "http://127.0.0.1:2083/strm/api/302?pickcode=a0xxxx").unwrap();
+        let outside_secret = outside_dir.join("Secret.strm");
+        std::fs::write(&outside_secret, "http://127.0.0.1:2083/strm/api/302?pickcode=a0xxxx").unwrap();
+
+        // 1. Symlink inside STRM root pointing to outside file
+        let link_to_outside = strm_root.join("EscapeLink.strm");
+        std::os::unix::fs::symlink(&outside_secret, &link_to_outside).unwrap();
+
+        // 2. Symlink inside STRM root pointing to real STRM file inside STRM root
+        let link_inside = strm_root.join("AliasLink.strm");
+        std::os::unix::fs::symlink(&real_strm, &link_inside).unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-w25-guard".into();
+            cfg.emby.delete_sync_enabled = true;
+            cfg.emby.delete_remote_115_enabled = false;
+            cfg.emby.emby_strm_path = "/media/strm".into();
+            cfg.emby.hexgate_strm_path = strm_root.to_string_lossy().into_owned();
+            cfg.strm.output_dir = strm_root.to_string_lossy().into_owned();
+        }
+        let app = build_router(state.clone());
+
+        for (item_id, emby_path) in [
+            ("id-escape", "/media/strm/EscapeLink.strm"),
+            ("id-alias", "/media/strm/AliasLink.strm"),
+            ("id-trav", "/media/strm/sub/../RealMovie.strm"),
+        ] {
+            let (st, res) = send_json(
+                &app,
+                "POST",
+                "/api/emby/event?api_key=wk-w25-guard",
+                None,
+                Some(json!({
+                    "Event": "library.deleted",
+                    "Item": { "Id": item_id, "Name": "Test", "Path": emby_path }
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "res={res}");
+            assert!(
+                res["delete_action"].is_null(),
+                "guardrail must block {emby_path}, got: {res}"
+            );
+        }
+
+        // All target files and symlinks must remain untouched
+        assert!(real_strm.exists());
+        assert!(outside_secret.exists());
+        assert!(std::fs::symlink_metadata(&link_to_outside).is_ok());
+        assert!(std::fs::symlink_metadata(&link_inside).is_ok());
+
+        // Root `/` configured as STRM output dir must NEVER allow deleting files outside real roots
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.emby_strm_path = String::new();
+            cfg.emby.hexgate_strm_path = "/".into();
+            cfg.strm.output_dir = "/".into();
+        }
+        let (st_root, res_root) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-w25-guard",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "id-root-slash",
+                    "Name": "Secret",
+                    "Path": outside_secret.to_string_lossy()
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_root, StatusCode::OK, "res_root={res_root}");
+        assert!(
+            res_root["delete_action"].is_null(),
+            "root '/' must be rejected as allowed deletion root, got: {res_root}"
+        );
+        assert!(outside_secret.exists());
+    }
+
+    #[tokio::test]
+    async fn wave25_d1_shadow_movie_imdb_cleanup_on_full_sync_and_delete_webhook() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // Seed two IMDb movie shadow markers: one TMDB+IMDb and one IMDb-only (`tmdb_id == 0`)
+        state
+            .store
+            .put_user_preference(
+                EMBY_SHADOW_MOVIE_IMDB_USER_KEY,
+                "tt1111111",
+                &json!({"item_id": "mv-1", "tmdb_id": 1001, "path": "/media/Movies/Keep.mkv"})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference(
+                EMBY_SHADOW_MOVIE_IMDB_USER_KEY,
+                "tt2222222",
+                &json!({"item_id": "mv-imdb-only", "tmdb_id": 0, "path": "/media/Movies/ImdbOnly.mkv"})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference(
+                EMBY_SHADOW_MOVIE_IMDB_USER_KEY,
+                "tt3333333",
+                &json!({"item_id": "mv-stale", "tmdb_id": 1003, "path": "/media/Movies/Stale.mkv"})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+
+        // 1. Delete webhook removes IMDb-only movie marker cleanly
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-w25-imdb".into();
+            cfg.emby.delete_sync_enabled = false;
+        }
+        let app = build_router(state.clone());
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-w25-imdb",
+            None,
+            Some(json!({
+                "Event": "library.deleted",
+                "Item": {
+                    "Id": "mv-imdb-only",
+                    "Name": "ImdbOnly",
+                    "Path": "/media/Movies/ImdbOnly.mkv"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            state
+                .store
+                .get_user_preference(EMBY_SHADOW_MOVIE_IMDB_USER_KEY, "tt2222222")
+                .await
+                .unwrap()
+                .is_none(),
+            "delete webhook must clean IMDb-only movie shadow preference"
+        );
+        assert!(
+            state
+                .store
+                .get_user_preference(EMBY_SHADOW_MOVIE_IMDB_USER_KEY, "tt1111111")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. Full shadow sync retains active tt1111111 and prunes stale tt3333333
+        let items_handler = |Query(q): Query<HashMap<String, String>>| async move {
+            let types = q.get("IncludeItemTypes").cloned().unwrap_or_default();
+            if types.eq_ignore_ascii_case("Movie") {
+                Json(json!({
+                    "TotalRecordCount": 1,
+                    "Items": [{
+                        "Id": "mv-1",
+                        "Name": "Keep Movie",
+                        "ProviderIds": { "Tmdb": "1001", "Imdb": "tt1111111" },
+                        "Path": "/media/Movies/Keep.mkv",
+                        "DateCreated": "2026-12-26T00:00:00Z",
+                        "DateLastSaved": "2026-12-26T00:00:00Z"
+                    }]
+                }))
+            } else {
+                Json(json!({ "TotalRecordCount": 0, "Items": [] }))
+            }
+        };
+        let mock_emby = Router::new()
+            .route("/Items", get(items_handler))
+            .route("/emby/Items", get(items_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-k".into();
+        }
+        let res = sync_emby_shadow_episodes_parity(&state, true).await.unwrap();
+        assert_eq!(res.movies_upserted, 1);
+        assert!(
+            state
+                .store
+                .get_user_preference(EMBY_SHADOW_MOVIE_IMDB_USER_KEY, "tt1111111")
+                .await
+                .unwrap()
+                .is_some(),
+            "active movie IMDb marker must remain after full sync"
+        );
+        assert!(
+            state
+                .store
+                .get_user_preference(EMBY_SHADOW_MOVIE_IMDB_USER_KEY, "tt3333333")
+                .await
+                .unwrap()
+                .is_none(),
+            "stale movie IMDb marker must be pruned on full sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave25_d1_immediate_delete_cleans_files_by_fid_and_filemanager_cache() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // Seed `files` table row (pure pickcode delete where remote_path is empty)
+        state
+            .store
+            .upsert_file(&hexgate_db::FileRow {
+                fid: "fid-pure-pc-1".into(),
+                name: "PurePickCode.mkv".into(),
+                path: "/Movies/PurePickCode.mkv".into(),
+                pick_code: "pc_pure_1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_remote_dir_cache("open_primary", "p115open", "/Movies", "cid-movies")
+            .await
+            .unwrap();
+
+        cleanup_caches_after_immediate_delete(&state, "open_primary", "fid-pure-pc-1", "", "pc_pure_1")
+            .await;
+
+        assert!(
+            state
+                .store
+                .get_file_by_path("/Movies/PurePickCode.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "pure pickcode immediate delete must clean `files` row via delete_file_by_fid"
+        );
+        assert!(
+            state
+                .store
+                .get_remote_dir_cache("open_primary", "/Movies")
+                .await
+                .unwrap()
+                .is_none(),
+            "immediate delete must invalidate filemanager remote_dir_cache"
         );
     }
 }
