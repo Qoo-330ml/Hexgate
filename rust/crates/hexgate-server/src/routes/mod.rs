@@ -14,7 +14,7 @@ mod auth_sys;
 mod economy_pay;
 pub(crate) mod emby_segments;
 mod files_storage;
-mod hexpool_pt_mcp;
+pub(crate) mod hexpool_pt_mcp;
 pub(crate) mod organizer_sub;
 mod p115_strm;
 mod plugins;

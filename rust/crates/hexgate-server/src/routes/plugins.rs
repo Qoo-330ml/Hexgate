@@ -2284,24 +2284,72 @@ fn effective_proxy(state: &AppState, inst: &PluginInstanceConfig) -> String {
     state.config.read().system.proxy.clone()
 }
 
+fn system_proxy_opt(state: &AppState) -> Option<String> {
+    let raw = state.config.read().system.proxy.trim().to_owned();
+    if raw.is_empty() { None } else { Some(raw) }
+}
+
+fn build_webdav_cfg(state: &AppState, inst: &PluginInstanceConfig) -> WebDavConfig {
+    let global_proxy = system_proxy_opt(state);
+    let local_aware_proxy =
+        crate::state::resolve_local_aware_storage_proxy(inst, global_proxy.as_deref());
+    WebDavConfig::from_plugin_instance(inst).with_proxy_fallback(local_aware_proxy.as_deref())
+}
+
+fn build_openlist_cfg(state: &AppState, inst: &PluginInstanceConfig) -> OpenListConfig {
+    let global_proxy = system_proxy_opt(state);
+    let local_aware_proxy =
+        crate::state::resolve_local_aware_storage_proxy(inst, global_proxy.as_deref());
+    OpenListConfig::from_plugin_instance(inst).with_proxy_fallback(local_aware_proxy.as_deref())
+}
+
 fn build_alipan_cfg(state: &AppState, inst: &PluginInstanceConfig) -> AlipanConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
     AlipanConfig::from_plugin_instance(inst, Some(state_dir))
+        .with_proxy_fallback(global_proxy.as_deref())
 }
 
 fn build_pan123_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Pan123Config {
     let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
     Pan123Config::from_plugin_instance(inst, Some(state_dir))
+        .with_proxy_fallback(global_proxy.as_deref())
 }
 
 fn build_cloud189_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Cloud189Config {
     let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
     Cloud189Config::from_plugin_instance(inst, Some(state_dir))
+        .with_proxy_fallback(global_proxy.as_deref())
 }
 
 fn build_guangya_cfg(state: &AppState, inst: &PluginInstanceConfig) -> GuangyaConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
     GuangyaConfig::from_plugin_instance(inst, Some(state_dir))
+        .with_proxy_fallback(global_proxy.as_deref())
+}
+
+fn build_guangya_auth_cfg(state: &AppState, params: &Value) -> GuangyaConfig {
+    let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
+    GuangyaConfig::from_auth_start_params(params, Some(state_dir))
+        .with_proxy_fallback(global_proxy.as_deref())
+}
+
+fn build_cloud189_auth_cfg(state: &AppState, params: &Value) -> Cloud189Config {
+    let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
+    Cloud189Config::from_auth_start_params(params, Some(state_dir))
+        .with_proxy_fallback(global_proxy.as_deref())
+}
+
+fn build_alipan_auth_cfg(state: &AppState, params: &Value) -> AlipanConfig {
+    let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
+    AlipanConfig::from_auth_start_params(params, Some(state_dir))
+        .with_proxy_fallback(global_proxy.as_deref())
 }
 
 fn build_dian115_source(
@@ -2751,7 +2799,7 @@ async fn run_instance_connectivity_test(
             if inst.base_url.trim().is_empty() {
                 Err("base_url is required".into())
             } else {
-                let drv = WebDavDriver::new_with_config(WebDavConfig::from_plugin_instance(&inst));
+                let drv = WebDavDriver::new_with_config(build_webdav_cfg(&state, &inst));
                 drv.list_dir("/")
                     .await
                     .map(|entries| {
@@ -2769,8 +2817,7 @@ async fn run_instance_connectivity_test(
             if inst.base_url.trim().is_empty() {
                 Err("base_url is required".into())
             } else {
-                let drv =
-                    OpenListDriver::new_with_config(OpenListConfig::from_plugin_instance(&inst));
+                let drv = OpenListDriver::new_with_config(build_openlist_cfg(&state, &inst));
                 drv.list_dir("/")
                     .await
                     .map(|entries| {
@@ -3484,8 +3531,7 @@ async fn start_auth_flow_impl(
                     format!("unsupported guangyapan auth flow: {flow}"),
                 );
             }
-            let state_dir = state.data_dir().join("plugins").join("state");
-            let cfg = GuangyaConfig::from_auth_start_params(&params, Some(state_dir));
+            let cfg = build_guangya_auth_cfg(&state, &params);
             let unwrapped = params.get("params").unwrap_or(&params);
             let scope = unwrapped
                 .get("scope")
@@ -3526,8 +3572,7 @@ async fn start_auth_flow_impl(
                     format!("unsupported cloud189 auth flow: {flow}"),
                 );
             }
-            let state_dir = state.data_dir().join("plugins").join("state");
-            let cfg = Cloud189Config::from_auth_start_params(&params, Some(state_dir));
+            let cfg = build_cloud189_auth_cfg(&state, &params);
             let drv = Cloud189Driver::new_with_config(cfg.clone());
             match drv.start_qr_login().await {
                 Ok(session) => {
@@ -3559,8 +3604,7 @@ async fn start_auth_flow_impl(
                     format!("unsupported alipan auth flow: {flow}"),
                 );
             }
-            let state_dir = state.data_dir().join("plugins").join("state");
-            let cfg = AlipanConfig::from_auth_start_params(&params, Some(state_dir));
+            let cfg = build_alipan_auth_cfg(&state, &params);
             let drv = AlipanDriver::new_with_config(cfg.clone());
             match drv.start_qr_login().await {
                 Ok(session) => {
@@ -7862,10 +7906,18 @@ async fn dispatch_instance_action(
             match act.as_str() {
                 "keepalive" => {
                     let res = state.pt_keepalive.run_keepalive(&src).await;
+                    crate::routes::hexpool_pt_mcp::record_pt_keepalive_direct_result(
+                        &state, &inst, &res,
+                    )
+                    .await;
                     api_ok(json!({ "ok": res.ok, "message": res.message, "data": res }))
                 }
                 "checkin" | "signin" => {
                     let res = state.pt_keepalive.run_checkin(&src).await;
+                    crate::routes::hexpool_pt_mcp::record_pt_checkin_direct_result(
+                        &state, &inst, &res,
+                    )
+                    .await;
                     api_ok(json!({ "ok": res.ok, "message": res.message, "data": res }))
                 }
                 _ => match src.execute_action(&action, &params).await {
@@ -9088,11 +9140,18 @@ async fn issue_ui_ticket(
     if plugin_id.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
-    let manifest_opt = state
+    let mut manifest_opt = state
         .plugin_host
         .get_running_plugin(&plugin_id)
-        .map(|s| s.manifest)
-        .or_else(|| find_builtin_manifest(&plugin_id));
+        .map(|s| s.manifest);
+    if manifest_opt.is_none() && state.plugin_host.is_known_external_plugin(&plugin_id) {
+        let _ = state.plugin_host.ensure_client(&plugin_id).await;
+        manifest_opt = state
+            .plugin_host
+            .get_running_plugin(&plugin_id)
+            .map(|s| s.manifest);
+    }
+    let manifest_opt = manifest_opt.or_else(|| find_builtin_manifest(&plugin_id));
     let Some(manifest) = manifest_opt else {
         return api_err(
             StatusCode::NOT_FOUND,
@@ -14784,5 +14843,261 @@ mod tests {
         for k in inserted_keys {
             OAUTH_CALLBACK_RESULTS.remove(&k);
         }
+    }
+
+    #[tokio::test]
+    async fn wave23_b4_pt_direct_actions_persist_keepalive_and_checkin_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let ka_hits = Arc::new(AtomicUsize::new(0));
+        let ck_hits = Arc::new(AtomicUsize::new(0));
+        let ka_hits_srv = ka_hits.clone();
+        let ck_hits_srv = ck_hits.clone();
+
+        let mock_pt = Router::new()
+            .route(
+                "/index.php",
+                get(move || {
+                    let hits = ka_hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>Welcome back, <a href=\"userdetails.php?id=99\">DirectActionUser</a> | <a href=\"logout.php\">Logout</a></body></html>"
+                    }
+                }),
+            )
+            .route(
+                "/attendance.php",
+                get(move || {
+                    let hits = ck_hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>这是您的第 7 次签到，已连续签到 7 天，本次签到获得 25 魔力值</body></html>"
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_pt).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            extra.insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+            extra.insert(
+                "keepalive_interval_days".into(),
+                serde_yaml_ng::Value::Number(3.into()),
+            );
+            extra.insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(true));
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-direct-act".into(),
+                name: "DirectActionPT".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url,
+                token: "c_secure_uid=99; c_secure_pass=xyz".into(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 1. Direct `keepalive` action must persist into `pt_keepalive_status` and advance `next_keepalive_at`.
+        let (st, _, raw) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances/pt-direct-act/actions/keepalive",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "keepalive raw={raw}");
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["ok"], true, "keepalive body={body}");
+        assert_eq!(ka_hits.load(Ordering::SeqCst), 1);
+
+        let persisted_after_ka = crate::scheduler::load_pt_keepalive_persisted_state(&state).await;
+        let rec_ka = persisted_after_ka
+            .sites
+            .get("pt-direct-act")
+            .expect("pt-direct-act persisted after direct keepalive");
+        assert_eq!(rec_ka.last_keepalive_status, "ok");
+        assert!(!rec_ka.last_keepalive_at.is_empty());
+        assert!(!rec_ka.next_keepalive_at.is_empty());
+        assert_eq!(rec_ka.total_keepalives, 1);
+
+        // 2. Direct `checkin` action must persist into `pt_keepalive_status` and advance `last_checkin_date` / `next_checkin_at`.
+        let (st, _, raw) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances/pt-direct-act/actions/checkin",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "checkin raw={raw}");
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["ok"], true, "checkin body={body}");
+        assert_eq!(ck_hits.load(Ordering::SeqCst), 1);
+
+        let persisted_after_ck = crate::scheduler::load_pt_keepalive_persisted_state(&state).await;
+        let rec_ck = persisted_after_ck
+            .sites
+            .get("pt-direct-act")
+            .expect("pt-direct-act persisted after direct checkin");
+        assert!(
+            matches!(rec_ck.last_checkin_status.as_str(), "ok" | "already_signed"),
+            "unexpected checkin status: {}",
+            rec_ck.last_checkin_status
+        );
+        assert!(!rec_ck.last_checkin_date.is_empty());
+        assert!(!rec_ck.next_checkin_at.is_empty());
+        assert_eq!(rec_ck.total_checkins, 1);
+        assert_eq!(rec_ck.total_keepalives, 1);
+        assert_eq!(rec_ck.last_keepalive_status, "ok");
+    }
+
+    #[tokio::test]
+    async fn wave23_b4_third_party_storage_cfg_inherits_global_proxy_and_lan_direct() {
+        let (_dir, state, _app, _tok) = test_app_and_token().await;
+        let sys_proxy = "http://127.0.0.1:7890";
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = sys_proxy.into();
+        }
+
+        // 1. Third-party cloud storage builders inherit global `system.proxy` when unset,
+        //    and preserve explicit `"direct"` or custom proxy overrides.
+        let mk_inst = |kind: &str, base_url: &str, proxy: Option<&str>| {
+            let mut extra = BTreeMap::new();
+            if let Some(p) = proxy {
+                extra.insert("proxy_url".into(), serde_yaml_ng::Value::String(p.into()));
+            }
+            PluginInstanceConfig {
+                id: format!("inst-{kind}"),
+                name: format!("Inst {kind}"),
+                plugin_type: kind.into(),
+                category: "storage".into(),
+                enabled: true,
+                base_url: base_url.into(),
+                extra,
+                ..Default::default()
+            }
+        };
+
+        assert_eq!(
+            build_alipan_cfg(&state, &mk_inst("alipan", "", None)).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_alipan_cfg(&state, &mk_inst("alipan", "", Some("direct"))).proxy_url,
+            "direct"
+        );
+        assert_eq!(
+            build_alipan_cfg(&state, &mk_inst("alipan", "", Some("http://10.0.0.2:8080")))
+                .proxy_url,
+            "http://10.0.0.2:8080"
+        );
+
+        assert_eq!(
+            build_pan123_cfg(&state, &mk_inst("123pan", "", None)).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_pan123_cfg(&state, &mk_inst("123pan", "", Some("direct"))).proxy_url,
+            "direct"
+        );
+
+        assert_eq!(
+            build_cloud189_cfg(&state, &mk_inst("cloud189", "", None)).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_cloud189_cfg(&state, &mk_inst("cloud189", "", Some("direct"))).proxy_url,
+            "direct"
+        );
+
+        assert_eq!(
+            build_guangya_cfg(&state, &mk_inst("guangyapan", "", None)).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_guangya_cfg(&state, &mk_inst("guangyapan", "", Some("direct"))).proxy_url,
+            "direct"
+        );
+
+        // 2. QR auth start configs inherit global `system.proxy` fallback and honor explicit `"direct"`.
+        assert_eq!(
+            build_guangya_auth_cfg(&state, &json!({})).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_guangya_auth_cfg(&state, &json!({ "params": { "proxy_url": "direct" } }))
+                .proxy_url,
+            "direct"
+        );
+        assert_eq!(
+            build_cloud189_auth_cfg(&state, &json!({})).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_cloud189_auth_cfg(&state, &json!({ "proxy_url": "direct" })).proxy_url,
+            "direct"
+        );
+        assert_eq!(
+            build_alipan_auth_cfg(&state, &json!({})).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_alipan_auth_cfg(&state, &json!({ "params": { "proxy_url": "direct" } }))
+                .proxy_url,
+            "direct"
+        );
+
+        // 3. WebDAV & OpenList: public URL inherits global proxy; explicit `"direct"` stays `"direct"`;
+        //    private/LAN URL delegates to `resolve_local_aware_storage_proxy` (never inherits global proxy,
+        //    resolving to `"direct"` or empty direct bypass).
+        let pub_wd = mk_inst("webdav", "https://dav.example.com", None);
+        assert_eq!(build_webdav_cfg(&state, &pub_wd).proxy_url, sys_proxy);
+
+        let pub_wd_dir = mk_inst("webdav", "https://dav.example.com", Some("direct"));
+        assert_eq!(build_webdav_cfg(&state, &pub_wd_dir).proxy_url, "direct");
+
+        let lan_wd = mk_inst("webdav", "http://192.168.1.10:5244/dav", None);
+        let expected_lan_wd =
+            crate::state::resolve_local_aware_storage_proxy(&lan_wd, Some(sys_proxy))
+                .unwrap_or_default();
+        let actual_lan_wd = build_webdav_cfg(&state, &lan_wd).proxy_url;
+        assert_eq!(actual_lan_wd, expected_lan_wd);
+        assert_ne!(actual_lan_wd, sys_proxy);
+        assert!(
+            actual_lan_wd.is_empty() || actual_lan_wd.eq_ignore_ascii_case("direct"),
+            "LAN WebDAV must not inherit system.proxy, got {actual_lan_wd:?}"
+        );
+
+        let pub_ol = mk_inst("openlist", "https://alist.example.com", None);
+        assert_eq!(build_openlist_cfg(&state, &pub_ol).proxy_url, sys_proxy);
+
+        let lan_ol = mk_inst("openlist", "http://127.0.0.1:5244", None);
+        let expected_lan_ol =
+            crate::state::resolve_local_aware_storage_proxy(&lan_ol, Some(sys_proxy))
+                .unwrap_or_default();
+        let actual_lan_ol = build_openlist_cfg(&state, &lan_ol).proxy_url;
+        assert_eq!(actual_lan_ol, expected_lan_ol);
+        assert_ne!(actual_lan_ol, sys_proxy);
+        assert!(
+            actual_lan_ol.is_empty() || actual_lan_ol.eq_ignore_ascii_case("direct"),
+            "loopback OpenList must not inherit system.proxy, got {actual_lan_ol:?}"
+        );
     }
 }

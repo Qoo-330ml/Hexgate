@@ -1253,9 +1253,20 @@ impl BackfillRunner {
             }
             (running, Arc::clone(&g.done_notify))
         };
-        if was_running {
-            let _ = tokio::time::timeout(timeout, notify.notified()).await;
+        if !was_running {
+            return;
         }
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let still_running = {
+            let g = self.inner.read();
+            g.progress.running && Arc::ptr_eq(&g.done_notify, &notify)
+        };
+        if !still_running {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, notified).await;
     }
 }
 
@@ -4541,5 +4552,52 @@ mod tests {
             elapsed < Duration::from_millis(400),
             "shutdown_with_timeout should share a single 150ms budget instead of stacking serially, elapsed={elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn backfill_stop_and_wait_does_not_lose_fast_notify_wakeup() {
+        let runner = Arc::new(BackfillRunner::new());
+        let timeout = Duration::from_secs(3);
+
+        // Repeat across 30 rapid cycles where the worker completes immediately upon cancellation
+        // (and calls `notify_waiters()` in the tight window right after `stop_and_wait` drops its
+        // write lock) to verify the double-checked `enable()` protocol never misses a wakeup and
+        // never stalls for the 3s timeout budget.
+        for _ in 0..30 {
+            let cancel = CancellationToken::new();
+            let done_notify = Arc::new(Notify::new());
+            {
+                let mut g = runner.inner.write();
+                g.progress.running = true;
+                g.progress.canceled = false;
+                g.cancel = Some(cancel.clone());
+                g.done_notify = Arc::clone(&done_notify);
+            }
+
+            let runner_c = Arc::clone(&runner);
+            let worker = tokio::spawn(async move {
+                cancel.cancelled().await;
+                let notify = {
+                    let mut g = runner_c.inner.write();
+                    g.progress.running = false;
+                    g.progress.done = true;
+                    g.cancel = None;
+                    Arc::clone(&g.done_notify)
+                };
+                notify.notify_waiters();
+            });
+            tokio::task::yield_now().await;
+
+            let started = Instant::now();
+            runner.stop_and_wait(timeout).await;
+            let elapsed = started.elapsed();
+            worker.await.unwrap();
+
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "stop_and_wait must return immediately on fast worker completion without waiting for 3s timeout, elapsed={elapsed:?}"
+            );
+            assert!(!runner.is_running());
+        }
     }
 }

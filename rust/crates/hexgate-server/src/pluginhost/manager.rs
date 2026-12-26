@@ -239,6 +239,7 @@ struct RestartGuardState {
     window_started_at: Instant,
     next_allowed_at: Option<Instant>,
     last_started_at: Option<Instant>,
+    last_category: Option<String>,
 }
 
 impl RestartGuardState {
@@ -249,6 +250,7 @@ impl RestartGuardState {
             window_started_at: now,
             next_allowed_at: None,
             last_started_at: None,
+            last_category: None,
         }
     }
 }
@@ -300,6 +302,7 @@ impl RunningPlugin {
 pub struct PluginHostManager {
     config: PluginHostConfig,
     running: RwLock<HashMap<String, RunningPlugin>>,
+    known_snapshots: RwLock<HashMap<String, ExternalPluginSnapshot>>,
     start_locks: DashMap<String, Arc<AsyncMutex<()>>>,
     crashed_plugins: DashMap<String, RestartGuardState>,
 }
@@ -311,6 +314,7 @@ impl std::fmt::Debug for PluginHostManager {
             .field("run_dir", &self.config.run_dir)
             .field("state_dir", &self.config.state_dir)
             .field("running_count", &self.running.read().len())
+            .field("known_snapshots_count", &self.known_snapshots.read().len())
             .finish()
     }
 }
@@ -320,6 +324,7 @@ impl PluginHostManager {
         Self {
             config,
             running: RwLock::new(HashMap::new()),
+            known_snapshots: RwLock::new(HashMap::new()),
             start_locks: DashMap::new(),
             crashed_plugins: DashMap::new(),
         }
@@ -509,9 +514,10 @@ impl PluginHostManager {
         let snap = entry.snapshot();
         {
             let mut map = self.running.write();
-            map.insert(id, entry);
+            map.insert(id.clone(), entry);
             let _ = self.write_sockets_file_locked(&map);
         }
+        self.known_snapshots.write().insert(id, snap.clone());
         Ok(snap)
     }
 
@@ -684,6 +690,9 @@ impl PluginHostManager {
                 warn!(plugin_id = %id, error = %e, "failed to persist plugin_sockets.json");
             }
         }
+        self.known_snapshots
+            .write()
+            .insert(id.to_owned(), snapshot.clone());
 
         info!(
             plugin_id = %id,
@@ -702,6 +711,9 @@ impl PluginHostManager {
             entry
         };
         if let Some(entry) = removed {
+            let mut snap = entry.snapshot();
+            snap.running = false;
+            self.known_snapshots.write().insert(id.to_owned(), snap);
             let _ = entry.process.lock().take();
             if entry.owned_socket && !entry.socket_path.as_os_str().is_empty() {
                 let _ = std::fs::remove_file(&entry.socket_path);
@@ -740,10 +752,18 @@ impl PluginHostManager {
 
     fn record_restart_failure(&self, id: &str) {
         let now = Instant::now();
+        let known_cat = self
+            .known_snapshots
+            .read()
+            .get(id)
+            .and_then(Self::derive_category_from_snapshot);
         let mut entry = self
             .crashed_plugins
             .entry(id.to_owned())
             .or_insert_with(|| RestartGuardState::new(now));
+        if entry.last_category.is_none() {
+            entry.last_category = known_cat;
+        }
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         let shift = (entry.consecutive_failures.saturating_sub(1)).min(6);
         let backoff = RESTART_FAILURE_BASE_BACKOFF
@@ -754,10 +774,18 @@ impl PluginHostManager {
 
     fn note_unexpected_exit(&self, id: &str) {
         let now = Instant::now();
+        let known_cat = self
+            .known_snapshots
+            .read()
+            .get(id)
+            .and_then(Self::derive_category_from_snapshot);
         let mut entry = self
             .crashed_plugins
             .entry(id.to_owned())
             .or_insert_with(|| RestartGuardState::new(now));
+        if entry.last_category.is_none() {
+            entry.last_category = known_cat;
+        }
         if now.saturating_duration_since(entry.window_started_at) > RESTART_RAPID_CRASH_WINDOW {
             entry.window_started_at = now;
             entry.rapid_crashes = 0;
@@ -846,6 +874,7 @@ impl PluginHostManager {
             entry
         };
         self.crashed_plugins.remove(&id);
+        self.known_snapshots.write().remove(&id);
 
         if let Some(entry) = removed {
             let managed = entry.process.lock().take();
@@ -1073,6 +1102,99 @@ impl PluginHostManager {
             .map(RunningPlugin::snapshot)
     }
 
+    fn derive_category_from_snapshot(snap: &ExternalPluginSnapshot) -> Option<String> {
+        let cat = snap.category.trim();
+        if !cat.is_empty()
+            && let Ok(valid) = validate_category(cat)
+        {
+            return Some(valid.to_owned());
+        }
+        if let Some(mcat) = snap.manifest.get("category").and_then(Value::as_str)
+            && !mcat.trim().is_empty()
+            && let Ok(valid) = validate_category(mcat)
+        {
+            return Some(valid.to_owned());
+        }
+        if let Some(fname) = Path::new(&snap.binary_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            && let Some((_, parsed_cat)) = parse_binary_filename(fname)
+        {
+            return Some(parsed_cat.to_owned());
+        }
+        None
+    }
+
+    /// Resolves the category (`"storage"` | `"source"` | `"downloader"`) of a known external
+    /// `vfs.v1` plugin across `running` (even if the managed child just exited), `known_snapshots`,
+    /// `crashed_plugins`, and `discover_binary_slots()` on disk.
+    pub fn resolve_external_category(&self, plugin_id: &str) -> Option<String> {
+        let id = normalize_plugin_id(plugin_id);
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.running.read().get(&id) {
+            let snap = entry.snapshot();
+            if let Some(cat) = Self::derive_category_from_snapshot(&snap) {
+                return Some(cat);
+            }
+        }
+        if let Some(snap) = self.known_snapshots.read().get(&id)
+            && let Some(cat) = Self::derive_category_from_snapshot(snap)
+        {
+            return Some(cat);
+        }
+        if let Some(guard) = self.crashed_plugins.get(&id)
+            && let Some(cat) = guard.last_category.as_deref()
+            && let Ok(valid) = validate_category(cat)
+        {
+            return Some(valid.to_owned());
+        }
+        self.discover_binary_slots()
+            .get(&id)
+            .map(|slot| slot.category.clone())
+    }
+
+    /// Reports whether `plugin_id` is a known external `vfs.v1` plugin in `running`,
+    /// `known_snapshots`, `crashed_plugins`, or `discover_binary_slots()`.
+    pub fn is_known_external_plugin(&self, plugin_id: &str) -> bool {
+        let id = normalize_plugin_id(plugin_id);
+        if id.is_empty() {
+            return false;
+        }
+        if self.running.read().contains_key(&id)
+            || self.known_snapshots.read().contains_key(&id)
+            || self.crashed_plugins.contains_key(&id)
+        {
+            return true;
+        }
+        self.discover_binary_slots().contains_key(&id)
+    }
+
+    /// Merges live `running` snapshots with preserved `known_snapshots` (for crashed or
+    /// restarting plugins), deduplicated and sorted by plugin ID, so callers such as
+    /// `scheduler.rs` retain declared `scheduled_actions` across transient crashes.
+    pub fn list_known_external_plugins(&self) -> Vec<ExternalPluginSnapshot> {
+        let mut merged: BTreeMap<String, ExternalPluginSnapshot> = BTreeMap::new();
+        {
+            let known = self.known_snapshots.read();
+            for (id, snap) in known.iter() {
+                let mut copy = snap.clone();
+                copy.running = false;
+                merged.insert(id.clone(), copy);
+            }
+        }
+        {
+            let running = self.running.read();
+            for (id, entry) in running.iter() {
+                let mut snap = entry.snapshot();
+                snap.running = entry.is_process_alive();
+                merged.insert(id.clone(), snap);
+            }
+        }
+        merged.into_values().collect()
+    }
+
     /// Returns `(client, boot_id)` for an active external plugin, asynchronously detecting
     /// exited/crashed managed processes via `child.try_wait()` and automatically respawning
     /// with retry/backoff protection, or lazily discovering and starting a plugin binary from
@@ -1216,8 +1338,7 @@ impl PluginHostManager {
         if id.is_empty() {
             return Ok(None);
         }
-        let known_external =
-            self.running.read().contains_key(&id) || self.crashed_plugins.contains_key(&id);
+        let known_external = self.is_known_external_plugin(&id);
         if !known_external {
             return Ok(None);
         }
@@ -2150,5 +2271,99 @@ srv.serve_forever()
             elapsed_hang < Duration::from_millis(850),
             "stop_all_with_timeout(350ms) must SIGKILL 3 hanging plugins concurrently rather than serially (>=1050ms), elapsed={elapsed_hang:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn wave23_b1_resolve_external_category_known_snapshots_and_lazy_ui_assets() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let drivers_dir = data_dir.join("plugins/drivers");
+        let sources_dir = data_dir.join("plugins/sources");
+        let downloaders_dir = data_dir.join("plugins/downloaders");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+        std::fs::create_dir_all(&sources_dir).unwrap();
+        std::fs::create_dir_all(&downloaders_dir).unwrap();
+
+        let cfg = PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugins/state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: HashSet::new(),
+        };
+        let mgr = PluginHostManager::new(cfg);
+
+        // 1. Unstarted disk binaries are discovered by resolve_external_category & is_known_external_plugin
+        let disk_drv = drivers_dir.join("hexgate-driver-lazydrv");
+        let disk_src = sources_dir.join("hexgate-source-lazysrc");
+        let disk_dl = downloaders_dir.join("hexgate-downloader-lazydl");
+        write_mock_vfs_plugin_script(&disk_drv, "lazydrv", "storage", "1.0.0");
+        write_mock_vfs_plugin_script(&disk_src, "lazysrc", "source", "1.0.0");
+        write_mock_vfs_plugin_script(&disk_dl, "lazydl", "downloader", "1.0.0");
+
+        assert_eq!(mgr.resolve_external_category("lazydrv").as_deref(), Some("storage"));
+        assert_eq!(mgr.resolve_external_category("lazysrc").as_deref(), Some("source"));
+        assert_eq!(mgr.resolve_external_category("lazydl").as_deref(), Some("downloader"));
+        assert!(mgr.is_known_external_plugin("lazydrv"));
+        assert!(mgr.is_known_external_plugin("lazysrc"));
+        assert!(mgr.is_known_external_plugin("lazydl"));
+        assert!(!mgr.is_known_external_plugin("nonexistent"));
+        assert_eq!(mgr.resolve_external_category("nonexistent"), None);
+
+        // 2. fetch_ui_asset lazily starts a disk-only plugin that has never been started before
+        assert!(!mgr.is_external_running("lazydrv"));
+        let (bytes, ct) = mgr
+            .fetch_ui_asset("lazydrv", "embedded.js")
+            .await
+            .expect("lazy fetch_ui_asset should succeed")
+            .expect("asset should exist");
+        assert_eq!(bytes, b"console.log('embedded');");
+        assert!(ct.contains("javascript"));
+        assert!(mgr.is_external_running("lazydrv"));
+
+        // 3. When a started plugin crashes (still unreaped in `running`), list_known_external_plugins
+        //    and resolve_external_category retain its snapshot & category while list_running_plugins hides it
+        assert!(mgr.kill_child_for_test("lazydrv"));
+        assert!(mgr.list_running_plugins().is_empty());
+        assert_eq!(mgr.resolve_external_category("lazydrv").as_deref(), Some("storage"));
+        assert!(mgr.is_known_external_plugin("lazydrv"));
+        let known_after_kill = mgr.list_known_external_plugins();
+        assert_eq!(known_after_kill.len(), 1);
+        assert_eq!(known_after_kill[0].id, "lazydrv");
+        assert!(!known_after_kill[0].running);
+        assert_eq!(
+            known_after_kill[0].manifest.get("display_name").and_then(Value::as_str),
+            Some("Mock lazydrv")
+        );
+
+        // 4. Even after teardown + failed restart moves the plugin into `crashed_plugins` (no longer in `running`),
+        //    `known_snapshots` preserves its manifest for scheduler/UI and `resolve_external_category` still succeeds
+        std::fs::write(&disk_drv, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&disk_drv).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&disk_drv, perms).unwrap();
+        assert!(mgr.ensure_client("lazydrv").await.is_err());
+
+        assert_eq!(mgr.resolve_external_category("lazydrv").as_deref(), Some("storage"));
+        assert!(mgr.is_known_external_plugin("lazydrv"));
+        let known_after_crash = mgr.list_known_external_plugins();
+        assert_eq!(known_after_crash.len(), 1);
+        assert_eq!(known_after_crash[0].id, "lazydrv");
+        assert!(!known_after_crash[0].running);
+        assert_eq!(
+            known_after_crash[0].manifest.get("version").and_then(Value::as_str),
+            Some("1.0.0")
+        );
+
+        // 5. Explicit uninstall (stop_plugin + remove binary) clears known_snapshots cleanly
+        mgr.stop_plugin("lazydrv").await.unwrap();
+        let _ = std::fs::remove_file(&disk_drv);
+        assert!(mgr.list_known_external_plugins().is_empty());
+        assert!(!mgr.is_known_external_plugin("lazydrv"));
+        assert_eq!(mgr.resolve_external_category("lazydrv"), None);
+
+        mgr.stop_all().await;
     }
 }

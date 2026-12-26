@@ -37,6 +37,13 @@ const PROVISIONING_HKDF_INFO: &[u8] = b"hexgate-payment-provisioning-v1";
 const ORDER_ID_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const MAX_AUTO_GRANT_ATTEMPTS: i64 = 5;
 
+/// Grace delay before the reconciler pulls a `pay_status='paid' AND grant_status='none'` order
+/// so an in-flight synchronous/background grant is not raced immediately after callback commit.
+pub const UNGRANTED_PAID_GRACE_SECS: i64 = 15;
+
+/// Threshold after which a `pay_status='paid' AND grant_status='pending'` order is considered stuck.
+pub const STUCK_PENDING_GRANT_SECS: i64 = 300;
+
 /// Exponential backoff intervals for failed grant retries (attempts 1..=4, stops at 5).
 pub const GRANT_RETRY_BACKOFF_SECS: [i64; 4] = [60, 300, 900, 3600];
 
@@ -1946,6 +1953,33 @@ impl PaymentService {
             return Err(HexError::InvalidInput("emby_user_id is required".into()));
         }
 
+        // D5-P1-1: Block new renew/permanent/whitelist orders for accounts under an active
+        // non-grace ban. Accounts with only `expired_grace_exhausted` remain eligible to renew.
+        if matches!(
+            kind_lc.as_str(),
+            "plan_renew" | "renew" | "permanent" | "whitelist"
+        ) && !emby_user_id.is_empty()
+        {
+            let non_grace_ban: Option<String> = sqlx::query_scalar(
+                "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 AND TRIM(reason) <> ? LIMIT 1",
+            )
+            .bind(emby_user_id)
+            .bind(BAN_REASON_EXPIRED_GRACE)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if let Some(reason) = non_grace_ban {
+                let label = if reason.trim().is_empty() {
+                    "风控或管理员封禁"
+                } else {
+                    reason.trim()
+                };
+                return Err(HexError::InvalidInput(format!(
+                    "该账号当前处于非宽限封禁状态（{label}），暂不允许购买续费或永久套餐，请联系管理员处理"
+                )));
+            }
+        }
+
         // Prevent permanent users from accidentally buying a renewal package
         if matches!(kind_lc.as_str(), "plan_renew" | "renew") && !emby_user_id.is_empty() {
             let never_exp: Option<bool> = sqlx::query_scalar(
@@ -3253,34 +3287,60 @@ impl PaymentService {
         let mut prev_exp: Option<String> = None;
         let mut prev_never = false;
         let mut new_exp_out: Option<String> = None;
+        let mut re_enable_skipped_reason: Option<String> = None;
+        let mut grace_ban_cleared = false;
 
         if !uid.is_empty() {
-            // D5-P1-8: Re-enable Emby account BEFORE committing local expiry extension so that
-            // transient Emby failures mark `grant_status = 'failed'` for reconciler retry without
-            // silently locking out a paid user or double-extending expiry on retry.
-            if let Some(client) = self.emby_client() {
-                enable_emby_user_with_retry(&client, uid)
-                    .await
-                    .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
+            // D5-P1-1: Pre-check active bans and local `enabled` before touching Emby.
+            // Never re-enable an account with an active non-grace ban or non-grace manual disable.
+            let pre_active_bans: Vec<(String,)> = sqlx::query_as(
+                "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
+            )
+            .bind(uid)
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            let pre_enabled: Option<bool> = sqlx::query_scalar(
+                "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_optional(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            let pre_decision =
+                classify_fulfillment_enable_state(&pre_active_bans, pre_enabled.unwrap_or(true));
+
+            let mut emby_re_enabled = false;
+            if pre_decision.allow_enable {
+                // D5-P1-8: Re-enable Emby account BEFORE committing local expiry extension so that
+                // transient Emby failures mark `grant_status = 'failed'` for reconciler retry without
+                // silently locking out a paid user or double-extending expiry on retry.
+                if let Some(client) = self.emby_client() {
+                    enable_emby_user_with_retry(&client, uid)
+                        .await
+                        .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
+                    emby_re_enabled = true;
+                }
             }
 
             let mut tx = self.store.begin_immediate().await?;
             sqlx::query(
                 r#"INSERT OR IGNORE INTO emby_user_accounts
-                   (emby_user_id, emby_user_name, display_name, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?)"#,
+                   (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)"#,
             )
             .bind(uid)
             .bind(emby_user_name)
             .bind(emby_user_name)
+            .bind(if pre_decision.allow_enable { 1_i64 } else { 0_i64 })
             .bind(&now_iso)
             .bind(&now_iso)
             .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
-            let current: (Option<String>, bool) = sqlx::query_as(
-                "SELECT expires_at, never_expires FROM emby_user_accounts WHERE emby_user_id = ?",
+            let current: (Option<String>, bool, bool) = sqlx::query_as(
+                "SELECT expires_at, never_expires, enabled FROM emby_user_accounts WHERE emby_user_id = ?",
             )
             .bind(uid)
             .fetch_one(&mut *tx)
@@ -3288,6 +3348,26 @@ impl PaymentService {
             .map_err(|e| HexError::Other(e.to_string()))?;
             prev_exp = current.0;
             prev_never = current.1;
+            let tx_enabled = current.2;
+
+            // Re-check ban state & enabled inside the IMMEDIATE transaction to catch concurrent
+            // non-grace ban escalations or manual disables that occurred during Emby I/O.
+            let tx_active_bans: Vec<(String,)> = sqlx::query_as(
+                "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
+            )
+            .bind(uid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            let tx_decision = classify_fulfillment_enable_state(&tx_active_bans, tx_enabled);
+            let allow_enable = pre_decision.allow_enable && tx_decision.allow_enable;
+            re_enable_skipped_reason = if allow_enable {
+                None
+            } else {
+                tx_decision
+                    .skipped_reason
+                    .or(pre_decision.skipped_reason)
+            };
 
             if duration_days > 0 {
                 let base = prev_exp
@@ -3296,16 +3376,51 @@ impl PaymentService {
                     .filter(|dt| *dt > now)
                     .unwrap_or(now);
                 let new_exp = (base + ChronoDuration::days(duration_days)).to_rfc3339();
+                if allow_enable {
+                    sqlx::query(
+                        "UPDATE emby_user_accounts SET enabled = 1, expires_at = ?, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
+                    )
+                    .bind(&new_exp)
+                    .bind(&now_iso)
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
+                } else {
+                    sqlx::query(
+                        "UPDATE emby_user_accounts SET expires_at = ?, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
+                    )
+                    .bind(&new_exp)
+                    .bind(&now_iso)
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
+                }
+                new_exp_out = Some(new_exp);
+            } else if allow_enable {
                 sqlx::query(
-                    "UPDATE emby_user_accounts SET enabled = 1, expires_at = ?, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
+                    "UPDATE emby_user_accounts SET enabled = 1, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
                 )
-                .bind(&new_exp)
                 .bind(&now_iso)
                 .bind(uid)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
-                new_exp_out = Some(new_exp);
+            }
+
+            if allow_enable {
+                let cleared = sqlx::query(
+                    "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = ?",
+                )
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .bind(uid)
+                .bind(BAN_REASON_EXPIRED_GRACE)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                grace_ban_cleared = cleared.rows_affected() > 0;
             }
 
             if !group_id.trim().is_empty() {
@@ -3323,9 +3438,24 @@ impl PaymentService {
             tx.commit()
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
+
+            // If we optimistically re-enabled Emby before tx, but a concurrent non-grace ban or
+            // manual disable landed before commit, re-disable Emby immediately after commit.
+            if emby_re_enabled
+                && !allow_enable
+                && let Some(client) = self.emby_client()
+                && let Err(e) = client.set_user_disabled(uid, true).await
+            {
+                warn!(
+                    emby_user_id = %uid,
+                    reason = ?re_enable_skipped_reason,
+                    error = %e,
+                    "fulfill_plan_renew failed to re-disable Emby user after concurrent ban/disable change"
+                );
+            }
         }
 
-        let result = json!({
+        let mut result = json!({
             "product_type": "plan_renew",
             "emby_user_id": uid,
             "emby_user_name": emby_user_name,
@@ -3335,7 +3465,11 @@ impl PaymentService {
             "new_expires_at": new_exp_out,
             "expires_at": new_exp_out,
             "group_id": group_id,
+            "grace_ban_cleared": grace_ban_cleared,
         });
+        if let Some(reason) = re_enable_skipped_reason {
+            result["re_enable_skipped_reason"] = json!(reason);
+        }
         Ok((result, None))
     }
 
@@ -3350,32 +3484,57 @@ impl PaymentService {
         let now_iso = Utc::now().to_rfc3339();
         let mut prev_exp: Option<String> = None;
         let mut prev_never = false;
+        let mut re_enable_skipped_reason: Option<String> = None;
+        let mut grace_ban_cleared = false;
 
         if !uid.is_empty() {
-            // D5-P1-8: Ensure Emby re-enable succeeds before marking permanent fulfillment done.
-            if let Some(client) = self.emby_client() {
-                enable_emby_user_with_retry(&client, uid)
-                    .await
-                    .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
+            // D5-P1-1: Pre-check active bans and local `enabled` before touching Emby.
+            let pre_active_bans: Vec<(String,)> = sqlx::query_as(
+                "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
+            )
+            .bind(uid)
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            let pre_enabled: Option<bool> = sqlx::query_scalar(
+                "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_optional(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            let pre_decision =
+                classify_fulfillment_enable_state(&pre_active_bans, pre_enabled.unwrap_or(true));
+
+            let mut emby_re_enabled = false;
+            if pre_decision.allow_enable {
+                // D5-P1-8: Ensure Emby re-enable succeeds before marking permanent fulfillment done.
+                if let Some(client) = self.emby_client() {
+                    enable_emby_user_with_retry(&client, uid)
+                        .await
+                        .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
+                    emby_re_enabled = true;
+                }
             }
 
             let mut tx = self.store.begin_immediate().await?;
             sqlx::query(
                 r#"INSERT OR IGNORE INTO emby_user_accounts
-                   (emby_user_id, emby_user_name, display_name, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?)"#,
+                   (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)"#,
             )
             .bind(uid)
             .bind(emby_user_name)
             .bind(emby_user_name)
+            .bind(if pre_decision.allow_enable { 1_i64 } else { 0_i64 })
             .bind(&now_iso)
             .bind(&now_iso)
             .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
-            let current: (Option<String>, bool) = sqlx::query_as(
-                "SELECT expires_at, never_expires FROM emby_user_accounts WHERE emby_user_id = ?",
+            let current: (Option<String>, bool, bool) = sqlx::query_as(
+                "SELECT expires_at, never_expires, enabled FROM emby_user_accounts WHERE emby_user_id = ?",
             )
             .bind(uid)
             .fetch_one(&mut *tx)
@@ -3383,15 +3542,56 @@ impl PaymentService {
             .map_err(|e| HexError::Other(e.to_string()))?;
             prev_exp = current.0;
             prev_never = current.1;
+            let tx_enabled = current.2;
 
-            sqlx::query(
-                "UPDATE emby_user_accounts SET enabled = 1, never_expires = 1, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
+            let tx_active_bans: Vec<(String,)> = sqlx::query_as(
+                "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
             )
-            .bind(&now_iso)
             .bind(uid)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
+            let tx_decision = classify_fulfillment_enable_state(&tx_active_bans, tx_enabled);
+            let allow_enable = pre_decision.allow_enable && tx_decision.allow_enable;
+            re_enable_skipped_reason = if allow_enable {
+                None
+            } else {
+                tx_decision
+                    .skipped_reason
+                    .or(pre_decision.skipped_reason)
+            };
+
+            if allow_enable {
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET enabled = 1, never_expires = 1, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&now_iso)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+
+                let cleared = sqlx::query(
+                    "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = ?",
+                )
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .bind(uid)
+                .bind(BAN_REASON_EXPIRED_GRACE)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                grace_ban_cleared = cleared.rows_affected() > 0;
+            } else {
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET never_expires = 1, grace_deducted_days = 0, grace_started_at = NULL, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&now_iso)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+            }
 
             if !group_id.trim().is_empty() {
                 sqlx::query(
@@ -3408,20 +3608,35 @@ impl PaymentService {
             tx.commit()
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
+
+            if emby_re_enabled
+                && !allow_enable
+                && let Some(client) = self.emby_client()
+                && let Err(e) = client.set_user_disabled(uid, true).await
+            {
+                warn!(
+                    emby_user_id = %uid,
+                    reason = ?re_enable_skipped_reason,
+                    error = %e,
+                    "fulfill_permanent_or_whitelist failed to re-disable Emby user after concurrent ban/disable change"
+                );
+            }
         }
 
-        Ok((
-            json!({
-                "product_type": kind,
-                "emby_user_id": uid,
-                "emby_user_name": emby_user_name,
-                "prev_expires_at": prev_exp,
-                "prev_never_expires": prev_never,
-                "never_expires": true,
-                "group_id": group_id,
-            }),
-            None,
-        ))
+        let mut result = json!({
+            "product_type": kind,
+            "emby_user_id": uid,
+            "emby_user_name": emby_user_name,
+            "prev_expires_at": prev_exp,
+            "prev_never_expires": prev_never,
+            "never_expires": true,
+            "group_id": group_id,
+            "grace_ban_cleared": grace_ban_cleared,
+        });
+        if let Some(reason) = re_enable_skipped_reason {
+            result["re_enable_skipped_reason"] = json!(reason);
+        }
+        Ok((result, None))
     }
 
     async fn fulfill_points_pack(
@@ -4999,7 +5214,10 @@ impl PaymentReconciler {
             }
         }
 
-        // 3. Failed grants with exponential backoff retry (< MAX_AUTO_GRANT_ATTEMPTS)
+        // 3. Grant recovery:
+        //    3a. Failed grants with exponential backoff retry (< MAX_AUTO_GRANT_ATTEMPTS)
+        //    3b. Paid orders still stuck in `grant_status = 'none'` past UNGRANTED_PAID_GRACE_SECS (D5-P1-3)
+        //    3c. Paid orders stuck in `grant_status = 'pending'` past STUCK_PENDING_GRANT_SECS (D5-P1-3)
         let failed: Vec<(String, i64, String)> = sqlx::query_as(
             "SELECT order_id, grant_attempts, updated_at FROM payment_orders WHERE pay_status = 'paid' AND grant_status = 'failed' AND grant_attempts < ? ORDER BY updated_at ASC LIMIT 30",
         )
@@ -5041,6 +5259,116 @@ impl PaymentReconciler {
             }
         }
 
+        // 3b. Paid orders never picked up by grant worker (`grant_status = 'none'`, older than 15s)
+        let ungranted_none: Vec<(String, String)> = sqlx::query_as(
+            "SELECT order_id, updated_at FROM payment_orders WHERE pay_status = 'paid' AND grant_status = 'none' AND grant_attempts < ? ORDER BY updated_at ASC LIMIT 30",
+        )
+        .bind(MAX_AUTO_GRANT_ATTEMPTS)
+        .fetch_all(self.service.store.pool())
+        .await
+        .unwrap_or_default();
+
+        for (order_id, updated_at) in ungranted_none {
+            if let Some(last_dt) = hexgate_db::parse_compat_timestamp(&updated_at)
+                && (now - last_dt).num_seconds() < UNGRANTED_PAID_GRACE_SECS
+            {
+                continue;
+            }
+            sum.grants_retried += 1;
+            if self.service.grant_order(&order_id).await.is_err() {
+                let latest_attempts: i64 = sqlx::query_scalar(
+                    "SELECT grant_attempts FROM payment_orders WHERE order_id = ?",
+                )
+                .bind(&order_id)
+                .fetch_optional(self.service.store.pool())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                if latest_attempts >= MAX_AUTO_GRANT_ATTEMPTS {
+                    sum.grants_exhausted += 1;
+                    sum.detected_anomalies.push(PaymentAnomalyAlert {
+                        order_id: order_id.clone(),
+                        provider_order_id: String::new(),
+                        kind: "grant_exhausted".into(),
+                        detail: format!(
+                            "订单 {order_id} 权益发放重试已耗尽（{latest_attempts}/{MAX_AUTO_GRANT_ATTEMPTS} 次），需人工介入"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 3c. Paid orders stuck in `grant_status = 'pending'` beyond STUCK_PENDING_GRANT_SECS (300s).
+        // Pure idempotent `points`/`granules` orders (guarded by `order-grant:{order_id}`) can be
+        // safely reset to `failed` and retried; non-idempotent orders (e.g. `plan_new`) are NEVER
+        // blindly replayed and instead emit a `grant_stuck_pending` admin anomaly alert.
+        let stuck_pending: Vec<(String, String, i64, String)> = sqlx::query_as(
+            "SELECT order_id, product_type, grant_attempts, updated_at FROM payment_orders WHERE pay_status = 'paid' AND grant_status = 'pending' ORDER BY updated_at ASC LIMIT 30",
+        )
+        .fetch_all(self.service.store.pool())
+        .await
+        .unwrap_or_default();
+
+        for (order_id, product_type, attempts, updated_at) in stuck_pending {
+            let Some(last_dt) = hexgate_db::parse_compat_timestamp(&updated_at) else {
+                continue;
+            };
+            if (now - last_dt).num_seconds() < STUCK_PENDING_GRANT_SECS {
+                continue;
+            }
+            let kind_lc = product_type.trim().to_ascii_lowercase();
+            let is_idempotent_points = matches!(kind_lc.as_str(), "points" | "granules");
+            if is_idempotent_points && attempts < MAX_AUTO_GRANT_ATTEMPTS {
+                let reset_iso = Utc::now().to_rfc3339();
+                let reset_res = sqlx::query(
+                    "UPDATE payment_orders SET grant_status = 'failed', last_error = ?, updated_at = ? WHERE order_id = ? AND pay_status = 'paid' AND grant_status = 'pending' AND updated_at = ?",
+                )
+                .bind("权益发放 pending 超时，自动重置重试")
+                .bind(&reset_iso)
+                .bind(&order_id)
+                .bind(&updated_at)
+                .execute(self.service.store.pool())
+                .await;
+                if let Ok(r) = reset_res
+                    && r.rows_affected() > 0
+                {
+                    sum.grants_retried += 1;
+                    if self.service.grant_order(&order_id).await.is_err() {
+                        let latest_attempts: i64 = sqlx::query_scalar(
+                            "SELECT grant_attempts FROM payment_orders WHERE order_id = ?",
+                        )
+                        .bind(&order_id)
+                        .fetch_optional(self.service.store.pool())
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0);
+                        if latest_attempts >= MAX_AUTO_GRANT_ATTEMPTS {
+                            sum.grants_exhausted += 1;
+                            sum.detected_anomalies.push(PaymentAnomalyAlert {
+                                order_id: order_id.clone(),
+                                provider_order_id: String::new(),
+                                kind: "grant_exhausted".into(),
+                                detail: format!(
+                                    "订单 {order_id} 权益发放重试已耗尽（{latest_attempts}/{MAX_AUTO_GRANT_ATTEMPTS} 次），需人工介入"
+                                ),
+                            });
+                        }
+                    }
+                }
+            } else {
+                sum.detected_anomalies.push(PaymentAnomalyAlert {
+                    order_id: order_id.clone(),
+                    provider_order_id: String::new(),
+                    kind: "grant_stuck_pending".into(),
+                    detail: format!(
+                        "订单 {order_id}（类型 {product_type}）权益发放处于 pending 超时（>{STUCK_PENDING_GRANT_SECS}s），禁止自动重放，请人工核查"
+                    ),
+                });
+            }
+        }
+
         // 4. Detect inventory reserved-stock drifts so admin alerts surface mismatches promptly.
         if let Ok(drifts) = self.service.detect_stock_drifts().await {
             for drift in drifts {
@@ -5074,6 +5402,49 @@ impl PaymentReconciler {
 
     pub async fn run_once_report(&self) -> Result<ReconcileReport> {
         self.run_once().await
+    }
+}
+
+struct FulfillmentEnableDecision {
+    allow_enable: bool,
+    skipped_reason: Option<String>,
+}
+
+/// D5-P1-1: Determine whether a paid renew/permanent/whitelist fulfillment is allowed to
+/// re-enable an Emby account (`enabled = 1`) and clear `expired_grace_exhausted`:
+/// - Any active non-grace ban (`reason != 'expired_grace_exhausted'`) -> skip re-enable.
+/// - Account disabled (`enabled == false`) without an exclusive `expired_grace_exhausted` ban ->
+///   treat as non-grace manual disable and skip re-enable.
+/// - Otherwise (`enabled == true` or exclusive `expired_grace_exhausted` ban) -> allow re-enable.
+fn classify_fulfillment_enable_state(
+    active_ban_reasons: &[(String,)],
+    account_enabled: bool,
+) -> FulfillmentEnableDecision {
+    if let Some(non_grace) = active_ban_reasons
+        .iter()
+        .map(|(r,)| r.trim())
+        .find(|r| *r != BAN_REASON_EXPIRED_GRACE)
+    {
+        let label = if non_grace.is_empty() {
+            "non_grace_ban"
+        } else {
+            non_grace
+        };
+        return FulfillmentEnableDecision {
+            allow_enable: false,
+            skipped_reason: Some(format!("active_non_grace_ban:{label}")),
+        };
+    }
+    let has_exclusive_grace_ban = !active_ban_reasons.is_empty();
+    if !account_enabled && !has_exclusive_grace_ban {
+        return FulfillmentEnableDecision {
+            allow_enable: false,
+            skipped_reason: Some("manual_disabled".to_owned()),
+        };
+    }
+    FulfillmentEnableDecision {
+        allow_enable: true,
+        skipped_reason: None,
     }
 }
 
@@ -6251,6 +6622,610 @@ mod tests {
         assert!(
             (595..=605).contains(&delta_secs),
             "expected ~600s from xorpay.default_expire_seconds via effective_expire_seconds(), got {delta_secs}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_a4_d5_p1_1_fulfillment_respects_non_grace_ban_manual_disable_and_grace_unban() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let policy_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_srv = policy_calls.clone();
+        let store_srv = store.clone();
+        let race_triggered = Arc::new(AtomicBool::new(false));
+        let race_srv = race_triggered.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_srv.clone();
+                let st = store_srv.clone();
+                let race_flag = race_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_part = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                        .unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let uid = path
+                        .strip_prefix("/Users/")
+                        .and_then(|s| s.split('/').next())
+                        .and_then(|s| s.split('?').next())
+                        .unwrap_or("")
+                        .to_owned();
+                    let (status, body) =
+                        if first_line.starts_with("POST ") && path.contains("/Policy") {
+                            let is_disabled = serde_json::from_str::<Value>(&body_part)
+                                .ok()
+                                .and_then(|v| v.get("IsDisabled").and_then(|b| b.as_bool()))
+                                .unwrap_or(false);
+                            calls.lock().unwrap().push((uid.clone(), is_disabled));
+                            if uid == "u-race-ban"
+                                && !is_disabled
+                                && !race_flag.swap(true, Ordering::SeqCst)
+                            {
+                                let ts = Utc::now().to_rfc3339();
+                                let _ = sqlx::query(
+                                    "UPDATE emby_user_ban_states SET reason = 'admin_manual_ban', active = 1, updated_at = ? WHERE emby_user_id = 'u-race-ban'",
+                                )
+                                .bind(&ts)
+                                .execute(st.pool())
+                                .await;
+                            }
+                            ("204 No Content", "")
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"Id":"u-any","Policy":{"IsDisabled":true}}"#,
+                            )
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Some(EmbyConfig {
+                url: format!("http://{addr}"),
+                api_key: "test-key".into(),
+                ..Default::default()
+            }),
+            "https://shop.example.com",
+            b"wave23-a4-d5-p1-1-secret",
+        )
+        .unwrap();
+        pay.set_notify_async_fulfill(false);
+        pay.seed_default_products().await.unwrap();
+
+        let now_iso = Utc::now().to_rfc3339();
+        // Add a whitelist product for create_order_internal verification
+        sqlx::query(
+            r#"INSERT INTO payment_products
+               (id, name, description, product_type, price_cents, currency, duration_days,
+                group_id, library_scope, badge, features_json, enabled, sort_order, stock,
+                reserved, sold, per_user_limit, created_at, updated_at)
+               VALUES ('prod_whitelist', '白名单', '', 'whitelist', 9900, 'CNY', 0,
+                       '', 'all', '', '[]', 1, 99, 0, 0, 0, 0, ?, ?)"#,
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let eco = pay.economy_service();
+        eco.save_economy_settings(&crate::economy::EconomySettings {
+            enabled: true,
+            points_per_yuan: 10,
+            cashback_rate_pct: 5,
+            invite_first_pay_pct: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for uid in [
+            "u-risk-ban",
+            "u-manual-off",
+            "u-grace-ban",
+            "u-grace-inviter",
+            "u-race-ban",
+        ] {
+            eco.ensure_user_account(uid, uid).await.unwrap();
+        }
+        sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = 0 WHERE emby_user_id IN ('u-risk-ban', 'u-manual-off', 'u-grace-ban', 'u-race-ban')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET inviter_emby_user_id = 'u-grace-inviter' WHERE emby_user_id = 'u-grace-ban'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('u-risk-ban', 'u-risk-ban', 'risk_ip_abuse', 1, 'risk', ?, ?, NULL)",
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        for uid in ["u-grace-ban", "u-race-ban"] {
+            sqlx::query(
+                "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES (?, ?, ?, 1, 'grace', ?, ?, NULL)",
+            )
+            .bind(uid)
+            .bind(uid)
+            .bind(BAN_REASON_EXPIRED_GRACE)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+
+        // 1. Order creation rejects plan_renew / permanent / whitelist for active non-grace ban
+        for pid in ["prod_month", "prod_permanent", "prod_whitelist"] {
+            let err = pay
+                .create_order(&CreateOrderRequest {
+                    product_id: pid.into(),
+                    emby_user_id: "u-risk-ban".into(),
+                    emby_user_name: "u-risk-ban".into(),
+                    provider: "epay".into(),
+                    pay_type: "alipay".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, HexError::InvalidInput(_)),
+                "non-grace banned user must be blocked from ordering {pid}, got {err:?}"
+            );
+        }
+
+        // 2. Fulfillment guard for pre-existing paid orders of non-grace banned user
+        for (oid, pid, ptype, days) in [
+            ("HX_RISK_RENEW", "prod_month", "plan_renew", 30_i64),
+            ("HX_RISK_PERM", "prod_permanent", "permanent", 0_i64),
+        ] {
+            let snap = json!({"duration_days": days}).to_string();
+            sqlx::query(
+                r#"INSERT INTO payment_orders
+                   (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                    original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                    pay_status, grant_status, entitlement_snapshot_json, expires_at, created_at, updated_at)
+                   VALUES (?, ?, 'test', ?, 'u-risk-ban', 'u-risk-ban',
+                           1500, 1500, 'epay', 'alipay', ?, 'paid', 'none', ?, ?, ?, ?)"#,
+            )
+            .bind(oid)
+            .bind(pid)
+            .bind(ptype)
+            .bind(format!("tok_{oid}"))
+            .bind(&snap)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+            assert!(pay.grant_order(oid).await.unwrap());
+            let ord = pay.get_order(oid).await.unwrap().unwrap();
+            assert_eq!(ord.grant_status, "done");
+            let grant_json: String = sqlx::query_scalar(
+                "SELECT grant_result_json FROM payment_orders WHERE order_id = ?",
+            )
+            .bind(oid)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            let res: Value = serde_json::from_str(&grant_json).unwrap();
+            assert_eq!(
+                res["re_enable_skipped_reason"].as_str(),
+                Some("active_non_grace_ban:risk_ip_abuse")
+            );
+        }
+        let (risk_enabled, risk_exp, risk_never): (bool, Option<String>, bool) = sqlx::query_as(
+            "SELECT enabled, expires_at, never_expires FROM emby_user_accounts WHERE emby_user_id = 'u-risk-ban'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!risk_enabled, "non-grace banned user must remain enabled=0");
+        assert!(risk_exp.is_some(), "paid renew must still extend expires_at");
+        assert!(risk_never, "paid permanent must still set never_expires=1");
+        let (risk_ban_active,): (i64,) = sqlx::query_as(
+            "SELECT active FROM emby_user_ban_states WHERE emby_user_id = 'u-risk-ban'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(risk_ban_active, 1);
+
+        // 3. Fulfillment guard for manually disabled account (enabled=0, no grace ban)
+        let manual_ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-manual-off".into(),
+                emby_user_name: "u-manual-off".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE payment_orders SET pay_status = 'paid' WHERE order_id = ?")
+            .bind(&manual_ord.order_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(pay.grant_order(&manual_ord.order_id).await.unwrap());
+        let manual_json: String = sqlx::query_scalar(
+            "SELECT grant_result_json FROM payment_orders WHERE order_id = ?",
+        )
+        .bind(&manual_ord.order_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let manual_res: Value = serde_json::from_str(&manual_json).unwrap();
+        assert_eq!(
+            manual_res["re_enable_skipped_reason"].as_str(),
+            Some("manual_disabled")
+        );
+        let (manual_enabled, manual_exp): (bool, Option<String>) = sqlx::query_as(
+            "SELECT enabled, expires_at FROM emby_user_accounts WHERE emby_user_id = 'u-manual-off'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!manual_enabled, "manually disabled user must remain enabled=0");
+        assert!(manual_exp.is_some());
+
+        // Verify Emby POST /Policy was NEVER called for u-risk-ban or u-manual-off
+        {
+            let calls = policy_calls.lock().unwrap();
+            assert!(!calls.iter().any(|(u, _)| u == "u-risk-ban"));
+            assert!(!calls.iter().any(|(u, _)| u == "u-manual-off"));
+        }
+
+        // 4. Exclusive grace ban user CAN order & fulfill: single Emby enable, ban cleared in tx,
+        //    and on_order_fulfilled settles cashback + invite rebate without a 2nd Emby call.
+        let grace_ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-grace-ban".into(),
+                emby_user_name: "u-grace-ban".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE payment_orders SET pay_status = 'paid' WHERE order_id = ?")
+            .bind(&grace_ord.order_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(pay.grant_order(&grace_ord.order_id).await.unwrap());
+        let (grace_enabled,): (bool,) =
+            sqlx::query_as("SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'u-grace-ban'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(grace_enabled);
+        let (grace_ban_active,): (i64,) = sqlx::query_as(
+            "SELECT active FROM emby_user_ban_states WHERE emby_user_id = 'u-grace-ban'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(grace_ban_active, 0);
+        assert!(eco.get_user_balance("u-grace-ban").await.unwrap() > 0);
+        assert!(eco.get_user_balance("u-grace-inviter").await.unwrap() > 0);
+        {
+            let grace_calls: Vec<bool> = policy_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(u, _)| u == "u-grace-ban")
+                .map(|(_, d)| *d)
+                .collect();
+            assert_eq!(
+                grace_calls,
+                vec![false],
+                "grace-banned renew must invoke Emby enable exactly once (no redundant 2nd call in on_order_fulfilled)"
+            );
+        }
+
+        // 5. Concurrent non-grace ban escalation during Emby enable re-disables Emby and keeps enabled=0
+        let race_ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-race-ban".into(),
+                emby_user_name: "u-race-ban".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE payment_orders SET pay_status = 'paid' WHERE order_id = ?")
+            .bind(&race_ord.order_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(pay.grant_order(&race_ord.order_id).await.unwrap());
+        let race_json: String = sqlx::query_scalar(
+            "SELECT grant_result_json FROM payment_orders WHERE order_id = ?",
+        )
+        .bind(&race_ord.order_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let race_res: Value = serde_json::from_str(&race_json).unwrap();
+        assert_eq!(
+            race_res["re_enable_skipped_reason"].as_str(),
+            Some("active_non_grace_ban:admin_manual_ban")
+        );
+        let (race_enabled, race_exp): (bool, Option<String>) = sqlx::query_as(
+            "SELECT enabled, expires_at FROM emby_user_accounts WHERE emby_user_id = 'u-race-ban'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!race_enabled);
+        assert!(race_exp.is_some());
+        {
+            let race_calls: Vec<bool> = policy_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(u, _)| u == "u-race-ban")
+                .map(|(_, d)| *d)
+                .collect();
+            assert_eq!(
+                race_calls,
+                vec![false, true],
+                "concurrent ban escalation during renew must re-disable Emby"
+            );
+        }
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave23_a4_d5_p1_3_reconciler_pulls_ungranted_none_and_handles_stuck_pending() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"wave23-a4-d5-p1-3-secret",
+        )
+        .unwrap();
+        pay.seed_default_products().await.unwrap();
+
+        let eco = pay.economy_service();
+        for uid in ["u-none-old", "u-none-fresh", "u-pts-stuck"] {
+            eco.ensure_user_account(uid, uid).await.unwrap();
+        }
+
+        let now = Utc::now();
+        let old_none_ts = (now - ChronoDuration::seconds(45)).to_rfc3339();
+        let fresh_none_ts = (now - ChronoDuration::seconds(2)).to_rfc3339();
+        let stuck_pending_ts = (now - ChronoDuration::seconds(400)).to_rfc3339();
+        let fresh_pending_ts = (now - ChronoDuration::seconds(60)).to_rfc3339();
+        let future_exp = (now + ChronoDuration::hours(1)).to_rfc3339();
+
+        // 1. Paid + grant_status='none' older than 15s -> pulled & granted
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HX_NONE_OLD', 'prod_month', '月卡', 'plan_renew', 'u-none-old', 'u-none-old',
+                       1500, 1500, 'epay', 'alipay', 'tok_none_old', 'paid', 'none',
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&future_exp)
+        .bind(&old_none_ts)
+        .bind(&old_none_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 2. Paid + grant_status='none' within 15s grace -> skipped for now
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HX_NONE_FRESH', 'prod_month', '月卡', 'plan_renew', 'u-none-fresh', 'u-none-fresh',
+                       1500, 1500, 'epay', 'alipay', 'tok_none_fresh', 'paid', 'none',
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&future_exp)
+        .bind(&fresh_none_ts)
+        .bind(&fresh_none_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 3. Paid + grant_status='pending' (>300s) for idempotent points order -> reset & retried safely
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, grant_attempts, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HX_PTS_STUCK', 'prod_pts', '积分包', 'points', 'u-pts-stuck', 'u-pts-stuck',
+                       1000, 1000, 'epay', 'alipay', 'tok_pts_stuck', 'paid', 'pending', 1,
+                       '{"duration_days":500}', ?, ?, ?)"#,
+        )
+        .bind(&future_exp)
+        .bind(&stuck_pending_ts)
+        .bind(&stuck_pending_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 4. Paid + grant_status='pending' (>300s) for non-idempotent plan_new -> NEVER replayed, emits alert
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, grant_attempts, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HX_NEW_STUCK', 'prod_new', '新开账号', 'plan_new', '', 'new_user_1',
+                       1500, 1500, 'epay', 'alipay', 'tok_new_stuck', 'paid', 'pending', 1,
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&future_exp)
+        .bind(&stuck_pending_ts)
+        .bind(&stuck_pending_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 5. Paid + grant_status='pending' (<300s) -> not stuck yet, no alert
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, grant_attempts, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HX_NEW_FRESH', 'prod_new', '新开账号', 'plan_new', '', 'new_user_2',
+                       1500, 1500, 'epay', 'alipay', 'tok_new_fresh', 'paid', 'pending', 1,
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&future_exp)
+        .bind(&fresh_pending_ts)
+        .bind(&fresh_pending_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let hook_alerts: Arc<Mutex<Vec<PaymentAnomalyAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_ref = hook_alerts.clone();
+        let reconciler = PaymentReconciler::new(pay.clone());
+        reconciler.set_anomaly_hook(move |rep: &ReconcileReport| {
+            hook_ref
+                .lock()
+                .unwrap()
+                .extend(rep.detected_anomalies.clone());
+        });
+
+        let sum = reconciler.run_once().await.unwrap();
+        assert_eq!(sum.grants_retried, 2);
+        assert_eq!(
+            pay.get_order("HX_NONE_OLD")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "done"
+        );
+        assert_eq!(
+            pay.get_order("HX_NONE_FRESH")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "none"
+        );
+        assert_eq!(
+            pay.get_order("HX_PTS_STUCK")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "done"
+        );
+        assert_eq!(eco.get_user_balance("u-pts-stuck").await.unwrap(), 500);
+        assert_eq!(
+            pay.get_order("HX_NEW_STUCK")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "pending",
+            "non-idempotent stuck pending order must never be blindly replayed"
+        );
+        assert_eq!(
+            pay.get_order("HX_NEW_FRESH")
+                .await
+                .unwrap()
+                .unwrap()
+                .grant_status,
+            "pending"
+        );
+
+        let stuck_alerts: Vec<&PaymentAnomalyAlert> = sum
+            .detected_anomalies
+            .iter()
+            .filter(|a| a.kind == "grant_stuck_pending")
+            .collect();
+        assert_eq!(stuck_alerts.len(), 1);
+        assert_eq!(stuck_alerts[0].order_id, "HX_NEW_STUCK");
+        assert!(
+            hook_alerts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a.order_id == "HX_NEW_STUCK" && a.kind == "grant_stuck_pending")
         );
     }
 }

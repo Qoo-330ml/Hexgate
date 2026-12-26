@@ -164,7 +164,7 @@ pub fn scoped_baseline_task_key_for_task(
     format!("{acct}::{name}::{norm_root}::{norm_out}")
 }
 
-fn baseline_matches_task_paths(
+pub(crate) fn baseline_matches_task_paths(
     loaded: &LoadedBaseline,
     expected_root_path: &str,
     expected_output_dir: &str,
@@ -1250,7 +1250,8 @@ impl IncrementalSyncer {
                 "STRM task root_path/output_dir changed; invalidating stale scoped baseline"
             );
             let _ = self.store.delete_strm_baseline(&scoped_key).await;
-            return Ok((scoped_key, None));
+            let next_key = if use_scoped_key { path_key } else { scoped_key };
+            return Ok((next_key, None));
         }
 
         if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, trimmed_name).await? {
@@ -1260,7 +1261,7 @@ impl IncrementalSyncer {
                 || stored_acct.eq_ignore_ascii_case(driver_account_name);
             if compatible {
                 let save_key = if use_scoped_key {
-                    scoped_key
+                    path_key
                 } else {
                     trimmed_name.to_owned()
                 };
@@ -1282,7 +1283,7 @@ impl IncrementalSyncer {
         }
 
         let target_key = if use_scoped_key {
-            scoped_key
+            path_key
         } else {
             trimmed_name.to_owned()
         };
@@ -4047,5 +4048,123 @@ mod tests {
                 "expected `{unmatched}` NOT to match"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_load_task_baseline_defaults_to_four_segment_key_and_reads_legacy_keys() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator);
+
+        let task = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: "/strm/movies".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let expected_path_key =
+            scoped_baseline_task_key_for_task("uid:12345", "movies", "/Movies", "/strm/movies");
+        let legacy_two_seg_key = scoped_baseline_task_key("uid:12345", "movies");
+
+        // 1. No existing baseline -> Scoped defaults to 4-segment path_key
+        let (key, loaded) = syncer
+            .load_task_baseline(
+                "uid:12345",
+                "主账号",
+                &task,
+                "/strm/movies",
+                BaselineKeyScope::Scoped,
+            )
+            .await
+            .unwrap();
+        assert_eq!(key, expected_path_key);
+        assert!(loaded.is_none());
+
+        // 2. Existing matching 2-segment baseline -> compatible read keeps 2-segment key
+        let mut two_seg_snap = crate::baseline::BaselineSnapshot {
+            task_key: legacy_two_seg_key.clone(),
+            root_path: "/Movies".into(),
+            root_dir_id: "cid-1".into(),
+            cursor: "id:10".into(),
+            captured_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        };
+        two_seg_snap
+            .dir_map
+            .insert("cid-1".into(), "/Movies".into());
+        save_baseline_snapshot(&store, "uid:12345", "/strm/movies", 1, "cid-1", &two_seg_snap)
+            .await
+            .unwrap();
+
+        let (key, loaded) = syncer
+            .load_task_baseline(
+                "uid:12345",
+                "主账号",
+                &task,
+                "/strm/movies",
+                BaselineKeyScope::Scoped,
+            )
+            .await
+            .unwrap();
+        assert_eq!(key, legacy_two_seg_key);
+        assert!(loaded.is_some());
+
+        // 3. Stale 2-segment baseline (path mismatch) -> invalidated and returns 4-segment path_key
+        let changed_task = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/MoviesV2".into(),
+            output_dir: "/strm/movies".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let expected_v2_key =
+            scoped_baseline_task_key_for_task("uid:12345", "movies", "/MoviesV2", "/strm/movies");
+        let (key, loaded) = syncer
+            .load_task_baseline(
+                "uid:12345",
+                "主账号",
+                &changed_task,
+                "/strm/movies",
+                BaselineKeyScope::Scoped,
+            )
+            .await
+            .unwrap();
+        assert_eq!(key, expected_v2_key);
+        assert!(loaded.is_none());
+        assert!(
+            load_baseline_snapshot_with_meta(&store, &legacy_two_seg_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Existing matching bare legacy baseline -> compatible read upgrades save_key to 4-segment path_key
+        let mut bare_snap = crate::baseline::BaselineSnapshot {
+            task_key: "movies".into(),
+            root_path: "/Movies".into(),
+            root_dir_id: "cid-1".into(),
+            cursor: "id:20".into(),
+            captured_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        };
+        bare_snap.dir_map.insert("cid-1".into(), "/Movies".into());
+        save_baseline_snapshot(&store, "uid:12345", "/strm/movies", 1, "cid-1", &bare_snap)
+            .await
+            .unwrap();
+
+        let (key, loaded) = syncer
+            .load_task_baseline(
+                "uid:12345",
+                "主账号",
+                &task,
+                "/strm/movies",
+                BaselineKeyScope::Scoped,
+            )
+            .await
+            .unwrap();
+        assert_eq!(key, expected_path_key);
+        assert!(loaded.is_some());
     }
 }

@@ -184,9 +184,13 @@ fn build_open_http_client(proxy: Option<&str>) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(16);
     if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        let proxy_obj = reqwest::Proxy::all(p)
-            .map_err(|e| HexError::Config(format!("invalid proxy {p}: {e}")))?;
-        builder = builder.proxy(proxy_obj);
+        if matches!(p.to_ascii_lowercase().as_str(), "direct" | "none" | "off") {
+            builder = builder.no_proxy();
+        } else {
+            let proxy_obj = reqwest::Proxy::all(p)
+                .map_err(|e| HexError::Config(format!("invalid proxy {p}: {e}")))?;
+            builder = builder.proxy(proxy_obj);
+        }
     }
     builder
         .build()
@@ -2314,6 +2318,39 @@ mod tests {
             info_calls.load(Ordering::SeqCst),
             calls_before,
             "must NOT send /open/user/info when empty-token proactive refresh fails"
+        );
+    }
+
+    #[test]
+    fn open115_client_accepts_direct_none_off_proxy_sentinels_and_rejects_invalid() {
+        for sentinel in [
+            "direct",
+            "none",
+            "off",
+            " DIRECT ",
+            "\tNone\n",
+            "  OFF  ",
+            "",
+            "   ",
+        ] {
+            assert!(
+                Open115Client::new_with_proxy("tok", "ref", Some(sentinel)).is_ok(),
+                "expected Open115Client::new_with_proxy(Some({sentinel:?})) to succeed"
+            );
+            assert!(
+                Open115Client::new("tok", "ref")
+                    .unwrap()
+                    .with_proxy(Some(sentinel))
+                    .is_ok(),
+                "expected Open115Client::with_proxy(Some({sentinel:?})) to succeed"
+            );
+        }
+        let err = Open115Client::new_with_proxy("tok", "ref", Some("://not-a-valid-proxy"))
+            .err()
+            .expect("invalid proxy must fail");
+        assert!(
+            matches!(err, HexError::Config(_)),
+            "expected HexError::Config, got {err:?}"
         );
     }
 }

@@ -44,7 +44,9 @@ use uuid::Uuid;
 use crate::auth::AdminAuth;
 use crate::pluginhost::RemoteVfsDriver;
 use crate::routes::{api_err, api_ok, verify_webhook_or_admin};
-use crate::state::AppState;
+use crate::state::{
+    collect_allowed_local_deletion_roots, resolve_safe_local_deletion_path, AppState,
+};
 
 // =============================================================================
 // Runtime Tracking for Bridge Copy & 115 Rapid Transfer Tasks
@@ -471,9 +473,9 @@ fn effective_proxy_for_storage_test<'a>(
     global_proxy: Option<&'a str>,
 ) -> Option<&'a str> {
     if crate::state::is_private_or_local_base_url(base_url) {
-        None
+        Some("direct")
     } else {
-        global_proxy
+        global_proxy.map(str::trim).filter(|s| !s.is_empty())
     }
 }
 
@@ -5591,83 +5593,6 @@ fn parse_force_flag(query_val: Option<&str>, body_val: Option<bool>) -> bool {
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
 }
 
-fn collect_allowed_local_deletion_roots(
-    state: &AppState,
-    cfg: &HexgateConfig,
-) -> Vec<PathBuf> {
-    let mut raw_roots: Vec<PathBuf> = Vec::new();
-    if !cfg.strm.output_dir.trim().is_empty() {
-        raw_roots.push(PathBuf::from(cfg.strm.output_dir.trim()));
-    }
-    if !cfg.emby.hexgate_strm_path.trim().is_empty() {
-        raw_roots.push(PathBuf::from(cfg.emby.hexgate_strm_path.trim()));
-    }
-    for strm_task in &cfg.strm.tasks {
-        if !strm_task.output_dir.trim().is_empty() {
-            raw_roots.push(PathBuf::from(strm_task.output_dir.trim()));
-        }
-    }
-    for root in state.services.filemanager.local().roots() {
-        if !root.path.as_os_str().is_empty() {
-            raw_roots.push(root.path);
-        }
-    }
-    for root in &cfg.file_manager.local_roots {
-        if !root.path.trim().is_empty() {
-            raw_roots.push(PathBuf::from(root.path.trim()));
-        }
-    }
-    for org_task in &cfg.organizer.tasks {
-        if org_task.task_type.trim().eq_ignore_ascii_case("local") {
-            for p in [
-                org_task.source_path.trim(),
-                org_task.movie_dest_path.trim(),
-                org_task.tv_dest_path.trim(),
-            ] {
-                if !p.is_empty() {
-                    raw_roots.push(PathBuf::from(p));
-                }
-            }
-        }
-    }
-
-    let mut allowed = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in raw_roots {
-        if let Ok(canon) = std::fs::canonicalize(&raw)
-            && canon.is_dir()
-            && canon.parent().is_some()
-            && seen.insert(canon.clone())
-        {
-            allowed.push(canon);
-        }
-    }
-    allowed
-}
-
-/// Canonicalize `candidate` and verify it resolves strictly inside one of `allowed_roots`
-/// (blocking `..` traversal, symlinks escaping root boundaries, and root-directory deletion).
-fn resolve_safe_local_deletion_path(
-    candidate: &StdPath,
-    allowed_roots: &[PathBuf],
-) -> Option<PathBuf> {
-    if allowed_roots.is_empty() {
-        return None;
-    }
-    let canon = std::fs::canonicalize(candidate).ok()?;
-    if !canon.is_file() {
-        return None;
-    }
-    if allowed_roots
-        .iter()
-        .any(|root| canon.starts_with(root) && canon != *root)
-    {
-        Some(canon)
-    } else {
-        None
-    }
-}
-
 fn strip_pickcode_prefix(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     const PREFIX: &str = "pickcode:";
@@ -5722,6 +5647,7 @@ async fn resolve_pending_deletion_remote_target(
                 "invalid empty pickcode in remote_path: {raw_remote}"
             )));
         }
+        // 1. Local remote_file_cache (zero API requests)
         if let Ok(Some(cached)) = state.store.get_remote_file_by_pick_code(pc).await
             && !cached.file_id.trim().is_empty()
         {
@@ -5730,6 +5656,7 @@ async fn resolve_pending_deletion_remote_target(
             .then(|| cached.path.trim().to_owned());
             return Ok((cached.file_id.trim().to_owned(), real_path));
         }
+        // 2. Local files table (zero API requests)
         if let Ok(Some(file_row)) = state.store.get_file_by_pick_code(pc).await
             && !file_row.fid.trim().is_empty()
         {
@@ -5738,23 +5665,38 @@ async fn resolve_pending_deletion_remote_target(
             .then(|| file_row.path.trim().to_owned());
             return Ok((file_row.fid.trim().to_owned(), real_path));
         }
-        if driver.kind() == VfsKind::P115 {
-            if let Some(d115) = resolve_115_driver_for_deletion(state, &item.driver_name) {
-                let vf = d115.get_file_info_by_pick_code(pc).await?;
-                if !vf.id.trim().is_empty() {
-                    let real_path = (!vf.path.trim().is_empty()
-                        && strip_pickcode_prefix(&vf.path).is_none())
-                    .then(|| vf.path.trim().to_owned());
-                    return Ok((vf.id.trim().to_owned(), real_path));
-                }
-                return Err(HexError::NotFound(format!(
-                    "115 driver returned empty file_id for pickcode: {pc}"
-                )));
-            }
+        // 3. 115 / 115 Open: prefer zero-request offline base-36 pickcode decode first
+        if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
             if let Some(fid) = hexgate_core::pick_code_to_id_string(pc) {
                 return Ok((fid, None));
             }
+            // 4. Only if offline decode failed and driver is cookie P115, fall back to 115 API
+            if driver.kind() == VfsKind::P115
+                && let Some(d115) = resolve_115_driver_for_deletion(state, &item.driver_name)
+            {
+                match d115.get_file_info_by_pick_code(pc).await {
+                    Ok(vf) if !vf.id.trim().is_empty() => {
+                        let real_path = (!vf.path.trim().is_empty()
+                            && strip_pickcode_prefix(&vf.path).is_none())
+                        .then(|| vf.path.trim().to_owned());
+                        return Ok((vf.id.trim().to_owned(), real_path));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.is_rate_limited_or_risk() || err.is_auth() => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            driver = %item.driver_name,
+                            pick_code = %pc,
+                            error = %err,
+                            "115 get_file_info_by_pick_code failed; falling back to local path mapping"
+                        );
+                    }
+                }
+            }
         }
+        // 5. Local path_pickcode reverse lookup -> resolve via cloud path
         if let Ok(Some(mapped_path)) = state.store.get_path_by_pickcode(pc).await
             && !mapped_path.trim().is_empty()
             && strip_pickcode_prefix(&mapped_path).is_none()
@@ -5771,11 +5713,46 @@ async fn resolve_pending_deletion_remote_target(
     Ok((fid, None))
 }
 
-async fn cleanup_purged_deletion_artifacts(
+#[derive(Debug, Default)]
+struct DeletionArtifactSnapshot {
+    candidate_strm_paths: Vec<String>,
+    pre_existing_safe_strms: Vec<String>,
+    cache_driver_keys: Vec<String>,
+    effective_cloud_path: Option<String>,
+    pick_codes: HashSet<String>,
+    extra_remote_file_ids: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct DeletionArtifactCleanupOutcome {
+    removed_strms: Vec<String>,
+    explicit_local_errors: Vec<String>,
+}
+
+fn is_strm_file_path(path: &str) -> bool {
+    StdPath::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
+}
+
+fn local_path_contains_exact(local_path: &str, target: &str) -> bool {
+    let trimmed_target = target.trim();
+    if trimmed_target.is_empty() {
+        return false;
+    }
+    let target_path = StdPath::new(trimmed_target);
+    local_path
+        .split('|')
+        .any(|p| !p.trim().is_empty() && StdPath::new(p.trim()) == target_path)
+}
+
+async fn snapshot_deletion_artifacts(
     state: &AppState,
     cfg: &HexgateConfig,
     item: &PendingDeletionRow,
-) -> Vec<String> {
+    allowed_roots: &[PathBuf],
+) -> DeletionArtifactSnapshot {
     let mut candidate_strm_paths = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut push_strm = |p: String| {
@@ -5809,12 +5786,12 @@ async fn cleanup_purged_deletion_artifacts(
         cache_driver_keys.push(raw_driver.to_owned());
     }
 
+    let mut pick_codes: HashSet<String> = HashSet::new();
+    let mut extra_remote_file_ids: HashSet<String> = HashSet::new();
+    let mut effective_cloud_path: Option<String> = None;
+
     let remote_trimmed = item.remote_path.trim();
     if !remote_trimmed.is_empty() {
-        let mut pick_codes: HashSet<String> = HashSet::new();
-        let mut extra_remote_file_ids: HashSet<String> = HashSet::new();
-        let mut effective_cloud_path: Option<String> = None;
-
         if let Some(pc) = strip_pickcode_prefix(remote_trimmed) {
             if !pc.is_empty() {
                 pick_codes.insert(pc.to_owned());
@@ -5850,125 +5827,240 @@ async fn cleanup_purged_deletion_artifacts(
         } else {
             effective_cloud_path = Some(remote_trimmed.to_owned());
         }
+    }
 
-        if let Some(cloud_path_raw) = effective_cloud_path {
-            let norm_remote = normalize_cloud_path(&cloud_path_raw);
-            let no_leading = norm_remote.trim_start_matches('/');
-
-            for strm_task in &cfg.strm.tasks {
-                if !item.driver_name.trim().is_empty()
-                    && !strm_task.storage_name.trim().is_empty()
-                    && !strm_task
-                        .storage_name
-                        .trim()
-                        .eq_ignore_ascii_case(item.driver_name.trim())
-                    && !strm_task
-                        .storage_name
-                        .trim()
-                        .eq_ignore_ascii_case(&canonical_driver)
+    if !item.remote_file_id.trim().is_empty() {
+        let fid = item.remote_file_id.trim();
+        for drv_key in &cache_driver_keys {
+            if let Ok(Some(rf)) = state.store.get_remote_file_by_remote_id(drv_key, fid).await {
+                if !rf.pick_code.trim().is_empty() {
+                    pick_codes.insert(rf.pick_code);
+                }
+                if effective_cloud_path.is_none()
+                    && !rf.path.trim().is_empty()
+                    && strip_pickcode_prefix(&rf.path).is_none()
                 {
-                    continue;
-                }
-                let out_dir = cfg.strm.effective_output_dir(strm_task);
-                if out_dir.trim().is_empty() {
-                    continue;
-                }
-                let output_root = PathBuf::from(&out_dir);
-                let task_root = normalize_cloud_path(&strm_task.path);
-                if let Ok(Some((_, local_p))) = resolve_strm_output_path(
-                    &output_root,
-                    &norm_remote,
-                    &task_root,
-                    strm_task.strip_prefix,
-                ) {
-                    push_strm(local_p.to_string_lossy().into_owned());
+                    effective_cloud_path = Some(rf.path);
                 }
             }
-
-            // Collect any cached pick_code BEFORE deleting cache rows so both path and pick_code entries are purged.
-            for p in [&norm_remote, no_leading] {
-                if let Ok(Some(pc)) = state.store.get_pickcode_by_path(p, 0).await
-                    && !pc.trim().is_empty()
-                {
-                    pick_codes.insert(pc);
-                }
-                for drv_key in &cache_driver_keys {
-                    if let Ok(Some(rf)) = state.store.get_remote_file_by_path(drv_key, p).await
-                        && !rf.pick_code.trim().is_empty()
-                    {
-                        pick_codes.insert(rf.pick_code);
-                    }
-                }
-            }
-
-            let _ = state.store.delete_path_pickcode_by_path(&norm_remote).await;
-            if no_leading != norm_remote {
-                let _ = state.store.delete_path_pickcode_by_path(no_leading).await;
-            }
-            for drv_key in &cache_driver_keys {
-                let _ = state
-                    .store
-                    .delete_remote_file_by_path(drv_key, &norm_remote)
-                    .await;
-                if no_leading != norm_remote {
-                    let _ = state
-                        .store
-                        .delete_remote_file_by_path(drv_key, no_leading)
-                        .await;
-                }
-            }
-            let _ = state.store.delete_file_by_path(&norm_remote).await;
         }
-
-        for pc in pick_codes {
-            let _ = state.store.delete_path_pickcode_by_pick_code(&pc).await;
-            state.pool115.evict_direct_cache_by_pickcode(&pc);
-        }
-        for fid in extra_remote_file_ids {
-            for drv_key in &cache_driver_keys {
-                let _ = state
-                    .store
-                    .delete_remote_file_by_remote_id(drv_key, &fid)
-                    .await;
+        if let Ok(Some(file_row)) = state.store.get_file_by_fid(fid).await {
+            if !file_row.pick_code.trim().is_empty() {
+                pick_codes.insert(file_row.pick_code);
+            }
+            if effective_cloud_path.is_none()
+                && !file_row.path.trim().is_empty()
+                && strip_pickcode_prefix(&file_row.path).is_none()
+            {
+                effective_cloud_path = Some(file_row.path);
             }
         }
     }
 
+    if let Some(ref cloud_path_raw) = effective_cloud_path {
+        let norm_remote = normalize_cloud_path(cloud_path_raw);
+        let no_leading = norm_remote.trim_start_matches('/');
+
+        for strm_task in &cfg.strm.tasks {
+            if !item.driver_name.trim().is_empty()
+                && !strm_task.storage_name.trim().is_empty()
+                && !strm_task
+                    .storage_name
+                    .trim()
+                    .eq_ignore_ascii_case(item.driver_name.trim())
+                && !strm_task
+                    .storage_name
+                    .trim()
+                    .eq_ignore_ascii_case(&canonical_driver)
+                && (canonical_driver.trim().is_empty()
+                    || !state
+                        .services
+                        .filemanager
+                        .resolve_canonical_driver_key(&strm_task.storage_name)
+                        .eq_ignore_ascii_case(&canonical_driver))
+            {
+                continue;
+            }
+            let out_dir = cfg.strm.effective_output_dir(strm_task);
+            if out_dir.trim().is_empty() {
+                continue;
+            }
+            let output_root = PathBuf::from(&out_dir);
+            let task_root = normalize_cloud_path(&strm_task.path);
+            if let Ok(Some((_, local_p))) = resolve_strm_output_path(
+                &output_root,
+                &norm_remote,
+                &task_root,
+                strm_task.strip_prefix,
+            ) {
+                push_strm(local_p.to_string_lossy().into_owned());
+            }
+        }
+
+        // Collect any cached pick_code BEFORE cache rows are deleted or invalidated.
+        for p in [&norm_remote, no_leading] {
+            if let Ok(Some(pc)) = state.store.get_pickcode_by_path(p, 0).await
+                && !pc.trim().is_empty()
+            {
+                pick_codes.insert(pc);
+            }
+            for drv_key in &cache_driver_keys {
+                if let Ok(Some(rf)) = state.store.get_remote_file_by_path(drv_key, p).await
+                    && !rf.pick_code.trim().is_empty()
+                {
+                    pick_codes.insert(rf.pick_code);
+                }
+            }
+        }
+        if let Ok(Some(file_row)) = state.store.get_file_by_path(&norm_remote).await
+            && !file_row.pick_code.trim().is_empty()
+        {
+            pick_codes.insert(file_row.pick_code);
+        }
+    }
+
+    let pre_existing_safe_strms = candidate_strm_paths
+        .iter()
+        .filter(|p| {
+            is_strm_file_path(p)
+                && resolve_safe_local_deletion_path(StdPath::new(p), allowed_roots).is_some()
+        })
+        .cloned()
+        .collect();
+
+    DeletionArtifactSnapshot {
+        candidate_strm_paths,
+        pre_existing_safe_strms,
+        cache_driver_keys,
+        effective_cloud_path,
+        pick_codes,
+        extra_remote_file_ids,
+    }
+}
+
+async fn apply_deletion_artifact_cleanup(
+    state: &AppState,
+    item: &PendingDeletionRow,
+    snapshot: &DeletionArtifactSnapshot,
+    allowed_roots: &[PathBuf],
+) -> DeletionArtifactCleanupOutcome {
+    if let Some(ref cloud_path_raw) = snapshot.effective_cloud_path {
+        let norm_remote = normalize_cloud_path(cloud_path_raw);
+        let no_leading = norm_remote.trim_start_matches('/');
+
+        let _ = state.store.delete_path_pickcode_by_path(&norm_remote).await;
+        if no_leading != norm_remote {
+            let _ = state.store.delete_path_pickcode_by_path(no_leading).await;
+        }
+        for drv_key in &snapshot.cache_driver_keys {
+            let _ = state
+                .store
+                .delete_remote_file_by_path(drv_key, &norm_remote)
+                .await;
+            if no_leading != norm_remote {
+                let _ = state
+                    .store
+                    .delete_remote_file_by_path(drv_key, no_leading)
+                    .await;
+            }
+        }
+        let _ = state.store.delete_file_by_path(&norm_remote).await;
+    }
+
+    for pc in &snapshot.pick_codes {
+        let _ = state.store.delete_path_pickcode_by_pick_code(pc).await;
+        state.pool115.evict_direct_cache_by_pickcode(pc);
+    }
+    for fid in &snapshot.extra_remote_file_ids {
+        for drv_key in &snapshot.cache_driver_keys {
+            let _ = state
+                .store
+                .delete_remote_file_by_remote_id(drv_key, fid)
+                .await;
+        }
+        let _ = state.store.delete_file_by_fid(fid).await;
+    }
+
     if !item.remote_file_id.trim().is_empty() {
-        for drv_key in &cache_driver_keys {
+        for drv_key in &snapshot.cache_driver_keys {
             let _ = state
                 .store
                 .delete_remote_file_by_remote_id(drv_key, &item.remote_file_id)
                 .await;
         }
+        let _ = state.store.delete_file_by_fid(&item.remote_file_id).await;
     }
 
-    let allowed_roots = collect_allowed_local_deletion_roots(state, cfg);
-    let mut removed_strm_paths = Vec::new();
-    for strm_path in candidate_strm_paths {
-        let is_strm = StdPath::new(&strm_path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("strm"));
-        if !is_strm && !item.local_path.contains(&strm_path) {
+    let mut outcome = DeletionArtifactCleanupOutcome::default();
+    for strm_path in &snapshot.candidate_strm_paths {
+        let is_explicit = local_path_contains_exact(&item.local_path, strm_path);
+        let is_strm = is_strm_file_path(strm_path);
+        if !is_strm && !is_explicit {
             continue;
         }
         let Some(safe_path) =
-            resolve_safe_local_deletion_path(StdPath::new(&strm_path), &allowed_roots)
+            resolve_safe_local_deletion_path(StdPath::new(strm_path), allowed_roots)
         else {
-            if std::fs::symlink_metadata(&strm_path).is_ok() {
-                tracing::warn!(
-                    path = %strm_path,
-                    "blocked pending deletion local artifact outside allowed roots"
-                );
+            match std::fs::symlink_metadata(strm_path) {
+                Ok(_) => {
+                    tracing::warn!(
+                        path = %strm_path,
+                        "blocked pending deletion local artifact outside allowed roots or unsafe file type"
+                    );
+                    if is_explicit {
+                        outcome.explicit_local_errors.push(format!(
+                            "blocked unsafe or disallowed local deletion path: {strm_path}"
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %strm_path,
+                        error = %err,
+                        "failed to inspect pending deletion local artifact"
+                    );
+                    if is_explicit {
+                        outcome.explicit_local_errors.push(format!(
+                            "failed to inspect local deletion path {strm_path}: {err}"
+                        ));
+                    }
+                }
             }
             continue;
         };
-        if tokio::fs::remove_file(&safe_path).await.is_ok() && is_strm {
-            removed_strm_paths.push(strm_path);
+        match tokio::fs::remove_file(&safe_path).await {
+            Ok(()) => {
+                if is_strm {
+                    outcome.removed_strms.push(strm_path.clone());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %strm_path,
+                    error = %err,
+                    "failed to remove pending deletion local artifact"
+                );
+                if is_explicit {
+                    outcome.explicit_local_errors.push(format!(
+                        "failed to remove local deletion path {strm_path}: {err}"
+                    ));
+                }
+            }
         }
     }
-    removed_strm_paths
+    outcome
+}
+
+async fn cleanup_purged_deletion_artifacts(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    item: &PendingDeletionRow,
+) -> DeletionArtifactCleanupOutcome {
+    let allowed_roots = collect_allowed_local_deletion_roots(state, cfg);
+    let snapshot = snapshot_deletion_artifacts(state, cfg, item, &allowed_roots).await;
+    apply_deletion_artifact_cleanup(state, item, &snapshot, &allowed_roots).await
 }
 
 async fn purge_due_deletions(
@@ -6076,13 +6168,22 @@ async fn purge_due_deletions(
             });
 
             for item in local_only {
-                let removed = cleanup_purged_deletion_artifacts(&state, &cfg, &item).await;
-                removed_strm_paths.extend(removed);
-                let _ = state
-                    .store
-                    .update_pending_deletion_status(item.id, "purged", "")
-                    .await;
-                purged += 1;
+                let outcome = cleanup_purged_deletion_artifacts(&state, &cfg, &item).await;
+                removed_strm_paths.extend(outcome.removed_strms);
+                if !outcome.explicit_local_errors.is_empty() {
+                    let err_msg = outcome.explicit_local_errors.join("; ");
+                    let _ = state
+                        .store
+                        .update_pending_deletion_status(item.id, "failed", &err_msg)
+                        .await;
+                    failed += 1;
+                } else {
+                    let _ = state
+                        .store
+                        .update_pending_deletion_status(item.id, "purged", "")
+                        .await;
+                    purged += 1;
+                }
             }
 
             if remote_rows.is_empty() {
@@ -6172,13 +6273,20 @@ async fn purge_due_deletions(
                         any_remote_deleted = true;
                         invalidated_drivers.insert(driver_name.clone());
                         for (item, orig_pc) in chunk {
-                            let removed =
+                            let outcome =
                                 cleanup_purged_deletion_artifacts(&state, &cfg, item).await;
+                            if !outcome.explicit_local_errors.is_empty() {
+                                tracing::warn!(
+                                    id = item.id,
+                                    errors = %outcome.explicit_local_errors.join("; "),
+                                    "remote deletion succeeded but skipped unsafe/disallowed local deletion artifact"
+                                );
+                            }
                             if let Some(pc) = orig_pc {
                                 let _ = state.store.delete_path_pickcode_by_pick_code(pc).await;
                                 state.pool115.evict_direct_cache_by_pickcode(pc);
                             }
-                            removed_strm_paths.extend(removed);
+                            removed_strm_paths.extend(outcome.removed_strms);
                             let _ = state
                                 .store
                                 .update_pending_deletion_status(item.id, "purged", "")
@@ -6205,15 +6313,22 @@ async fn purge_due_deletions(
                                 Ok(()) => {
                                     any_remote_deleted = true;
                                     invalidated_drivers.insert(driver_name.clone());
-                                    let removed =
+                                    let outcome =
                                         cleanup_purged_deletion_artifacts(&state, &cfg, item)
                                             .await;
+                                    if !outcome.explicit_local_errors.is_empty() {
+                                        tracing::warn!(
+                                            id = item.id,
+                                            errors = %outcome.explicit_local_errors.join("; "),
+                                            "remote deletion succeeded but skipped unsafe/disallowed local deletion artifact"
+                                        );
+                                    }
                                     if let Some(pc) = orig_pc {
                                         let _ =
                                             state.store.delete_path_pickcode_by_pick_code(pc).await;
                                         state.pool115.evict_direct_cache_by_pickcode(pc);
                                     }
-                                    removed_strm_paths.extend(removed);
+                                    removed_strm_paths.extend(outcome.removed_strms);
                                     let _ = state
                                         .store
                                         .update_pending_deletion_status(item.id, "purged", "")
@@ -6297,28 +6412,13 @@ async fn purge_single_deletion(
     let cfg = state.config_snapshot();
     let item_opt = state.store.get_pending_deletion(id).await.ok().flatten();
     let allowed_roots = collect_allowed_local_deletion_roots(&state, &cfg);
-    // Snapshot pre-existing `.strm` files listed in `item.local_path` inside `allowed_roots`
-    // so files deleted by `purge_single_deletion_with_allowed_roots` are still counted and
-    // reported to media servers.
-    let pre_existing_local_strms: Vec<String> = item_opt
-        .as_ref()
-        .map(|item| {
-            item.local_path
-                .split('|')
-                .map(str::trim)
-                .filter(|p| {
-                    !p.is_empty()
-                        && StdPath::new(p)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
-                        && resolve_safe_local_deletion_path(StdPath::new(p), &allowed_roots)
-                            .is_some()
-                })
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    // D1-P1-2: Pre-snapshot cloud path, pick_codes, derived `.strm` candidates, and
+    // pre-existing safe local `.strm` files BEFORE `filemanager` invalidates `remote_file_cache`
+    // or removes `item.local_path` entries.
+    let snapshot_opt = match item_opt.as_ref() {
+        Some(item) => Some(snapshot_deletion_artifacts(&state, &cfg, item, &allowed_roots).await),
+        None => None,
+    };
 
     match state
         .services
@@ -6341,13 +6441,22 @@ async fn purge_single_deletion(
             }
             let mut removed = Vec::new();
             let mut removed_seen = HashSet::new();
-            for p in pre_existing_local_strms {
-                if !StdPath::new(&p).exists() && removed_seen.insert(p.clone()) {
-                    removed.push(p);
+            if let (Some(item), Some(snapshot)) = (item_opt.as_ref(), snapshot_opt.as_ref()) {
+                for p in &snapshot.pre_existing_safe_strms {
+                    if !StdPath::new(p).exists() && removed_seen.insert(p.clone()) {
+                        removed.push(p.clone());
+                    }
                 }
-            }
-            if let Some(ref item) = item_opt {
-                for p in cleanup_purged_deletion_artifacts(&state, &cfg, item).await {
+                let outcome =
+                    apply_deletion_artifact_cleanup(&state, item, snapshot, &allowed_roots).await;
+                if !outcome.explicit_local_errors.is_empty() {
+                    tracing::warn!(
+                        id,
+                        errors = %outcome.explicit_local_errors.join("; "),
+                        "single purge succeeded remotely but skipped unsafe/disallowed local deletion artifact"
+                    );
+                }
+                for p in outcome.removed_strms {
                     if removed_seen.insert(p.clone()) {
                         removed.push(p);
                     }
@@ -8151,8 +8260,15 @@ mod tests {
             updated_at: String::new(),
         };
 
-        let removed = cleanup_purged_deletion_artifacts(&state, &cfg, &item).await;
-        assert_eq!(removed, vec![good_strm.to_string_lossy().into_owned()]);
+        let outcome = cleanup_purged_deletion_artifacts(&state, &cfg, &item).await;
+        assert_eq!(
+            outcome.removed_strms,
+            vec![good_strm.to_string_lossy().into_owned()]
+        );
+        assert!(
+            !outcome.explicit_local_errors.is_empty(),
+            "blocked traversal/outside/symlink explicit local paths must be reported as errors"
+        );
         assert!(!good_strm.exists(), "file inside allowed root should be deleted");
         assert!(
             outside_secret.exists(),
@@ -9500,21 +9616,21 @@ mod tests {
                 "http://127.0.0.1:5244",
                 Some("http://127.0.0.1:7890")
             ),
-            None
+            Some("direct")
         );
         assert_eq!(
             effective_proxy_for_storage_test(
                 "http://192.168.1.2:5244",
                 Some("http://127.0.0.1:7890")
             ),
-            None
+            Some("direct")
         );
         assert_eq!(
             effective_proxy_for_storage_test(
                 "http://192.168.1.2:8080/dav",
                 Some("http://127.0.0.1:7890")
             ),
-            None
+            Some("direct")
         );
         assert_eq!(
             effective_proxy_for_storage_test(
@@ -9955,5 +10071,614 @@ mod tests {
             untouched_legacy.file_map.is_empty(),
             "legacy unscoped baseline must NOT be updated when scoped baseline key is supplied"
         );
+    }
+
+    #[tokio::test]
+    async fn wave23_b2_local_only_symlink_blocked_and_marked_failed() {
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let allowed_strm = dir.path().join("allowed_strm");
+        let media_root = dir.path().join("media_allowed");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed_strm).unwrap();
+        std::fs::create_dir_all(&media_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let real_media = media_root.join("RealMovie.mkv");
+        std::fs::write(&real_media, "real-media-content").unwrap();
+        let outside_file = outside_dir.join("OutsideSecret.strm");
+        std::fs::write(&outside_file, "do-not-delete").unwrap();
+
+        #[cfg(unix)]
+        let symlink_in_allowed = {
+            let link = allowed_strm.join("SneakyLink.strm");
+            std::os::unix::fs::symlink(&real_media, &link).unwrap();
+            link
+        };
+
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.strm.output_dir = allowed_strm.to_string_lossy().into_owned();
+            cfg.emby.hexgate_strm_path = String::new();
+            cfg.file_manager.local_roots = vec![LocalRootConfig {
+                name: "media".into(),
+                path: media_root.to_string_lossy().into_owned(),
+                ..Default::default()
+            }];
+            state.persist_config(None, cfg).unwrap();
+        }
+        let cfg = state.config_snapshot();
+        let allowed_roots = collect_allowed_local_deletion_roots(&state, &cfg);
+
+        #[cfg(unix)]
+        assert!(
+            resolve_safe_local_deletion_path(&symlink_in_allowed, &allowed_roots).is_none(),
+            "symlink inside allowed root pointing to real media inside allowed root must be rejected"
+        );
+        assert!(
+            resolve_safe_local_deletion_path(&outside_file, &allowed_roots).is_none(),
+            "file outside allowed roots must be rejected"
+        );
+
+        #[cfg(unix)]
+        let blocked_target = symlink_in_allowed.to_string_lossy().into_owned();
+        #[cfg(not(unix))]
+        let blocked_target = outside_file.to_string_lossy().into_owned();
+
+        let past_due = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let id_blocked = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "local".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: blocked_target,
+                size_bytes: 0,
+                reason: "test-symlink-block".into(),
+                status: "pending".into(),
+                purge_after: past_due.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let missing_path = allowed_strm.join("AlreadyGone.strm");
+        let id_missing_ok = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "local".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: missing_path.to_string_lossy().into_owned(),
+                size_bytes: 0,
+                reason: "test-missing-ok".into(),
+                status: "pending".into(),
+                purge_after: past_due,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let (st, res) = post_json(
+            &app,
+            "/api/deletions/pending/purge-due",
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "purge-due failed: {res}");
+        assert_eq!(res["purged"], 1, "res={res}");
+        assert_eq!(res["failed"], 1, "res={res}");
+
+        let blocked_row = state
+            .store
+            .get_pending_deletion(id_blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            blocked_row.status, "failed",
+            "local_only row blocked by safe deletion guard must be marked failed, never purged"
+        );
+        assert!(
+            !blocked_row.error_message.trim().is_empty(),
+            "failed local_only row must record error_message"
+        );
+        assert!(real_media.exists(), "real media target must remain intact");
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&symlink_in_allowed).is_ok(),
+            "blocked symlink must not be removed"
+        );
+        assert!(outside_file.exists(), "outside file must remain intact");
+
+        let missing_row = state
+            .store
+            .get_pending_deletion(id_missing_ok)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            missing_row.status, "purged",
+            "already-absent local_only path must still succeed as purged"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_b2_purge_single_deletion_presnapshots_remote_file_cache_for_empty_local_path() {
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let strm_root = dir.path().join("strm_single_snap");
+        std::fs::create_dir_all(&strm_root).unwrap();
+        let derived_strm = strm_root.join("CacheOnlyMovie.strm");
+        std::fs::write(
+            &derived_strm,
+            "http://127.0.0.1:2083/d/115/Movies/CacheOnlyMovie.mkv",
+        )
+        .unwrap();
+
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.strm.output_dir = strm_root.to_string_lossy().into_owned();
+            cfg.strm.tasks.push(StrmTaskConfig {
+                name: "MoviesSnapTask".into(),
+                path: "/Movies".into(),
+                output_dir: strm_root.to_string_lossy().into_owned(),
+                storage_name: "115".into(),
+                storage_type: "115".into(),
+                enabled: true,
+                strip_prefix: 0,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        struct SnapDeleteDriver {
+            deleted_ids: StdMutex<Vec<String>>,
+            dir_lookups: StdMutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl StorageDriver for SnapDeleteDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> HexResult<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+                self.dir_lookups.lock().unwrap().push(path.to_owned());
+                Err(HexError::NotFound(format!("unexpected lookup: {path}")))
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> HexResult<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _m: Option<u8>,
+            ) -> HexResult<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> HexResult<DownloadInfo> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> HexResult<()> {
+                Ok(())
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn copy_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> HexResult<()> {
+                self.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(file_ids.iter().cloned());
+                Ok(())
+            }
+            async fn list_changes(&self, _l: usize, _p: usize) -> HexResult<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _n: &str,
+            ) -> HexResult<UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn space_info(&self) -> HexResult<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let drv = Arc::new(SnapDeleteDriver {
+            deleted_ids: StdMutex::new(Vec::new()),
+            dir_lookups: StdMutex::new(Vec::new()),
+        });
+        state.drivers.register("115", drv.clone());
+
+        // Seed mapping ONLY in `remote_file_cache` (no `path_pickcode` and no `files` row).
+        state
+            .store
+            .upsert_remote_file(&RemoteFileCacheRow {
+                driver_name: "115".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/CacheOnlyMovie.mkv".into(),
+                file_id: "fid_snap_99".into(),
+                parent_id: "dir_movies".into(),
+                name: "CacheOnlyMovie.mkv".into(),
+                is_dir: false,
+                size: 2048,
+                pick_code: "pc_snap_only".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let future_due = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        let id = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "pickcode:pc_snap_only".into(),
+                local_path: String::new(),
+                size_bytes: 2048,
+                reason: "test-single-presnapshot".into(),
+                status: "pending".into(),
+                purge_after: future_due,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let (st, res) = post_json(
+            &app,
+            &format!("/api/deletions/pending/{id}/purge"),
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "single purge failed: {res}");
+        assert_eq!(res["purged"], true, "res={res}");
+        assert_eq!(
+            res["removed_strm_count"], 1,
+            "pre-snapshotted derived .strm must be counted and removed: {res}"
+        );
+        assert_eq!(
+            *drv.deleted_ids.lock().unwrap(),
+            vec!["fid_snap_99".to_owned()]
+        );
+        assert!(drv.dir_lookups.lock().unwrap().is_empty());
+        assert!(
+            !derived_strm.exists(),
+            "derived local .strm must be deleted even when local_path was empty and mapping only existed in remote_file_cache"
+        );
+        assert!(
+            state
+                .store
+                .get_remote_file_by_pick_code("pc_snap_only")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .store
+                .get_pending_deletion(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "purged"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_b2_p115_open_zero_request_offline_pickcode_decode() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        struct Open115ZeroReqDriver {
+            deleted_ids: StdMutex<Vec<String>>,
+            dir_lookups: StdMutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl StorageDriver for Open115ZeroReqDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115Open
+            }
+            fn account_name(&self) -> &str {
+                "open115"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> HexResult<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+                self.dir_lookups.lock().unwrap().push(path.to_owned());
+                Err(HexError::NotFound(format!("unexpected remote lookup: {path}")))
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> HexResult<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _m: Option<u8>,
+            ) -> HexResult<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> HexResult<DownloadInfo> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> HexResult<()> {
+                Ok(())
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn copy_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> HexResult<()> {
+                self.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(file_ids.iter().cloned());
+                Ok(())
+            }
+            async fn list_changes(&self, _l: usize, _p: usize) -> HexResult<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _n: &str,
+            ) -> HexResult<UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn space_info(&self) -> HexResult<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let drv = Arc::new(Open115ZeroReqDriver {
+            deleted_ids: StdMutex::new(Vec::new()),
+            dir_lookups: StdMutex::new(Vec::new()),
+        });
+        let dyn_drv: Arc<dyn StorageDriver> = drv.clone();
+        state.drivers.register("open115", dyn_drv.clone());
+
+        let item = PendingDeletionRow {
+            id: 1,
+            source: "emby".into(),
+            driver_name: "open115".into(),
+            remote_file_id: String::new(),
+            remote_path: "PICKCODE:a0xxxx".into(),
+            local_path: String::new(),
+            size_bytes: 0,
+            reason: "test-open115-offline".into(),
+            status: "pending".into(),
+            purge_after: String::new(),
+            error_message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let (fid, real_path) = resolve_pending_deletion_remote_target(&state, &dyn_drv, &item)
+            .await
+            .expect("P115Open must decode pickcode offline with zero requests");
+        assert_eq!(fid, "15");
+        assert!(real_path.is_none());
+        assert!(drv.dir_lookups.lock().unwrap().is_empty());
+
+        // Also verify end-to-end via purge-due
+        let past_due = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let id = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                purge_after: past_due,
+                remote_path: "pickcode:fa0xxxx".into(),
+                ..item
+            })
+            .await
+            .unwrap();
+
+        let (st, res) = post_json(
+            &app,
+            "/api/deletions/pending/purge-due",
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "purge-due failed: {res}");
+        assert_eq!(res["purged"], 1, "res={res}");
+        assert_eq!(res["failed"], 0, "res={res}");
+        assert_eq!(*drv.deleted_ids.lock().unwrap(), vec!["15".to_owned()]);
+        assert!(drv.dir_lookups.lock().unwrap().is_empty());
+        assert_eq!(
+            state
+                .store
+                .get_pending_deletion(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "purged"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_b2_exact_pipe_local_path_matching_avoids_prefix_substring() {
+        let local_path = "/strm/Movies/Avatar.2009.mkv|/strm/Movies/Other.strm";
+        assert!(local_path_contains_exact(
+            local_path,
+            "/strm/Movies/Avatar.2009.mkv"
+        ));
+        assert!(local_path_contains_exact(
+            local_path,
+            "/strm/Movies/Other.strm"
+        ));
+        assert!(
+            !local_path_contains_exact(local_path, "/strm/Movies/Avatar"),
+            "prefix substring must NOT match exact pipe-separated local_path"
+        );
+        assert!(
+            !local_path_contains_exact(local_path, "/strm/Movies/Other"),
+            "prefix substring must NOT match exact pipe-separated local_path"
+        );
+        assert!(!local_path_contains_exact(local_path, "Avatar.2009"));
+        assert!(local_path_contains_exact(
+            " /strm/A.mkv | /strm/B.mkv ",
+            "/strm/B.mkv"
+        ));
+        assert!(!local_path_contains_exact("", ""));
+
+        let (dir, state, _app, _tok) = test_app_and_token().await;
+        let allowed_dir = dir.path().join("media");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let prefix_file = allowed_dir.join("Avatar");
+        let exact_file = allowed_dir.join("Avatar.2009.mkv");
+        std::fs::write(&prefix_file, "keep-prefix-file").unwrap();
+        std::fs::write(&exact_file, "delete-exact-file").unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.file_manager.local_roots = vec![LocalRootConfig {
+                name: "media".into(),
+                path: allowed_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            }];
+        }
+        let cfg = state.config_snapshot();
+        let allowed_roots = collect_allowed_local_deletion_roots(&state, &cfg);
+
+        let item = PendingDeletionRow {
+            id: 7,
+            source: "emby".into(),
+            driver_name: "local".into(),
+            remote_file_id: String::new(),
+            remote_path: String::new(),
+            local_path: exact_file.to_string_lossy().into_owned(),
+            size_bytes: 0,
+            reason: "test-exact-pipe".into(),
+            status: "pending".into(),
+            purge_after: String::new(),
+            error_message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let snapshot = DeletionArtifactSnapshot {
+            candidate_strm_paths: vec![
+                prefix_file.to_string_lossy().into_owned(),
+                exact_file.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+
+        let outcome =
+            apply_deletion_artifact_cleanup(&state, &item, &snapshot, &allowed_roots).await;
+        assert!(outcome.explicit_local_errors.is_empty());
+        assert!(
+            prefix_file.exists(),
+            "non-.strm candidate that is only a prefix substring of item.local_path must NOT be deleted"
+        );
+        assert!(
+            !exact_file.exists(),
+            "exact explicit path in item.local_path should be deleted"
+        );
+    }
+
+    #[test]
+    fn wave23_b2_effective_proxy_for_storage_test_returns_direct_for_private_urls() {
+        for priv_url in [
+            "http://127.0.0.1:5244",
+            "http://localhost:8080/dav",
+            "http://192.168.1.2:5244",
+            "http://10.0.0.5:8080/dav",
+            "http://nas.local:5244",
+            "http://[::1]:5244",
+        ] {
+            assert_eq!(
+                effective_proxy_for_storage_test(priv_url, Some("http://127.0.0.1:7890")),
+                Some("direct"),
+                "private URL {priv_url} with global proxy must force explicit direct override"
+            );
+            assert_eq!(
+                effective_proxy_for_storage_test(priv_url, None),
+                Some("direct"),
+                "private URL {priv_url} without global proxy must still force direct to block env HTTP_PROXY"
+            );
+        }
+
+        assert_eq!(
+            effective_proxy_for_storage_test(
+                "https://openlist.example.com",
+                Some("http://127.0.0.1:7890")
+            ),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            effective_proxy_for_storage_test("https://openlist.example.com", Some("   ")),
+            None
+        );
+        assert_eq!(
+            effective_proxy_for_storage_test("https://openlist.example.com", None),
+            None
+        );
+
+        // Verify fallback preserves explicit per-instance proxy while defaulting private URLs to "direct"
+        let inst_default = PluginInstanceConfig {
+            id: "wd-lan".into(),
+            plugin_type: "webdav".into(),
+            base_url: "http://192.168.1.2:8080/dav".into(),
+            ..Default::default()
+        };
+        let mut wd_default = hexgate_drivers::WebDavConfig::from_plugin_instance(&inst_default);
+        if let Some(p) =
+            effective_proxy_for_storage_test(&inst_default.base_url, Some("http://127.0.0.1:7890"))
+        {
+            wd_default = wd_default.with_proxy_fallback(Some(p));
+        }
+        assert_eq!(wd_default.proxy_url, "direct");
+
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://corp-proxy:3128".into()),
+        );
+        let inst_explicit = PluginInstanceConfig {
+            id: "wd-lan-explicit".into(),
+            plugin_type: "webdav".into(),
+            base_url: "http://192.168.1.2:8080/dav".into(),
+            extra,
+            ..Default::default()
+        };
+        let mut wd_explicit = hexgate_drivers::WebDavConfig::from_plugin_instance(&inst_explicit);
+        if let Some(p) = effective_proxy_for_storage_test(
+            &inst_explicit.base_url,
+            Some("http://127.0.0.1:7890"),
+        ) {
+            wd_explicit = wd_explicit.with_proxy_fallback(Some(p));
+        }
+        assert_eq!(wd_explicit.proxy_url, "http://corp-proxy:3128");
     }
 }

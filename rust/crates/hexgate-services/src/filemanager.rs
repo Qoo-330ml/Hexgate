@@ -3064,18 +3064,30 @@ impl FileManagerService {
             {
                 return Ok(file_row.fid.trim().to_owned());
             }
-            if driver.kind() == VfsKind::P115 {
-                if let Ok(d115) = self.resolve_115_driver(&item.driver_name) {
-                    let vf = d115.get_file_info_by_pick_code(pc).await?;
-                    if !vf.id.trim().is_empty() {
-                        return Ok(vf.id.trim().to_owned());
-                    }
-                    return Err(HexError::NotFound(format!(
-                        "115 driver returned empty file_id for pickcode: {pc}"
-                    )));
-                }
+            if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
                 if let Some(fid) = hexgate_core::pick_code_to_id_string(pc) {
                     return Ok(fid);
+                }
+                if driver.kind() == VfsKind::P115
+                    && let Ok(d115) = self.resolve_115_driver(&item.driver_name)
+                {
+                    match d115.get_file_info_by_pick_code(pc).await {
+                        Ok(vf) if !vf.id.trim().is_empty() => {
+                            return Ok(vf.id.trim().to_owned());
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.is_rate_limited_or_risk() || err.is_auth() => {
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            warn!(
+                                driver = %item.driver_name,
+                                pick_code = %pc,
+                                error = %err,
+                                "115 get_file_info_by_pick_code failed; falling back to local path mapping"
+                            );
+                        }
+                    }
                 }
             }
             if let Ok(Some(mapped_path)) = store.get_path_by_pickcode(pc).await
@@ -3115,16 +3127,16 @@ impl FileManagerService {
     }
 
     fn collect_local_deletion_roots(&self, extra_roots: Option<&[PathBuf]>) -> Vec<PathBuf> {
-        let raw_roots: Vec<PathBuf> = match extra_roots {
-            Some(roots) => roots.to_vec(),
-            None => self
-                .local
-                .roots()
-                .into_iter()
-                .map(|r| r.path)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect(),
-        };
+        let mut raw_roots: Vec<PathBuf> = self
+            .local
+            .roots()
+            .into_iter()
+            .map(|r| r.path)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        if let Some(roots) = extra_roots {
+            raw_roots.extend(roots.iter().filter(|p| !p.as_os_str().is_empty()).cloned());
+        }
         let mut allowed = Vec::new();
         let mut seen = HashSet::new();
         for raw in raw_roots {
@@ -3144,18 +3156,27 @@ impl FileManagerService {
         raw_local_path: &str,
         extra_roots: Option<&[PathBuf]>,
     ) -> Result<()> {
-        let enforce_roots = extra_roots.is_some() || !self.local.roots().is_empty();
-        let allowed_roots = if enforce_roots {
-            self.collect_local_deletion_roots(extra_roots)
-        } else {
-            Vec::new()
-        };
+        let parts: Vec<&str> = raw_local_path
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
 
-        for part in raw_local_path.split('|') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+        let allowed_roots = self.collect_local_deletion_roots(extra_roots);
+        if allowed_roots.is_empty() {
+            warn!(
+                local_path = %raw_local_path,
+                "blocked pending deletion local file cleanup because no allowed local deletion roots are configured"
+            );
+            return Err(HexError::InvalidInput(
+                "no allowed local deletion roots configured".into(),
+            ));
+        }
+
+        for trimmed in parts {
             let candidate = Path::new(trimmed);
             if candidate
                 .components()
@@ -3184,28 +3205,23 @@ impl FileManagerService {
                 )));
             }
 
-            let target_to_remove = if enforce_roots {
-                let canon = fs::canonicalize(candidate).map_err(io_err)?;
-                if !canon.is_file()
-                    || !allowed_roots
-                        .iter()
-                        .any(|root| canon.starts_with(root) && canon != *root)
-                {
-                    warn!(
-                        path = %trimmed,
-                        resolved = %canon.display(),
-                        "blocked pending deletion local file outside allowed roots"
-                    );
-                    return Err(HexError::InvalidInput(format!(
-                        "local_path is outside allowed local roots: {trimmed}"
-                    )));
-                }
-                canon
-            } else {
-                candidate.to_path_buf()
-            };
+            let canon = fs::canonicalize(candidate).map_err(io_err)?;
+            if !canon.is_file()
+                || !allowed_roots
+                    .iter()
+                    .any(|root| canon.starts_with(root) && canon != *root)
+            {
+                warn!(
+                    path = %trimmed,
+                    resolved = %canon.display(),
+                    "blocked pending deletion local file outside allowed roots"
+                );
+                return Err(HexError::InvalidInput(format!(
+                    "local_path is outside allowed local roots: {trimmed}"
+                )));
+            }
 
-            if let Err(e) = tokio::fs::remove_file(&target_to_remove).await
+            if let Err(e) = tokio::fs::remove_file(&canon).await
                 && e.kind() != io::ErrorKind::NotFound
             {
                 return Err(io_err(e));
@@ -4369,6 +4385,12 @@ mod tests {
         let fm = FileManagerService::new(reg, store.clone());
 
         let tmp = tempfile::tempdir().unwrap();
+        fm.set_local_roots(&[LocalRootConfig {
+            name: "tmp".into(),
+            path: tmp.path().to_string_lossy().into_owned(),
+            extra: Default::default(),
+        }])
+        .unwrap();
         let local_strm = tmp.path().join("movie.strm");
         tokio::fs::write(&local_strm, "http://example.invalid/play")
             .await
@@ -4962,5 +4984,307 @@ mod tests {
             "failed"
         );
         assert!(outside_file.exists());
+    }
+
+    #[tokio::test]
+    async fn wave23_a3_p115open_offline_pickcode_decode_and_fail_closed_empty_local_roots() {
+        struct P115OpenMockDriver {
+            get_dir_calls: AtomicUsize,
+            list_dir_calls: AtomicUsize,
+            deleted_ids: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for P115OpenMockDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115Open
+            }
+            fn account_name(&self) -> &str {
+                "115open"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.get_dir_calls.fetch_add(1, Ordering::SeqCst);
+                if hexgate_core::normalize_cloud_path(path) == "/OpenMovies" {
+                    return Ok(VfsFile {
+                        id: "dir_open".into(),
+                        name: "OpenMovies".into(),
+                        path: "/OpenMovies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(format!("dir not found: {path}")))
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.list_dir_calls.fetch_add(1, Ordering::SeqCst);
+                if dir_id == "dir_open" {
+                    return Ok(vec![VfsFile {
+                        id: "fid_open_fallback".into(),
+                        parent_id: "dir_open".into(),
+                        name: "Fallback.mkv".into(),
+                        path: "/OpenMovies/Fallback.mkv".into(),
+                        size: 2048,
+                        is_dir: false,
+                        ..Default::default()
+                    }]);
+                }
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("new".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, ids: &[String]) -> Result<()> {
+                self.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let open_drv = Arc::new(P115OpenMockDriver {
+            get_dir_calls: AtomicUsize::new(0),
+            list_dir_calls: AtomicUsize::new(0),
+            deleted_ids: Mutex::new(Vec::new()),
+        });
+        let reg = DriverRegistry::new();
+        reg.register("115open", open_drv.clone());
+        // Intentionally leave `local_roots` EMPTY to verify D1-P2-1 fail-closed behavior.
+        let fm = FileManagerService::new(reg, store.clone());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local_file = tmp.path().join("protected.strm");
+        tokio::fs::write(&local_file, "http://example/protected")
+            .await
+            .unwrap();
+        let past = (Utc::now() - ChronoDuration::hours(1)).to_rfc3339();
+        let future = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+
+        // 1. D1-P1-3: P115Open resolves `pickcode:a0xxxx` -> "15" via zero-request offline decode
+        //    without making any cloud directory/list API calls.
+        let open_pc_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115open".into(),
+                remote_file_id: String::new(),
+                remote_path: "pickcode:a0xxxx".into(),
+                local_path: String::new(),
+                size_bytes: 512,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.purge_single_deletion(open_pc_id).await.unwrap();
+        assert_eq!(
+            store
+                .get_pending_deletion(open_pc_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "purged"
+        );
+        assert_eq!(
+            open_drv.deleted_ids.lock().unwrap().as_slice(),
+            &["15".to_owned()]
+        );
+        assert_eq!(
+            open_drv.get_dir_calls.load(Ordering::SeqCst),
+            0,
+            "P115Open offline pickcode decode must issue zero cloud dir lookups"
+        );
+        assert_eq!(
+            open_drv.list_dir_calls.load(Ordering::SeqCst),
+            0,
+            "P115Open offline pickcode decode must issue zero cloud list calls"
+        );
+
+        // 2. D1-P1-3 step 5 fallback: when offline decode fails on P115Open, fall back to
+        //    `path_pickcode` mapping + cloud path lookup.
+        sqlx::query("INSERT INTO path_pickcode (path, pick_code) VALUES ('/OpenMovies/Fallback.mkv', 'z_non_decodable_pc')")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let fallback_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115open".into(),
+                remote_file_id: String::new(),
+                remote_path: "pickcode:z_non_decodable_pc".into(),
+                local_path: String::new(),
+                size_bytes: 2048,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.purge_single_deletion(fallback_id).await.unwrap();
+        assert!(
+            open_drv
+                .deleted_ids
+                .lock()
+                .unwrap()
+                .contains(&"fid_open_fallback".to_owned())
+        );
+
+        // 3. D1-P2-1 fail-closed: empty `local_roots` + None `extra_roots` MUST refuse local deletion
+        let local_only_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115open".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: local_file.to_string_lossy().into_owned(),
+                size_bytes: 24,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let err = fm.purge_single_deletion(local_only_id).await.unwrap_err();
+        assert!(
+            matches!(&err, HexError::InvalidInput(msg) if msg.contains("no allowed local deletion roots configured")),
+            "expected InvalidInput('no allowed local deletion roots configured'), got: {err:?}"
+        );
+        assert_eq!(
+            store
+                .get_pending_deletion(local_only_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert!(
+            local_file.exists(),
+            "local file must NOT be deleted when allowed_roots is empty"
+        );
+
+        // 4. D1-P2-1 fail-closed in `purge_due_deletions` when `allowed_roots` is empty
+        let due_local_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115open".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: local_file.to_string_lossy().into_owned(),
+                size_bytes: 24,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let purged = fm.purge_due_deletions(50).await.unwrap();
+        assert_eq!(purged, 0);
+        let due_row = store
+            .get_pending_deletion(due_local_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(due_row.status, "failed");
+        assert!(
+            due_row
+                .error_message
+                .contains("no allowed local deletion roots configured")
+        );
+        assert!(local_file.exists());
+
+        // 5. Remote deletion with empty `allowed_roots` deletes remote file but skips local cleanup
+        let remote_with_local_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115open".into(),
+                remote_file_id: "fid_remote_keep_local".into(),
+                remote_path: "/OpenMovies/KeepLocal.mkv".into(),
+                local_path: local_file.to_string_lossy().into_owned(),
+                size_bytes: 24,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.purge_single_deletion(remote_with_local_id)
+            .await
+            .unwrap();
+        assert!(local_file.exists());
+
+        // 6. Passing explicit `extra_roots` unlocks deletion of files within that root
+        let allowed_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115open".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: local_file.to_string_lossy().into_owned(),
+                size_bytes: 24,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let extra = vec![tmp.path().to_path_buf()];
+        fm.purge_single_deletion_with_allowed_roots(allowed_id, Some(&extra))
+            .await
+            .unwrap();
+        assert!(!local_file.exists());
     }
 }

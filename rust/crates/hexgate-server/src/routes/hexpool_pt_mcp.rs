@@ -3806,6 +3806,54 @@ fn apply_checkin_result_to_persisted(
     }
 }
 
+/// Persist a direct `keepalive` plugin instance action result into `pt_keepalive_status`
+/// (Go `recordPTDirectActionResult` parity).
+pub(crate) async fn record_pt_keepalive_direct_result(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+    res: &hexgate_sources::PtKeepaliveResult,
+) {
+    let _run_guard = state.pt_keepalive_lock.lock().await;
+    let builtin_presets = ptcatalog::builtin_presets();
+    let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339();
+    let mut persisted = load_pt_keepalive_persisted_state(state).await;
+    {
+        let rec = ensure_persisted_site_entry(&mut persisted, &inst.id, &policy.site_id, &now_iso);
+        apply_keepalive_result_to_persisted(rec, &policy, res, now);
+    }
+    persisted.last_run_at = now_iso;
+    let (summary, _, _) =
+        build_pt_keepalive_status_payload_with_state(state, &mut persisted).await;
+    persisted.last_summary = Some(summary);
+    save_pt_keepalive_persisted_state(state, &mut persisted).await;
+}
+
+/// Persist a direct `checkin` plugin instance action result into `pt_keepalive_status`
+/// (Go `recordPTDirectActionResult` parity).
+pub(crate) async fn record_pt_checkin_direct_result(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+    res: &hexgate_sources::PtCheckinResult,
+) {
+    let _run_guard = state.pt_keepalive_lock.lock().await;
+    let builtin_presets = ptcatalog::builtin_presets();
+    let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339();
+    let mut persisted = load_pt_keepalive_persisted_state(state).await;
+    {
+        let rec = ensure_persisted_site_entry(&mut persisted, &inst.id, &policy.site_id, &now_iso);
+        apply_checkin_result_to_persisted(rec, res, now);
+    }
+    persisted.last_run_at = now_iso;
+    let (summary, _, _) =
+        build_pt_keepalive_status_payload_with_state(state, &mut persisted).await;
+    persisted.last_summary = Some(summary);
+    save_pt_keepalive_persisted_state(state, &mut persisted).await;
+}
+
 fn pick_newer_iso<'a>(a: &'a str, b: &'a str) -> &'a str {
     match (
         hexgate_db::parse_compat_timestamp(a),
@@ -3942,7 +3990,7 @@ async fn build_pt_keepalive_site_view(
         .map(|p| p.next_checkin_at.clone())
         .unwrap_or_default();
 
-    let has_cookie = !inst.token.trim().is_empty();
+    let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(inst, "cookie").is_empty();
     let days_since_manual = days_since_iso(now, &manual_login_at);
 
     let active_ts = if policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY {
@@ -4320,9 +4368,10 @@ async fn pt_keepalive_run(
             }
         }
         let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
+        let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(inst, "cookie").is_empty();
         if policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_WEB_VISIT
             || !policy.keepalive_enabled
-            || inst.token.trim().is_empty()
+            || !has_cookie
         {
             continue;
         }
@@ -4738,19 +4787,19 @@ fn default_rss_max_cached_items() -> usize {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PtRssAutofillConfig {
+pub(crate) struct PtRssAutofillConfig {
     #[serde(default = "default_true_bool")]
-    enabled: bool,
+    pub(crate) enabled: bool,
     #[serde(default = "default_true_bool")]
-    auto_discover: bool,
+    pub(crate) auto_discover: bool,
     #[serde(default = "default_rss_poll_interval")]
-    poll_interval_minutes: u64,
+    pub(crate) poll_interval_minutes: u64,
     #[serde(default = "default_rss_max_items_per_site")]
-    max_items_per_site: usize,
+    pub(crate) max_items_per_site: usize,
     #[serde(default = "default_rss_max_cached_items")]
-    max_cached_items: usize,
+    pub(crate) max_cached_items: usize,
     #[serde(default = "default_true_bool")]
-    redact_passkey: bool,
+    pub(crate) redact_passkey: bool,
 }
 
 impl Default for PtRssAutofillConfig {
@@ -4766,7 +4815,7 @@ impl Default for PtRssAutofillConfig {
     }
 }
 
-async fn load_pt_rss_config(state: &AppState) -> PtRssAutofillConfig {
+pub(crate) async fn load_pt_rss_config(state: &AppState) -> PtRssAutofillConfig {
     let mut cfg = match state
         .store
         .get_internal_state_json(PT_RSS_CONFIG_KEY)
@@ -4787,6 +4836,7 @@ async fn load_pt_rss_config(state: &AppState) -> PtRssAutofillConfig {
     cfg.poll_interval_minutes = cfg.poll_interval_minutes.clamp(5, 1440);
     cfg.max_items_per_site = cfg.max_items_per_site.clamp(1, 200);
     cfg.max_cached_items = cfg.max_cached_items.clamp(10, 1000);
+    *state.pt_rss_config_cache.write() = Some(cfg.clone());
     cfg
 }
 
@@ -5483,6 +5533,7 @@ async fn put_pt_rss_config(
     {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    *state.pt_rss_config_cache.write() = Some(rss_cfg.clone());
 
     let mut need_cfg_save = false;
     let mut next_cfg = state.config.read().clone();
@@ -5884,48 +5935,60 @@ fn build_pt_cookie_sync_report_json(
 }
 
 async fn mark_pt_cookies_updated(state: &AppState, before: &[PluginInstanceConfig], after: &[PluginInstanceConfig]) {
-    let before_map: HashMap<&str, &str> = before
+    let effective_cookie = |i: &PluginInstanceConfig| -> String {
+        let t = i.token.trim();
+        if !t.is_empty() {
+            t.to_owned()
+        } else {
+            pt_extra_str(i, "cookie")
+        }
+    };
+    let before_map: HashMap<&str, String> = before
         .iter()
         .filter(|i| i.plugin_type.eq_ignore_ascii_case("pt"))
-        .map(|i| (i.id.as_str(), i.token.trim()))
+        .map(|i| (i.id.as_str(), effective_cookie(i)))
         .collect();
-    let now_iso = Utc::now().to_rfc3339();
-    for inst in after
+    let changed_instances: Vec<&PluginInstanceConfig> = after
         .iter()
         .filter(|i| i.plugin_type.eq_ignore_ascii_case("pt"))
-    {
-        let changed = match before_map.get(inst.id.as_str()) {
+        .filter(|inst| match before_map.get(inst.id.as_str()) {
             None => true,
-            Some(&prev) => prev != inst.token.trim(),
-        };
-        if changed {
-            let _ = state
-                .store
-                .put_user_preference(
-                    "pt_cookie_updated",
-                    &inst.id,
-                    &json!({ "updated_at": now_iso }).to_string(),
-                )
-                .await;
-            let mut persisted = load_pt_keepalive_persisted_state(state).await;
-            let rec = ensure_persisted_site_entry(
-                &mut persisted,
+            Some(prev) => prev != &effective_cookie(inst),
+        })
+        .collect();
+    if changed_instances.is_empty() {
+        return;
+    }
+
+    let now_iso = Utc::now().to_rfc3339();
+    let _guard = state.pt_keepalive_lock.lock().await;
+    let mut persisted = load_pt_keepalive_persisted_state(state).await;
+    for inst in changed_instances {
+        let _ = state
+            .store
+            .put_user_preference(
+                "pt_cookie_updated",
                 &inst.id,
-                &pt_extra_str(inst, "site_id"),
-                &now_iso,
-            );
-            rec.last_cookie_updated_at = now_iso.clone();
-            if matches!(
-                rec.last_keepalive_status.as_str(),
-                "cookie_expired" | "no_cookie"
-            ) {
-                rec.last_keepalive_status.clear();
-                rec.last_keepalive_message = "已同步新 Cookie，等待下次保活验证".to_owned();
-                rec.next_keepalive_at = now_iso.clone();
-            }
-            save_pt_keepalive_persisted_state(state, &mut persisted).await;
+                &json!({ "updated_at": now_iso }).to_string(),
+            )
+            .await;
+        let rec = ensure_persisted_site_entry(
+            &mut persisted,
+            &inst.id,
+            &pt_extra_str(inst, "site_id"),
+            &now_iso,
+        );
+        rec.last_cookie_updated_at = now_iso.clone();
+        if matches!(
+            rec.last_keepalive_status.as_str(),
+            "cookie_expired" | "no_cookie"
+        ) {
+            rec.last_keepalive_status.clear();
+            rec.last_keepalive_message = "已同步新 Cookie，等待下次保活验证".to_owned();
+            rec.next_keepalive_at = now_iso.clone();
         }
     }
+    save_pt_keepalive_persisted_state(state, &mut persisted).await;
 }
 
 fn pt_instance_needs_auto_rss_fill(inst: &PluginInstanceConfig, force: bool) -> bool {
@@ -6059,28 +6122,32 @@ async fn autofill_pt_rss_for_instances(
     }
     if changed_any {
         let _ = state.persist_config(None, next);
-        let now_iso = Utc::now().to_rfc3339();
-        let mut persisted = load_pt_rss_persisted_state(state).await;
-        for (inst_id, disc) in &results {
-            let entry = persisted
-                .sites
-                .entry(inst_id.clone())
-                .or_insert_with(|| PtRssSiteStatus {
-                    instance_id: inst_id.clone(),
-                    enabled: true,
-                    ..Default::default()
-                });
-            entry.supported = disc.supported;
-            entry.discovered = disc.discovered;
-            entry.has_passkey = !disc.passkey.trim().is_empty();
-            entry.feed_channel = disc.feed_channel.clone();
-            entry.effective_rss_url_masked = mask_pt_rss_url_credentials(&disc.effective_rss_url);
-            entry.last_discover_at = now_iso.clone();
-            entry.last_status = "discovered".into();
-            entry.last_error.clear();
+        {
+            let _guard = state.pt_rss_lock.lock().await;
+            let now_iso = Utc::now().to_rfc3339();
+            let mut persisted = load_pt_rss_persisted_state(state).await;
+            for (inst_id, disc) in &results {
+                let entry = persisted
+                    .sites
+                    .entry(inst_id.clone())
+                    .or_insert_with(|| PtRssSiteStatus {
+                        instance_id: inst_id.clone(),
+                        enabled: true,
+                        ..Default::default()
+                    });
+                entry.supported = disc.supported;
+                entry.discovered = disc.discovered;
+                entry.has_passkey = !disc.passkey.trim().is_empty();
+                entry.feed_channel = disc.feed_channel.clone();
+                entry.effective_rss_url_masked =
+                    mask_pt_rss_url_credentials(&disc.effective_rss_url);
+                entry.last_discover_at = now_iso.clone();
+                entry.last_status = "discovered".into();
+                entry.last_error.clear();
+            }
+            persisted.last_discover_at = now_iso;
+            save_pt_rss_persisted_state(state, &mut persisted).await;
         }
-        persisted.last_discover_at = now_iso;
-        save_pt_rss_persisted_state(state, &mut persisted).await;
         state.emit_system_log(
             "info",
             "subscription",
@@ -19586,5 +19653,177 @@ function download(ctx) {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(status_2["items"].as_array().unwrap().len(), 3);
         assert_eq!(status_2["summary"]["seen_keys_count"], 3);
+    }
+
+    #[tokio::test]
+    async fn wave23_b4_pt_keepalive_extra_cookie_status_and_run() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let ka_hits = Arc::new(AtomicUsize::new(0));
+        let ka_hits_srv = ka_hits.clone();
+        let mock_pt = Router::new().route(
+            "/index.php",
+            get(move |headers: HeaderMap| {
+                let hits = ka_hits_srv.clone();
+                async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if cookie.contains("c_secure_uid=88") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>Welcome back, <a href=\"userdetails.php?id=88\">ExtraCookieUser</a> | <a href=\"logout.php\">Logout</a></body></html>"
+                    } else {
+                        "<html><body><form action=\"takelogin.php\">Login</form></body></html>"
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_pt).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        // Configure PT instance with empty `inst.token` and cookie stored only in `extra.cookie`.
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            extra.insert(
+                "cookie".into(),
+                serde_yaml_ng::Value::String("c_secure_uid=88; c_secure_pass=secret".into()),
+            );
+            extra.insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-extra-cookie".into(),
+                name: "ExtraCookiePT".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url,
+                token: String::new(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 1. GET /api/pt/keepalive/status must detect `extra.cookie` (`has_cookie: true`).
+        let (st, status_resp) =
+            call_json(&app, "GET", "/api/pt/keepalive/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "status_resp={status_resp}");
+        let item = status_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["instance_id"] == "pt-extra-cookie")
+            .expect("pt-extra-cookie present in keepalive status");
+        assert_eq!(item["has_cookie"], true);
+        assert_eq!(item["has_credential"], true);
+        assert_ne!(item["health"], "no_cookie");
+
+        // 2. POST /api/pt/keepalive/run must execute keepalive using `extra.cookie` and persist state.
+        let (st, run_resp) = call_json(
+            &app,
+            "POST",
+            "/api/pt/keepalive/run",
+            Some(&tok),
+            Some(json!({ "instance_id": "pt-extra-cookie" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "run_resp={run_resp}");
+        assert_eq!(run_resp["executed"], 1);
+        assert_eq!(ka_hits.load(Ordering::SeqCst), 1);
+
+        let persisted = load_pt_keepalive_persisted_state(&state).await;
+        let rec = persisted
+            .sites
+            .get("pt-extra-cookie")
+            .expect("persisted keepalive record for pt-extra-cookie");
+        assert_eq!(rec.last_keepalive_status, "ok");
+        assert!(!rec.next_keepalive_at.is_empty());
+        assert_eq!(rec.total_keepalives, 1);
+    }
+
+    #[tokio::test]
+    async fn wave23_b4_load_pt_rss_config_parse_and_clamp() {
+        let (_dir, state, _app, _tok) = setup_test_app().await;
+
+        // 1. No DB entry: falls back to subscription feed_poll_interval_minutes (clamped to [5, 1440]).
+        {
+            let mut next = state.config.read().clone();
+            next.subscription.feed_poll_interval_minutes = 45;
+            state.persist_config(None, next).unwrap();
+        }
+        let cfg_default = load_pt_rss_config(&state).await;
+        assert!(cfg_default.enabled);
+        assert!(cfg_default.auto_discover);
+        assert!(cfg_default.redact_passkey);
+        assert_eq!(cfg_default.poll_interval_minutes, 45);
+        assert_eq!(cfg_default.max_items_per_site, 50);
+        assert_eq!(cfg_default.max_cached_items, 300);
+
+        // 2. Lower-bound clamping + custom flags preserved.
+        state
+            .store
+            .set_internal_state_json(
+                PT_RSS_CONFIG_KEY,
+                &json!({
+                    "enabled": false,
+                    "auto_discover": false,
+                    "poll_interval_minutes": 1,
+                    "max_items_per_site": 0,
+                    "max_cached_items": 2,
+                    "redact_passkey": false
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let cfg_low = load_pt_rss_config(&state).await;
+        assert!(!cfg_low.enabled);
+        assert!(!cfg_low.auto_discover);
+        assert!(!cfg_low.redact_passkey);
+        assert_eq!(cfg_low.poll_interval_minutes, 5);
+        assert_eq!(cfg_low.max_items_per_site, 1);
+        assert_eq!(cfg_low.max_cached_items, 10);
+
+        // 3. Upper-bound clamping.
+        state
+            .store
+            .set_internal_state_json(
+                PT_RSS_CONFIG_KEY,
+                &json!({
+                    "poll_interval_minutes": 99999,
+                    "max_items_per_site": 9999,
+                    "max_cached_items": 99999
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let cfg_high = load_pt_rss_config(&state).await;
+        assert!(cfg_high.enabled);
+        assert_eq!(cfg_high.poll_interval_minutes, 1440);
+        assert_eq!(cfg_high.max_items_per_site, 200);
+        assert_eq!(cfg_high.max_cached_items, 1000);
+
+        // 4. Corrupt JSON gracefully falls back to clamped defaults.
+        state
+            .store
+            .set_internal_state_json(PT_RSS_CONFIG_KEY, "{not valid json")
+            .await
+            .unwrap();
+        let cfg_corrupt = load_pt_rss_config(&state).await;
+        assert!(cfg_corrupt.enabled);
+        assert_eq!(cfg_corrupt.poll_interval_minutes, 15);
+        assert_eq!(cfg_corrupt.max_items_per_site, 50);
+        assert_eq!(cfg_corrupt.max_cached_items, 300);
     }
 }

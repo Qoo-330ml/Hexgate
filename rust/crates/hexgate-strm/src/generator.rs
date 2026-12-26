@@ -17,8 +17,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::baseline::{
-    load_baseline_snapshot, save_baseline_snapshot, BaselineFileEntry, BaselineSnapshot,
-    ObservedFile,
+    load_baseline_snapshot, load_baseline_snapshot_with_meta, save_baseline_snapshot,
+    BaselineFileEntry, BaselineSnapshot, ObservedFile,
 };
 
 const SIDECAR_USER_AGENT: &str = "Hexgate-Rust/1.0";
@@ -1143,7 +1143,8 @@ impl StrmGenerator {
             ..Default::default()
         };
         let root_path = normalize_cloud_path(&task.path);
-        let output_root = PathBuf::from(effective_output_dir(task, global_cfg));
+        let output_dir_str = effective_output_dir(task, global_cfg);
+        let output_root = PathBuf::from(&output_dir_str);
         let strm_exts = build_ext_set(&global_cfg.strm_exts);
         let meta_exts = build_ext_set(&global_cfg.metadata_exts);
         let mut dir_cache: HashMap<String, String> = HashMap::new();
@@ -1192,12 +1193,19 @@ impl StrmGenerator {
             normalized_targets.push((norm, parent_path, file_name_owned, is_media));
         }
 
+        let account_key = opts
+            .account_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| driver.account_name().trim());
+        let task_name = task.name.trim();
         let baseline_key = opts
             .baseline_task_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(task.name.trim());
+            .unwrap_or(task_name);
         let mut updated_snapshot = if !baseline_key.is_empty() {
             load_baseline_snapshot(&self.store, baseline_key)
                 .await
@@ -1206,6 +1214,23 @@ impl StrmGenerator {
         } else {
             None
         };
+        if updated_snapshot.is_none() && !account_key.is_empty() && !task_name.is_empty() {
+            let scoped_fallback_key =
+                crate::incremental::scoped_baseline_task_key(account_key, task_name);
+            if scoped_fallback_key != baseline_key
+                && let Ok(Some(loaded)) =
+                    load_baseline_snapshot_with_meta(&self.store, &scoped_fallback_key).await
+                && crate::incremental::baseline_matches_task_paths(
+                    &loaded,
+                    &root_path,
+                    &output_dir_str,
+                )
+            {
+                let mut snap = loaded.snapshot;
+                snap.task_key = scoped_fallback_key;
+                updated_snapshot = Some(snap);
+            }
+        }
         let mut snap_dirty = false;
 
         for (norm, parent_path, file_name, is_media) in normalized_targets {
@@ -1508,19 +1533,12 @@ impl StrmGenerator {
                 cache_remote_files_chunked(&self.store, &cache_driver_name, &cache_inputs).await?;
         }
 
-        let account_key = opts
-            .account_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| driver.account_name());
-
         if snap_dirty
             && let Some(ref snap) = updated_snapshot
             && let Err(e) = save_baseline_snapshot(
                 &self.store,
                 account_key,
-                &effective_output_dir(task, global_cfg),
+                &output_dir_str,
                 effective_gen,
                 &snap.root_dir_id,
                 snap,
@@ -3591,6 +3609,145 @@ mod tests {
         assert!(
             orphan.exists(),
             "existing orphan .strm file must be preserved when generation fence triggers"
+        );
+    }
+
+    #[tokio::test]
+    async fn targeted_refresh_falls_back_to_matching_two_segment_baseline_only() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = StrmGenerator::new(store.clone(), EventBus::new(16));
+        let tmp_match = tempfile::tempdir().unwrap();
+        let tmp_other = tempfile::tempdir().unwrap();
+        let out_match = tmp_match.path().to_string_lossy().into_owned();
+        let out_other = tmp_other.path().to_string_lossy().into_owned();
+
+        let driver = Arc::new(MockDriver {
+            files: vec![
+                VfsFile {
+                    id: "f_new_1".into(),
+                    parent_id: "dir:/Movies/SciFi".into(),
+                    name: "Arrival.mkv".into(),
+                    path: "/Movies/SciFi/Arrival.mkv".into(),
+                    size: 2048,
+                    is_dir: false,
+                    pick_code: "pc_arrival".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_other_1".into(),
+                    parent_id: "dir:/TV/Show".into(),
+                    name: "Ep01.mkv".into(),
+                    path: "/TV/Show/Ep01.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    pick_code: "pc_ep01".into(),
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let global = StrmConfig::default();
+        let task_match = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: out_match.clone(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Seed an existing 2-segment baseline for `/Movies` -> `out_match`
+        let two_seg_key = crate::incremental::scoped_baseline_task_key("uid:12345", "movies");
+        let mut seed_snap = BaselineSnapshot {
+            task_key: two_seg_key.clone(),
+            root_path: "/Movies".into(),
+            root_dir_id: "dir:/Movies".into(),
+            cursor: "id:50".into(),
+            captured_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        };
+        seed_snap
+            .dir_map
+            .insert("dir:/Movies".into(), "/Movies".into());
+        save_baseline_snapshot(&store, "uid:12345", &out_match, 1, "dir:/Movies", &seed_snap)
+            .await
+            .unwrap();
+
+        // 1. Targeted refresh with 4-segment key misses 4-segment row -> safely falls back to 2-segment row
+        let four_seg_match = crate::incremental::scoped_baseline_task_key_for_task(
+            "uid:12345",
+            "movies",
+            "/Movies",
+            &out_match,
+        );
+        let rep = generator
+            .apply_targeted_paths_with_options(
+                driver.clone(),
+                &global,
+                &task_match,
+                &["/Movies/SciFi/Arrival.mkv".into()],
+                1,
+                StrmRunOptions::default()
+                    .with_account_key("uid:12345")
+                    .with_baseline_task_key(four_seg_match.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.strm_written, 1);
+
+        let updated = load_baseline_snapshot(&store, &two_seg_key)
+            .await
+            .unwrap()
+            .expect("2-segment baseline must be updated in place");
+        assert!(
+            updated.file_map.contains_key("f_new_1"),
+            "2-segment baseline must record targeted media file"
+        );
+        assert!(
+            load_baseline_snapshot(&store, &four_seg_match)
+                .await
+                .unwrap()
+                .is_none(),
+            "should not create duplicate 4-segment row when updating 2-segment baseline"
+        );
+
+        // 2. Different task with same name ("movies") but different root_path/output_dir MUST NOT
+        //    mutate the `/Movies` 2-segment baseline (blocked by baseline_matches_task_paths)
+        let task_mismatch = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/TV".into(),
+            output_dir: out_other.clone(),
+            enabled: true,
+            ..Default::default()
+        };
+        let four_seg_other = crate::incremental::scoped_baseline_task_key_for_task(
+            "uid:12345",
+            "movies",
+            "/TV",
+            &out_other,
+        );
+        let rep_other = generator
+            .apply_targeted_paths_with_options(
+                driver,
+                &global,
+                &task_mismatch,
+                &["/TV/Show/Ep01.mkv".into()],
+                1,
+                StrmRunOptions::default()
+                    .with_account_key("uid:12345")
+                    .with_baseline_task_key(four_seg_other),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_other.strm_written, 1);
+
+        let untouched = load_baseline_snapshot(&store, &two_seg_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !untouched.file_map.contains_key("f_other_1"),
+            "mismatched task paths must NOT contaminate unrelated 2-segment baseline"
         );
     }
 }

@@ -656,6 +656,8 @@ pub struct AppState {
     pub wecom_msg_dedupe: Arc<DashMap<String, Instant>>,
     pub pt_keepalive_lock: Arc<tokio::sync::Mutex<()>>,
     pub pt_rss_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) pt_rss_config_cache:
+        Arc<RwLock<Option<crate::routes::hexpool_pt_mcp::PtRssAutofillConfig>>>,
     pub plugin_oauth_states: Arc<DashMap<String, PluginOAuthPendingState>>,
     // Wave 14 Stage 2a runtimes (long-lived TG sources, QR auth, UDS plugin host/installer, custom PT adapters)
     pub tg_sources: Arc<DashMap<String, (String, Arc<TgChannelSource>)>>,
@@ -682,6 +684,7 @@ pub struct AppState {
     douban_client: Arc<RwLock<Option<Arc<DoubanClient>>>>,
     reconcile_binding_lock: Arc<tokio::sync::Mutex<()>>,
     config_save_lock: Arc<Mutex<()>>,
+    runtime_sync_lock: Arc<Mutex<()>>,
     debounced_events: Arc<DashMap<String, Value>>,
     qr_pan_client: Arc<RwLock<(String, Option<Pan115Client>)>>,
     open_anon_client: Arc<RwLock<(String, Open115Client)>>,
@@ -1146,7 +1149,12 @@ fn resolve_115_uid_for_match(
     if norm.is_empty() {
         return None;
     }
-    for acct in &cfg.cookies.main_cookies {
+    for acct in cfg
+        .cookies
+        .main_cookies
+        .iter()
+        .chain(cfg.cookies.guest_cookies.iter())
+    {
         let acct_norm = hexgate_strm::incremental::normalize_115_account_ref(&acct.name);
         if !acct_norm.is_empty()
             && acct_norm.eq_ignore_ascii_case(&norm)
@@ -1254,6 +1262,57 @@ fn is_non_115_registered_driver(state: &AppState, clean_ref: &str) -> bool {
     })
 }
 
+fn is_configured_115_account_name(cfg: &HexgateConfig, clean: &str) -> bool {
+    let norm_clean = hexgate_strm::incremental::normalize_115_account_ref(clean);
+    if norm_clean.is_empty() {
+        return false;
+    }
+    let matches_name = |name: &str| {
+        let n = hexgate_strm::incremental::normalize_115_account_ref(name);
+        !n.is_empty() && n.eq_ignore_ascii_case(&norm_clean)
+    };
+    cfg.cookies
+        .main_cookies
+        .iter()
+        .chain(cfg.cookies.guest_cookies.iter())
+        .any(|a| matches_name(&a.name))
+        || cfg
+            .open_platform
+            .accounts
+            .iter()
+            .any(|a| matches_name(&a.name))
+}
+
+fn canonical_non115_storage_ref(cfg: &HexgateConfig, clean_ref: &str) -> String {
+    let trimmed = normalize_storage_id(clean_ref).trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let matches_inst = |inst: &PluginInstanceConfig| {
+        inst.normalized_category() == "storage"
+            && ((!inst.id.trim().is_empty() && inst.id.trim().eq_ignore_ascii_case(trimmed))
+                || (!inst.name.trim().is_empty()
+                    && inst.name.trim().eq_ignore_ascii_case(trimmed)))
+    };
+    if let Some(inst) = cfg
+        .plugins
+        .instances
+        .iter()
+        .find(|inst| inst.enabled && matches_inst(inst))
+        .or_else(|| cfg.plugins.instances.iter().find(|inst| matches_inst(inst)))
+    {
+        let canon = if !inst.id.trim().is_empty() {
+            inst.id.trim()
+        } else {
+            inst.name.trim()
+        };
+        if !canon.is_empty() {
+            return canon.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 fn is_115_driver_ref_for_state(state: &AppState, raw: &str) -> bool {
     let clean = normalize_storage_id(raw).trim();
     if is_generic_115_driver_ref(clean) {
@@ -1265,17 +1324,8 @@ fn is_115_driver_ref_for_state(state: &AppState, raw: &str) -> bool {
     if let Some(drv) = state.drivers.get(clean) {
         return matches!(drv.kind(), VfsKind::P115 | VfsKind::P115Open);
     }
-    let norm_clean = hexgate_strm::incremental::normalize_115_account_ref(clean);
-    if !norm_clean.is_empty() {
-        let cfg = state.config.read();
-        if cfg.cookies.main_cookies.iter().any(|a| {
-            let n = hexgate_strm::incremental::normalize_115_account_ref(&a.name);
-            !n.is_empty() && n.eq_ignore_ascii_case(&norm_clean)
-        }) {
-            return true;
-        }
-    }
-    false
+    let cfg = state.config.read();
+    is_configured_115_account_name(&cfg, clean)
 }
 
 fn primary_115_account_name_for_state(state: &AppState) -> Option<String> {
@@ -1357,10 +1407,125 @@ pub(crate) fn strm_task_matches_organizer_driver(
         return false;
     }
 
-    if !task_name_clean.is_empty() {
-        task_name_clean.eq_ignore_ascii_case(org_clean)
+    let task_ref = if !task_name_clean.is_empty() {
+        task_name_clean
     } else {
-        !task_type_clean.is_empty() && task_type_clean.eq_ignore_ascii_case(org_clean)
+        task_type_clean
+    };
+    if task_ref.is_empty() {
+        return false;
+    }
+    let cfg = state.config.read();
+    let canon_task = canonical_non115_storage_ref(&cfg, task_ref);
+    let canon_org = canonical_non115_storage_ref(&cfg, org_clean);
+    !canon_task.is_empty() && canon_task.eq_ignore_ascii_case(&canon_org)
+}
+
+/// Collect canonicalized local directory roots allowed for local file deletion
+/// (STRM outputs, Emby STRM path, file manager local roots, and local organizer paths).
+pub(crate) fn collect_allowed_local_deletion_roots(
+    state: &AppState,
+    cfg: &HexgateConfig,
+) -> Vec<PathBuf> {
+    let mut raw_roots: Vec<PathBuf> = Vec::new();
+    if !cfg.strm.output_dir.trim().is_empty() {
+        raw_roots.push(PathBuf::from(cfg.strm.output_dir.trim()));
+    }
+    if !cfg.emby.hexgate_strm_path.trim().is_empty() {
+        raw_roots.push(PathBuf::from(cfg.emby.hexgate_strm_path.trim()));
+    }
+    for strm_task in &cfg.strm.tasks {
+        if !strm_task.output_dir.trim().is_empty() {
+            raw_roots.push(PathBuf::from(strm_task.output_dir.trim()));
+        }
+    }
+    for root in state.services.filemanager.local().roots() {
+        if !root.path.as_os_str().is_empty() {
+            raw_roots.push(root.path);
+        }
+    }
+    for root in &cfg.file_manager.local_roots {
+        if !root.path.trim().is_empty() {
+            raw_roots.push(PathBuf::from(root.path.trim()));
+        }
+    }
+    for org_task in &cfg.organizer.tasks {
+        if org_task.task_type.trim().eq_ignore_ascii_case("local") {
+            for p in [
+                org_task.source_path.trim(),
+                org_task.movie_dest_path.trim(),
+                org_task.tv_dest_path.trim(),
+            ] {
+                if !p.is_empty() {
+                    raw_roots.push(PathBuf::from(p));
+                }
+            }
+        }
+    }
+
+    let mut allowed = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_roots {
+        if let Ok(canon) = std::fs::canonicalize(&raw)
+            && canon.is_dir()
+            && canon.parent().is_some()
+            && seen.insert(canon.clone())
+        {
+            allowed.push(canon);
+        }
+    }
+    allowed
+}
+
+/// Strictly validate `candidate` as a regular non-symlink local file inside one of `allowed_roots`:
+/// - Fails closed when `allowed_roots` is empty.
+/// - Blocks any `..` (`Component::ParentDir`) path traversal component.
+/// - Checks `symlink_metadata` BEFORE `canonicalize` to reject symlinks (even inside an allowed root)
+///   and non-regular files (directories, sockets, FIFOs).
+/// - Canonicalizes and verifies `canon` resides strictly inside a canonicalized root (`canon != root_canon`).
+pub(crate) fn resolve_safe_local_deletion_path(
+    candidate: &Path,
+    allowed_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(candidate).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    if allowed_roots.iter().any(|root| {
+        let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        canon.starts_with(&root_canon) && canon != root_canon
+    }) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn strip_115_driver_prefixes(raw: &str) -> &str {
+    let mut s = normalize_storage_id(raw).trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if let Some(rest) = ["115:", "p115:", "dual115:", "115open:"]
+            .into_iter()
+            .find_map(|prefix| lower.starts_with(prefix).then(|| s[prefix.len()..].trim()))
+        {
+            s = rest;
+        } else {
+            return s;
+        }
     }
 }
 
@@ -1371,31 +1536,110 @@ fn resolve_strm_account_key_for_parts(
     driver: &dyn StorageDriver,
 ) -> String {
     if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
-        let target_name = normalize_storage_id(&task.storage_name).trim().to_owned();
-        if !is_generic_115_driver_ref(&target_name)
-            && let Some(uid) = pool115.resolve_uid_by_account_ref(&target_name)
-        {
+        let target_name = strip_115_driver_prefixes(&task.storage_name);
+        let generic_target = is_generic_115_driver_ref(target_name);
+        if !generic_target {
+            if let Some(uid) = pool115
+                .resolve_uid_by_account_ref(target_name)
+                .or_else(|| extract_explicit_115_uid(target_name))
+            {
+                return format!("uid:{uid}");
+            }
+        } else if let Some(uid) = pool115.resolve_uid_by_account_ref(driver.account_name()) {
             return format!("uid:{uid}");
         }
-        let matched = if !is_generic_115_driver_ref(&target_name) {
+
+        let norm_target = hexgate_strm::incremental::normalize_115_account_ref(target_name);
+        let matched_cookie = if !generic_target {
             cfg.cookies
                 .main_cookies
                 .iter()
-                .find(|a| a.enabled && a.name.trim().eq_ignore_ascii_case(&target_name))
+                .chain(cfg.cookies.guest_cookies.iter())
+                .find(|a| {
+                    if !a.enabled {
+                        return false;
+                    }
+                    let qk = a.quota_key();
+                    let a_norm = hexgate_strm::incremental::normalize_115_account_ref(&a.name);
+                    a.name.trim().eq_ignore_ascii_case(target_name)
+                        || qk.eq_ignore_ascii_case(target_name)
+                        || format!("cookie:{qk}").eq_ignore_ascii_case(target_name)
+                        || (!norm_target.is_empty()
+                            && !a_norm.is_empty()
+                            && a_norm.eq_ignore_ascii_case(&norm_target))
+                })
+        } else if driver.kind() == VfsKind::P115Open {
+            // For an explicit Open115 driver with a generic task target, check whether the driver's
+            // own Open115 account name matches a configured open_platform account before falling back
+            // to main_cookies.
+            let drv_acct = driver.account_name().trim();
+            if !drv_acct.is_empty()
+                && let Some(open_acct) = cfg.open_platform.accounts.iter().find(|a| {
+                    a.enabled
+                        && !a.effective_user_id().trim().is_empty()
+                        && a.name.trim().eq_ignore_ascii_case(drv_acct)
+                })
+            {
+                return format!("uid:{}", open_acct.effective_user_id().trim());
+            }
+            cfg.cookies
+                .main_cookies
+                .iter()
+                .find(|a| a.enabled && !a.cookie.trim().is_empty())
         } else {
             cfg.cookies
                 .main_cookies
                 .iter()
                 .find(|a| a.enabled && !a.cookie.trim().is_empty())
         };
-        if let Some(acct) = matched {
+        if let Some(acct) = matched_cookie {
             let qk = acct.quota_key();
             if !qk.trim().is_empty() {
                 return qk;
             }
         }
+
+        let matched_open = if !generic_target {
+            cfg.open_platform.accounts.iter().find(|a| {
+                if !a.enabled {
+                    return false;
+                }
+                let eff_uid = a.effective_user_id();
+                let uid = eff_uid.trim();
+                let a_norm = hexgate_strm::incremental::normalize_115_account_ref(&a.name);
+                a.name.trim().eq_ignore_ascii_case(target_name)
+                    || (!norm_target.is_empty()
+                        && !a_norm.is_empty()
+                        && a_norm.eq_ignore_ascii_case(&norm_target))
+                    || (!uid.is_empty()
+                        && (uid.eq_ignore_ascii_case(target_name)
+                            || format!("uid:{uid}").eq_ignore_ascii_case(target_name)))
+            })
+        } else {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .find(|a| a.enabled && !a.effective_user_id().trim().is_empty())
+        };
+        if let Some(acct) = matched_open {
+            let eff_uid = acct.effective_user_id();
+            let uid = eff_uid.trim();
+            if !uid.is_empty() {
+                return format!("uid:{uid}");
+            }
+        }
     }
     resolve_account_key("", driver)
+}
+
+/// Public shared STRM account key resolver used across routes, scheduler, and post-upload hooks.
+pub(crate) fn resolve_strm_account_key(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    task: &hexgate_core::StrmTaskConfig,
+    driver: &dyn StorageDriver,
+) -> String {
+    resolve_strm_account_key_for_parts(cfg, &state.pool115, task, driver)
 }
 
 impl ServerPostUploadHook {
@@ -1506,8 +1750,15 @@ impl ServerPostUploadHook {
     }
 
     fn is_115_driver_name(&self, name: &str) -> bool {
-        let clean = normalize_storage_id(name);
-        looks_like_115_account_ref(clean) || self.pool115.is_known_account_ref(clean)
+        let clean = normalize_storage_id(name).trim();
+        if looks_like_115_account_ref(clean) || self.pool115.is_known_account_ref(clean) {
+            return true;
+        }
+        if let Some(drv) = self.drivers.get(clean) {
+            return matches!(drv.kind(), VfsKind::P115 | VfsKind::P115Open);
+        }
+        let cfg = self.config.read();
+        is_configured_115_account_name(&cfg, clean)
     }
 
     fn same_115_account_ref(&self, a: &str, b: &str) -> bool {
@@ -1707,11 +1958,22 @@ impl PostUploadHook for ServerPostUploadHook {
                             } else {
                                 t.storage_type.trim()
                             };
-                            let driver_matches = if event_is_115 && self.is_115_driver_name(task_drv)
-                            {
+                            let task_is_115 = self.is_115_driver_name(task_drv);
+                            let driver_matches = if event_is_115 && task_is_115 {
                                 self.same_115_account_ref(&event.driver_name, task_drv)
+                            } else if event_is_115 != task_is_115 {
+                                false
                             } else {
-                                task_drv.eq_ignore_ascii_case(event.driver_name.trim())
+                                let canon_task = canonical_non115_storage_ref(
+                                    &cfg,
+                                    normalize_storage_id(task_drv).trim(),
+                                );
+                                let canon_event = canonical_non115_storage_ref(
+                                    &cfg,
+                                    normalize_storage_id(&event.driver_name).trim(),
+                                );
+                                !canon_task.is_empty()
+                                    && canon_task.eq_ignore_ascii_case(&canon_event)
                             };
                             if !driver_matches {
                                 return false;
@@ -1747,6 +2009,21 @@ impl PostUploadHook for ServerPostUploadHook {
                     );
                     continue;
                 };
+                let mut effective_task =
+                    hexgate_strm::resolve_effective_task_for_driver(&task, driver.as_ref());
+                if !matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+                    let clean_name = normalize_storage_id(&effective_task.storage_name).trim();
+                    if !clean_name.is_empty() {
+                        effective_task.storage_name = clean_name.to_owned();
+                    } else {
+                        let drv_acct = normalize_storage_id(driver.account_name()).trim();
+                        effective_task.storage_name = if !drv_acct.is_empty() {
+                            drv_acct.to_owned()
+                        } else {
+                            driver.kind().as_str().to_owned()
+                        };
+                    }
+                }
                 let scope = binding_scope_for_strm_task(idx);
                 let binding_gen = self
                     .store
@@ -1756,14 +2033,14 @@ impl PostUploadHook for ServerPostUploadHook {
                 let account_key = resolve_strm_account_key_for_parts(
                     &cfg,
                     &self.pool115,
-                    &task,
+                    &effective_task,
                     driver.as_ref(),
                 );
-                let effective_output_dir = cfg.strm.effective_output_dir(&task);
+                let effective_output_dir = cfg.strm.effective_output_dir(&effective_task);
                 let scoped_key = scoped_baseline_task_key_for_task(
                     &account_key,
-                    &task.name,
-                    &task.path,
+                    &effective_task.name,
+                    &effective_task.path,
                     &effective_output_dir,
                 );
                 let opts = StrmRunOptions {
@@ -1777,7 +2054,7 @@ impl PostUploadHook for ServerPostUploadHook {
                     .apply_targeted_paths_with_options(
                         driver,
                         &cfg.strm,
-                        &task,
+                        &effective_task,
                         &cloud_paths,
                         binding_gen,
                         opts,
@@ -1786,21 +2063,19 @@ impl PostUploadHook for ServerPostUploadHook {
                 {
                     Ok(report) => {
                         total_written += report.strm_written;
-                        let out_dir = if !task.output_dir.trim().is_empty() {
-                            task.output_dir.trim()
-                        } else if !cfg.strm.output_dir.trim().is_empty() {
-                            cfg.strm.output_dir.trim()
+                        let out_dir = if !effective_output_dir.trim().is_empty() {
+                            effective_output_dir.trim()
                         } else {
                             "./data/strm"
                         };
                         let output_root = PathBuf::from(out_dir);
-                        let task_root = normalize_cloud_path(&task.path);
+                        let task_root = normalize_cloud_path(&effective_task.path);
                         for obs in &report.observed_files {
                             if let Ok(Some((_, local_p))) = resolve_strm_output_path(
                                 &output_root,
                                 &obs.path,
                                 &task_root,
-                                task.strip_prefix,
+                                effective_task.strip_prefix,
                             ) {
                                 let s = local_p.to_string_lossy().into_owned();
                                 if seen_local.insert(s.clone()) {
@@ -2274,7 +2549,7 @@ fn is_source_plugin_for_proxy_inheritance(
     is_known_source_plugin_type(plugin_id)
 }
 
-fn resolve_local_aware_storage_proxy(
+pub(crate) fn resolve_local_aware_storage_proxy(
     inst: &PluginInstanceConfig,
     global_proxy: Option<&str>,
 ) -> Option<String> {
@@ -2288,7 +2563,7 @@ fn resolve_local_aware_storage_proxy(
     };
     if !explicit.is_empty() {
         if is_direct_proxy_override(&explicit) {
-            return None;
+            return Some("direct".to_owned());
         }
         return Some(explicit);
     }
@@ -2306,7 +2581,7 @@ fn resolve_local_aware_storage_proxy(
         }
     };
     if is_private_or_local_base_url(&target_base_url) {
-        return None;
+        return Some("direct".to_owned());
     }
     global_proxy
         .map(str::trim)
@@ -2789,6 +3064,7 @@ impl AppState {
             wecom_msg_dedupe: Arc::new(DashMap::new()),
             pt_keepalive_lock: Arc::new(tokio::sync::Mutex::new(())),
             pt_rss_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pt_rss_config_cache: Arc::new(RwLock::new(None)),
             plugin_oauth_states: Arc::new(DashMap::new()),
             tg_sources: Arc::new(DashMap::new()),
             dian115_sources: Arc::new(DashMap::new()),
@@ -2812,6 +3088,7 @@ impl AppState {
             douban_client: douban_client_cache,
             reconcile_binding_lock: Arc::new(tokio::sync::Mutex::new(())),
             config_save_lock: Arc::new(Mutex::new(())),
+            runtime_sync_lock: Arc::new(Mutex::new(())),
             debounced_events: Arc::new(DashMap::new()),
             qr_pan_client: Arc::new(RwLock::new((String::new(), None))),
             open_anon_client,
@@ -2834,6 +3111,7 @@ impl AppState {
         }
 
         state.sync_runtime_from_config()?;
+        let _ = crate::routes::hexpool_pt_mcp::load_pt_rss_config(&state).await;
         // Synchronously finish async HexPool config sync during async initialization
         state.services.hexpool.update_config(cfg.hexpool.clone()).await;
 
@@ -4664,6 +4942,7 @@ impl AppState {
 
     /// Hot-reload 115 pool, storage drivers, resource sources, downloaders, and domain services from config.
     pub fn sync_runtime_from_config(&self) -> Result<usize> {
+        let _sync_guard = self.runtime_sync_lock.lock();
         self.runtime_sync_count.fetch_add(1, Ordering::Relaxed);
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
@@ -4707,10 +4986,12 @@ impl AppState {
             .host_policies()
             .sync_from_plugins(&cfg.plugins.instances);
 
-        self.drivers.clear();
-        self.sources.clear();
-        self.downloaders.clear();
-        self.plugin_stream_modes.clear();
+        // Wave 23 D6-P2-2: Upsert all enabled runtimes in place first, then prune stale keys
+        // via `retain_keys` / `retain` so concurrent requests never observe a `clear()` 404 window.
+        let mut active_driver_keys = HashSet::new();
+        let mut active_source_keys = HashSet::new();
+        let mut active_downloader_keys = HashSet::new();
+        let mut active_stream_mode_keys = HashSet::new();
 
         // 2. Register 115 storage driver: assemble DualDriver115 with strict cross-UID isolation (P1-06).
         // Default to Dual115RoutingPolicy::CookieOnly unless an enabled Open115 account is explicitly
@@ -4743,12 +5024,14 @@ impl AppState {
             } else {
                 self.drivers.register("115", primary);
             }
+            active_driver_keys.insert("115".to_owned());
         }
 
         // 3. Always register local media directory as "local" driver if configured
         if !cfg.server.media_dir.trim().is_empty() {
             let local = LocalFsDriver::new("local", &cfg.server.media_dir);
             self.drivers.register("local", Arc::new(local));
+            active_driver_keys.insert("local".to_owned());
         }
 
         // 4. Register all enabled plugin instances (external UDS overrides/extensions + built-ins)
@@ -4760,10 +5043,22 @@ impl AppState {
                 inst,
                 &state_dir,
                 proxy.as_deref(),
+                &mut active_driver_keys,
+                &mut active_source_keys,
+                &mut active_downloader_keys,
+                &mut active_stream_mode_keys,
                 &mut active_tg_ids,
                 &mut active_dian115_ids,
             );
         }
+
+        // Prune stale keys only after all active entries have been upserted in place.
+        self.drivers.retain_keys(&active_driver_keys);
+        self.sources.retain(|k, _| active_source_keys.contains(k));
+        self.downloaders
+            .retain(|k, _| active_downloader_keys.contains(k));
+        self.plugin_stream_modes
+            .retain(|k, _| active_stream_mode_keys.contains(k));
 
         // Remove and asynchronously shut down any TG instances that are no longer enabled
         let stale_tg_keys: Vec<String> = self
@@ -4898,11 +5193,16 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_plugin_instance(
         &self,
         inst: &PluginInstanceConfig,
         state_dir: &Path,
         global_proxy: Option<&str>,
+        active_driver_keys: &mut HashSet<String>,
+        active_source_keys: &mut HashSet<String>,
+        active_downloader_keys: &mut HashSet<String>,
+        active_stream_mode_keys: &mut HashSet<String>,
         active_tg_ids: &mut HashSet<String>,
         active_dian115_ids: &mut HashSet<String>,
     ) {
@@ -4939,17 +5239,19 @@ impl AppState {
         let mode = inst.stream_mode.trim().to_ascii_lowercase();
         let alias = inst.name.trim();
 
-        // 0. External UDS plugin override/extension support (takes precedence over built-ins)
-        if let Some(ext) = self.plugin_host.get_running_plugin(&kind) {
+        // 0. External UDS plugin override/extension support (takes precedence over built-ins).
+        // Use `resolve_external_category` so crashed, restarting, or lazily-installed external
+        // plugins still register their Remote* proxies and self-heal via `ensure_client`.
+        if let Some(ext_category) = self.plugin_host.resolve_external_category(&kind) {
             let cfg_json = build_remote_plugin_instance_json(
                 inst,
                 id,
                 &kind,
                 global_proxy.unwrap_or(""),
-                Some(ext.category.as_str()),
+                Some(ext_category.as_str()),
             );
             let host_policy = Some(Arc::new(self.services.filemanager.host_policies().clone()));
-            match ext.category.as_str() {
+            match ext_category.as_str() {
                 "storage" => {
                     let drv: Arc<dyn StorageDriver> = Arc::new(RemoteVfsDriver::new(
                         self.plugin_host.clone(),
@@ -4960,14 +5262,18 @@ impl AppState {
                     ));
                     if !mode.is_empty() {
                         self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
+                        active_stream_mode_keys.insert(id.to_owned());
                     }
                     self.drivers
                         .register_with_tls(id, drv.clone(), effective_insecure_tls);
+                    active_driver_keys.insert(id.to_owned());
                     if !alias.is_empty() && alias != id {
                         self.drivers
                             .register_with_tls(alias, drv, effective_insecure_tls);
+                        active_driver_keys.insert(alias.to_owned());
                         if !mode.is_empty() {
                             self.plugin_stream_modes.insert(alias.to_owned(), mode);
+                            active_stream_mode_keys.insert(alias.to_owned());
                         }
                     }
                     return;
@@ -4981,6 +5287,7 @@ impl AppState {
                         host_policy,
                     ));
                     self.sources.insert(id.to_owned(), src);
+                    active_source_keys.insert(id.to_owned());
                     return;
                 }
                 "downloader" => {
@@ -4992,6 +5299,7 @@ impl AppState {
                         host_policy,
                     ));
                     self.downloaders.insert(id.to_owned(), dl);
+                    active_downloader_keys.insert(id.to_owned());
                     return;
                 }
                 _ => {}
@@ -5016,12 +5324,16 @@ impl AppState {
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
+                    active_stream_mode_keys.insert(id.to_owned());
                 }
                 self.drivers.register_webdav(id, drv.clone());
+                active_driver_keys.insert(id.to_owned());
                 if !alias.is_empty() && alias != id {
                     self.drivers.register_webdav(alias, drv);
+                    active_driver_keys.insert(alias.to_owned());
                     if !mode.is_empty() {
                         self.plugin_stream_modes.insert(alias.to_owned(), mode);
+                        active_stream_mode_keys.insert(alias.to_owned());
                     }
                 }
                 return;
@@ -5033,12 +5345,16 @@ impl AppState {
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
+                    active_stream_mode_keys.insert(id.to_owned());
                 }
                 self.drivers.register_openlist(id, drv.clone());
+                active_driver_keys.insert(id.to_owned());
                 if !alias.is_empty() && alias != id {
                     self.drivers.register_openlist(alias, drv);
+                    active_driver_keys.insert(alias.to_owned());
                     if !mode.is_empty() {
                         self.plugin_stream_modes.insert(alias.to_owned(), mode);
+                        active_stream_mode_keys.insert(alias.to_owned());
                     }
                 }
                 return;
@@ -5077,14 +5393,18 @@ impl AppState {
         if let Some(drv) = maybe_driver {
             if !mode.is_empty() {
                 self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
+                active_stream_mode_keys.insert(id.to_owned());
             }
             self.drivers
                 .register_with_tls(id, drv.clone(), effective_insecure_tls);
+            active_driver_keys.insert(id.to_owned());
             if !alias.is_empty() && alias != id {
                 self.drivers
                     .register_with_tls(alias, drv, effective_insecure_tls);
+                active_driver_keys.insert(alias.to_owned());
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(alias.to_owned(), mode);
+                    active_stream_mode_keys.insert(alias.to_owned());
                 }
             }
             return;
@@ -5340,6 +5660,7 @@ impl AppState {
         };
         if let Some(src) = maybe_source {
             self.sources.insert(id.to_owned(), src);
+            active_source_keys.insert(id.to_owned());
             return;
         }
 
@@ -5365,6 +5686,7 @@ impl AppState {
         };
         if let Some(dl) = maybe_dl {
             self.downloaders.insert(id.to_owned(), dl);
+            active_downloader_keys.insert(id.to_owned());
         }
     }
 
@@ -8570,6 +8892,7 @@ mod tests {
 
         let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
         std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
         let dir = tempfile::tempdir_in(base_tmp).unwrap();
         let cfg_path = dir.path().join("config.yaml");
         let db = Database::open_in_memory().await.unwrap();
@@ -8687,9 +9010,9 @@ UnixServer(sock, Handler).serve_forever()
                 ..Default::default()
             };
             assert_eq!(
-                resolve_local_aware_storage_proxy(&inst, Some(sys_proxy)),
-                None,
-                "{kind} with private base_url {url} must NOT inherit system.proxy"
+                resolve_local_aware_storage_proxy(&inst, Some(sys_proxy)).as_deref(),
+                Some("direct"),
+                "{kind} with private base_url {url} must resolve to explicit direct (no_proxy)"
             );
         }
 
@@ -8710,9 +9033,9 @@ UnixServer(sock, Handler).serve_forever()
                 ..Default::default()
             };
             assert_eq!(
-                resolve_local_aware_storage_proxy(&inst, Some(sys_proxy)),
-                None,
-                "private extra.{extra_key} must NOT inherit system.proxy"
+                resolve_local_aware_storage_proxy(&inst, Some(sys_proxy)).as_deref(),
+                Some("direct"),
+                "private extra.{extra_key} must resolve to explicit direct (no_proxy)"
             );
         }
 
@@ -8746,9 +9069,9 @@ UnixServer(sock, Handler).serve_forever()
                 ..Default::default()
             };
             assert_eq!(
-                resolve_local_aware_storage_proxy(&inst_dir, Some(sys_proxy)),
-                None,
-                "explicit {direct_val} must stay direct"
+                resolve_local_aware_storage_proxy(&inst_dir, Some(sys_proxy)).as_deref(),
+                Some("direct"),
+                "explicit {direct_val} must resolve to explicit direct (no_proxy)"
             );
         }
 
@@ -8800,6 +9123,7 @@ UnixServer(sock, Handler).serve_forever()
 
         let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
         std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
         let dir = tempfile::tempdir_in(base_tmp).unwrap();
         let cfg_path = dir.path().join("config.yaml");
         let db = Database::open_in_memory().await.unwrap();
@@ -8875,6 +9199,7 @@ UnixServer(sock, Handler).serve_forever()
     async fn wave22_b1_strm_task_matches_organizer_driver_multi_115_and_non_115() {
         let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
         std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
         let dir = tempfile::tempdir_in(base_tmp).unwrap();
         let cfg_path = dir.path().join("config.yaml");
         let db = Database::open_in_memory().await.unwrap();
@@ -9037,5 +9362,546 @@ UnixServer(sock, Handler).serve_forever()
             &task_dav_type_only,
             "storage:WebDAV"
         ));
+    }
+
+    #[tokio::test]
+    async fn wave23_b1_resolve_safe_local_deletion_path_rejects_empty_roots_traversal_and_symlinks()
+    {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let allowed_root = dir.path().join("strm_root");
+        let outside_dir = dir.path().join("outside");
+        let sub_dir = allowed_root.join("Movies");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let valid_file = sub_dir.join("Movie.strm");
+        std::fs::write(&valid_file, b"http://127.0.0.1:2083/p/1").unwrap();
+        let real_media_in_root = sub_dir.join("RealMovie.mkv");
+        std::fs::write(&real_media_in_root, b"fake-video").unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        // 1. Fail-closed when allowed_roots is empty
+        assert_eq!(resolve_safe_local_deletion_path(&valid_file, &[]), None);
+
+        // 2. Collect roots via AppState + HexgateConfig (deduplicated & canonicalized)
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.strm.output_dir = allowed_root.to_string_lossy().into_owned();
+            cfg.emby.hexgate_strm_path = allowed_root.to_string_lossy().into_owned();
+        }
+        let cfg_snap = state.config.read().clone();
+        let roots = collect_allowed_local_deletion_roots(&state, &cfg_snap);
+        assert_eq!(roots.len(), 1);
+
+        // 3. Regular file strictly inside allowed root passes
+        let resolved = resolve_safe_local_deletion_path(&valid_file, &roots)
+            .expect("regular file under allowed root should pass");
+        assert_eq!(resolved, std::fs::canonicalize(&valid_file).unwrap());
+
+        // 4. Parent-dir (`..`) traversal is rejected even if it lands inside allowed root
+        let traversal = sub_dir.join("..").join("Movies").join("Movie.strm");
+        assert_eq!(resolve_safe_local_deletion_path(&traversal, &roots), None);
+
+        // 5. Directories and the root itself are rejected
+        assert_eq!(resolve_safe_local_deletion_path(&allowed_root, &roots), None);
+        assert_eq!(resolve_safe_local_deletion_path(&sub_dir, &roots), None);
+
+        // 6. Regular file outside allowed root is rejected
+        assert_eq!(resolve_safe_local_deletion_path(&outside_file, &roots), None);
+
+        // 7. Symlinks inside allowed root (pointing either inside or outside root) MUST be rejected
+        #[cfg(unix)]
+        {
+            let sym_in_root = sub_dir.join("link_to_real_media.strm");
+            std::os::unix::fs::symlink(&real_media_in_root, &sym_in_root).unwrap();
+            assert_eq!(
+                resolve_safe_local_deletion_path(&sym_in_root, &roots),
+                None,
+                "symlink pointing to real media inside allowed root must be rejected"
+            );
+
+            let sym_escape = sub_dir.join("link_escape.strm");
+            std::os::unix::fs::symlink(&outside_file, &sym_escape).unwrap();
+            assert_eq!(
+                resolve_safe_local_deletion_path(&sym_escape, &roots),
+                None,
+                "symlink escaping allowed root must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wave23_b1_open115_bare_name_uid_matching_and_resolve_strm_account_key() {
+        use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, VfsFile};
+
+        struct StubKindDriver {
+            kind: VfsKind,
+            account: String,
+            inner: LocalFsDriver,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageDriver for StubKindDriver {
+            fn kind(&self) -> VfsKind {
+                self.kind
+            }
+            fn account_name(&self) -> &str {
+                &self.account
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.inner.get_dir_by_path(path).await
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.inner.list_dir(dir_id).await
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                root_path: &str,
+                file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+            }
+            async fn resolve_download(
+                &self,
+                pick_code: &str,
+                user_agent: &str,
+            ) -> Result<DownloadInfo> {
+                self.inner.resolve_download(pick_code, user_agent).await
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.inner.mkdir(parent_id, name).await
+            }
+            async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+                self.inner.move_files(dst_dir_id, file_ids).await
+            }
+            async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
+                self.inner.batch_rename(renames).await
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.inner.delete_files(file_ids).await
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                self.inner
+                    .upload_file(local_path, remote_dir_id, remote_name)
+                    .await
+            }
+            async fn list_changes(
+                &self,
+                offset: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
+                self.inner.list_changes(offset, limit).await
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                self.inner.space_info().await
+            }
+        }
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![hexgate_core::CookieAccount {
+                name: "主号 115 Web".into(),
+                cookie: "UID=11111_A1_1700000000; CID=cid1; SEID=seid1".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+            cfg.cookies.guest_cookies = vec![hexgate_core::CookieAccount {
+                name: "访客号 115 App".into(),
+                cookie: "UID=77777_A1_1700000000; CID=cid7; SEID=seid7".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+            cfg.open_platform.accounts = vec![OpenPlatformAccount {
+                name: "开放副号".into(),
+                user_id: "88888".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // Bare Open115 account name & guest cookie name MUST be recognized as 115 references
+        assert!(is_115_driver_ref_for_state(&state, "开放副号"));
+        assert!(is_115_driver_ref_for_state(&state, "访客号"));
+
+        let task_open = hexgate_core::StrmTaskConfig {
+            name: "open-strm".into(),
+            path: "/Media".into(),
+            storage_type: "115".into(),
+            storage_name: "开放副号".into(),
+            ..Default::default()
+        };
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_open,
+            "uid:88888"
+        ));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_open,
+            "115open:开放副号"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_open,
+            "uid:11111"
+        ));
+
+        let hook = ServerPostUploadHook {
+            config: state.config.clone(),
+            store: state.store.clone(),
+            logs: state.logs.clone(),
+            events: state.events.clone(),
+            pool115: state.pool115.clone(),
+            drivers: state.drivers.clone(),
+            strm: state.strm.clone(),
+            notifier: state.notifier.clone(),
+            tmdb_client: state.tmdb_client.clone(),
+            douban_client: state.douban_client.clone(),
+        };
+        assert!(hook.is_115_driver_name("开放副号"));
+        assert!(hook.is_115_driver_name("访客号"));
+        assert!(hook.same_115_account_ref("开放副号", "uid:88888"));
+        assert!(!hook.same_115_account_ref("开放副号", "uid:11111"));
+
+        let cfg_snap = state.config.read().clone();
+        let open_drv = StubKindDriver {
+            kind: VfsKind::P115Open,
+            account: "开放副号".into(),
+            inner: LocalFsDriver::new("open", dir.path()),
+        };
+        assert_eq!(
+            resolve_strm_account_key(&state, &cfg_snap, &task_open, &open_drv),
+            "uid:88888"
+        );
+
+        let task_main = hexgate_core::StrmTaskConfig {
+            name: "main-strm".into(),
+            path: "/Media".into(),
+            storage_type: "115".into(),
+            storage_name: "主号".into(),
+            ..Default::default()
+        };
+        let p115_drv = StubKindDriver {
+            kind: VfsKind::P115,
+            account: "主号 115 Web".into(),
+            inner: LocalFsDriver::new("115", dir.path()),
+        };
+        assert_eq!(
+            resolve_strm_account_key(&state, &cfg_snap, &task_main, &p115_drv),
+            "uid:11111"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_b1_non115_storage_id_name_alias_and_post_upload_effective_task() {
+        use hexgate_core::StrmTaskConfig;
+        use hexgate_upload::UploadJobResult;
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let media_root = dir.path().join("media");
+        let movies_dir = media_root.join("Movies");
+        let strm_out = dir.path().join("strm_out");
+        std::fs::create_dir_all(&movies_dir).unwrap();
+        std::fs::create_dir_all(&strm_out).unwrap();
+        let video_file = movies_dir.join("Alien.2024.mkv");
+        std::fs::write(&video_file, b"fake-video-bytes").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.system.host = "http://127.0.0.1:2083".into();
+            cfg.plugins.instances = vec![PluginInstanceConfig {
+                id: "nas-local".into(),
+                name: "NAS Media".into(),
+                plugin_type: "local".into(),
+                category: "storage".into(),
+                enabled: true,
+                base_url: media_root.to_string_lossy().into_owned(),
+                ..Default::default()
+            }];
+            // Deliberately keep default storage_type = "115" and prefix storage_name with `storage:`
+            // while referencing the display name alias (`NAS Media`) instead of `id` (`nas-local`)!
+            cfg.strm.tasks = vec![StrmTaskConfig {
+                name: "Non115Alias".into(),
+                enabled: true,
+                storage_type: "115".into(),
+                storage_name: "storage:NAS Media".into(),
+                path: "/Movies".into(),
+                output_dir: strm_out.to_string_lossy().into_owned(),
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // 1. strm_task_matches_organizer_driver matches id <-> name aliases in both directions
+        let cfg_snap = state.config.read().clone();
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &cfg_snap.strm.tasks[0],
+            "nas-local"
+        ));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &cfg_snap.strm.tasks[0],
+            "plugin:NAS-LOCAL"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &cfg_snap.strm.tasks[0],
+            "other-storage"
+        ));
+
+        // 2. ServerPostUploadHook matches `event.driver_name = "plugin:nas-local"` against
+        //    `task.storage_name = "storage:NAS Media"`, resolves effective_task as non-115,
+        //    and strips `storage:` prefix before generating the STRM URL.
+        let hook = ServerPostUploadHook {
+            config: state.config.clone(),
+            store: state.store.clone(),
+            logs: state.logs.clone(),
+            events: state.events.clone(),
+            pool115: state.pool115.clone(),
+            drivers: state.drivers.clone(),
+            strm: state.strm.clone(),
+            notifier: state.notifier.clone(),
+            tmdb_client: state.tmdb_client.clone(),
+            douban_client: state.douban_client.clone(),
+        };
+        hook.on_upload_completed(PostUploadEvent {
+            task_index: 0,
+            task_name: "UploadNon115".into(),
+            driver_name: "plugin:nas-local".into(),
+            remote_dir: "/Movies".into(),
+            uploaded_files: vec![UploadJobResult {
+                local_path: video_file.to_string_lossy().into_owned(),
+                remote_path: "/Movies/Alien.2024.mkv".into(),
+                file_size: 16,
+                rapid: false,
+                skipped_existing: false,
+                deleted_local: false,
+                sha1: String::new(),
+                ed2k: String::new(),
+            }],
+            generate_strm: true,
+            strm_task_index: -1,
+            ephemeral: false,
+        })
+        .await;
+
+        let strm_path = [
+            strm_out.join("Movies").join("Alien.2024.strm"),
+            strm_out.join("Alien.2024.strm"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .expect("post-upload hook should generate .strm for non-115 id<->name alias task");
+        let content = std::fs::read_to_string(&strm_path).unwrap();
+        assert!(
+            content.contains("/strm/api/302?storage="),
+            "non-115 task must resolve via resolve_effective_task_for_driver to custom-storage 302 URL, got: {content}"
+        );
+        assert!(
+            !content.contains("storage:")
+                && !content.contains("storage%3A")
+                && !content.contains("plugin:")
+                && !content.contains("plugin%3A"),
+            "STRM URL must strip storage:/plugin: prefix, got: {content}"
+        );
+        assert!(
+            content.contains("Alien.2024.mkv"),
+            "STRM URL should include the uploaded media filename, got: {content}"
+        );
+    }
+
+    #[test]
+    fn wave23_b1_resolve_local_aware_storage_proxy_returns_direct_for_private_urls() {
+        let priv_inst = PluginInstanceConfig {
+            id: "lan-dav".into(),
+            plugin_type: "webdav".into(),
+            category: "storage".into(),
+            enabled: true,
+            base_url: "http://192.168.10.20:5244".into(),
+            ..Default::default()
+        };
+        // Even with global_proxy = None, private URLs MUST return Some("direct") so reqwest calls `.no_proxy()`
+        assert_eq!(
+            resolve_local_aware_storage_proxy(&priv_inst, None).as_deref(),
+            Some("direct")
+        );
+        assert_eq!(
+            resolve_local_aware_storage_proxy(&priv_inst, Some("http://127.0.0.1:7890"))
+                .as_deref(),
+            Some("direct")
+        );
+
+        // Explicit non-direct instance proxy still takes precedence even on private URL
+        let mut explicit_extra = BTreeMap::new();
+        explicit_extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://127.0.0.1:9999".into()),
+        );
+        let priv_explicit = PluginInstanceConfig {
+            extra: explicit_extra,
+            ..priv_inst
+        };
+        assert_eq!(
+            resolve_local_aware_storage_proxy(&priv_explicit, Some("http://127.0.0.1:7890"))
+                .as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+
+        // Public URL without global proxy returns None
+        let pub_inst = PluginInstanceConfig {
+            id: "pub-dav".into(),
+            plugin_type: "webdav".into(),
+            category: "storage".into(),
+            enabled: true,
+            base_url: "https://dav.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_local_aware_storage_proxy(&pub_inst, None), None);
+    }
+
+    #[tokio::test]
+    async fn wave23_b1_sync_runtime_from_config_upserts_without_empty_window_and_prunes_stale() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "dav-keep".into(),
+                    name: "DAV Keep".into(),
+                    plugin_type: "webdav".into(),
+                    category: "storage".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:5005".into(),
+                    stream_mode: "proxy".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "dav-drop".into(),
+                    name: "DAV Drop".into(),
+                    plugin_type: "webdav".into(),
+                    category: "storage".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:5006".into(),
+                    stream_mode: "redirect".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ps-keep".into(),
+                    name: "PanSou Keep".into(),
+                    plugin_type: "pansou".into(),
+                    category: "source".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:8888".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "qb-keep".into(),
+                    name: "QB Keep".into(),
+                    plugin_type: "qbittorrent".into(),
+                    category: "downloader".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:8080".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // Concurrently probe registries while multiple threads hammer `sync_runtime_from_config()`
+        let stop = Arc::new(AtomicBool::new(false));
+        let missed = Arc::new(AtomicU64::new(0));
+        let reader_state = state.clone();
+        let reader_stop = stop.clone();
+        let reader_missed = missed.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_stop.load(Ordering::Relaxed) {
+                if reader_state.drivers.get("dav-keep").is_none()
+                    || reader_state.drivers.get("DAV Keep").is_none()
+                    || reader_state.sources.get("ps-keep").is_none()
+                    || reader_state.downloaders.get("qb-keep").is_none()
+                    || reader_state.storage_stream_mode("dav-keep").as_deref() != Some("proxy")
+                {
+                    reader_missed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let sync_state = state.clone();
+        let peer_sync = std::thread::spawn(move || {
+            for _ in 0..30 {
+                sync_state.sync_runtime_from_config().unwrap();
+            }
+        });
+        for _ in 0..30 {
+            state.sync_runtime_from_config().unwrap();
+        }
+        peer_sync.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        assert_eq!(
+            missed.load(Ordering::Relaxed),
+            0,
+            "sync_runtime_from_config must never expose a clear() 404 window to concurrent readers"
+        );
+
+        // Removing `dav-drop` and clearing `dav-keep.stream_mode` prunes stale entries via retain
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances.retain(|i| i.id != "dav-drop");
+            if let Some(keep) = cfg.plugins.instances.iter_mut().find(|i| i.id == "dav-keep") {
+                keep.stream_mode.clear();
+            }
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        assert!(state.drivers.get("dav-keep").is_some());
+        assert!(state.drivers.get("dav-drop").is_none());
+        assert!(state.drivers.get("DAV Drop").is_none());
+        assert_eq!(state.storage_stream_mode("dav-keep"), None);
+        assert_eq!(state.storage_stream_mode("dav-drop"), None);
+        assert!(state.sources.get("ps-keep").is_some());
+        assert!(state.downloaders.get("qb-keep").is_some());
     }
 }

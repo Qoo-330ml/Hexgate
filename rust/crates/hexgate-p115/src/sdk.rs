@@ -516,11 +516,16 @@ impl Pan115Client {
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(8);
-        if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
-            let proxy_obj = reqwest::Proxy::all(p)
-                .map_err(|e| HexError::Config(format!("invalid proxy {p}: {e}")))?;
-            builder = builder.proxy(proxy_obj.clone());
-            oss_builder = oss_builder.proxy(proxy_obj);
+        if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+            if matches!(p.to_ascii_lowercase().as_str(), "direct" | "none" | "off") {
+                builder = builder.no_proxy();
+                oss_builder = oss_builder.no_proxy();
+            } else {
+                let proxy_obj = reqwest::Proxy::all(p)
+                    .map_err(|e| HexError::Config(format!("invalid proxy {p}: {e}")))?;
+                builder = builder.proxy(proxy_obj.clone());
+                oss_builder = oss_builder.proxy(proxy_obj);
+            }
         }
         let http = builder
             .build()
@@ -3757,5 +3762,31 @@ mod tests {
         // Shared client credential & upload_meta remain completely untouched
         assert!(shared.credential().is_none());
         assert_eq!(shared.upload_meta.read().user_id, 0);
+    }
+
+    #[test]
+    fn pan115_client_accepts_direct_none_off_proxy_sentinels_and_rejects_invalid() {
+        for sentinel in [
+            "direct",
+            "none",
+            "off",
+            " DIRECT ",
+            "\tNone\n",
+            "  OFF  ",
+            "",
+            "   ",
+        ] {
+            assert!(
+                Pan115Client::new(Some(sentinel)).is_ok(),
+                "expected Pan115Client::new(Some({sentinel:?})) to succeed"
+            );
+        }
+        let err = Pan115Client::new(Some("://not-a-valid-proxy"))
+            .err()
+            .expect("invalid proxy must fail");
+        assert!(
+            matches!(err, HexError::Config(_)),
+            "expected HexError::Config, got {err:?}"
+        );
     }
 }

@@ -2240,7 +2240,12 @@ impl PostDeliveryOrchestrator {
             DEFAULT_TRIAL_MIN_BYTES_GROWTH
         };
 
+        let mut cancelled_trial_ids: HashSet<i64> = HashSet::new();
+
         for mut att in attempts {
+            if cancelled_trial_ids.contains(&att.id) {
+                continue;
+            }
             report.checked_attempts += 1;
 
             // A. Seed guard cleanup for completed & uploaded torrents.
@@ -2338,6 +2343,13 @@ impl PostDeliveryOrchestrator {
 
             let Some(task) = task else {
                 if att.status == "trial" {
+                    let Some(latest) = self.store.get_subscription_attempt(att.id).await? else {
+                        continue;
+                    };
+                    if latest.status != "trial" {
+                        continue;
+                    }
+                    att = latest;
                     self.fail_trial_and_restore_original(&mut att, "试用源任务在下载器中消失")
                         .await?;
                     report.trial_failed += 1;
@@ -2360,20 +2372,46 @@ impl PostDeliveryOrchestrator {
 
             // D. Trial attempt promotion or failure.
             if att.status == "trial" {
+                let Some(latest) = self.store.get_subscription_attempt(att.id).await? else {
+                    continue;
+                };
+                if latest.status != "trial" {
+                    continue;
+                }
+                att = latest;
+                if !task.save_path.is_empty() && att.save_path.is_empty() {
+                    att.save_path = task.save_path.clone();
+                }
+
                 if task.downloaded_bytes >= trial_min_bytes || task.is_completed() {
-                    self.promote_trial_attempt(&mut att, &task, backend).await?;
-                    report.trial_promoted += 1;
-                    if task.is_completed()
-                        && let Some(job_id) = self
-                            .handle_completed_pt_attempt(&mut att, &sub, &task, backend, now, &mut report)
-                            .await?
-                    {
-                        report.pipeline_jobs_created.push(job_id);
+                    if self.promote_trial_attempt(&mut att, &task, backend).await? {
+                        report.trial_promoted += 1;
+                        if task.is_completed()
+                            && let Some(job_id) = self
+                                .handle_completed_pt_attempt(
+                                    &mut att,
+                                    &sub,
+                                    &task,
+                                    backend,
+                                    now,
+                                    &mut report,
+                                )
+                                .await?
+                        {
+                            report.pipeline_jobs_created.push(job_id);
+                        }
                     }
                     continue;
                 }
                 let stalled = self.update_stall_tracker(&mut att, &task, now).await?;
                 if stalled >= ChronoDuration::minutes(stalled_mins) {
+                    let Some(latest) = self.store.get_subscription_attempt(att.id).await? else {
+                        continue;
+                    };
+                    if latest.status != "trial" {
+                        continue;
+                    }
+                    att = latest;
                     self.fail_trial_and_restore_original(
                         &mut att,
                         &format!("试用源 {stalled_mins} 分钟无有效下载增长"),
@@ -2397,7 +2435,8 @@ impl PostDeliveryOrchestrator {
                 )
             {
                 if att.status == "replacement_pending" {
-                    self.cancel_sibling_trials(&att, backend).await?;
+                    let cancelled = self.cancel_sibling_trials(&att, backend).await?;
+                    cancelled_trial_ids.extend(cancelled);
                     att.status = "active".into();
                     self.store.save_subscription_attempt(&att).await?;
                 }
@@ -2759,19 +2798,125 @@ impl PostDeliveryOrchestrator {
         Ok(true)
     }
 
+    async fn cancel_trial_without_blacklist(
+        &self,
+        trial_att: &mut SubscriptionAttemptRow,
+        old_info_hash: Option<&str>,
+        backend: &dyn PtDeliveryBackend,
+        reason: &str,
+    ) -> Result<()> {
+        let same_as_old = old_info_hash.is_some_and(|h| {
+            !h.is_empty() && !trial_att.info_hash.is_empty() && h.eq_ignore_ascii_case(&trial_att.info_hash)
+        });
+        if !same_as_old
+            && trial_att.owned_by_hexgate
+            && !trial_att.info_hash.is_empty()
+            && !trial_att.downloader_id.is_empty()
+        {
+            let _ = backend
+                .delete_tasks(
+                    &trial_att.downloader_id,
+                    std::slice::from_ref(&trial_att.info_hash),
+                    true,
+                )
+                .await;
+        }
+        trial_att.status = "cancelled".into();
+        trial_att.blacklisted = false;
+        trial_att.failure_reason = reason.to_owned();
+        self.store.save_subscription_attempt(trial_att).await?;
+        Ok(())
+    }
+
     async fn promote_trial_attempt(
         &self,
         trial_att: &mut SubscriptionAttemptRow,
         task: &PtTorrentStatus,
         backend: &dyn PtDeliveryBackend,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // Reload trial_att from DB and verify it is still in "trial" state so stale snapshots
+        // never resurrect an already-cancelled trial.
+        let Some(latest_trial) = self.store.get_subscription_attempt(trial_att.id).await? else {
+            return Ok(false);
+        };
+        if latest_trial.status != "trial" {
+            *trial_att = latest_trial;
+            return Ok(false);
+        }
+        *trial_att = latest_trial;
+        if !task.save_path.is_empty() && trial_att.save_path.is_empty() {
+            trial_att.save_path = task.save_path.clone();
+        }
+
+        // Reload old_att and verify it is still "replacement_pending".
+        // If old_att already progressed (uploading/imported/cleanup_pending/completed) or left
+        // replacement_pending, abort promotion and cancel this trial without blacklisting.
+        let old_att_opt = match trial_att.replaced_attempt_id {
+            Some(old_id) => {
+                let Some(old_att) = self.store.get_subscription_attempt(old_id).await? else {
+                    self.cancel_trial_without_blacklist(
+                        trial_att,
+                        None,
+                        backend,
+                        "原种记录不存在，中止试用源晋升并取消",
+                    )
+                    .await?;
+                    return Ok(false);
+                };
+                if old_att.status != "replacement_pending" {
+                    let reason = if matches!(
+                        old_att.status.as_str(),
+                        "uploading" | "imported" | "cleanup_pending" | "completed"
+                    ) {
+                        format!(
+                            "原种已推进至 {} 阶段，中止试用源晋升并取消",
+                            old_att.status
+                        )
+                    } else {
+                        format!(
+                            "原种当前状态为 {}（非 replacement_pending），中止试用源晋升并取消",
+                            old_att.status
+                        )
+                    };
+                    let old_hash = old_att.info_hash.clone();
+                    self.cancel_trial_without_blacklist(
+                        trial_att,
+                        Some(&old_hash),
+                        backend,
+                        &reason,
+                    )
+                    .await?;
+                    return Ok(false);
+                }
+                Some(old_att)
+            }
+            None => None,
+        };
+
+        // Verify associated wanted units have not already entered organizing / fulfilled.
+        let unit_ids: Vec<i64> = serde_json::from_str(&trial_att.units_json).unwrap_or_default();
+        let wanted_units = self.load_wanted_by_ids(&unit_ids).await?;
+        if wanted_units
+            .iter()
+            .any(|u| matches!(u.status.as_str(), "organizing" | "fulfilled"))
+        {
+            let old_hash = old_att_opt.as_ref().map(|a| a.info_hash.as_str());
+            self.cancel_trial_without_blacklist(
+                trial_att,
+                old_hash,
+                backend,
+                "关联单元已进入整理或满足阶段，中止试用源晋升并取消",
+            )
+            .await?;
+            return Ok(false);
+        }
+
         trial_att.status = "active".into();
         trial_att.last_downloaded_bytes = task.downloaded_bytes;
         trial_att.stalled_since = None;
         self.store.save_subscription_attempt(trial_att).await?;
 
-        let unit_ids: Vec<i64> = serde_json::from_str(&trial_att.units_json).unwrap_or_default();
-        for mut u in self.load_wanted_by_ids(&unit_ids).await? {
+        for mut u in wanted_units {
             u.active_info_hash = trial_att.info_hash.clone();
             self.store.upsert_wanted_item(&u).await?;
             let mut sel = load_wanted_selection_state(&self.store, u.id)
@@ -2781,9 +2926,7 @@ impl PostDeliveryOrchestrator {
             save_wanted_selection_state(&self.store, u.id, Some(&sel)).await?;
         }
 
-        if let Some(old_id) = trial_att.replaced_attempt_id
-            && let Some(mut old_att) = self.store.get_subscription_attempt(old_id).await?
-        {
+        if let Some(mut old_att) = old_att_opt {
             old_att.blacklisted = true;
             let (can_del, retain_reason) = self
                 .can_safely_delete_torrent(&old_att, Some(trial_att))
@@ -2824,7 +2967,7 @@ impl PostDeliveryOrchestrator {
                 ..Default::default()
             })
             .await;
-        Ok(())
+        Ok(true)
     }
 
     async fn fail_trial_and_restore_original(
@@ -2860,11 +3003,12 @@ impl PostDeliveryOrchestrator {
         &self,
         orig: &SubscriptionAttemptRow,
         backend: &dyn PtDeliveryBackend,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         let trials = self
             .store
             .list_attempts_by_statuses(Some("pt_upload"), &["trial"])
             .await?;
+        let mut cancelled_ids = Vec::new();
         for mut tr in trials {
             if tr.replaced_attempt_id != Some(orig.id) {
                 continue;
@@ -2875,10 +3019,12 @@ impl PostDeliveryOrchestrator {
                     .await;
             }
             tr.status = "cancelled".into();
+            tr.blacklisted = false;
             tr.failure_reason = "原种先完成，取消并行试用源".into();
             self.store.save_subscription_attempt(&tr).await?;
+            cancelled_ids.push(tr.id);
         }
-        Ok(())
+        Ok(cancelled_ids)
     }
 
     async fn fallback_stalled_pt_attempt(
@@ -3185,8 +3331,16 @@ impl PostDeliveryOrchestrator {
             return Ok(report);
         }
 
+        struct MissingNormalUnit {
+            subscription_id: i64,
+            attempt_id: Option<i64>,
+            unit_label: String,
+        }
+
         let mut inspected_cache: HashMap<i64, PipelineJobInspection> = HashMap::new();
         let mut touched_subs = HashSet::new();
+        let mut job_fulfilled_count: HashMap<i64, usize> = HashMap::new();
+        let mut missing_normal_by_job: HashMap<i64, Vec<MissingNormalUnit>> = HashMap::new();
         let now_str = now.to_rfc3339();
 
         for mut w in items {
@@ -3216,16 +3370,53 @@ impl PostDeliveryOrchestrator {
                     let picked_path = pick_organized_path(&w, &insp);
                     if insp.used_organizer && picked_path.is_empty() {
                         // Organizer succeeded globally but produced no file matching this unit!
-                        // Zero-loss rollback for wash/part-followup; revert normal unit to wanted.
-                        self.rollback_organizing_unit(
-                            &mut w,
-                            sel.as_ref(),
-                            &format!("整理流水线 #{job_id} 未产出匹配文件，中止旧文件回收并无损回退"),
-                            true,
-                            &mut report,
-                        )
-                        .await?;
+                        // Zero-loss rollback for wash / part-followup.
+                        let is_upgrade = sel.as_ref().is_some_and(|s| s.upgrade_pending);
+                        let is_part_followup =
+                            sel.as_ref().is_some_and(|s| s.part_followup_pending);
+                        if is_upgrade || is_part_followup {
+                            self.rollback_organizing_unit(
+                                &mut w,
+                                sel.as_ref(),
+                                &format!(
+                                    "整理流水线 #{job_id} 未产出匹配文件，中止旧文件回收并无损回退"
+                                ),
+                                true,
+                                &mut report,
+                            )
+                            .await?;
+                            touched_subs.insert(w.subscription_id);
+                            continue;
+                        }
+
+                        // Normal unit: only revert this missing unit itself and defer shared attempt
+                        // blacklisting until all units for `job_id` have been evaluated (aligns with
+                        // Go `upgrade.go:173-204, 266-298`).
+                        w.status = "wanted".into();
+                        w.current_file_path.clear();
+                        w.active_info_hash.clear();
+                        self.store.upsert_wanted_item(&w).await?;
+                        save_wanted_selection_state(&self.store, w.id, None).await?;
+                        let _ = self.release_unit_episode_claims(&w).await?;
+                        report.normal_reverted += 1;
                         touched_subs.insert(w.subscription_id);
+
+                        let unit_label = if w.kind.eq_ignore_ascii_case("movie")
+                            && w.season_number == 0
+                            && w.episode_number == 0
+                        {
+                            "电影".into()
+                        } else {
+                            format!("S{:02}E{:02}", w.season_number, w.episode_number)
+                        };
+                        missing_normal_by_job
+                            .entry(job_id)
+                            .or_default()
+                            .push(MissingNormalUnit {
+                                subscription_id: w.subscription_id,
+                                attempt_id: sel.as_ref().and_then(|s| s.active_attempt_id),
+                                unit_label,
+                            });
                         continue;
                     }
 
@@ -3358,6 +3549,7 @@ impl PostDeliveryOrchestrator {
                     save_wanted_selection_state(&self.store, w.id, next_sel.as_ref()).await?;
                     let _ = self.release_unit_episode_claims(&w).await?;
                     report.fulfilled += 1;
+                    *job_fulfilled_count.entry(job_id).or_insert(0) += 1;
                     touched_subs.insert(w.subscription_id);
 
                     let ev_type = if sel.as_ref().is_some_and(|s| s.upgrade_pending) {
@@ -3404,6 +3596,83 @@ impl PostDeliveryOrchestrator {
             }
         }
 
+        // Post-pass for normal units that had no organized output in succeeded pipeline jobs.
+        // Multi-unit season packs with partial success must NOT blacklist the shared attempt or
+        // disrupt `cleanup_pending` seed_guard cleanup.
+        for (job_id, missing_units) in missing_normal_by_job {
+            if missing_units.is_empty() {
+                continue;
+            }
+            let sub_id = missing_units[0].subscription_id;
+            let labels: Vec<&str> = missing_units
+                .iter()
+                .map(|m| m.unit_label.as_str())
+                .collect();
+            let label_preview = if labels.len() > 6 {
+                format!("{} 等 {} 集", labels[..6].join(", "), labels.len())
+            } else {
+                labels.join(", ")
+            };
+
+            if job_fulfilled_count.get(&job_id).copied().unwrap_or(0) > 0 {
+                let reason = format!(
+                    "整理流水线 #{job_id} 部分单元未产出已整理文件（{label_preview}），已回退这些单元等待补齐"
+                );
+                report.warnings.push(reason.clone());
+                let _ = self
+                    .store
+                    .record_subscription_activity(&SubscriptionActivityRow {
+                        subscription_id: sub_id,
+                        event_type: "organize_partial_missing".into(),
+                        summary: reason,
+                        ..Default::default()
+                    })
+                    .await;
+            } else {
+                let reason = format!(
+                    "整理流水线 #{job_id} 完成但未产出任何匹配的已整理文件（{label_preview}），已回退待搜并拉黑本次候选"
+                );
+                report.warnings.push(reason.clone());
+                let mut att_ids: Vec<i64> = missing_units
+                    .iter()
+                    .filter_map(|m| m.attempt_id.filter(|&id| id > 0))
+                    .collect();
+                att_ids.sort_unstable();
+                att_ids.dedup();
+                if att_ids.is_empty()
+                    && let Ok(sub_attempts) = self.store.list_subscription_attempts(sub_id, 200).await
+                {
+                    for att in sub_attempts {
+                        if att.pipeline_job_id == Some(job_id) {
+                            att_ids.push(att.id);
+                        }
+                    }
+                }
+
+                for att_id in att_ids {
+                    if let Some(mut att) = self.store.get_subscription_attempt(att_id).await? {
+                        if att.status != "cleanup_pending" {
+                            att.status = "failed".into();
+                        }
+                        att.blacklisted = true;
+                        att.failure_reason = reason.clone();
+                        self.store.save_subscription_attempt(&att).await?;
+                        let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+                    }
+                }
+
+                let _ = self
+                    .store
+                    .record_subscription_activity(&SubscriptionActivityRow {
+                        subscription_id: sub_id,
+                        event_type: "organize_no_matched_files".into(),
+                        summary: reason,
+                        ..Default::default()
+                    })
+                    .await;
+            }
+        }
+
         // Recompute subscription active <-> completed for touched subscriptions.
         for sub_id in touched_subs {
             let _ = self.recompute_sub_status(sub_id).await;
@@ -3423,7 +3692,9 @@ impl PostDeliveryOrchestrator {
             && let Some(att_id) = sel.and_then(|s| s.active_attempt_id)
             && let Some(mut att) = self.store.get_subscription_attempt(att_id).await?
         {
-            att.status = "failed".into();
+            if att.status != "cleanup_pending" {
+                att.status = "failed".into();
+            }
             att.blacklisted = true;
             att.failure_reason = reason.to_owned();
             self.store.save_subscription_attempt(&att).await?;
@@ -3484,6 +3755,7 @@ impl PostDeliveryOrchestrator {
 
         w.status = "wanted".into();
         w.current_file_path.clear();
+        w.active_info_hash.clear();
         self.store.upsert_wanted_item(w).await?;
         save_wanted_selection_state(&self.store, w.id, None).await?;
         let _ = self.release_unit_episode_claims(w).await?;
@@ -7297,5 +7569,980 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn wave23_a2_poll_pt_attempts_skips_cancelled_sibling_trial_without_blacklisting() {
+        struct LiveDeletePtBackend {
+            torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+            deleted: Mutex<Vec<String>>,
+            remove_on_delete: bool,
+        }
+
+        #[async_trait]
+        impl PtDeliveryBackend for LiveDeletePtBackend {
+            async fn get_torrent(
+                &self,
+                _downloader_id: &str,
+                info_hash: &str,
+                _include_files: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+            }
+
+            async fn add_trial_torrent(
+                &self,
+                _downloader_id: &str,
+                _candidate: &ResourceCandidateRow,
+                _selected_files: &[i64],
+            ) -> Result<String> {
+                Ok(String::new())
+            }
+
+            async fn delete_tasks(
+                &self,
+                _downloader_id: &str,
+                hashes: &[String],
+                _delete_files: bool,
+            ) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                if self.remove_on_delete {
+                    let mut map = self.torrents.lock().unwrap();
+                    for h in hashes {
+                        map.remove(h);
+                    }
+                }
+                Ok(())
+            }
+
+            async fn check_local_landing_dir(
+                &self,
+                _downloader_id: &str,
+                save_path: &str,
+            ) -> Result<LandingCheckResult> {
+                Ok(LandingCheckResult {
+                    readable: true,
+                    local_dir: save_path.to_owned(),
+                    reason: String::new(),
+                })
+            }
+
+            async fn stage_and_upload(
+                &self,
+                req: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
+                Ok(PtStageUploadOutcome {
+                    remote_path: format!("/Inbox/pt-{}", req.attempt_id),
+                    snapshot_id: 77,
+                    staged_file_count: req.files.len().max(1),
+                    used_hardlink: true,
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            trial_min_bytes_growth: 1024,
+            seed_guard: hexgate_core::SubscriptionSeedGuard {
+                auto_delete_after_satisfied: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                douban_id: String::new(),
+                title: "盗梦空间".into(),
+                original_title: "Inception".into(),
+                year: 2010,
+                status: "Released".into(),
+                release_date: "2010-07-16".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115".into(),
+                active_info_hash: "orig_fast_hash".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let w_id = wanted[0].id;
+
+        // Original attempt (earlier in poll snapshot) + sibling trial attempt (later in same poll snapshot)
+        let orig_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-orig-fast".into(),
+                units_json: serde_json::to_string(&vec![w_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "orig_fast_hash".into(),
+                save_path: "/downloads/inception".into(),
+                status: "replacement_pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let trial_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-sibling-trial".into(),
+                units_json: serde_json::to_string(&vec![w_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "sibling_trial_hash".into(),
+                save_path: "/downloads/inception-trial".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(orig_att_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut torrents = HashMap::new();
+        torrents.insert(
+            "orig_fast_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "orig_fast_hash".into(),
+                state: "seeding".into(),
+                progress: 1.0,
+                downloaded_bytes: 15_000_000_000,
+                download_speed: 0,
+                save_path: "/downloads/inception".into(),
+                root_name: "Inception.2010".into(),
+                files: vec![PtTorrentFile {
+                    index: 0,
+                    name: "Inception.2010.2160p.mkv".into(),
+                    size: 15_000_000_000,
+                    selected: true,
+                    progress: 1.0,
+                }],
+                ..Default::default()
+            },
+        );
+        torrents.insert(
+            "sibling_trial_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "sibling_trial_hash".into(),
+                state: "downloading".into(),
+                progress: 0.0,
+                downloaded_bytes: 0,
+                download_speed: 0,
+                save_path: "/downloads/inception-trial".into(),
+                ..Default::default()
+            },
+        );
+
+        // Live downloader removes `sibling_trial_hash` immediately upon `delete_tasks`.
+        // Without the stale-snapshot guard, the second loop iteration would see `get_torrent == None`
+        // and overwrite the cancelled trial to `failed + blacklisted = true`.
+        let backend = LiveDeletePtBackend {
+            torrents: Mutex::new(torrents),
+            deleted: Mutex::new(Vec::new()),
+            remove_on_delete: true,
+        };
+
+        let rep = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep.staged_uploaded, 1);
+        assert_eq!(rep.trial_failed, 0);
+        assert_eq!(rep.trial_promoted, 0);
+        assert_eq!(
+            backend.deleted.lock().unwrap().as_slice(),
+            &["sibling_trial_hash"]
+        );
+
+        let orig_after = store
+            .get_subscription_attempt(orig_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orig_after.status, "cleanup_pending");
+        assert!(!orig_after.blacklisted);
+        assert!(orig_after.pipeline_job_id.is_some());
+
+        let trial_after = store
+            .get_subscription_attempt(trial_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trial_after.status, "cancelled");
+        assert!(
+            !trial_after.blacklisted,
+            "sibling trial cancelled by original completion must NEVER be blacklisted"
+        );
+        assert!(
+            store
+                .list_blacklisted_fingerprints(sub_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_a2_promote_trial_attempt_guards_cancelled_trial_and_cleanup_pending_original() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            trial_min_bytes_growth: 1024,
+            seed_guard: hexgate_core::SubscriptionSeedGuard {
+                auto_delete_after_satisfied: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 157336,
+                imdb_id: "tt0816692".into(),
+                douban_id: String::new(),
+                title: "星际穿越".into(),
+                original_title: "Interstellar".into(),
+                year: 2014,
+                status: "Released".into(),
+                release_date: "2014-11-05".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2014-11-05".into(),
+                status: "organizing".into(),
+                search_attempts: 1,
+                current_file_path: "/Inbox/pt-orig".into(),
+                current_storage_id: "115".into(),
+                active_info_hash: "orig_cleanup_hash".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let w_id = wanted[0].id;
+
+        let orig_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-orig-cleanup".into(),
+                units_json: serde_json::to_string(&vec![w_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "orig_cleanup_hash".into(),
+                save_path: "/downloads/interstellar".into(),
+                pipeline_job_id: Some(888),
+                status: "cleanup_pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        save_wanted_selection_state(
+            &store,
+            w_id,
+            Some(&WantedSelectionState {
+                active_attempt_id: Some(orig_att_id),
+                pipeline_job_id: Some(888),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Case 1: Trial already cancelled in DB, downloader delete delayed -> stale in-memory
+        // `status = "trial"` passed to `promote_trial_attempt` must be rejected without
+        // resurrecting trial or mutating `cleanup_pending` original / `organizing` wanted.
+        let cancelled_trial_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-cancelled-trial".into(),
+                units_json: serde_json::to_string(&vec![w_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "delayed_delete_trial_hash".into(),
+                save_path: "/downloads/interstellar-trial".into(),
+                status: "cancelled".into(),
+                replaced_attempt_id: Some(orig_att_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut stale_trial = store
+            .get_subscription_attempt(cancelled_trial_id)
+            .await
+            .unwrap()
+            .unwrap();
+        stale_trial.status = "trial".into(); // stale snapshot before cancellation
+
+        let delayed_trial_task = PtTorrentStatus {
+            info_hash: "delayed_delete_trial_hash".into(),
+            state: "seeding".into(),
+            progress: 1.0,
+            downloaded_bytes: 12_000_000_000,
+            download_speed: 0,
+            save_path: "/downloads/interstellar-trial".into(),
+            ..Default::default()
+        };
+        let mut tmap = HashMap::new();
+        tmap.insert("delayed_delete_trial_hash".to_owned(), delayed_trial_task.clone());
+        tmap.insert(
+            "orig_cleanup_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "orig_cleanup_hash".into(),
+                state: "seeding".into(),
+                progress: 1.0,
+                downloaded_bytes: 12_000_000_000,
+                seeding_time_sec: 600,
+                ratio: 0.2,
+                save_path: "/downloads/interstellar".into(),
+                ..Default::default()
+            },
+        );
+        let backend = MockPtBackend {
+            torrents: Mutex::new(tmap),
+            deleted: Mutex::new(Vec::new()),
+            landing_ok: true,
+        };
+
+        let promoted = orch
+            .promote_trial_attempt(&mut stale_trial, &delayed_trial_task, &backend)
+            .await
+            .unwrap();
+        assert!(!promoted, "already-cancelled trial must never be promoted");
+        let cancelled_after = store
+            .get_subscription_attempt(cancelled_trial_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled_after.status, "cancelled");
+        assert!(!cancelled_after.blacklisted);
+        let orig_after = store
+            .get_subscription_attempt(orig_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orig_after.status, "cleanup_pending");
+        assert!(!orig_after.blacklisted);
+        let w_after = store.get_wanted_item(w_id).await.unwrap().unwrap();
+        assert_eq!(w_after.status, "organizing");
+        assert_eq!(w_after.active_info_hash, "orig_cleanup_hash");
+        assert!(backend.deleted.lock().unwrap().is_empty());
+
+        // Case 2: Trial still marked `"trial"` in DB while original already progressed to
+        // `cleanup_pending` -> `poll_pt_attempts` must abort promotion, cancel the trial
+        // (`blacklisted = false`), clean it from downloader, and keep `cleanup_pending` intact.
+        let racing_trial_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-racing-trial".into(),
+                units_json: serde_json::to_string(&vec![w_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "racing_trial_hash".into(),
+                save_path: "/downloads/interstellar-trial-2".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(orig_att_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        backend.torrents.lock().unwrap().insert(
+            "racing_trial_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "racing_trial_hash".into(),
+                state: "seeding".into(),
+                progress: 1.0,
+                downloaded_bytes: 12_000_000_000,
+                download_speed: 0,
+                save_path: "/downloads/interstellar-trial-2".into(),
+                ..Default::default()
+            },
+        );
+
+        let rep = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep.trial_promoted, 0);
+        assert_eq!(rep.staged_uploaded, 0);
+        assert_eq!(
+            backend.deleted.lock().unwrap().as_slice(),
+            &["racing_trial_hash"]
+        );
+
+        let racing_after = store
+            .get_subscription_attempt(racing_trial_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(racing_after.status, "cancelled");
+        assert!(!racing_after.blacklisted);
+
+        let orig_after_2 = store
+            .get_subscription_attempt(orig_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orig_after_2.status, "cleanup_pending");
+        assert!(!orig_after_2.blacklisted);
+        let w_after_2 = store.get_wanted_item(w_id).await.unwrap().unwrap();
+        assert_eq!(w_after_2.status, "organizing");
+        assert_eq!(w_after_2.active_info_hash, "orig_cleanup_hash");
+        let sel_after_2 = load_wanted_selection_state(&store, w_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel_after_2.active_attempt_id, Some(orig_att_id));
+    }
+
+    #[tokio::test]
+    async fn wave23_a2_poll_organizing_season_pack_partial_missing_preserves_cleanup_pending_attempt()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "人生切割术".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        for ep in 1..=2 {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "episode".into(),
+                    season_number: 1,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: format!("2022-02-{:02}", 17 + ep),
+                    status: "organizing".into(),
+                    search_attempts: 1,
+                    current_file_path: "/Inbox/pack-s01".into(),
+                    current_storage_id: "115".into(),
+                    active_info_hash: "pack_seed_hash".into(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let w1_id = wanted.iter().find(|w| w.episode_number == 1).unwrap().id;
+        let w2_id = wanted.iter().find(|w| w.episode_number == 2).unwrap().id;
+
+        let pack_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-pack-s01".into(),
+                units_json: serde_json::to_string(&vec![w1_id, w2_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "pack_seed_hash".into(),
+                save_path: "/downloads/sev-s01".into(),
+                pipeline_job_id: Some(701),
+                status: "cleanup_pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        for wid in [w1_id, w2_id] {
+            save_wanted_selection_state(
+                &store,
+                wid,
+                Some(&WantedSelectionState {
+                    active_attempt_id: Some(pack_att_id),
+                    pipeline_job_id: Some(701),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Hold claims for Ep1, Ep2, and an extra Ep3 on the same attempt to verify Ep2 rollback
+        // only releases Ep2's claim and NEVER wipes sibling claims on the shared attempt.
+        let expires_at = (now + ChronoDuration::hours(2)).to_rfc3339();
+        let (claims, conflicts) = store
+            .acquire_episode_claims_batch(
+                &[
+                    hexgate_db::DownloadEpisodeClaimInput {
+                        scope_key: "tmdb:95396:s1".into(),
+                        episode: 1,
+                        subscription_id: sub_id,
+                        wanted_item_id: Some(w1_id),
+                        attempt_id: Some(pack_att_id),
+                        task_id: "pack_seed_hash".into(),
+                        source_type: "pt".into(),
+                        owner: "orchestrator".into(),
+                        expires_at: Some(expires_at.clone()),
+                    },
+                    hexgate_db::DownloadEpisodeClaimInput {
+                        scope_key: "tmdb:95396:s1".into(),
+                        episode: 2,
+                        subscription_id: sub_id,
+                        wanted_item_id: Some(w2_id),
+                        attempt_id: Some(pack_att_id),
+                        task_id: "pack_seed_hash".into(),
+                        source_type: "pt".into(),
+                        owner: "orchestrator".into(),
+                        expires_at: Some(expires_at.clone()),
+                    },
+                    hexgate_db::DownloadEpisodeClaimInput {
+                        scope_key: "tmdb:95396:s1".into(),
+                        episode: 3,
+                        subscription_id: sub_id,
+                        wanted_item_id: None,
+                        attempt_id: Some(pack_att_id),
+                        task_id: "pack_seed_hash".into(),
+                        source_type: "pt".into(),
+                        owner: "orchestrator".into(),
+                        expires_at: Some(expires_at),
+                    },
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 3);
+        assert!(conflicts.is_empty());
+
+        let mut insps = HashMap::new();
+        insps.insert(
+            701,
+            PipelineJobInspection {
+                status: "succeeded".into(),
+                used_organizer: true,
+                organized_files: vec![(
+                    1,
+                    1,
+                    "/tv/Severance/Season 1/Severance.S01E01.2160p.mkv".into(),
+                )],
+                error_message: String::new(),
+            },
+        );
+        let wash_backend = MockWashBackend {
+            inspections: Mutex::new(insps),
+            fail_enqueue: false,
+            enqueued: Mutex::new(Vec::new()),
+        };
+
+        let rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        assert_eq!(rep.checked, 2);
+        assert_eq!(rep.fulfilled, 1);
+        assert_eq!(rep.normal_reverted, 1);
+        assert_eq!(rep.warnings.len(), 1);
+        assert!(rep.warnings[0].contains("S01E02"));
+
+        let w1_after = store.get_wanted_item(w1_id).await.unwrap().unwrap();
+        assert_eq!(w1_after.status, "fulfilled");
+        assert_eq!(
+            w1_after.current_file_path,
+            "/tv/Severance/Season 1/Severance.S01E01.2160p.mkv"
+        );
+
+        let w2_after = store.get_wanted_item(w2_id).await.unwrap().unwrap();
+        assert_eq!(w2_after.status, "wanted");
+        assert!(w2_after.current_file_path.is_empty());
+        assert!(w2_after.active_info_hash.is_empty());
+        assert!(
+            load_wanted_selection_state(&store, w2_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Shared attempt MUST stay `cleanup_pending` and NOT blacklisted!
+        let att_after = store
+            .get_subscription_attempt(pack_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(att_after.status, "cleanup_pending");
+        assert!(!att_after.blacklisted);
+        assert!(
+            store
+                .list_blacklisted_fingerprints(sub_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Only Ep1 (fulfilled) and Ep2 (reverted) claims were released; Ep3 claim on the same
+        // attempt MUST remain untouched.
+        let remaining_claims = store
+            .list_active_episode_claims(Some(sub_id), 20)
+            .await
+            .unwrap();
+        assert_eq!(remaining_claims.len(), 1);
+        assert_eq!(remaining_claims[0].episode, 3);
+
+        let (acts, _) = store
+            .list_subscription_activities(sub_id, 20, 0)
+            .await
+            .unwrap();
+        assert!(acts.iter().any(|a| a.event_type == "organize_partial_missing"));
+        assert!(!acts.iter().any(|a| a.event_type == "organize_no_matched_files"));
+    }
+
+    #[tokio::test]
+    async fn wave23_a2_poll_organizing_zero_fulfilled_blacklists_and_preserves_cleanup_pending() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 1396,
+                imdb_id: "tt0903747".into(),
+                douban_id: String::new(),
+                title: "绝命毒师".into(),
+                original_title: "Breaking Bad".into(),
+                year: 2008,
+                status: "Ended".into(),
+                release_date: "2008-01-20".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        for ep in 1..=3 {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "episode".into(),
+                    season_number: 1,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: format!("2008-01-{:02}", 19 + ep),
+                    status: "organizing".into(),
+                    search_attempts: 1,
+                    current_file_path: format!("/Inbox/ep-{ep}"),
+                    current_storage_id: "115".into(),
+                    active_info_hash: if ep <= 2 {
+                        "empty_pt_pack_hash".into()
+                    } else {
+                        String::new()
+                    },
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let w1_id = wanted.iter().find(|w| w.episode_number == 1).unwrap().id;
+        let w2_id = wanted.iter().find(|w| w.episode_number == 2).unwrap().id;
+        let w3_id = wanted.iter().find(|w| w.episode_number == 3).unwrap().id;
+
+        // PT pack attempt already in `cleanup_pending` (seed_guard active)
+        let pt_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-empty-pt-pack".into(),
+                units_json: serde_json::to_string(&vec![w1_id, w2_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "empty_pt_pack_hash".into(),
+                save_path: "/downloads/bb-s01".into(),
+                pipeline_job_id: Some(702),
+                status: "cleanup_pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for wid in [w1_id, w2_id] {
+            save_wanted_selection_state(
+                &store,
+                wid,
+                Some(&WantedSelectionState {
+                    active_attempt_id: Some(pt_att_id),
+                    pipeline_job_id: Some(702),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Non-cleanup_pending cloud attempt (e.g. `imported`)
+        let cloud_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-empty-cloud".into(),
+                units_json: serde_json::to_string(&vec![w3_id]).unwrap(),
+                delivery_method: "cloud_share".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                pipeline_job_id: Some(703),
+                status: "imported".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        save_wanted_selection_state(
+            &store,
+            w3_id,
+            Some(&WantedSelectionState {
+                active_attempt_id: Some(cloud_att_id),
+                pipeline_job_id: Some(703),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut insps = HashMap::new();
+        insps.insert(
+            702,
+            PipelineJobInspection {
+                status: "succeeded".into(),
+                used_organizer: true,
+                organized_files: vec![], // 0 matched files!
+                error_message: String::new(),
+            },
+        );
+        insps.insert(
+            703,
+            PipelineJobInspection {
+                status: "succeeded".into(),
+                used_organizer: true,
+                organized_files: vec![], // 0 matched files!
+                error_message: String::new(),
+            },
+        );
+        let wash_backend = MockWashBackend {
+            inspections: Mutex::new(insps),
+            fail_enqueue: false,
+            enqueued: Mutex::new(Vec::new()),
+        };
+
+        let rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        assert_eq!(rep.checked, 3);
+        assert_eq!(rep.fulfilled, 0);
+        assert_eq!(rep.normal_reverted, 3);
+
+        for wid in [w1_id, w2_id, w3_id] {
+            let w_after = store.get_wanted_item(wid).await.unwrap().unwrap();
+            assert_eq!(w_after.status, "wanted");
+            assert!(w_after.current_file_path.is_empty());
+            assert!(w_after.active_info_hash.is_empty());
+            assert!(
+                load_wanted_selection_state(&store, wid)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // PT attempt had 0 fulfilled -> blacklisted = true, BUT status stays `cleanup_pending`
+        // so `seed_guard` auto-cleanup still runs!
+        let pt_after = store
+            .get_subscription_attempt(pt_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pt_after.status, "cleanup_pending");
+        assert!(pt_after.blacklisted);
+        assert!(!pt_after.failure_reason.is_empty());
+
+        // Non-cleanup_pending attempt transitions to `failed` + `blacklisted = true`.
+        let cloud_after = store
+            .get_subscription_attempt(cloud_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cloud_after.status, "failed");
+        assert!(cloud_after.blacklisted);
+        assert!(!cloud_after.failure_reason.is_empty());
+
+        let blacklisted = store.list_blacklisted_fingerprints(sub_id).await.unwrap();
+        assert!(blacklisted.contains("fp-empty-pt-pack"));
+        assert!(blacklisted.contains("fp-empty-cloud"));
+
+        let (acts, _) = store
+            .list_subscription_activities(sub_id, 20, 0)
+            .await
+            .unwrap();
+        assert!(acts.iter().any(|a| a.event_type == "organize_no_matched_files"));
     }
 }

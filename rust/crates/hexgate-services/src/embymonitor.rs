@@ -1480,11 +1480,47 @@ impl EmbyMonitorService {
         .execute(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
-        if !disabled {
-            let _ = sqlx::query("DELETE FROM emby_user_ban_states WHERE emby_user_id = ?")
-                .bind(emby_user_id)
-                .execute(self.store.pool())
-                .await;
+        if disabled {
+            let user_name: String = sqlx::query_scalar(
+                "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(emby_user_id)
+            .fetch_optional(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+            .unwrap_or_default();
+            sqlx::query(
+                r#"INSERT INTO emby_user_ban_states
+                   (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at)
+                   VALUES (?, ?, 'admin_manual', 1, 'disabled by admin', ?, ?, NULL)
+                   ON CONFLICT(emby_user_id) DO UPDATE SET
+                     emby_user_name = CASE
+                       WHEN excluded.emby_user_name != '' THEN excluded.emby_user_name
+                       ELSE emby_user_ban_states.emby_user_name
+                     END,
+                     reason = 'admin_manual',
+                     active = 1,
+                     message = excluded.message,
+                     updated_at = excluded.updated_at,
+                     cleared_at = NULL"#,
+            )
+            .bind(emby_user_id)
+            .bind(&user_name)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        } else {
+            sqlx::query(
+                "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1",
+            )
+            .bind(&now)
+            .bind(&now)
+            .bind(emby_user_id)
+            .execute(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
         }
         Ok(())
     }
@@ -2603,5 +2639,100 @@ mod tests {
         assert_eq!(events[0].rule_type, "multi_ip");
         assert_eq!(events[0].session_id, "S2");
         assert_eq!(events[0].ip, "198.51.100.20");
+    }
+
+    #[tokio::test]
+    async fn wave23_a3_set_user_disabled_syncs_admin_manual_ban_state() {
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let monitor = EmbyMonitorService::new(store.clone());
+        let now = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at) VALUES ('u-admin-ban', 'alice', 'Alice', 1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at) VALUES ('u-grace-to-admin', 'bob', 'Bob', 0, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('u-grace-to-admin', 'bob', 'grace_period_expired', 1, 'grace', ?, ?, NULL)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 1. Admin manual disable inserts active `admin_manual` ban state
+        monitor.set_user_disabled("u-admin-ban", true).await.unwrap();
+        let user = monitor.get_user_by_id("u-admin-ban").await.unwrap().unwrap();
+        assert!(!user.enabled);
+        let (ban_user_name, reason, active, cleared_at): (String, String, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT emby_user_name, reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-admin-ban'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(ban_user_name, "alice");
+        assert_eq!(reason, "admin_manual");
+        assert_eq!(active, 1);
+        assert!(cleared_at.is_none());
+
+        // 2. Admin manual disable overwrites prior grace ban with `admin_manual`
+        monitor
+            .set_user_disabled("u-grace-to-admin", true)
+            .await
+            .unwrap();
+        let (reason2, active2, cleared2): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-grace-to-admin'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(reason2, "admin_manual");
+        assert_eq!(active2, 1);
+        assert!(cleared2.is_none());
+
+        // 3. Admin manual enable clears active ban state (`active = 0`, `cleared_at` populated)
+        monitor
+            .set_user_disabled("u-admin-ban", false)
+            .await
+            .unwrap();
+        let user_after = monitor.get_user_by_id("u-admin-ban").await.unwrap().unwrap();
+        assert!(user_after.enabled);
+        let (active_after, cleared_after): (i64, Option<String>) = sqlx::query_as(
+            "SELECT active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-admin-ban'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(active_after, 0);
+        assert!(cleared_after.as_deref().is_some_and(|s| !s.is_empty()));
+
+        // 4. Re-disabling reactivates `admin_manual` and resets `cleared_at` to NULL
+        monitor.set_user_disabled("u-admin-ban", true).await.unwrap();
+        let (reason_re, active_re, cleared_re): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-admin-ban'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(reason_re, "admin_manual");
+        assert_eq!(active_re, 1);
+        assert!(cleared_re.is_none());
     }
 }

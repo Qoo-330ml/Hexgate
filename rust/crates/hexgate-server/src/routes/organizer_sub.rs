@@ -41,7 +41,8 @@ use hexgate_sources::{
     PtSource, PtSourceConfig, SearchQuery, SourceItem, SourcePayload, TorrentMetadata,
 };
 use hexgate_strm::{
-    resolve_effective_task_for_driver, resolve_strm_output_path, StrmRunOptions,
+    resolve_effective_task_for_driver, resolve_strm_output_path,
+    scoped_baseline_task_key_for_task, StrmRunOptions,
 };
 use hexgate_subscription::{
     candidate_input_to_resource_row, decode_rule_set_row, detect_episode_part_from_title,
@@ -527,7 +528,55 @@ fn find_matching_cloud_organizer_task(
     }
 }
 
+fn resolve_strm_driver_for_org(
+    state: &AppState,
+    raw_name: &str,
+) -> Option<Arc<dyn StorageDriver>> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return state.drivers.default_115().or_else(|| {
+            state
+                .pool115
+                .primary_driver()
+                .map(|d| d as Arc<dyn StorageDriver>)
+        });
+    }
+    if let Some(d) = state.drivers.get(trimmed) {
+        return Some(d);
+    }
+    let clean = hexgate_services::normalize_storage_id(trimmed);
+    if clean != trimmed
+        && let Some(d) = state.drivers.get(clean)
+    {
+        return Some(d);
+    }
+    let pool_name = clean
+        .strip_prefix("115:")
+        .or_else(|| clean.strip_prefix("p115:"))
+        .or_else(|| clean.strip_prefix("P115:"))
+        .unwrap_or(clean)
+        .trim();
+    if pool_name != clean
+        && let Some(d) = state.drivers.get(pool_name)
+    {
+        return Some(d);
+    }
+    if let Some(d) = state.resolve_115_driver_strict(pool_name) {
+        return Some(d as Arc<dyn StorageDriver>);
+    }
+    if is_115_storage_provider(pool_name) {
+        return state.drivers.default_115().or_else(|| {
+            state
+                .pool115
+                .primary_driver()
+                .map(|d| d as Arc<dyn StorageDriver>)
+        });
+    }
+    None
+}
+
 fn matching_strm_tasks_for_org(
+    state: &AppState,
     cfg: &HexgateConfig,
     task_opt: Option<&OrganizerTaskConfig>,
     driver_name: &str,
@@ -546,27 +595,12 @@ fn matching_strm_tasks_for_org(
             .unwrap_or_default();
     }
 
-    let is_115 = |name: &str| {
-        let n = name.trim().to_ascii_lowercase();
-        n.is_empty() || n == "115" || n == "p115" || n == "dual115"
-    };
-    let drv_norm = driver_name.trim().to_ascii_lowercase();
     let mut out = Vec::new();
     for (idx, strm_task) in cfg.strm.tasks.iter().enumerate() {
         if !strm_task.enabled || strm_task.path.trim().is_empty() {
             continue;
         }
-        let task_drv = if !strm_task.storage_name.trim().is_empty() {
-            strm_task.storage_name.trim()
-        } else {
-            strm_task.storage_type.trim()
-        };
-        let drv_ok = if is_115(&drv_norm) && is_115(task_drv) {
-            true
-        } else {
-            task_drv.eq_ignore_ascii_case(&drv_norm)
-        };
-        if !drv_ok {
+        if !crate::state::strm_task_matches_organizer_driver(state, strm_task, driver_name) {
             continue;
         }
         let path_ok = paths.iter().any(|p| path_under_root_os(p, &strm_task.path))
@@ -616,7 +650,7 @@ fn find_plugin_instance_for_source<'a>(
     None
 }
 
-enum FetchedTorrentPayload {
+pub(crate) enum FetchedTorrentPayload {
     Torrent { bytes: Vec<u8>, meta: TorrentMetadata },
     Magnet { url: String, info_hash: String },
 }
@@ -751,7 +785,7 @@ fn build_anime_source_from_instance(
     .ok()
 }
 
-async fn fetch_torrent_payload_bytes(
+pub(crate) async fn fetch_torrent_payload_bytes(
     state: &AppState,
     source_id: &str,
     external_id: &str,
@@ -1105,6 +1139,7 @@ impl ShareTransferBackend for RouteShareTransferBackend {
 
             let (org_idx, org_task_opt) = find_matching_cloud_organizer_task(&cfg, &save_path);
             let strm_indexes: Vec<i64> = matching_strm_tasks_for_org(
+                &state,
                 &cfg,
                 org_task_opt.as_ref(),
                 req.storage_id.trim(),
@@ -1722,7 +1757,8 @@ async fn run_post_organize_hooks(
     let mut seen_local = HashSet::new();
 
     if task.auto_generate_strm {
-        let mut matched_tasks = matching_strm_tasks_for_org(cfg, Some(task), driver_name, strm_paths);
+        let mut matched_tasks =
+            matching_strm_tasks_for_org(state, cfg, Some(task), driver_name, strm_paths);
         if matched_tasks.is_empty()
             && task.strm_task_index >= 0
             && let Some(st) = cfg.strm.tasks.get(task.strm_task_index as usize)
@@ -1738,20 +1774,7 @@ async fn run_post_organize_hooks(
             } else {
                 "115"
             };
-            let Some(strm_drv) = state
-                .drivers
-                .get(strm_drv_name)
-                .or_else(|| {
-                    state
-                        .resolve_115_driver_strict(strm_drv_name)
-                        .map(|d| d as Arc<dyn StorageDriver>)
-                })
-                .or_else(|| {
-                    is_115_storage_provider(strm_drv_name)
-                        .then(|| state.drivers.default_115())
-                        .flatten()
-                })
-            else {
+            let Some(strm_drv) = resolve_strm_driver_for_org(state, strm_drv_name) else {
                 continue;
             };
             let effective_strm_task =
@@ -1762,7 +1785,25 @@ async fn run_post_organize_hooks(
                 .get_binding_generation(&scope)
                 .await
                 .unwrap_or(1);
-            let opts = StrmRunOptions::default().with_system_host(cfg.system.host.clone());
+            let acct_key = crate::state::resolve_strm_account_key(
+                state,
+                cfg,
+                &effective_strm_task,
+                strm_drv.as_ref(),
+            );
+            let effective_out = cfg.strm.effective_output_dir(&effective_strm_task);
+            let scoped_key = scoped_baseline_task_key_for_task(
+                &acct_key,
+                &effective_strm_task.name,
+                &effective_strm_task.path,
+                &effective_out,
+            );
+            let opts = StrmRunOptions {
+                account_key: Some(acct_key),
+                baseline_task_key: Some(scoped_key),
+                system_host: cfg.system.host.clone(),
+                ..Default::default()
+            };
             if let Ok(report) = state
                 .strm
                 .apply_targeted_paths_with_options(
@@ -1775,8 +1816,7 @@ async fn run_post_organize_hooks(
                 )
                 .await
             {
-                let out_dir = cfg.strm.effective_output_dir(&effective_strm_task);
-                let output_root = PathBuf::from(&out_dir);
+                let output_root = PathBuf::from(&effective_out);
                 let task_root = normalize_cloud_path(&effective_strm_task.path);
                 for obs in &report.observed_files {
                     if let Ok(Some((_, local_p))) = resolve_strm_output_path(
@@ -2240,13 +2280,7 @@ async fn remove_old_strm_files_for_path(
     let mut seen = HashSet::new();
 
     for strm_task in &cfg.strm.tasks {
-        if !driver_name.trim().is_empty()
-            && !strm_task.storage_name.trim().is_empty()
-            && !strm_task
-                .storage_name
-                .trim()
-                .eq_ignore_ascii_case(driver_name.trim())
-        {
+        if !crate::state::strm_task_matches_organizer_driver(state, strm_task, driver_name) {
             continue;
         }
         let out_dir = cfg.strm.effective_output_dir(strm_task);
@@ -2367,17 +2401,7 @@ async fn reorganize_record_inner(
             Err(e) => return Err((StatusCode::BAD_REQUEST, e.to_string())),
         }
     } else {
-        let Some(driver) = state
-            .drivers
-            .get(&storage_name)
-            .or_else(|| {
-                state
-                    .pool115
-                    .driver_by_name(&storage_name)
-                    .map(|d| d as Arc<dyn StorageDriver>)
-            })
-            .or_else(|| state.drivers.default_115())
-        else {
+        let Some(driver) = resolve_strm_driver_for_org(state, &storage_name) else {
             return Err((
                 StatusCode::NOT_FOUND,
                 format!("storage not found: {storage_name}"),
@@ -2437,6 +2461,7 @@ async fn reorganize_record_inner(
             added_strm_paths.push(new_path.clone());
         } else if let Some(drv) = cloud_driver_opt {
             let matching_strm = matching_strm_tasks_for_org(
+                state,
                 &cfg,
                 task_cfg.as_ref(),
                 &storage_name,
@@ -2445,14 +2470,7 @@ async fn reorganize_record_inner(
             let mut seen_added = HashSet::new();
             for (strm_idx, strm_task) in matching_strm {
                 let strm_drv = if !strm_task.storage_name.trim().is_empty() {
-                    state
-                        .drivers
-                        .get(strm_task.storage_name.trim())
-                        .or_else(|| {
-                            state
-                                .resolve_115_driver_strict(strm_task.storage_name.trim())
-                                .map(|d| d as Arc<dyn StorageDriver>)
-                        })
+                    resolve_strm_driver_for_org(state, strm_task.storage_name.trim())
                         .unwrap_or_else(|| drv.clone())
                 } else {
                     drv.clone()
@@ -2465,7 +2483,25 @@ async fn reorganize_record_inner(
                     .get_binding_generation(&scope)
                     .await
                     .unwrap_or(1);
-                let opts = StrmRunOptions::default().with_system_host(cfg.system.host.clone());
+                let acct_key = crate::state::resolve_strm_account_key(
+                    state,
+                    &cfg,
+                    &effective_strm_task,
+                    strm_drv.as_ref(),
+                );
+                let effective_out = cfg.strm.effective_output_dir(&effective_strm_task);
+                let scoped_key = scoped_baseline_task_key_for_task(
+                    &acct_key,
+                    &effective_strm_task.name,
+                    &effective_strm_task.path,
+                    &effective_out,
+                );
+                let opts = StrmRunOptions {
+                    account_key: Some(acct_key),
+                    baseline_task_key: Some(scoped_key),
+                    system_host: cfg.system.host.clone(),
+                    ..Default::default()
+                };
                 if let Ok(report) = state
                     .strm
                     .apply_targeted_paths_with_options(
@@ -2478,8 +2514,7 @@ async fn reorganize_record_inner(
                     )
                     .await
                 {
-                    let out_dir = cfg.strm.effective_output_dir(&effective_strm_task);
-                    let output_root = PathBuf::from(&out_dir);
+                    let output_root = PathBuf::from(&effective_out);
                     let task_root = normalize_cloud_path(&effective_strm_task.path);
                     for obs in &report.observed_files {
                         if let Ok(Some((_, local_p))) = resolve_strm_output_path(
@@ -3682,6 +3717,7 @@ async fn create_media_pipeline(
     let cfg = state.config_snapshot();
     let (org_idx, org_task_opt) = find_matching_cloud_organizer_task(&cfg, "");
     let strm_indexes: Vec<i64> = matching_strm_tasks_for_org(
+        &state,
         &cfg,
         org_task_opt.as_ref(),
         org_task_opt
@@ -4677,7 +4713,7 @@ async fn create_link_submit_pipeline_job(
 ) -> Option<i64> {
     let (org_idx, org_task_opt) = find_matching_cloud_organizer_task(cfg, params.save_path);
     let strm_indexes: Vec<i64> =
-        matching_strm_tasks_for_org(cfg, org_task_opt.as_ref(), params.storage, &[])
+        matching_strm_tasks_for_org(state, cfg, org_task_opt.as_ref(), params.storage, &[])
             .into_iter()
             .map(|(i, _)| i as i64)
             .collect();
@@ -5111,6 +5147,7 @@ async fn submit_links(
                     let (org_idx, org_task_opt) =
                         find_matching_cloud_organizer_task(&cfg, &effective_save_path);
                     let strm_indexes: Vec<i64> = matching_strm_tasks_for_org(
+                        &state,
                         &cfg,
                         org_task_opt.as_ref(),
                         effective_storage,
@@ -7445,6 +7482,7 @@ async fn dispatch_source_item(
                     let (org_idx, org_task_opt) =
                         find_matching_cloud_organizer_task(&cfg, &effective_save_path);
                     let strm_indexes: Vec<i64> = matching_strm_tasks_for_org(
+                        &state,
                         &cfg,
                         org_task_opt.as_ref(),
                         effective_storage,
@@ -11880,6 +11918,46 @@ async fn search_subscription_now(
     }
 }
 
+/// D3-P2-1: Prepare a targeted wanted unit for manual immediate grab without destroying
+/// `fulfilled` / `waiting` / `awaiting_subtitles` or active in-flight (`grabbed` / `downloading` /
+/// `organizing`) states and their `WantedSelectionState` metadata (`current_quality`,
+/// `fulfilled_parts`, `locked_series_key`).
+///
+/// Only `"failed"` or `"skipped"` units are reset to `"wanted"`, preserving context such as
+/// `locked_series_key` while clearing stale failure markers.
+async fn prepare_wanted_for_manual_grab(
+    state: &AppState,
+    wanted: &hexgate_db::SubscriptionWantedItemRow,
+) {
+    let status = wanted.status.trim().to_ascii_lowercase();
+    if matches!(status.as_str(), "failed" | "skipped") {
+        if let Ok(Some(mut sel)) = load_wanted_selection_state(&state.store, wanted.id).await {
+            let mut changed = false;
+            if matches!(
+                sel.phase.trim().to_ascii_lowercase().as_str(),
+                "failed" | "skipped" | "error"
+            ) {
+                sel.phase.clear();
+                changed = true;
+            }
+            if !sel.reason.is_empty() {
+                sel.reason.clear();
+                changed = true;
+            }
+            if changed {
+                let _ = save_wanted_selection_state(&state.store, wanted.id, Some(&sel)).await;
+            }
+        }
+        let _ = sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'wanted', active_info_hash = '', updated_at = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(wanted.id)
+        .execute(state.store.pool())
+        .await;
+    }
+}
+
 async fn grab_subscription_now(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -11909,14 +11987,7 @@ async fn grab_subscription_now(
         if episode_hint.is_none() && w.episode_number > 0 {
             episode_hint = Some(w.episode_number as i32);
         }
-        let _ = save_wanted_selection_state(&state.store, wid, None).await;
-        let _ = sqlx::query(
-            "UPDATE subscription_wanted_items SET status = 'wanted', updated_at = ? WHERE id = ?",
-        )
-        .bind(Utc::now().to_rfc3339())
-        .bind(wid)
-        .execute(state.store.pool())
-        .await;
+        prepare_wanted_for_manual_grab(&state, &w).await;
     }
 
     match run_targeted_subscription_grab_with_options(
@@ -11962,14 +12033,7 @@ async fn grab_wanted_now(
             "wanted item does not belong to subscription",
         );
     }
-    let _ = save_wanted_selection_state(&state.store, wanted_id, None).await;
-    let _ = sqlx::query(
-        "UPDATE subscription_wanted_items SET status = 'wanted', updated_at = ? WHERE id = ?",
-    )
-    .bind(Utc::now().to_rfc3339())
-    .bind(wanted_id)
-    .execute(state.store.pool())
-    .await;
+    prepare_wanted_for_manual_grab(&state, &wanted).await;
 
     let season_hint = (wanted.season_number >= 0).then_some(wanted.season_number as i32);
     let episode_hint = (wanted.episode_number > 0).then_some(wanted.episode_number as i32);
@@ -20885,5 +20949,785 @@ mod tests {
             "selected 下集 (part 3) must be recorded in active_part_nums: {:?}",
             sel_after.active_part_nums
         );
+    }
+
+    struct Wave23StatefulCloudDriver {
+        account: String,
+        dirs: StdMutex<HashMap<String, String>>,
+        dir_paths: StdMutex<HashMap<String, String>>,
+        next_dir_seq: StdMutex<u64>,
+        file: StdMutex<VfsFile>,
+    }
+
+    impl Wave23StatefulCloudDriver {
+        fn new(account: &str, file: VfsFile) -> Self {
+            let mut dirs = HashMap::new();
+            dirs.insert("/".into(), "0".into());
+            dirs.insert("/Movies".into(), "dir_movies".into());
+            let mut dir_paths = HashMap::new();
+            dir_paths.insert("0".into(), "/".into());
+            dir_paths.insert("dir_movies".into(), "/Movies".into());
+            Self {
+                account: account.to_owned(),
+                dirs: StdMutex::new(dirs),
+                dir_paths: StdMutex::new(dir_paths),
+                next_dir_seq: StdMutex::new(1),
+                file: StdMutex::new(file),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageDriver for Wave23StatefulCloudDriver {
+        fn kind(&self) -> VfsKind {
+            VfsKind::P115
+        }
+        fn account_name(&self) -> &str {
+            &self.account
+        }
+        async fn list_dir(&self, dir_id: &str) -> HexResult<Vec<VfsFile>> {
+            let f = self.file.lock().unwrap().clone();
+            if f.parent_id == dir_id {
+                Ok(vec![f])
+            } else {
+                Ok(vec![])
+            }
+        }
+        async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+            let norm = normalize_cloud_path(path);
+            let dirs = self.dirs.lock().unwrap();
+            if let Some(id) = dirs.get(&norm) {
+                let name = norm
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("root")
+                    .to_owned();
+                return Ok(VfsFile {
+                    id: id.clone(),
+                    name,
+                    path: norm,
+                    is_dir: true,
+                    ..Default::default()
+                });
+            }
+            Err(HexError::NotFound(norm))
+        }
+        async fn mkdir(&self, parent_id: &str, name: &str) -> HexResult<String> {
+            let parent_path = self
+                .dir_paths
+                .lock()
+                .unwrap()
+                .get(parent_id)
+                .cloned()
+                .unwrap_or_else(|| "/".into());
+            let child_path = normalize_cloud_path(&format!(
+                "{}/{}",
+                parent_path.trim_end_matches('/'),
+                name.trim()
+            ));
+            let mut dirs = self.dirs.lock().unwrap();
+            if let Some(existing) = dirs.get(&child_path) {
+                return Ok(existing.clone());
+            }
+            let mut seq = self.next_dir_seq.lock().unwrap();
+            let new_id = format!("dir_sub_{}", *seq);
+            *seq += 1;
+            dirs.insert(child_path.clone(), new_id.clone());
+            self.dir_paths
+                .lock()
+                .unwrap()
+                .insert(new_id.clone(), child_path);
+            Ok(new_id)
+        }
+        async fn list_flat_tree(
+            &self,
+            _d: &str,
+            _r: &str,
+            _m: Option<u8>,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(vec![self.file.lock().unwrap().clone()])
+        }
+        async fn resolve_download(&self, _pc: &str, _ua: &str) -> HexResult<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn batch_rename(&self, renames: &HashMap<String, String>) -> HexResult<()> {
+            let mut f = self.file.lock().unwrap();
+            if let Some(new_name) = renames.get(&f.id) {
+                let parent_path = self
+                    .dir_paths
+                    .lock()
+                    .unwrap()
+                    .get(&f.parent_id)
+                    .cloned()
+                    .unwrap_or_else(|| "/Movies".into());
+                f.name = new_name.clone();
+                f.path = normalize_cloud_path(&format!(
+                    "{}/{}",
+                    parent_path.trim_end_matches('/'),
+                    new_name
+                ));
+            }
+            Ok(())
+        }
+        async fn move_files(&self, target_dir_id: &str, file_ids: &[String]) -> HexResult<()> {
+            let mut f = self.file.lock().unwrap();
+            if file_ids.iter().any(|id| id == &f.id) {
+                let target_path = self
+                    .dir_paths
+                    .lock()
+                    .unwrap()
+                    .get(target_dir_id)
+                    .cloned()
+                    .unwrap_or_else(|| "/Movies".into());
+                f.parent_id = target_dir_id.to_owned();
+                f.path = normalize_cloud_path(&format!(
+                    "{}/{}",
+                    target_path.trim_end_matches('/'),
+                    f.name
+                ));
+            }
+            Ok(())
+        }
+        async fn copy_files(&self, _t: &str, _f: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn list_changes(&self, _l: usize, _p: usize) -> HexResult<Vec<BehaviorEvent>> {
+            Ok(vec![])
+        }
+        async fn upload_file(
+            &self,
+            _l: &StdPath,
+            _r: &str,
+            _n: &str,
+        ) -> HexResult<UploadOutcome> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn space_info(&self) -> HexResult<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn wave23_b3_run_post_organize_hooks_scoped_baseline_and_named_115_prefix() {
+        let (dir, state, _app, _tok) = setup().await;
+        let out_main = dir.path().join("strm_main");
+        let out_other = dir.path().join("strm_other");
+        std::fs::create_dir_all(&out_main).unwrap();
+        std::fs::create_dir_all(&out_other).unwrap();
+        let out_main_str = out_main.to_string_lossy().into_owned();
+        let out_other_str = out_other.to_string_lossy().into_owned();
+
+        let mut cfg = state.config_snapshot();
+        cfg.system.host = "http://127.0.0.1:2083".into();
+        cfg.cookies
+            .main_cookies
+            .push(hexgate_core::config::CookieAccount {
+                name: "Main115".into(),
+                enabled: true,
+                cookie: "UID=556677_A1_1700000000; CID=abc; SEID=def".into(),
+                ..Default::default()
+            });
+        cfg.cookies
+            .main_cookies
+            .push(hexgate_core::config::CookieAccount {
+                name: "Backup115".into(),
+                enabled: true,
+                cookie: "UID=889900_A1_1700000000; CID=ghi; SEID=jkl".into(),
+                ..Default::default()
+            });
+        cfg.strm.tasks = vec![
+            StrmTaskConfig {
+                name: "MainMovies".into(),
+                path: "/Movies".into(),
+                output_dir: out_main_str.clone(),
+                storage_name: "storage:Main115".into(),
+                storage_type: "115".into(),
+                enabled: true,
+                strip_prefix: 0,
+                ..Default::default()
+            },
+            StrmTaskConfig {
+                name: "BackupMovies".into(),
+                path: "/Movies".into(),
+                output_dir: out_other_str.clone(),
+                storage_name: "Backup115".into(),
+                storage_type: "115".into(),
+                enabled: true,
+                strip_prefix: 0,
+                ..Default::default()
+            },
+        ];
+        state.persist_config(None, cfg.clone()).unwrap();
+
+        let main_drv = Arc::new(Wave23StatefulCloudDriver::new(
+            "Main115",
+            VfsFile {
+                id: "fid_hook_inception".into(),
+                parent_id: "dir_movies".into(),
+                name: "Inception.2010.mkv".into(),
+                path: "/Movies/Inception.2010.mkv".into(),
+                size: 4096,
+                is_dir: false,
+                pick_code: "pc_hook_inception".into(),
+                ..Default::default()
+            },
+        ));
+        let other_drv = Arc::new(Wave23StatefulCloudDriver::new(
+            "Backup115",
+            VfsFile {
+                id: "fid_other_decoy".into(),
+                parent_id: "dir_movies".into(),
+                name: "Inception.2010.mkv".into(),
+                path: "/Movies/Inception.2010.mkv".into(),
+                size: 4096,
+                is_dir: false,
+                pick_code: "pc_other_decoy".into(),
+                ..Default::default()
+            },
+        ));
+        state.drivers.register("Main115", main_drv);
+        state.drivers.register("Backup115", other_drv);
+
+        let expected_acct_key = "uid:556677";
+        let expected_scoped_key = scoped_baseline_task_key_for_task(
+            expected_acct_key,
+            "MainMovies",
+            "/Movies",
+            &out_main_str,
+        );
+        let now_unix = Utc::now().timestamp();
+        hexgate_strm::save_baseline_snapshot(
+            &state.store,
+            expected_acct_key,
+            &out_main_str,
+            1,
+            "dir_movies",
+            &hexgate_strm::BaselineSnapshot {
+                task_key: expected_scoped_key.clone(),
+                root_path: "/Movies".into(),
+                root_dir_id: "dir_movies".into(),
+                cursor: "cur-1".into(),
+                captured_at: now_unix,
+                files: vec![],
+                dir_map: HashMap::from([("dir_movies".into(), "/Movies".into())]),
+                file_map: HashMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+        hexgate_strm::save_baseline_snapshot(
+            &state.store,
+            expected_acct_key,
+            &out_main_str,
+            1,
+            "dir_movies",
+            &hexgate_strm::BaselineSnapshot {
+                task_key: "MainMovies".into(),
+                root_path: "/Movies".into(),
+                root_dir_id: "dir_movies".into(),
+                cursor: "cur-legacy".into(),
+                captured_at: now_unix,
+                files: vec![],
+                dir_map: HashMap::from([("dir_movies".into(), "/Movies".into())]),
+                file_map: HashMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let org_task = OrganizerTaskConfig {
+            name: "MainOrg".into(),
+            enabled: true,
+            driver_name: "storage:Main115".into(),
+            source_path: "/Inbox".into(),
+            movie_dest_path: "/Movies".into(),
+            tv_dest_path: "/TV".into(),
+            auto_generate_strm: true,
+            strm_task_index: -1,
+            ..Default::default()
+        };
+
+        let (report_count, _notified) = run_post_organize_hooks(
+            &state,
+            &cfg,
+            &org_task,
+            false,
+            "storage:Main115",
+            &["/Movies/Inception.2010.mkv".to_owned()],
+        )
+        .await;
+        assert_eq!(
+            report_count, 1,
+            "only Main115 STRM task should match storage:Main115"
+        );
+        assert!(
+            out_main.join("Inception.2010.strm").exists(),
+            "Main115 targeted STRM file must be written"
+        );
+        assert!(
+            !out_other.join("Inception.2010.strm").exists(),
+            "Backup115 STRM directory must remain isolated"
+        );
+
+        let updated_scoped =
+            hexgate_strm::load_baseline_snapshot(&state.store, &expected_scoped_key)
+                .await
+                .unwrap()
+                .expect("4-segment scoped baseline must exist");
+        assert!(
+            updated_scoped.file_map.contains_key("fid_hook_inception"),
+            "4-segment scoped baseline must be updated with fid_hook_inception: {:?}",
+            updated_scoped.file_map
+        );
+        let untouched_legacy = hexgate_strm::load_baseline_snapshot(&state.store, "MainMovies")
+            .await
+            .unwrap()
+            .expect("legacy decoy baseline must still exist");
+        assert!(
+            untouched_legacy.file_map.is_empty(),
+            "unscoped legacy baseline must NOT be mutated"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_b3_reorganize_record_targeted_strm_scoped_baseline_and_old_strm_cleanup() {
+        let (dir, state, _app, _tok) = setup().await;
+        let out_main = dir.path().join("reorg_main");
+        let out_other = dir.path().join("reorg_other");
+        std::fs::create_dir_all(&out_main).unwrap();
+        std::fs::create_dir_all(&out_other).unwrap();
+        let out_main_str = out_main.to_string_lossy().into_owned();
+        let out_other_str = out_other.to_string_lossy().into_owned();
+
+        let old_main_strm = out_main.join("OldWrong.2020.strm");
+        let old_other_strm = out_other.join("OldWrong.2020.strm");
+        std::fs::write(&old_main_strm, "http://127.0.0.1:2083/d/Main115/old").unwrap();
+        std::fs::write(&old_other_strm, "http://127.0.0.1:2083/d/Backup115/old").unwrap();
+
+        let mut cfg = state.config_snapshot();
+        cfg.system.host = "http://127.0.0.1:2083".into();
+        cfg.cookies
+            .main_cookies
+            .push(hexgate_core::config::CookieAccount {
+                name: "Main115".into(),
+                enabled: true,
+                cookie: "UID=556677_A1_1700000000; CID=abc; SEID=def".into(),
+                ..Default::default()
+            });
+        cfg.cookies
+            .main_cookies
+            .push(hexgate_core::config::CookieAccount {
+                name: "Backup115".into(),
+                enabled: true,
+                cookie: "UID=889900_A1_1700000000; CID=ghi; SEID=jkl".into(),
+                ..Default::default()
+            });
+        cfg.organizer.tasks = vec![OrganizerTaskConfig {
+            name: "CloudOrg".into(),
+            enabled: true,
+            task_type: "cloud".into(),
+            driver_name: "storage:Main115".into(),
+            source_path: "/Inbox".into(),
+            movie_dest_path: "/Movies".into(),
+            tv_dest_path: "/TV".into(),
+            auto_generate_strm: true,
+            strm_task_index: -1,
+            ..Default::default()
+        }];
+        cfg.strm.tasks = vec![
+            StrmTaskConfig {
+                name: "ReorgMovies".into(),
+                path: "/Movies".into(),
+                output_dir: out_main_str.clone(),
+                storage_name: "Main115".into(),
+                storage_type: "115".into(),
+                enabled: true,
+                strip_prefix: 0,
+                ..Default::default()
+            },
+            StrmTaskConfig {
+                name: "BackupReorgMovies".into(),
+                path: "/Movies".into(),
+                output_dir: out_other_str.clone(),
+                storage_name: "Backup115".into(),
+                storage_type: "115".into(),
+                enabled: true,
+                strip_prefix: 0,
+                ..Default::default()
+            },
+        ];
+        state.persist_config(None, cfg.clone()).unwrap();
+
+        let main_drv = Arc::new(Wave23StatefulCloudDriver::new(
+            "Main115",
+            VfsFile {
+                id: "fid_reorg_movie".into(),
+                parent_id: "dir_movies".into(),
+                name: "OldWrong.2020.mkv".into(),
+                path: "/Movies/OldWrong.2020.mkv".into(),
+                size: 8192,
+                is_dir: false,
+                pick_code: "pc_reorg_movie".into(),
+                ..Default::default()
+            },
+        ));
+        state.drivers.register("Main115", main_drv);
+
+        let expected_acct_key = "uid:556677";
+        let expected_scoped_key = scoped_baseline_task_key_for_task(
+            expected_acct_key,
+            "ReorgMovies",
+            "/Movies",
+            &out_main_str,
+        );
+        let now_unix = Utc::now().timestamp();
+        hexgate_strm::save_baseline_snapshot(
+            &state.store,
+            expected_acct_key,
+            &out_main_str,
+            1,
+            "dir_movies",
+            &hexgate_strm::BaselineSnapshot {
+                task_key: expected_scoped_key.clone(),
+                root_path: "/Movies".into(),
+                root_dir_id: "dir_movies".into(),
+                cursor: "cur-reorg-1".into(),
+                captured_at: now_unix,
+                files: vec![],
+                dir_map: HashMap::from([("dir_movies".into(), "/Movies".into())]),
+                file_map: HashMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+        hexgate_strm::save_baseline_snapshot(
+            &state.store,
+            expected_acct_key,
+            &out_main_str,
+            1,
+            "dir_movies",
+            &hexgate_strm::BaselineSnapshot {
+                task_key: "ReorgMovies".into(),
+                root_path: "/Movies".into(),
+                root_dir_id: "dir_movies".into(),
+                cursor: "cur-reorg-legacy".into(),
+                captured_at: now_unix,
+                files: vec![],
+                dir_map: HashMap::from([("dir_movies".into(), "/Movies".into())]),
+                file_map: HashMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let rec_id = state
+            .store
+            .insert_organizer_record(&OrganizerRecordRow {
+                id: 0,
+                pipeline_job_id: 0,
+                task_index: 0,
+                task_name: "CloudOrg".into(),
+                media_type: "movie".into(),
+                status: "success".into(),
+                original_name: "OldWrong.2020.mkv".into(),
+                original_path: "/Movies/OldWrong.2020.mkv".into(),
+                current_path: "/Movies/OldWrong.2020.mkv".into(),
+                remote_file_id: "fid_reorg_movie".into(),
+                pick_code: "pc_reorg_movie".into(),
+                sha1: String::new(),
+                file_size: 8192,
+                target_name: "OldWrong.2020.mkv".into(),
+                target_path: "/Movies/OldWrong.2020.mkv".into(),
+                tmdb_id: 1,
+                tmdb_title: "OldWrong".into(),
+                tmdb_year: 2020,
+                season: 0,
+                episode: 0,
+                quality: String::new(),
+                source: String::new(),
+                video_codec: String::new(),
+                message: String::new(),
+                manual_override: false,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let res = reorganize_record_inner(
+            &state,
+            rec_id,
+            ReorganizeReq {
+                storage: "storage:Main115".into(),
+                media_type: "movie".into(),
+                tmdb_id: 438631,
+                corrected_title: "Dune".into(),
+                season: None,
+                episode: None,
+            },
+        )
+        .await
+        .expect("reorganize_record_inner must succeed for storage:Main115");
+
+        let new_path = res["target_path"]
+            .as_str()
+            .expect("target_path must be present");
+        assert_ne!(new_path, "/Movies/OldWrong.2020.mkv");
+        assert!(
+            !old_main_strm.exists(),
+            "old .strm under Main115 must be removed when storage:Main115 matches Main115"
+        );
+        assert!(
+            old_other_strm.exists(),
+            "Backup115 .strm must NOT be deleted when reorganizing Main115"
+        );
+        let added = res["added_strm_paths"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            added.len(),
+            1,
+            "expected exactly 1 new targeted STRM written for Main115, res={res}"
+        );
+        assert!(
+            StdPath::new(added[0].as_str().unwrap()).exists(),
+            "new .strm file must exist on disk: {:?}",
+            added
+        );
+
+        let updated_scoped =
+            hexgate_strm::load_baseline_snapshot(&state.store, &expected_scoped_key)
+                .await
+                .unwrap()
+                .expect("4-segment scoped baseline must exist");
+        assert!(
+            updated_scoped.file_map.contains_key("fid_reorg_movie"),
+            "4-segment scoped baseline must contain fid_reorg_movie after reorganize: {:?}",
+            updated_scoped.file_map
+        );
+        let untouched_legacy = hexgate_strm::load_baseline_snapshot(&state.store, "ReorgMovies")
+            .await
+            .unwrap()
+            .expect("legacy decoy baseline must still exist");
+        assert!(
+            untouched_legacy.file_map.is_empty(),
+            "unscoped legacy baseline must NOT be mutated by reorganize"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave23_b3_grab_wanted_now_preserves_fulfilled_waiting_and_resets_failed() {
+        use hexgate_subscription::WantedSelectionState;
+
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(MockShareDriver::new(false));
+        state.drivers.register("115", drv);
+
+        let tv = test_media_row("tv", 991234, "Wave23Show", 2025, "2025-01-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(1, 4)], "115")
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        let w_fulfilled = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 1)
+            .unwrap()
+            .id;
+        let w_waiting = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 2)
+            .unwrap()
+            .id;
+        let w_failed = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 3)
+            .unwrap()
+            .id;
+        let w_grabbed = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 4)
+            .unwrap()
+            .id;
+
+        // 1. Fulfilled unit with quality, fulfilled_parts, and locked_series_key
+        save_wanted_selection_state(
+            &state.store,
+            w_fulfilled,
+            Some(&WantedSelectionState {
+                current_quality: Some(QualitySnapshot {
+                    resolution: "1080p".into(),
+                    source_tier: "web-dl".into(),
+                    ..Default::default()
+                }),
+                fulfilled_parts: vec![1],
+                part_followup_pending: true,
+                locked_series_key: "grp-alpha".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE id = ?")
+            .bind(w_fulfilled)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        // 2. Waiting unit with locked_series_key
+        save_wanted_selection_state(
+            &state.store,
+            w_waiting,
+            Some(&WantedSelectionState {
+                phase: "waiting".into(),
+                wait_until: Some(Utc::now() + ChronoDuration::hours(4)),
+                reason: "waiting for 2160p".into(),
+                locked_series_key: "grp-beta".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE subscription_wanted_items SET status = 'waiting' WHERE id = ?")
+            .bind(w_waiting)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        // 3. Failed unit with failure phase/reason + locked_series_key
+        save_wanted_selection_state(
+            &state.store,
+            w_failed,
+            Some(&WantedSelectionState {
+                phase: "failed".into(),
+                reason: "previous transfer timeout".into(),
+                locked_series_key: "grp-gamma".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'failed', active_info_hash = 'oldhash' WHERE id = ?",
+        )
+        .bind(w_failed)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        // 4. Active grabbed unit
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'grabbed', active_info_hash = 'livehash' WHERE id = ?",
+        )
+        .bind(w_grabbed)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        // Trigger grab_wanted_now on fulfilled (no sources registered -> 0 matches)
+        let (st1, body1) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{w_fulfilled}/grab-now"),
+            &tok,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "body={body1}");
+        let row_fulfilled = state.store.get_wanted_item(w_fulfilled).await.unwrap().unwrap();
+        assert_eq!(
+            row_fulfilled.status, "fulfilled",
+            "grab_wanted_now must NOT downgrade fulfilled unit to wanted on no-match"
+        );
+        let sel_fulfilled = load_wanted_selection_state(&state.store, w_fulfilled)
+            .await
+            .unwrap()
+            .expect("fulfilled WantedSelectionState must be preserved");
+        assert_eq!(
+            sel_fulfilled
+                .current_quality
+                .as_ref()
+                .map(|q| q.resolution.as_str()),
+            Some("1080p")
+        );
+        assert_eq!(sel_fulfilled.fulfilled_parts, vec![1]);
+        assert_eq!(sel_fulfilled.locked_series_key, "grp-alpha");
+
+        // Trigger grab_subscription_now(wanted_id) on fulfilled -> must also preserve state
+        let (st1b, body1b) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/grab-now"),
+            &tok,
+            Some(json!({ "wanted_id": w_fulfilled })),
+        )
+        .await;
+        assert_eq!(st1b, StatusCode::OK, "body={body1b}");
+        let row_fulfilled_b = state.store.get_wanted_item(w_fulfilled).await.unwrap().unwrap();
+        assert_eq!(row_fulfilled_b.status, "fulfilled");
+        let sel_fulfilled_b = load_wanted_selection_state(&state.store, w_fulfilled)
+            .await
+            .unwrap()
+            .expect("grab_subscription_now(wanted_id) must preserve fulfilled WantedSelectionState");
+        assert_eq!(sel_fulfilled_b.locked_series_key, "grp-alpha");
+
+        // Trigger grab_wanted_now on waiting -> must preserve status and locked_series_key
+        let (st2, body2) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{w_waiting}/grab-now"),
+            &tok,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "body={body2}");
+        let row_waiting = state.store.get_wanted_item(w_waiting).await.unwrap().unwrap();
+        assert_eq!(row_waiting.status, "waiting");
+        let sel_waiting = load_wanted_selection_state(&state.store, w_waiting)
+            .await
+            .unwrap()
+            .expect("waiting WantedSelectionState must be preserved");
+        assert_eq!(sel_waiting.locked_series_key, "grp-beta");
+
+        // Trigger grab_wanted_now on failed -> must reset status to wanted while preserving locked_series_key
+        let (st3, body3) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{w_failed}/grab-now"),
+            &tok,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "body={body3}");
+        let row_failed = state.store.get_wanted_item(w_failed).await.unwrap().unwrap();
+        assert_eq!(
+            row_failed.status, "wanted",
+            "failed unit must be reset to wanted by grab_wanted_now"
+        );
+        assert!(row_failed.active_info_hash.is_empty());
+        let sel_failed = load_wanted_selection_state(&state.store, w_failed)
+            .await
+            .unwrap()
+            .expect("failed unit's locked_series_key must be preserved");
+        assert_eq!(sel_failed.locked_series_key, "grp-gamma");
+        assert!(sel_failed.phase.is_empty());
+        assert!(sel_failed.reason.is_empty());
+
+        // Trigger grab_wanted_now on grabbed -> must NOT tamper active status or active_info_hash
+        let (st4, body4) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{w_grabbed}/grab-now"),
+            &tok,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK, "body={body4}");
+        let row_grabbed = state.store.get_wanted_item(w_grabbed).await.unwrap().unwrap();
+        assert_eq!(row_grabbed.status, "grabbed");
+        assert_eq!(row_grabbed.active_info_hash, "livehash");
     }
 }

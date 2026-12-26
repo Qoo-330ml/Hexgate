@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -95,6 +96,13 @@ impl DriverRegistry {
         self.insecure_tls.clear();
     }
 
+    /// Retain only drivers whose keys appear in `keep`, pruning stale entries from both
+    /// `drivers` and `insecure_tls` in place without introducing a `clear()` empty window.
+    pub fn retain_keys(&self, keep: &HashSet<String>) {
+        self.drivers.retain(|k, _| keep.contains(k));
+        self.insecure_tls.retain(|k, _| keep.contains(k));
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn StorageDriver>> {
         self.drivers.get(name).map(|v| v.value().clone())
     }
@@ -159,5 +167,52 @@ mod tests {
 
         reg.clear();
         assert!(!reg.driver_insecure_tls("dav1"));
+    }
+
+    #[test]
+    fn retain_keys_prunes_stale_drivers_and_tls_flags_in_place() {
+        let reg = DriverRegistry::new();
+        let ol_keep = Arc::new(OpenListDriver::new_with_config(OpenListConfig {
+            name: "ol-keep".into(),
+            base_url: "https://127.0.0.1:5244".into(),
+            insecure_tls: true,
+            ..Default::default()
+        }));
+        let ol_drop = Arc::new(OpenListDriver::new_with_config(OpenListConfig {
+            name: "ol-drop".into(),
+            base_url: "https://127.0.0.1:5245".into(),
+            insecure_tls: true,
+            ..Default::default()
+        }));
+        let dav_keep = Arc::new(WebDavDriver::new_with_config(WebDavConfig {
+            name: "dav-keep".into(),
+            base_url: "https://127.0.0.1:8443/dav".into(),
+            insecure_tls: false,
+            ..Default::default()
+        }));
+
+        reg.register_openlist("ol-keep", ol_keep);
+        reg.register_openlist("ol-drop", ol_drop);
+        reg.register_webdav("dav-keep", dav_keep);
+        reg.set_insecure_tls("orphan-tls", true);
+
+        let keep: HashSet<String> = ["ol-keep", "dav-keep"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        reg.retain_keys(&keep);
+
+        assert!(reg.get("ol-keep").is_some());
+        assert!(reg.get("dav-keep").is_some());
+        assert!(reg.get("ol-drop").is_none());
+        assert!(reg.driver_insecure_tls("ol-keep"));
+        assert!(!reg.driver_insecure_tls("dav-keep"));
+        assert!(!reg.driver_insecure_tls("ol-drop"));
+        assert!(!reg.driver_insecure_tls("orphan-tls"));
+        assert_eq!(reg.list().len(), 2);
+
+        reg.retain_keys(&HashSet::new());
+        assert!(reg.list().is_empty());
+        assert!(!reg.driver_insecure_tls("ol-keep"));
     }
 }
