@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use hexgate_core::budget::RequestPriority;
 use hexgate_core::vfs::{StorageDriver, VfsFile};
 use hexgate_core::{HexError, Result};
 use parking_lot::Mutex;
@@ -16,6 +17,7 @@ use crate::driver::Driver115;
 pub const DEFAULT_COPLAY_COPY_DIR: &str = "同播复制缓存";
 pub const COPLAY_COPY_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const COPLAY_RETRY_CLEANUP_TTL: Duration = Duration::from_secs(3600);
+pub const COPLAY_DELETE_BATCH_SIZE: usize = 50;
 
 /// Minimal file operations required by the CoPlay concurrent-IP clone manager.
 /// Implemented for `Driver115` in production and mockable in tests.
@@ -41,17 +43,8 @@ impl CoPlayFileOperator for Driver115 {
     }
 
     async fn get_file_by_path(&self, path: &str) -> Result<VfsFile> {
-        let clean = clean_115_path(path);
-        let (parent, name) = match clean.rsplit_once('/') {
-            Some((p, n)) => (format!("/{p}"), n),
-            None => ("/".to_owned(), clean.as_str()),
-        };
-        let parent_dir = StorageDriver::get_dir_by_path(self, &parent).await?;
-        let entries = StorageDriver::list_dir(self, &parent_dir.id).await?;
-        entries
-            .into_iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| HexError::NotFound(format!("115 path not found: {path}")))
+        self.get_file_by_path_with_priority(path, RequestPriority::Foreground)
+            .await
     }
 
     async fn make_dir(&self, parent_id: &str, dir_name: &str) -> Result<VfsFile> {
@@ -242,7 +235,7 @@ impl CoPlayManager {
     ) -> Option<CoPlaySession> {
         let now = Instant::now();
         let norm = clean_115_path(path);
-        let key = format!("{entry_name}|{norm}|{client_ip}");
+        let key = coplay_session_key(entry_name, &norm, client_ip);
         let guard = self.sessions.lock();
         match guard.get(&key) {
             Some(SessionEntry::Ready(s)) if s.expires_at > now => Some(s.clone()),
@@ -277,7 +270,7 @@ impl CoPlayManager {
 
         let clean_source_path = clean_115_path(path115);
         let entry_name = drv.account_name().to_owned();
-        let session_key = coplay_session_key(&clean_source_path, client_ip);
+        let session_key = coplay_session_key(&entry_name, &clean_source_path, client_ip);
         let ttl = *self.session_ttl.lock();
 
         let action = {
@@ -548,7 +541,12 @@ impl CoPlayManager {
                         }
                     }
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if e.is_rate_limited_or_risk() || e.is_auth() {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
             }
         }
         if let Some(err) = last_err {
@@ -633,7 +631,9 @@ impl CoPlayManager {
     }
 
     /// Delete all expired temporary CoPlay clones using the caller's account resolver.
-    /// Failed deletions are automatically rescheduled for retry in 1 hour.
+    /// Groups deletions by account and batches up to 50 file IDs per `/rb/delete` request.
+    /// Failed chunks are rescheduled for retry in 1 hour; rate-limit/risk/auth errors abort
+    /// remaining chunks for that account immediately.
     pub async fn clean_expired_copies<F, D>(&self, resolve_driver: F) -> usize
     where
         F: Fn(&str) -> Option<Arc<D>>,
@@ -653,30 +653,60 @@ impl CoPlayManager {
                 .collect()
         };
 
-        let mut deleted_count = 0usize;
+        let mut by_account: HashMap<String, Vec<CoPlayCopyExpiry>> = HashMap::new();
         for item in expired {
-            let Some(driver) = resolve_driver(&item.entry_name) else {
+            by_account
+                .entry(item.entry_name.clone())
+                .or_default()
+                .push(item);
+        }
+
+        let mut deleted_count = 0usize;
+        for (entry_name, items) in by_account {
+            let Some(driver) = resolve_driver(&entry_name) else {
                 // Account removed from pool; drop record instead of leaking.
                 continue;
             };
-            match driver.delete(std::slice::from_ref(&item.file_id)).await {
-                Ok(()) => {
-                    deleted_count += 1;
-                    self.remove_sessions_for_copy(&item.path);
+            let mut aborted_account = false;
+            for chunk in items.chunks(COPLAY_DELETE_BATCH_SIZE) {
+                if aborted_account {
+                    for item in chunk {
+                        self.schedule_copy_cleanup(
+                            &item.entry_name,
+                            &item.file_id,
+                            &item.path,
+                            COPLAY_RETRY_CLEANUP_TTL,
+                        );
+                    }
+                    continue;
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        path = %item.path,
-                        file_id = %item.file_id,
-                        error = %err,
-                        "failed to delete expired coplay copy; scheduling 1h retry"
-                    );
-                    self.schedule_copy_cleanup(
-                        &item.entry_name,
-                        &item.file_id,
-                        &item.path,
-                        COPLAY_RETRY_CLEANUP_TTL,
-                    );
+                let ids: Vec<String> = chunk.iter().map(|i| i.file_id.clone()).collect();
+                match driver.delete(&ids).await {
+                    Ok(()) => {
+                        deleted_count += chunk.len();
+                        for item in chunk {
+                            self.remove_sessions_for_copy(&item.path);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            account = %entry_name,
+                            count = chunk.len(),
+                            error = %err,
+                            "failed to batch-delete expired coplay copies; scheduling 1h retry"
+                        );
+                        if err.is_rate_limited_or_risk() || err.is_auth() {
+                            aborted_account = true;
+                        }
+                        for item in chunk {
+                            self.schedule_copy_cleanup(
+                                &item.entry_name,
+                                &item.file_id,
+                                &item.path,
+                                COPLAY_RETRY_CLEANUP_TTL,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -706,8 +736,8 @@ pub fn clean_115_path(path: &str) -> String {
     parts.join("/")
 }
 
-pub fn coplay_session_key(path115: &str, client_ip: &str) -> String {
-    format!("{path115}|{client_ip}")
+pub fn coplay_session_key(entry_name: &str, path115: &str, client_ip: &str) -> String {
+    format!("{entry_name}|{path115}|{client_ip}")
 }
 
 pub fn coplay_copy_key(entry_name: &str, file_id: &str) -> String {
@@ -883,6 +913,12 @@ mod tests {
         assert_eq!(s0.pick_code, "pc_orig");
         assert_eq!(drv.copy_calls.load(Ordering::SeqCst), 0);
 
+        // Fast lookup_ready_session MUST immediately hit with unified key format.
+        let fast_s0 = mgr
+            .lookup_ready_session("acc1", "/Movies/Movie.mkv", "10.0.0.1")
+            .expect("slot 0 session must hit lookup_ready_session");
+        assert_eq!(fast_s0.pick_code, "pc_orig");
+
         // Same IP reuses slot 0.
         let s0_again = mgr
             .assign_session(drv.as_ref(), "/Movies/Movie.mkv", "10.0.0.1", &src)
@@ -901,6 +937,11 @@ mod tests {
         assert_ne!(s1.pick_code, "pc_orig");
         assert_eq!(drv.copy_calls.load(Ordering::SeqCst), 1);
 
+        let fast_s1 = mgr
+            .lookup_ready_session("acc1", "/Movies/Movie.mkv", "10.0.0.2")
+            .expect("slot 1 session must hit lookup_ready_session");
+        assert_eq!(fast_s1.pick_code, s1.pick_code);
+
         // Wait for copy TTL and trigger cleanup.
         tokio::time::sleep(Duration::from_millis(20)).await;
         *drv.fail_delete.lock() = true;
@@ -910,15 +951,23 @@ mod tests {
         assert_eq!(failed_del, 0);
         assert_eq!(mgr.stats().scheduled_cleanups, 1); // rescheduled for 1h retry
 
-        // Force expire and succeed deletion.
+        // Schedule 2 more expired copies on same account to verify batched deletion (1 call for 3 IDs).
+        mgr.schedule_copy_cleanup("acc1", "extra_1", "p/e1.mkv", Duration::from_secs(1));
+        mgr.schedule_copy_cleanup("acc1", "extra_2", "p/e2.mkv", Duration::from_secs(1));
         *drv.fail_delete.lock() = false;
         for item in mgr.copies.lock().values_mut() {
             item.expires_at = Instant::now() - Duration::from_secs(1);
         }
+        let calls_before = drv.delete_calls.load(Ordering::SeqCst);
         let ok_del = mgr
             .clean_expired_copies(|name| (name == "acc1").then(|| drv.clone()))
             .await;
-        assert_eq!(ok_del, 1);
+        assert_eq!(ok_del, 3);
+        assert_eq!(
+            drv.delete_calls.load(Ordering::SeqCst) - calls_before,
+            1,
+            "all expired copies for the same account must be deleted in a single batch call"
+        );
         assert_eq!(mgr.stats().scheduled_cleanups, 0);
     }
 }

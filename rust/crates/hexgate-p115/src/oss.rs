@@ -111,6 +111,20 @@ pub fn is_oss_callback_failed(status: u16, body: &str) -> bool {
     status == 203 || body.contains("CallbackFailed")
 }
 
+/// Returns true only when an OSS failure looks like STS credential expiration/auth rejection,
+/// so transient network hiccups do not needlessly burn 115 `gettoken.php` requests.
+pub fn is_oss_auth_expired_error(err: &HexError) -> bool {
+    if matches!(err, HexError::Upstream { code: 403, .. }) {
+        return true;
+    }
+    let msg = err.to_string();
+    msg.contains("SecurityTokenExpired")
+        || msg.contains("InvalidAccessKeyId")
+        || msg.contains("InvalidSecurityToken")
+        || msg.contains("SignatureDoesNotMatch")
+        || msg.contains("AccessDenied")
+}
+
 /// Pure-Rust Aliyun OSS uploader tailored for 115 Cloud (`PutObject` + `Sequential Multipart` + `Callback`).
 pub struct OssUploader {
     client: reqwest::Client,
@@ -498,7 +512,7 @@ impl OssUploader {
         let mut completed = Vec::with_capacity(chunks.len());
 
         for chunk in chunks {
-            if token_at.elapsed() >= std::time::Duration::from_secs(50 * 60) {
+            if token_at.elapsed() >= std::time::Duration::from_secs(45 * 60) {
                 match refresh_creds().await {
                     Ok(next) => {
                         creds = next;
@@ -535,10 +549,15 @@ impl OssUploader {
                         break;
                     }
                     Err(e) => {
+                        let should_refresh = is_oss_auth_expired_error(&e)
+                            || token_at.elapsed() >= std::time::Duration::from_secs(45 * 60);
                         last_err = Some(e);
                         if attempt < 2 {
-                            // Refresh STS token once on retry in case credentials expired mid-upload.
-                            if let Ok(next) = refresh_creds().await {
+                            // Only refresh STS token when credentials actually expired/rejected,
+                            // avoiding unnecessary 115 `gettoken.php` calls on transient network drops.
+                            if should_refresh
+                                && let Ok(next) = refresh_creds().await
+                            {
                                 creds = next;
                                 token_at = std::time::Instant::now();
                             }

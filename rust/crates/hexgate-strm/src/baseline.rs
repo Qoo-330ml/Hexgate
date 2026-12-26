@@ -9,6 +9,10 @@ use hexgate_db::{Store, StrmIncrementalBaselineRow};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+/// Maximum age (7 days) for a persisted STRM baseline snapshot before incremental mode
+/// falls back to a full flat-tree rebuild.
+pub const BASELINE_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
+
 /// Lightweight observed remote file entry emitted during STRM scans.
 /// Feeds both incremental baseline diffs AND HexPool publish allowlist without re-scanning 115!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,12 +25,48 @@ pub struct ObservedFile {
     pub pick_code: String,
 }
 
+/// Compact file metadata indexed by `file_id` inside `BaselineSnapshot` so `/behavior/detail`
+/// events can be applied in-memory with zero extra 115 API calls.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BaselineFileEntry {
+    pub path: String,
+    pub pick_code: String,
+    pub name: String,
+    pub size: i64,
+    pub sha1: String,
+    pub is_media: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BaselineSnapshot {
     pub task_key: String,
     pub root_path: String,
+    #[serde(default)]
+    pub root_dir_id: String,
     pub cursor: String,
+    #[serde(default)]
+    pub captured_at: i64,
     pub files: Vec<ObservedFile>,
+    /// `dir_id -> normalized cloud path` for every directory under `root_path` (including root).
+    #[serde(default)]
+    pub dir_map: HashMap<String, String>,
+    /// `file_id -> BaselineFileEntry` for zero-API-call move/rename/delete resolution.
+    #[serde(default)]
+    pub file_map: HashMap<String, BaselineFileEntry>,
+}
+
+impl BaselineSnapshot {
+    /// Returns `true` when this snapshot carries a populated directory map and is within the
+    /// 7-day incremental freshness window.
+    pub fn is_valid_for_incremental(&self, now_unix: i64) -> bool {
+        if self.dir_map.is_empty() || self.root_dir_id.trim().is_empty() {
+            return false;
+        }
+        if self.captured_at <= 0 {
+            return false;
+        }
+        now_unix.saturating_sub(self.captured_at) <= BASELINE_MAX_AGE_SECS
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -151,10 +191,26 @@ mod tests {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store();
 
+        let mut dir_map = HashMap::new();
+        dir_map.insert("cid0".into(), "/Movies".into());
+        let mut file_map = HashMap::new();
+        file_map.insert(
+            "1".into(),
+            BaselineFileEntry {
+                path: "/Movies/A.mkv".into(),
+                pick_code: "pc1".into(),
+                name: "A.mkv".into(),
+                size: 1000,
+                sha1: "AAA".into(),
+                is_media: true,
+            },
+        );
         let prev = BaselineSnapshot {
             task_key: "task-movies".into(),
             root_path: "/Movies".into(),
+            root_dir_id: "cid0".into(),
             cursor: "1700000100".into(),
+            captured_at: 1_700_000_100,
             files: vec![
                 ObservedFile {
                     file_id: "1".into(),
@@ -173,6 +229,8 @@ mod tests {
                     pick_code: "pc2".into(),
                 },
             ],
+            dir_map,
+            file_map,
         };
         save_baseline_snapshot(&store, "acc1", "/strm", 1, "cid0", &prev)
             .await
@@ -183,6 +241,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.files, prev.files);
+        assert_eq!(loaded.root_dir_id, "cid0");
+        assert_eq!(loaded.dir_map.get("cid0").map(String::as_str), Some("/Movies"));
+        assert!(loaded.is_valid_for_incremental(1_700_000_200));
+        assert!(!loaded.is_valid_for_incremental(1_700_000_100 + BASELINE_MAX_AGE_SECS + 1));
 
         let curr = vec![
             ObservedFile {

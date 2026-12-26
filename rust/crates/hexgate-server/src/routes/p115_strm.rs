@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use hexgate_p115::{Open115Client, Pan115Client, QRCodeSession};
+use hexgate_p115::{Open115Client, QRCodeSession};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -96,11 +96,7 @@ async fn qr_start(
     State(state): State<AppState>,
     Json(req): Json<QrStartReq>,
 ) -> Response {
-    let proxy = {
-        let p = state.config.read().system.proxy.clone();
-        (!p.trim().is_empty()).then_some(p)
-    };
-    match Pan115Client::new(proxy.as_deref()) {
+    match state.shared_qr_pan_client() {
         Ok(client) => match client.qrcode_start().await {
             Ok(session) => Json(json!({ "session": session, "app": req.app })).into_response(),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -110,11 +106,7 @@ async fn qr_start(
 }
 
 async fn qr_token_get(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let proxy = {
-        let p = state.config.read().system.proxy.clone();
-        (!p.trim().is_empty()).then_some(p)
-    };
-    match Pan115Client::new(proxy.as_deref()) {
+    match state.shared_qr_pan_client() {
         Ok(client) => match client.qrcode_start().await {
             Ok(session) => Json(session).into_response(),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -135,17 +127,13 @@ async fn qr_status_get(
     State(state): State<AppState>,
     Query(q): Query<QrStatusQuery>,
 ) -> Response {
-    let proxy = {
-        let p = state.config.read().system.proxy.clone();
-        (!p.trim().is_empty()).then_some(p)
-    };
     let session = QRCodeSession {
         uid: q.uid,
         time: q.time,
         sign: q.sign,
         qrcode: String::new(),
     };
-    match Pan115Client::new(proxy.as_deref()) {
+    match state.shared_qr_pan_client() {
         Ok(client) => match client.qrcode_status(&session).await {
             Ok(status) => Json(status).into_response(),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -166,11 +154,7 @@ async fn qr_poll(
     State(state): State<AppState>,
     Json(req): Json<QrPollReq>,
 ) -> Response {
-    let proxy = {
-        let p = state.config.read().system.proxy.clone();
-        (!p.trim().is_empty()).then_some(p)
-    };
-    match Pan115Client::new(proxy.as_deref()) {
+    match state.shared_qr_pan_client() {
         Ok(client) => match client.qrcode_status(&req.session).await {
             Ok(status) => {
                 if status.status == 2 {
@@ -198,7 +182,7 @@ async fn p115_account_info(_auth: AdminAuth, State(state): State<AppState>) -> R
         Ok(d) => d,
         Err(e) => return api_err(StatusCode::NOT_FOUND, e.to_string()),
     };
-    match driver.client().get_user().await {
+    match driver.get_user_info_cached(false).await {
         Ok(info) => Json(info).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -209,7 +193,7 @@ async fn p115_signin(_auth: AdminAuth, State(state): State<AppState>) -> Respons
         Ok(d) => d,
         Err(e) => return api_err(StatusCode::NOT_FOUND, e.to_string()),
     };
-    match driver.client().points_sign_in().await {
+    match driver.points_sign_in().await {
         Ok(result) => Json(json!({ "signed_in": true, "result": result })).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -233,7 +217,7 @@ async fn p115_folders(
         Ok(d) => d,
         Err(e) => return api_err(StatusCode::NOT_FOUND, e.to_string()),
     };
-    match driver.client().list_page(&q.cid, 0, 200, true, None).await {
+    match driver.list_dir_page(&q.cid, 0, 1150).await {
         Ok((items, total)) => Json(json!({ "items": items, "total": total })).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -249,11 +233,12 @@ struct OpenQrQuery {
     client_id: String,
 }
 
-async fn open115_qr_token(_auth: AdminAuth, Query(q): Query<OpenQrQuery>) -> Response {
-    let client = match Open115Client::new("", "") {
-        Ok(c) => c.with_client_id(&q.client_id),
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+async fn open115_qr_token(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<OpenQrQuery>,
+) -> Response {
+    let client = state.open_anon_client().with_client_id(&q.client_id);
     match client.auth_device_code().await {
         Ok(dev) => Json(json!({ "device": dev })).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -267,11 +252,12 @@ struct OpenQrStatusReq {
     sign: String,
 }
 
-async fn open115_qr_status(_auth: AdminAuth, Json(req): Json<OpenQrStatusReq>) -> Response {
-    let client = match Open115Client::new("", "") {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+async fn open115_qr_status(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<OpenQrStatusReq>,
+) -> Response {
+    let client = state.open_anon_client();
     match client.qrcode_status(&req.uid, req.time, &req.sign).await {
         Ok(st) => Json(st).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -284,11 +270,12 @@ struct OpenQrResultReq {
     code_verifier: String,
 }
 
-async fn open115_qr_result(_auth: AdminAuth, Json(req): Json<OpenQrResultReq>) -> Response {
-    let client = match Open115Client::new("", "") {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+async fn open115_qr_result(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<OpenQrResultReq>,
+) -> Response {
+    let client = state.open_anon_client();
     match client
         .device_code_to_token(&req.uid, &req.code_verifier)
         .await
@@ -329,12 +316,10 @@ struct AuthorizeUrlQuery {
 
 async fn open115_authorize_url(
     _auth: AdminAuth,
+    State(app_state): State<AppState>,
     Query(q): Query<AuthorizeUrlQuery>,
 ) -> Response {
-    let client = match Open115Client::new("", "") {
-        Ok(c) => c.with_client_id(&q.client_id),
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+    let client = app_state.open_anon_client().with_client_id(&q.client_id);
     let url = client.authorize_url(&q.redirect_uri, &q.state);
     Json(json!({ "url": url })).into_response()
 }

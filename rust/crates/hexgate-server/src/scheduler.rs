@@ -5,7 +5,7 @@
 //! - Stale playback session GC
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -164,6 +164,11 @@ pub(crate) async fn process_queued_media_pipelines(state: &AppState) -> usize {
         if job.auto_generate_strm {
             let indexes: Vec<usize> =
                 serde_json::from_str(&job.strm_task_indexes_json).unwrap_or_default();
+            let organized_paths = state
+                .store
+                .list_succeeded_organizer_paths_by_pipeline(job.id)
+                .await
+                .unwrap_or_default();
             let (strm_cfg, tasks) = {
                 let cfg = state.config.read();
                 (cfg.strm.clone(), cfg.strm.tasks.clone())
@@ -175,15 +180,26 @@ pub(crate) async fn process_queued_media_pipelines(state: &AppState) -> usize {
                 if !task.enabled {
                     continue;
                 }
-                let Some(driver) = state
-                    .drivers
-                    .get(&task.storage_type)
-                    .or_else(|| state.pool115.primary_driver().map(|d| d as Arc<_>))
-                else {
+                let driver = (!task.storage_name.trim().is_empty())
+                    .then(|| state.drivers.get(task.storage_name.trim()))
+                    .flatten()
+                    .or_else(|| state.drivers.get(&task.storage_type))
+                    .or_else(|| state.pool115.primary_driver().map(|d| d as Arc<_>));
+                let Some(driver) = driver else {
                     error_msg = Some(format!("storage driver not available: {}", task.storage_type));
                     break;
                 };
-                match state.strm.run_task(driver, &strm_cfg, task, 1).await {
+                // Prefer targeted per-path STRM generation when organized paths are known
+                // instead of rescanning the entire cloud library tree.
+                let strm_res = if !organized_paths.is_empty() {
+                    state
+                        .strm
+                        .apply_targeted_paths(driver, &strm_cfg, task, &organized_paths, 1)
+                        .await
+                } else {
+                    state.strm.run_task(driver, &strm_cfg, task, 1).await
+                };
+                match strm_res {
                     Ok(rep) => reports.push(rep),
                     Err(e) => {
                         error_msg = Some(e.to_string());
@@ -228,19 +244,32 @@ fn spawn_upload_directory_watchers(state: &AppState) {
                 let task_name = task.name.clone();
                 tokio::spawn(async move {
                     let _keep_alive = watcher;
-                    while let Some(_path) = rx.recv().await {
-                        // Drain any burst of simultaneously stabilized paths before running the upload task once.
-                        while rx.try_recv().is_ok() {}
-                        let Some(driver) = st
-                            .drivers
-                            .get("115")
-                            .or_else(|| st.pool115.primary_driver().map(|d| d as Arc<_>))
-                        else {
-                            warn!(task = %task_name, "upload watcher triggered but no 115 driver active");
+                    while let Some(first_path) = rx.recv().await {
+                        // Coalesce burst of stabilized paths over a 2-second quiet window and
+                        // upload ONLY those settled paths instead of re-walking the entire directory.
+                        let mut batch: BTreeSet<PathBuf> = BTreeSet::new();
+                        batch.insert(first_path);
+                        while let Ok(Some(next_path)) =
+                            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+                        {
+                            batch.insert(next_path);
+                        }
+                        let paths: Vec<PathBuf> = batch.into_iter().collect();
+                        let driver = (!task.account_name.trim().is_empty())
+                            .then(|| st.drivers.get(task.account_name.trim()))
+                            .flatten()
+                            .or_else(|| st.drivers.default_115())
+                            .or_else(|| st.pool115.primary_driver().map(|d| d as Arc<_>));
+                        let Some(driver) = driver else {
+                            warn!(task = %task_name, "upload watcher triggered but no storage driver active");
                             continue;
                         };
-                        if let Err(e) = st.upload.run_task(driver, &task, 0).await {
-                            warn!(task = %task_name, error = %e, "watched upload task run failed");
+                        if let Err(e) = st
+                            .upload
+                            .run_task_for_paths(driver, &task, &paths, 0)
+                            .await
+                        {
+                            warn!(task = %task_name, error = %e, "watched upload batch failed");
                         }
                     }
                 });
@@ -258,10 +287,12 @@ pub fn spawn_background_scheduler(state: AppState) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick_fast = tokio::time::interval(Duration::from_secs(15));
         let mut tick_gc = tokio::time::interval(Duration::from_secs(60));
-        let mut tick_incremental = tokio::time::interval(Duration::from_secs(120));
+        let mut tick_incremental = tokio::time::interval(Duration::from_secs(60));
         let mut tick_purge = tokio::time::interval(Duration::from_secs(600));
         let mut last_sub_sweep = Instant::now();
         let mut last_emby_poll = Instant::now();
+        let mut last_incremental_poll = Instant::now();
+        let mut last_coplay_gc = Instant::now();
 
         // Skip immediate startup ticks to keep boot fast and minimal-request friendly.
         tick_fast.tick().await;
@@ -296,6 +327,13 @@ pub fn spawn_background_scheduler(state: AppState) -> JoinHandle<()> {
                     if evicted > 0 {
                         debug!(evicted, "gc evicted stale playback sessions");
                     }
+                    if last_coplay_gc.elapsed() >= Duration::from_secs(300) {
+                        last_coplay_gc = Instant::now();
+                        let cleaned = state.pool115.clean_expired_coplay_copies().await;
+                        if cleaned > 0 {
+                            debug!(cleaned, "gc cleaned expired CoPlay copy files");
+                        }
+                    }
                     if let Ok(expired_orders) = state.services.payment.expire_unpaid_orders(100).await
                         && expired_orders > 0
                     {
@@ -321,29 +359,38 @@ pub fn spawn_background_scheduler(state: AppState) -> JoinHandle<()> {
                     }
                 }
                 _ = tick_incremental.tick() => {
-                    if let Some(driver) = state.pool115.primary_driver() {
-                        let (strm_cfg, tasks) = {
-                            let cfg = state.config.read();
-                            (cfg.strm.clone(), cfg.strm.tasks.clone())
-                        };
-                        if !tasks.is_empty() {
-                            match state
-                                .incremental
-                                .poll_and_sync("primary", 1, driver, &strm_cfg, &tasks)
-                                .await
-                            {
-                                Ok(rep) => {
-                                    if rep.new_events > 0 {
-                                        debug!(
-                                            events = rep.new_events,
-                                            ignored = rep.ignored_events,
-                                            "incremental 115 sync processed events"
-                                        );
-                                    }
-                                    notify_media_servers_if_changed(&state, &rep.strm_reports).await;
+                    let (life_enabled, poll_secs, strm_cfg, tasks) = {
+                        let cfg = state.config.read();
+                        (
+                            cfg.strm.life_events.enabled,
+                            cfg.strm.life_events.effective_poll_interval_secs(),
+                            cfg.strm.clone(),
+                            cfg.strm.tasks.clone(),
+                        )
+                    };
+                    let has_enabled_task = tasks.iter().any(|t| t.enabled);
+                    if life_enabled
+                        && has_enabled_task
+                        && last_incremental_poll.elapsed() >= Duration::from_secs(poll_secs)
+                        && let Some(driver) = state.pool115.primary_driver()
+                    {
+                        last_incremental_poll = Instant::now();
+                        match state
+                            .incremental
+                            .poll_and_sync("primary", 1, driver, &strm_cfg, &tasks)
+                            .await
+                        {
+                            Ok(rep) => {
+                                if rep.new_events > 0 {
+                                    debug!(
+                                        events = rep.new_events,
+                                        ignored = rep.ignored_events,
+                                        "incremental 115 sync processed events"
+                                    );
                                 }
-                                Err(e) => warn!(error = %e, "incremental 115 sync tick failed"),
+                                notify_media_servers_if_changed(&state, &rep.strm_reports).await;
                             }
+                            Err(e) => warn!(error = %e, "incremental 115 sync tick failed"),
                         }
                     }
                 }

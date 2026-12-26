@@ -22,7 +22,7 @@ use crate::state::AppState;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResolveQuery {
-    #[serde(default)]
+    #[serde(default, alias = "pickcode")]
     pub pick_code: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
@@ -190,14 +190,12 @@ async fn resolve_internal(
     let client_ip = extract_client_ip(peer_ip, headers, &trusted);
     let user_agent = extract_user_agent(headers);
 
+    let is_115 = storage.is_empty() || storage.eq_ignore_ascii_case("115");
+
     // 1. Direct 115 pool resolution if pick_code is provided or found in SQLite path_pickcode cache.
     let mut resolved_pc = pick_code.filter(|s| !s.trim().is_empty());
-    if resolved_pc.is_none() && (storage.is_empty() || storage.eq_ignore_ascii_case("115")) && !path.is_empty() {
-        let normalized = if path.starts_with('/') {
-            path.to_owned()
-        } else {
-            format!("/{path}")
-        };
+    if resolved_pc.is_none() && is_115 && !path.is_empty() {
+        let normalized = hexgate_core::normalize_cloud_path(path);
         if let Ok(Some(pc)) = state.store.get_pickcode_by_path(&normalized, 0).await {
             resolved_pc = Some(pc);
         }
@@ -215,7 +213,42 @@ async fn resolve_internal(
             .pool115
             .resolve_stream(&req)
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()));
+            .map_err(|e| match e {
+                hexgate_core::HexError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+                _ => (StatusCode::BAD_GATEWAY, e.to_string()),
+            });
+    }
+
+    // 1b. Cold 115 path miss: route through `Pool115::resolve_path_stream` (30s negative cache,
+    //     detached singleflight, Foreground search-first lookup) and backfill SQLite `path_pickcode`
+    //     instead of falling through to uncached `driver.list_dir` scans!
+    if is_115 && !path.is_empty() && state.pool115.primary_driver().is_some() {
+        let normalized = hexgate_core::normalize_cloud_path(path);
+        let req = StreamRequest {
+            path: normalized.clone(),
+            pick_code: None,
+            user_agent,
+            client_ip: client_ip.clone(),
+            force_refresh,
+        };
+        return match state.pool115.resolve_path_stream(&req).await {
+            Ok((res, maybe_file)) => {
+                let pc_to_cache = maybe_file
+                    .as_ref()
+                    .map(|f| f.pick_code.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(res.pick_code.as_str());
+                if !pc_to_cache.is_empty() {
+                    let _ = state
+                        .store
+                        .upsert_path_pickcodes_batch(&[(normalized, pc_to_cache.to_owned())], 0)
+                        .await;
+                }
+                Ok(res)
+            }
+            Err(hexgate_core::HexError::NotFound(msg)) => Err((StatusCode::NOT_FOUND, msg)),
+            Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
+        };
     }
 
     // 2. Fallback to any registered VFS driver by storage name (123pan, alipan, cloud189, openlist, webdav, local).

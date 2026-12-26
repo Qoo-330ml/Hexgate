@@ -12,7 +12,7 @@ use hexgate_drivers::{
     AlipanDriver, Cloud189Driver, DriverRegistry, GuangyaDriver, LocalFsDriver, OpenListDriver,
     Pan123Driver, WebDavDriver,
 };
-use hexgate_p115::{Pool115, PoolConfig, PoolEntryConfig, QRCodeSession};
+use hexgate_p115::{Open115Client, Pan115Client, Pool115, PoolConfig, PoolEntryConfig, QRCodeSession};
 use hexgate_services::{NotificationChannel, NotificationMessage, ServicesHub};
 use hexgate_sources::{
     AnimeRssSource, Dian115Source, DownloaderClient, PanSouSource, PtTorznabSource,
@@ -45,6 +45,8 @@ pub struct AppState {
     pub sources: Arc<DashMap<String, Arc<dyn ResourceSource>>>,
     pub downloaders: Arc<DashMap<String, Arc<dyn DownloaderClient>>>,
     pub qr_sessions: Arc<DashMap<String, QRCodeSession>>,
+    qr_pan_client: Arc<RwLock<(String, Option<Pan115Client>)>>,
+    open_anon_client: Open115Client,
     jwt_secret: Arc<RwLock<String>>,
 }
 
@@ -104,6 +106,7 @@ impl AppState {
         let upload = UploadQueue::new(store.clone(), events.clone(), cfg.upload.concurrency.max(1));
         let subscription = SubscriptionEngine::new(store.clone());
         let services = ServicesHub::new(store.clone(), pool115.clone(), drivers.clone());
+        let open_anon_client = Open115Client::new("", "")?;
 
         let state = Self {
             config_path,
@@ -124,6 +127,8 @@ impl AppState {
             sources: Arc::new(DashMap::new()),
             downloaders: Arc::new(DashMap::new()),
             qr_sessions: Arc::new(DashMap::new()),
+            qr_pan_client: Arc::new(RwLock::new((String::new(), None))),
+            open_anon_client,
             jwt_secret: Arc::new(RwLock::new(jwt_secret)),
         };
 
@@ -464,5 +469,28 @@ impl AppState {
         self.pool115
             .primary_driver()
             .ok_or_else(|| HexError::NotFound("no enabled 115 account configured".into()))
+    }
+
+    /// Reuse a single `Pan115Client` (and its underlying HTTP/TLS connection pool) across QR
+    /// login/status/poll routes, rebuilding only when `system.proxy` changes.
+    pub fn shared_qr_pan_client(&self) -> Result<Pan115Client> {
+        let proxy = self.config.read().system.proxy.trim().to_owned();
+        {
+            let guard = self.qr_pan_client.read();
+            if guard.0 == proxy
+                && let Some(ref client) = guard.1
+            {
+                return Ok(client.clone());
+            }
+        }
+        let built = Pan115Client::new((!proxy.is_empty()).then_some(proxy.as_str()))?;
+        let mut guard = self.qr_pan_client.write();
+        *guard = (proxy, Some(built.clone()));
+        Ok(built)
+    }
+
+    /// Reuse the shared anonymous `Open115Client` HTTP pool for OpenAPI QR & authorize flows.
+    pub fn open_anon_client(&self) -> Open115Client {
+        self.open_anon_client.clone()
     }
 }

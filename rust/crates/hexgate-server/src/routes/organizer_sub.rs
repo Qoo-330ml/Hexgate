@@ -430,33 +430,80 @@ async fn submit_links(
     let links = inspect_resource_links(&req.text);
     let mut submitted = 0usize;
     let mut errors = Vec::new();
+    let mut seen_shares: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut seen_offline: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut offline_urls: Vec<String> = Vec::new();
+
+    // Resolve target directory once for the whole pasted batch.
+    let resolved_dir = if links
+        .iter()
+        .any(|l| matches!(l.kind.as_str(), "115_share" | "magnet" | "ed2k"))
+    {
+        match resolve_target_dir_id(&state, &req.storage, &req.target_dir).await {
+            Ok(id) => id,
+            Err(e) => {
+                return Json(json!({
+                    "detected": links.len(),
+                    "submitted": 0,
+                    "errors": [e.to_string()],
+                }))
+                .into_response();
+            }
+        }
+    } else {
+        req.target_dir.clone()
+    };
+
     for link in &links {
-        let res = match link.kind.as_str() {
+        match link.kind.as_str() {
             "115_share" => {
-                state
+                let key = (
+                    link.share_code.trim().to_owned(),
+                    link.receive_code.trim().to_owned(),
+                );
+                if !seen_shares.insert(key) {
+                    continue;
+                }
+                match state
                     .services
                     .filemanager
                     .share_transfer(
                         &req.storage,
                         &link.share_code,
                         &link.receive_code,
-                        &req.target_dir,
+                        &resolved_dir,
                     )
                     .await
+                {
+                    Ok(()) => submitted += 1,
+                    Err(e) => errors.push(e.to_string()),
+                }
             }
-            "magnet" | "ed2k" => state
-                .services
-                .filemanager
-                .add_offline(&req.storage, &link.url, &req.target_dir)
-                .await
-                .map(|_| ()),
-            _ => Ok(()),
-        };
-        match res {
-            Ok(()) => submitted += 1,
+            "magnet" | "ed2k" => {
+                let trimmed = link.url.trim().to_owned();
+                if !trimmed.is_empty() && seen_offline.insert(trimmed.clone()) {
+                    offline_urls.push(trimmed);
+                }
+            }
+            _ => {
+                submitted += 1;
+            }
+        }
+    }
+
+    if !offline_urls.is_empty() {
+        match state
+            .services
+            .filemanager
+            .add_offline_batch(&req.storage, &offline_urls, &resolved_dir)
+            .await
+        {
+            Ok(_) => submitted += offline_urls.len(),
             Err(e) => errors.push(e.to_string()),
         }
     }
+
     Json(json!({ "detected": links.len(), "submitted": submitted, "errors": errors })).into_response()
 }
 
@@ -751,6 +798,46 @@ pub(crate) async fn execute_subscription_dispatch(
     let mut failed_count = 0usize;
     let mut deliveries = Vec::with_capacity(plan.best_candidates.len());
 
+    enum PlannedDelivery {
+        Share {
+            share_code: String,
+            pwd: String,
+        },
+        Offline115 {
+            url: String,
+        },
+        Downloader {
+            dl: Arc<dyn hexgate_sources::DownloaderClient>,
+            url: String,
+        },
+        ImmediateErr {
+            method: String,
+            err: String,
+        },
+    }
+
+    let explicit_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> =
+        if !sub.downloader_id.trim().is_empty() {
+            state
+                .downloaders
+                .get(sub.downloader_id.trim())
+                .map(|e| e.value().clone())
+        } else {
+            None
+        };
+    let fallback_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> = if explicit_dl.is_none() {
+        state.downloaders.iter().next().map(|e| e.value().clone())
+    } else {
+        None
+    };
+    let has_target_driver = state.drivers.get(target_storage).is_some();
+
+    let mut planned: Vec<(i64, i64, &hexgate_subscription::ScoredCandidate, PlannedDelivery)> =
+        Vec::with_capacity(plan.best_candidates.len());
+    let mut needs_dir_id = false;
+    let mut distinct_offline_urls: Vec<String> = Vec::new();
+    let mut seen_offline_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     for ((season, episode), scored) in plan
         .claimed_episodes
         .iter()
@@ -760,137 +847,189 @@ pub(crate) async fn execute_subscription_dispatch(
         let inspected = inspect_resource_links(url);
         let share_link = inspected.iter().find(|l| l.kind == "115_share");
 
-        let (method, delivery_res): (String, hexgate_core::Result<String>) =
-            if let Some(link) = share_link {
-                let pwd = if !link.receive_code.is_empty() {
-                    link.receive_code.as_str()
-                } else {
-                    scored.input.receive_code.trim()
-                };
-                let res = match resolve_target_dir_id(state, target_storage, &default_save_dir).await
-                {
-                    Ok(dir_id) => state
-                        .services
-                        .filemanager
-                        .share_transfer(target_storage, &link.share_code, pwd, &dir_id)
-                        .await
-                        .map(|()| format!("share:{}", link.share_code)),
-                    Err(e) => Err(e),
-                };
-                ("115_share".to_owned(), res)
-            } else if !url.is_empty() {
-                // Priority: explicit subscription downloader -> (if PT: fallback downloader only, NEVER 115 offline!)
-                // -> otherwise 115 offline (when driver exists) -> fallback downloader.
-                let explicit_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> =
-                    if !sub.downloader_id.trim().is_empty() {
-                        state
-                            .downloaders
-                            .get(sub.downloader_id.trim())
-                            .map(|e| e.value().clone())
-                    } else {
-                        None
-                    };
-                let fallback_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> =
-                    if explicit_dl.is_none() {
-                        state.downloaders.iter().next().map(|e| e.value().clone())
-                    } else {
-                        None
-                    };
-                let is_pt = is_pt_protected_candidate(scored, url);
-                if let Some(dl) = explicit_dl {
-                    let m = format!("downloader:{}", dl.id());
-                    let res = dl
-                        .add_url(url, save_dir_opt, Some("hexgate"))
-                        .await
-                        .map(|()| "queued".to_owned());
-                    (m, res)
-                } else if is_pt {
-                    if let Some(dl) = fallback_dl {
-                        let m = format!("downloader:{}", dl.id());
-                        let res = dl
-                            .add_url(url, save_dir_opt, Some("hexgate"))
-                            .await
-                            .map(|()| "queued".to_owned());
-                        (m, res)
-                    } else {
-                        (
-                            "pt_blocked_115".to_owned(),
-                            Err(hexgate_core::HexError::InvalidInput(
-                                "PT candidates must use a local downloader (never 115 offline) and no downloader is configured".into(),
-                            )),
-                        )
+        let action = if let Some(link) = share_link {
+            needs_dir_id = true;
+            let pwd = if !link.receive_code.is_empty() {
+                link.receive_code.clone()
+            } else {
+                scored.input.receive_code.trim().to_owned()
+            };
+            PlannedDelivery::Share {
+                share_code: link.share_code.clone(),
+                pwd,
+            }
+        } else if !url.is_empty() {
+            let is_pt = is_pt_protected_candidate(scored, url);
+            if let Some(dl) = explicit_dl.clone() {
+                PlannedDelivery::Downloader {
+                    dl,
+                    url: url.to_owned(),
+                }
+            } else if is_pt {
+                if let Some(dl) = fallback_dl.clone() {
+                    PlannedDelivery::Downloader {
+                        dl,
+                        url: url.to_owned(),
                     }
-                } else if state.drivers.get(target_storage).is_some()
-                    && (url.starts_with("magnet:")
-                        || url.starts_with("ed2k://")
-                        || url.starts_with("http://")
-                        || url.starts_with("https://"))
-                {
-                    let res = match resolve_target_dir_id(state, target_storage, &default_save_dir)
-                        .await
-                    {
-                        Ok(dir_id) => {
-                            state
-                                .services
-                                .filemanager
-                                .add_offline(target_storage, url, &dir_id)
-                                .await
-                        }
-                        Err(e) => Err(e),
-                    };
-                    ("115_offline".to_owned(), res)
-                } else if let Some(dl) = fallback_dl {
-                    let m = format!("downloader:{}", dl.id());
-                    let res = dl
-                        .add_url(url, save_dir_opt, Some("hexgate"))
-                        .await
-                        .map(|()| "queued".to_owned());
-                    (m, res)
                 } else {
-                    (
-                        "none".to_owned(),
-                        Err(hexgate_core::HexError::InvalidInput(
-                            "no storage driver or downloader configured for delivery".into(),
-                        )),
-                    )
+                    PlannedDelivery::ImmediateErr {
+                        method: "pt_blocked_115".to_owned(),
+                        err: "PT candidates must use a local downloader (never 115 offline) and no downloader is configured".to_owned(),
+                    }
+                }
+            } else if has_target_driver
+                && (url.starts_with("magnet:")
+                    || url.starts_with("ed2k://")
+                    || url.starts_with("http://")
+                    || url.starts_with("https://"))
+            {
+                needs_dir_id = true;
+                if seen_offline_urls.insert(url.to_owned()) {
+                    distinct_offline_urls.push(url.to_owned());
+                }
+                PlannedDelivery::Offline115 {
+                    url: url.to_owned(),
+                }
+            } else if let Some(dl) = fallback_dl.clone() {
+                PlannedDelivery::Downloader {
+                    dl,
+                    url: url.to_owned(),
                 }
             } else {
-                (
-                    "none".to_owned(),
-                    Err(hexgate_core::HexError::InvalidInput(
-                        "candidate missing download_url".into(),
-                    )),
-                )
-            };
+                PlannedDelivery::ImmediateErr {
+                    method: "none".to_owned(),
+                    err: "no storage driver or downloader configured for delivery".to_owned(),
+                }
+            }
+        } else {
+            PlannedDelivery::ImmediateErr {
+                method: "none".to_owned(),
+                err: "candidate missing download_url".to_owned(),
+            }
+        };
+        planned.push((*season, *episode, scored, action));
+    }
+
+    // Resolve the cloud save directory at most once per dispatch batch.
+    let resolved_dir_res: Option<std::result::Result<String, String>> = if needs_dir_id {
+        Some(
+            resolve_target_dir_id(state, target_storage, &default_save_dir)
+                .await
+                .map_err(|e| e.to_string()),
+        )
+    } else {
+        None
+    };
+
+    // Submit all distinct 115 offline URLs in a single batched call (1 sign + 1 batch submit).
+    let offline_batch_res: Option<std::result::Result<std::collections::HashMap<String, String>, String>> =
+        if !distinct_offline_urls.is_empty() {
+            match resolved_dir_res.as_ref() {
+                Some(Ok(dir_id)) => match state
+                    .services
+                    .filemanager
+                    .add_offline_batch(target_storage, &distinct_offline_urls, dir_id)
+                    .await
+                {
+                    Ok(ids) => {
+                        let mut map = std::collections::HashMap::with_capacity(distinct_offline_urls.len());
+                        for (idx, u) in distinct_offline_urls.iter().enumerate() {
+                            let tid = ids
+                                .get(idx)
+                                .filter(|s| !s.is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| "queued".to_owned());
+                            map.insert(u.clone(), tid);
+                        }
+                        Some(Ok(map))
+                    }
+                    Err(e) => Some(Err(e.to_string())),
+                },
+                Some(Err(e)) => Some(Err(e.clone())),
+                None => Some(Err("target save dir unresolved".to_owned())),
+            }
+        } else {
+            None
+        };
+
+    // Deduplicate identical 115 share links across multi-episode season packs within one dispatch.
+    let mut share_cache: std::collections::HashMap<(String, String), std::result::Result<String, String>> =
+        std::collections::HashMap::new();
+
+    for (season, episode, scored, action) in planned {
+        let (method, delivery_res): (String, std::result::Result<String, String>) = match action {
+            PlannedDelivery::Share { share_code, pwd } => {
+                let key = (share_code.clone(), pwd.clone());
+                let res = if let Some(cached) = share_cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let computed = match resolved_dir_res.as_ref() {
+                        Some(Ok(dir_id)) => state
+                            .services
+                            .filemanager
+                            .share_transfer(target_storage, &share_code, &pwd, dir_id)
+                            .await
+                            .map(|()| format!("share:{share_code}"))
+                            .map_err(|e| e.to_string()),
+                        Some(Err(e)) => Err(e.clone()),
+                        None => Err("target save dir unresolved".to_owned()),
+                    };
+                    share_cache.insert(key, computed.clone());
+                    computed
+                };
+                ("115_share".to_owned(), res)
+            }
+            PlannedDelivery::Offline115 { url } => {
+                let res = match offline_batch_res.as_ref() {
+                    Some(Ok(map)) => Ok(map
+                        .get(&url)
+                        .cloned()
+                        .unwrap_or_else(|| "queued".to_owned())),
+                    Some(Err(e)) => Err(e.clone()),
+                    None => Err("offline batch not executed".to_owned()),
+                };
+                ("115_offline".to_owned(), res)
+            }
+            PlannedDelivery::Downloader { dl, url } => {
+                let m = format!("downloader:{}", dl.id());
+                let res = dl
+                    .add_url(&url, save_dir_opt, Some("hexgate"))
+                    .await
+                    .map(|()| "queued".to_owned())
+                    .map_err(|e| e.to_string());
+                (m, res)
+            }
+            PlannedDelivery::ImmediateErr { method, err } => (method, Err(err)),
+        };
 
         match delivery_res {
             Ok(detail) => {
                 let _ = state
                     .store
-                    .mark_wanted_item_grabbed(sub_id, *season, *episode, &scored.input.fingerprint)
+                    .mark_wanted_item_grabbed(sub_id, season, episode, &scored.input.fingerprint)
                     .await;
                 delivered_count += 1;
                 deliveries.push(DeliveryAttemptOutcome {
-                    season: *season,
-                    episode: *episode,
+                    season,
+                    episode,
                     title: scored.input.title.clone(),
                     method,
                     status: "delivered".into(),
                     detail,
                 });
             }
-            Err(e) => {
+            Err(err_msg) => {
                 // Release episode claim on delivery failure so the next sweep can retry cleanly.
                 let scope_key = format!("tmdb:{effective_tmdb_id}:s{season}");
-                let _ = state.store.release_episode_claim(&scope_key, *episode).await;
+                let _ = state.store.release_episode_claim(&scope_key, episode).await;
                 failed_count += 1;
                 deliveries.push(DeliveryAttemptOutcome {
-                    season: *season,
-                    episode: *episode,
+                    season,
+                    episode,
                     title: scored.input.title.clone(),
                     method,
                     status: "failed".into(),
-                    detail: e.to_string(),
+                    detail: err_msg,
                 });
             }
         }

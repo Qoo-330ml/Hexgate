@@ -3,10 +3,12 @@
 //! - Browse / search published resources & transfer logs
 //! - 115 status=7 Range SHA-1 challenge responder using single Range GET
 
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use hexgate_core::budget::RequestPriority;
 use hexgate_core::{HexError, Result, StreamRequest};
 use hexgate_db::{HexPoolPublishedFileRow, Store};
 use hexgate_p115::Pool115;
@@ -14,6 +16,113 @@ use reqwest::header::RANGE;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
 use sqlx::FromRow;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+
+const ASSIST_MAX_CONCURRENCY: usize = 2;
+const ASSIST_MIN_INTERVAL: Duration = Duration::from_secs(2); // <= 0.5 QPS
+const ASSIST_HOURLY_CAP: usize = 60;
+const ASSIST_DAILY_CAP: usize = 300;
+
+struct AssistRateState {
+    next_allowed_at: Option<Instant>,
+    hour_timestamps: VecDeque<Instant>,
+    day_timestamps: VecDeque<Instant>,
+}
+
+/// Dedicated rate/concurrency/quota limiter protecting 115 accounts from HexPool assist storms
+/// (Go parity: concurrency <= 2, <= 0.5 QPS, <= 60/hour, <= 300/day).
+#[derive(Clone)]
+pub struct AssistLimiter {
+    semaphore: Arc<Semaphore>,
+    min_interval: Duration,
+    hourly_cap: usize,
+    daily_cap: usize,
+    state: Arc<Mutex<AssistRateState>>,
+}
+
+impl AssistLimiter {
+    pub fn default_limits() -> Self {
+        Self::new(
+            ASSIST_MAX_CONCURRENCY,
+            ASSIST_MIN_INTERVAL,
+            ASSIST_HOURLY_CAP,
+            ASSIST_DAILY_CAP,
+        )
+    }
+
+    pub fn new(
+        max_concurrency: usize,
+        min_interval: Duration,
+        hourly_cap: usize,
+        daily_cap: usize,
+    ) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            min_interval,
+            hourly_cap: hourly_cap.max(1),
+            daily_cap: daily_cap.max(1),
+            state: Arc::new(Mutex::new(AssistRateState {
+                next_allowed_at: None,
+                hour_timestamps: VecDeque::new(),
+                day_timestamps: VecDeque::new(),
+            })),
+        }
+    }
+
+    pub async fn acquire(&self) -> Result<OwnedSemaphorePermit> {
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| HexError::Other("hexpool assist semaphore closed".into()))?;
+
+        let sleep_dur = {
+            let mut st = self.state.lock().await;
+            let now = Instant::now();
+            let hour_ago = now.checked_sub(Duration::from_secs(3600));
+            if let Some(cutoff) = hour_ago {
+                while st.hour_timestamps.front().is_some_and(|t| *t < cutoff) {
+                    st.hour_timestamps.pop_front();
+                }
+            }
+            let day_ago = now.checked_sub(Duration::from_secs(86400));
+            if let Some(cutoff) = day_ago {
+                while st.day_timestamps.front().is_some_and(|t| *t < cutoff) {
+                    st.day_timestamps.pop_front();
+                }
+            }
+            if st.hour_timestamps.len() >= self.hourly_cap {
+                return Err(HexError::RateLimited(format!(
+                    "hexpool assist hourly cap reached ({}/{})",
+                    st.hour_timestamps.len(),
+                    self.hourly_cap
+                )));
+            }
+            if st.day_timestamps.len() >= self.daily_cap {
+                return Err(HexError::RateLimited(format!(
+                    "hexpool assist daily cap reached ({}/{})",
+                    st.day_timestamps.len(),
+                    self.daily_cap
+                )));
+            }
+            let wait = st
+                .next_allowed_at
+                .and_then(|t| t.checked_duration_since(now))
+                .unwrap_or(Duration::ZERO);
+            let scheduled = now + wait;
+            st.next_allowed_at = Some(scheduled + self.min_interval);
+            st.hour_timestamps.push_back(scheduled);
+            st.day_timestamps.push_back(scheduled);
+            wait
+        };
+
+        if !sleep_dur.is_zero() {
+            tokio::time::sleep(sleep_dur).await;
+        }
+        Ok(permit)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChallengeRequest {
@@ -61,6 +170,7 @@ pub struct HexPoolService {
     store: Store,
     pool115: Pool115,
     http: reqwest::Client,
+    assist_limiter: AssistLimiter,
 }
 
 impl HexPoolService {
@@ -73,6 +183,7 @@ impl HexPoolService {
             store,
             pool115,
             http,
+            assist_limiter: AssistLimiter::default_limits(),
         }
     }
 
@@ -216,15 +327,21 @@ impl HexPoolService {
             ));
         }
 
+        let _assist_permit = self.assist_limiter.acquire().await?;
+
         let stream = self
             .pool115
-            .resolve_stream(&StreamRequest {
-                path: published.file_path.clone(),
-                pick_code: Some(pick_code.clone()),
-                user_agent: "Mozilla/5.0 Hexgate-Rust".into(),
-                client_ip: String::new(),
-                force_refresh: false,
-            })
+            .resolve_stream_with_options(
+                &StreamRequest {
+                    path: published.file_path.clone(),
+                    pick_code: Some(pick_code.clone()),
+                    user_agent: "Mozilla/5.0 Hexgate-Rust".into(),
+                    client_ip: String::new(),
+                    force_refresh: false,
+                },
+                RequestPriority::Background,
+                false,
+            )
             .await?;
 
         let mut builder = self
@@ -321,3 +438,26 @@ pub fn sha1_upper_hex(data: &[u8]) -> String {
 }
 
 pub type SharedHexPoolService = Arc<HexPoolService>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn assist_limiter_enforces_hourly_and_daily_caps() {
+        let limiter = AssistLimiter::new(2, Duration::ZERO, 2, 5);
+        let p1 = limiter.acquire().await.unwrap();
+        drop(p1);
+        let p2 = limiter.acquire().await.unwrap();
+        drop(p2);
+        let err = limiter.acquire().await.unwrap_err();
+        assert!(matches!(err, HexError::RateLimited(_)));
+        assert!(err.to_string().contains("hourly cap"));
+
+        let daily_limiter = AssistLimiter::new(2, Duration::ZERO, 10, 1);
+        let _p = daily_limiter.acquire().await.unwrap();
+        let err2 = daily_limiter.acquire().await.unwrap_err();
+        assert!(matches!(err2, HexError::RateLimited(_)));
+        assert!(err2.to_string().contains("daily cap"));
+    }
+}

@@ -190,10 +190,12 @@ impl Open115Client {
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let json: Value = resp
-            .json()
+        let status = resp.status().as_u16();
+        let body = resp
+            .bytes()
             .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let json = parse_open_json(status, &body)?;
         check_open_ok(&json)?;
         let data = json.get("data").unwrap_or(&json);
         Ok(OpenDeviceCodeSession {
@@ -205,21 +207,28 @@ impl Open115Client {
         })
     }
 
-    /// Poll QR scan status (`GET /get/status/`).
+    /// Poll QR scan status (`GET /get/status/{uid}/{time}/{sign}`, matching Go `p115open`).
     pub async fn qrcode_status(&self, uid: &str, time: i64, sign: &str) -> Result<Value> {
-        let url = format!("{}/get/status/", self.qrcode_base);
-        let time_s = time.to_string();
+        let url = format!(
+            "{}/get/status/{}/{}/{}",
+            self.qrcode_base,
+            urlencoding::encode(uid),
+            time,
+            urlencoding::encode(sign),
+        );
         let resp = self
             .http
             .get(&url)
             .header(USER_AGENT, DEFAULT_OPEN_UA)
-            .query(&[("uid", uid), ("time", &time_s), ("sign", sign)])
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        resp.json()
+        let status = resp.status().as_u16();
+        let body = resp
+            .bytes()
             .await
-            .map_err(|e| HexError::Serialization(e.to_string()))
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        parse_open_json(status, &body)
     }
 
     /// Exchange confirmed device code + PKCE `code_verifier` for OAuth2 tokens (`POST /open/deviceCodeToToken`).
@@ -237,10 +246,12 @@ impl Open115Client {
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let json: Value = resp
-            .json()
+        let status = resp.status().as_u16();
+        let body = resp
+            .bytes()
             .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let json = parse_open_json(status, &body)?;
         check_open_ok(&json)?;
         let data = json.get("data").unwrap_or(&json);
         let bundle = OpenTokenBundle {
@@ -288,10 +299,12 @@ impl Open115Client {
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        let json: Value = resp
-            .json()
+        let status = resp.status().as_u16();
+        let body = resp
+            .bytes()
             .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let json = parse_open_json(status, &body)?;
         let data = json.get("data").unwrap_or(&json);
         let access = json_str(data.get("access_token"));
         let refresh = {
@@ -357,10 +370,12 @@ impl Open115Client {
                 .send()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let json: Value = resp
-                .json()
+            let status = resp.status().as_u16();
+            let body = resp
+                .bytes()
                 .await
-                .map_err(|e| HexError::Serialization(e.to_string()))?;
+                .map_err(|e| HexError::Network(e.to_string()))?;
+            let json = parse_open_json(status, &body)?;
             let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
             if attempt == 0 && is_open_token_expired_code(code) {
                 self.refresh_access_token().await?;
@@ -379,7 +394,7 @@ impl Open115Client {
     ) -> Result<Value> {
         self.maybe_proactive_refresh().await;
         let url = format!("{}{path}", self.api_base);
-        let (body, content_type) = build_multipart_form_bytes(fields);
+        let (body_bytes, content_type) = build_multipart_form_bytes(fields);
         for attempt in 0..2 {
             let mut headers = self.bearer_headers(user_agent)?;
             headers.insert(
@@ -391,14 +406,16 @@ impl Open115Client {
                 .http
                 .post(&url)
                 .headers(headers)
-                .body(body.clone())
+                .body(body_bytes.clone())
                 .send()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let json: Value = resp
-                .json()
+            let status = resp.status().as_u16();
+            let resp_body = resp
+                .bytes()
                 .await
-                .map_err(|e| HexError::Serialization(e.to_string()))?;
+                .map_err(|e| HexError::Network(e.to_string()))?;
+            let json = parse_open_json(status, &resp_body)?;
             let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
             if attempt == 0 && is_open_token_expired_code(code) {
                 self.refresh_access_token().await?;
@@ -411,6 +428,7 @@ impl Open115Client {
 
     pub async fn user_info(&self) -> Result<OpenUserInfo> {
         let json = self.authed_get_json("/open/user/info", &[]).await?;
+        check_open_ok(&json)?;
         let data = json.get("data").unwrap_or(&json);
         let total = data
             .pointer("/rt_space_info/all_total/size")
@@ -601,6 +619,7 @@ impl Open115Client {
         let json = self
             .authed_get_json("/open/video/play", &[("pick_code", pick_code)])
             .await?;
+        check_open_ok(&json)?;
         let data = json.get("data").unwrap_or(&json);
         let mut streams = Vec::new();
         if let Some(arr) = data.get("video_url").and_then(Value::as_array) {
@@ -640,6 +659,38 @@ impl Open115Client {
     }
 }
 
+fn parse_open_json(status: u16, body: &[u8]) -> Result<Value> {
+    if status == 405 || status == 429 {
+        return Err(HexError::RateLimited(format!(
+            "115 open api returned HTTP {status}"
+        )));
+    }
+    let preview_len = body.len().min(2048);
+    let preview = String::from_utf8_lossy(&body[..preview_len]);
+    let lower = preview.to_ascii_lowercase();
+    if lower.contains("<html")
+        || lower.contains("<!doctype")
+        || lower.contains("errors.aliyun.com")
+        || preview.contains("访问被阻断")
+    {
+        return Err(HexError::RiskBlocked(format!(
+            "115 open api returned WAF/HTML block page (HTTP {status})"
+        )));
+    }
+    if status == 401 || status == 403 {
+        return Err(HexError::Auth(format!(
+            "115 open api returned HTTP {status}"
+        )));
+    }
+    if status >= 400 {
+        return Err(HexError::Upstream {
+            code: status as i64,
+            message: format!("115 open api HTTP {status}"),
+        });
+    }
+    serde_json::from_slice(body).map_err(|e| HexError::Serialization(e.to_string()))
+}
+
 fn check_open_ok(json: &Value) -> Result<()> {
     let state = json.get("state").and_then(Value::as_bool).unwrap_or(true);
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
@@ -651,6 +702,19 @@ fn check_open_ok(json: &Value) -> Result<()> {
         .or_else(|| json.get("error"))
         .and_then(Value::as_str)
         .unwrap_or("115 open api error");
+    if matches!(code, 405 | 429 | 911)
+        || msg.contains("请求过于频繁")
+        || msg.contains("频率限制")
+    {
+        return Err(HexError::RateLimited(format!(
+            "115 open rate limited ({code}): {msg}"
+        )));
+    }
+    if is_open_token_expired_code(code) {
+        return Err(HexError::Auth(format!(
+            "115 open auth error ({code}): {msg}"
+        )));
+    }
     Err(HexError::Upstream {
         code,
         message: msg.to_owned(),
@@ -808,5 +872,65 @@ mod tests {
         assert_eq!(dl.file_name, "Demo.mkv");
         assert_eq!(dl.file_size, 123456);
         assert!(dl.url.contains("cdn.115.com"));
+    }
+
+    #[tokio::test]
+    async fn qrcode_status_uses_path_segments_and_checks_waf_and_errors() {
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+
+        let app = Router::new()
+            .route(
+                "/get/status/{uid}/{time}/{sign}",
+                get(
+                    |AxumPath((uid, time, sign)): AxumPath<(String, i64, String)>| async move {
+                        Json(json!({
+                            "state": 1,
+                            "data": { "uid": uid, "time": time, "sign": sign, "status": 2 }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/open/user/info",
+                get(|| async {
+                    (
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "<html><body>errors.aliyun.com</body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/open/video/play",
+                get(|| async {
+                    Json(json!({
+                        "state": false,
+                        "code": 990001,
+                        "message": "transcode unavailable"
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let client = Open115Client::new("tok", "ref")
+            .unwrap()
+            .with_base_urls(&base, &base, &base);
+
+        let qr = client.qrcode_status("u_abc", 1700000123, "sig_xyz").await.unwrap();
+        assert_eq!(qr["data"]["uid"], "u_abc");
+        assert_eq!(qr["data"]["time"], 1700000123);
+        assert_eq!(qr["data"]["sign"], "sig_xyz");
+
+        let err = client.user_info().await.unwrap_err();
+        assert!(matches!(err, HexError::RateLimited(_)));
+
+        let vp_err = client.video_play("pc1").await.unwrap_err();
+        assert!(matches!(vp_err, HexError::Upstream { code: 990001, .. }));
     }
 }

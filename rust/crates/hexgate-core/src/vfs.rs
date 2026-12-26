@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::budget::RequestPriority;
 use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -125,7 +126,24 @@ pub trait StorageDriver: Send + Sync {
     fn account_name(&self) -> &str;
 
     async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile>;
+    async fn get_dir_by_path_with_priority(
+        &self,
+        path: &str,
+        _priority: RequestPriority,
+    ) -> Result<VfsFile> {
+        self.get_dir_by_path(path).await
+    }
     async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>>;
+
+    /// Search for a file by exact name inside `parent_dir_id`.
+    /// Drivers that support server-side search (e.g. 115 `files/search`) should override this
+    /// to avoid full paginated `list_dir` scans on large directories.
+    async fn search_file_in_dir(&self, parent_dir_id: &str, name: &str) -> Result<Option<VfsFile>> {
+        let entries = self.list_dir(parent_dir_id).await?;
+        Ok(entries
+            .into_iter()
+            .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(name)))
+    }
 
     /// High-throughput flat tree scan returning files with full paths, PickCode, Size, and SHA1.
     /// `file_type = Some(4)` enables server-side video-only filtering on 115.
@@ -136,7 +154,42 @@ pub trait StorageDriver: Send + Sync {
         file_type: Option<u8>,
     ) -> Result<Vec<VfsFile>>;
 
+    /// Flat tree scan returning `(files, dir_id -> normalized_path)` for incremental baselines.
+    async fn list_flat_tree_with_dirs(
+        &self,
+        dir_id: &str,
+        root_path: &str,
+        file_type: Option<u8>,
+    ) -> Result<(Vec<VfsFile>, HashMap<String, String>)> {
+        let files = self.list_flat_tree(dir_id, root_path, file_type).await?;
+        let mut dirs = HashMap::new();
+        let norm_root = crate::path_utils::normalize_cloud_path(root_path);
+        if !dir_id.is_empty() {
+            dirs.insert(dir_id.to_owned(), norm_root);
+        }
+        for f in &files {
+            if !f.parent_id.is_empty()
+                && !f.path.is_empty()
+                && let Some((parent, _)) = f.path.rsplit_once('/')
+            {
+                let parent_path = if parent.is_empty() { "/" } else { parent };
+                dirs.entry(f.parent_id.clone())
+                    .or_insert_with(|| parent_path.to_owned());
+            }
+        }
+        Ok((files, dirs))
+    }
+
     async fn resolve_download(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo>;
+
+    async fn resolve_download_with_priority(
+        &self,
+        pick_code: &str,
+        user_agent: &str,
+        _priority: RequestPriority,
+    ) -> Result<DownloadInfo> {
+        self.resolve_download(pick_code, user_agent).await
+    }
 
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String>;
     async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()>;
@@ -147,6 +200,17 @@ pub trait StorageDriver: Send + Sync {
     }
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()>;
     async fn delete_files(&self, file_ids: &[String]) -> Result<()>;
+
+    async fn list_share_files(
+        &self,
+        _share_code: &str,
+        _receive_code: &str,
+        _cid: &str,
+    ) -> Result<Vec<VfsFile>> {
+        Err(crate::HexError::Unsupported(
+            "list_share_files is not supported by this driver".into(),
+        ))
+    }
 
     async fn receive_share(
         &self,
@@ -159,10 +223,33 @@ pub trait StorageDriver: Send + Sync {
         ))
     }
 
+    async fn receive_share_selective(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        target_dir_id: &str,
+        _file_ids: Option<&[String]>,
+    ) -> Result<()> {
+        self.receive_share(share_code, receive_code, target_dir_id)
+            .await
+    }
+
     async fn add_offline_download(&self, _url: &str, _target_dir_id: &str) -> Result<String> {
         Err(crate::HexError::Unsupported(
             "add_offline_download is not supported by this driver".into(),
         ))
+    }
+
+    async fn add_offline_downloads(
+        &self,
+        urls: &[String],
+        target_dir_id: &str,
+    ) -> Result<Vec<String>> {
+        let mut hashes = Vec::with_capacity(urls.len());
+        for url in urls {
+            hashes.push(self.add_offline_download(url, target_dir_id).await?);
+        }
+        Ok(hashes)
     }
 
     async fn upload_file(

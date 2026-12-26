@@ -96,6 +96,8 @@ struct StoragePathQuery {
     storage: String,
     #[serde(default = "default_root_path")]
     path: String,
+    #[serde(default)]
+    refresh: bool,
 }
 fn default_root_path() -> String {
     "/".into()
@@ -106,7 +108,12 @@ async fn files_list(
     State(state): State<AppState>,
     Query(q): Query<StoragePathQuery>,
 ) -> Response {
-    match state.services.filemanager.list(&q.storage, &q.path).await {
+    match state
+        .services
+        .filemanager
+        .list_with_refresh(&q.storage, &q.path, q.refresh)
+        .await
+    {
         Ok(files) => Json(json!({ "files": files })).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -118,7 +125,12 @@ async fn files_list_scoped(
     Path(source): Path<String>,
     Query(q): Query<StoragePathQuery>,
 ) -> Response {
-    match state.services.filemanager.list(&source, &q.path).await {
+    match state
+        .services
+        .filemanager
+        .list_with_refresh(&source, &q.path, q.refresh)
+        .await
+    {
         Ok(files) => Json(json!({ "source": source, "files": files })).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }

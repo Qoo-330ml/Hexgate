@@ -477,6 +477,28 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Pre-flight DB dedup check: returns the recorded SHA-1 if the same `(driver, remote_path, size)`
+    /// was already successfully uploaded, avoiding redundant remote `get_dir_by_path` / `list_dir` calls.
+    pub async fn find_completed_upload_sha1(
+        &self,
+        driver_name: &str,
+        remote_path: &str,
+        file_size: i64,
+    ) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            r#"SELECT sha1 FROM upload_records
+               WHERE driver_name = ? AND remote_path = ? AND file_size = ? AND status = 'completed'
+               ORDER BY id DESC LIMIT 1"#,
+        )
+        .bind(driver_name)
+        .bind(remote_path)
+        .bind(file_size)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(|(sha1,)| sha1))
+    }
+
     pub async fn enqueue_pending_deletion(&self, row: &PendingDeletionRow) -> Result<i64> {
         let now = now_iso();
         let res = sqlx::query(
@@ -565,6 +587,24 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)
+    }
+
+    /// Return the organized remote destination paths for a specific media pipeline job so
+    /// post-organizer STRM updates can refresh only those paths instead of rescanning the full library.
+    pub async fn list_succeeded_organizer_paths_by_pipeline(
+        &self,
+        pipeline_job_id: i64,
+    ) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"SELECT current_path FROM organizer_records
+               WHERE pipeline_job_id = ? AND status = 'succeeded' AND current_path <> ''
+               ORDER BY id ASC"#,
+        )
+        .bind(pipeline_job_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|(p,)| p).collect())
     }
 
     pub async fn find_organizer_correction(

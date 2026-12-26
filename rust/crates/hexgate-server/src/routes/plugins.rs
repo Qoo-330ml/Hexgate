@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use hexgate_core::config::PluginInstanceConfig;
-use hexgate_p115::Pan115Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -275,8 +274,7 @@ async fn delete_plugin_instance(
 // =============================================================================
 
 async fn p115_qrcode_start(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let proxy = state.config.read().system.proxy.clone();
-    let client = match Pan115Client::new((!proxy.trim().is_empty()).then_some(proxy.as_str())) {
+    let client = match state.shared_qr_pan_client() {
         Ok(c) => c,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -317,8 +315,7 @@ async fn p115_qrcode_status(
     let Some(session) = state.qr_sessions.get(sid).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, "qr session not found or expired");
     };
-    let proxy = state.config.read().system.proxy.clone();
-    let client = match Pan115Client::new((!proxy.trim().is_empty()).then_some(proxy.as_str())) {
+    let client = match state.shared_qr_pan_client() {
         Ok(c) => c,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -389,8 +386,7 @@ async fn p115_qrcode_result(
     let Some(session) = state.qr_sessions.get(sid).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, "qr session not found or expired");
     };
-    let proxy = state.config.read().system.proxy.clone();
-    let client = match Pan115Client::new((!proxy.trim().is_empty()).then_some(proxy.as_str())) {
+    let client = match state.shared_qr_pan_client() {
         Ok(c) => c,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };

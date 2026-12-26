@@ -10,7 +10,7 @@ use hexgate_core::vfs::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, V
 use hexgate_core::{HexError, Result};
 use md5::{Digest as _, Md5};
 use parking_lot::RwLock;
-use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Sha1;
@@ -155,6 +155,8 @@ pub struct UserInfo {
     pub user_name: String,
     pub is_vip: bool,
     pub vip_expire: i64,
+    #[serde(default)]
+    pub face: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +289,10 @@ impl Pan115Client {
         &self.http
     }
 
+    pub fn oss_http_client(&self) -> &reqwest::Client {
+        &self.oss_http
+    }
+
     pub fn use_internal_oss(&self) -> bool {
         self.use_internal_oss
     }
@@ -318,6 +324,75 @@ impl Pan115Client {
         Ok(headers)
     }
 
+    fn map_reqwest_err(e: reqwest::Error) -> HexError {
+        if e.is_timeout() {
+            HexError::Network(format!("request timeout: {e}"))
+        } else {
+            HexError::Network(e.to_string())
+        }
+    }
+
+    fn contains_waf_or_risk_html(body_preview: &str) -> bool {
+        let lower = body_preview.to_ascii_lowercase();
+        lower.contains("<html")
+            || lower.contains("<!doctype")
+            || lower.contains("errors.aliyun.com")
+            || body_preview.contains("访问被阻断")
+            || body_preview.contains("访问的URL可能对网站造成安全威胁")
+            || lower.contains("访问的url可能对网站造成安全威胁")
+    }
+
+    fn is_rate_limit_message(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        msg.contains("请求过于频繁")
+            || msg.contains("频率限制")
+            || msg.contains("操作频繁")
+            || msg.contains("限流")
+            || lower.contains("too many requests")
+            || lower.contains("rate limit")
+    }
+
+    fn is_risk_message(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        msg.contains("访问被阻断")
+            || msg.contains("访问的URL可能对网站造成安全威胁")
+            || lower.contains("访问的url可能对网站造成安全威胁")
+            || lower.contains("errors.aliyun.com")
+            || lower.contains("risk blocked")
+            || msg.contains("安全验证")
+    }
+
+    pub(crate) fn check_raw_http_status(status: u16, body: &[u8]) -> Result<()> {
+        if status == 405 || status == 429 {
+            return Err(HexError::RateLimited(format!("115 returned HTTP {status}")));
+        }
+        let preview_len = body.len().min(2048);
+        let preview = String::from_utf8_lossy(&body[..preview_len]);
+        if Self::contains_waf_or_risk_html(&preview) {
+            return Err(HexError::RiskBlocked(format!(
+                "115 returned WAF/HTML risk block page (HTTP {status})"
+            )));
+        }
+        if status == 401 || status == 403 {
+            return Err(HexError::Auth(format!("115 returned HTTP {status}")));
+        }
+        if status >= 400 {
+            return Err(HexError::Upstream {
+                code: status as i64,
+                message: format!("115 HTTP {status}"),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_checked_json(status: u16, body: &[u8]) -> Result<Value> {
+        Self::check_raw_http_status(status, body)?;
+        let json: Value =
+            serde_json::from_slice(body).map_err(|e| HexError::Serialization(e.to_string()))?;
+        Self::check_http_and_json_status(status, &json)?;
+        Ok(json)
+    }
+
     fn check_http_and_json_status(status: u16, json: &Value) -> Result<()> {
         if status == 405 || status == 429 {
             return Err(HexError::RateLimited(format!("115 returned HTTP {status}")));
@@ -341,13 +416,28 @@ impl Pan115Client {
             })
             .unwrap_or(true);
         let errno = json_i64(json, &["errno", "errNo", "errcode", "code"]).unwrap_or(0);
+        let raw_msg = json_str(json, &["error", "error_msg", "msg", "message", "statusmsg"]);
+        if let Some(ref m) = raw_msg {
+            if Self::is_rate_limit_message(m) {
+                return Err(HexError::RateLimited(format!(
+                    "115 rate limited ({errno}): {m}"
+                )));
+            }
+            if Self::is_risk_message(m) {
+                return Err(HexError::RiskBlocked(format!(
+                    "115 risk blocked ({errno}): {m}"
+                )));
+            }
+        }
         if !state || (errno != 0 && errno != 200) {
-            let msg = json_str(json, &["error", "error_msg", "msg", "message"])
-                .unwrap_or_else(|| "115 API error".to_owned());
-            if matches!(errno, 99 | 990001 | 40101017 | 40101030) {
+            let msg = raw_msg.unwrap_or_else(|| "115 API error".to_owned());
+            if matches!(
+                errno,
+                99 | 990001 | 40101017 | 40101030 | 40101032 | 40101035 | 40101037 | 40101038
+            ) {
                 return Err(HexError::Auth(format!("115 auth error ({errno}): {msg}")));
             }
-            if matches!(errno, 405 | 429 | 911 | 990002) {
+            if matches!(errno, 405 | 429 | 911) {
                 return Err(HexError::RiskBlocked(format!(
                     "115 risk/rate error ({errno}): {msg}"
                 )));
@@ -373,13 +463,23 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        if status == 401 || status == 403 || !json.get("state").and_then(Value::as_bool).unwrap_or(false) {
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        Self::check_raw_http_status(status, &body)?;
+        let json: Value =
+            serde_json::from_slice(&body).map_err(|e| HexError::Serialization(e.to_string()))?;
+        let state_ok = json
+            .get("state")
+            .map(|v| match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                Value::String(s) => s == "true" || s == "1",
+                _ => false,
+            })
+            .unwrap_or(false);
+        if !state_ok {
+            Self::check_http_and_json_status(status, &json)?;
             return Err(HexError::Auth("115 cookie invalid or expired".into()));
         }
         Ok(())
@@ -394,23 +494,42 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let data = json.get("data").unwrap_or(&json);
         let user_id = json_i64(data, &["user_id", "uid"]).unwrap_or(0);
         if user_id > 0 {
             self.upload_meta.write().user_id = user_id;
         }
+        let forever = json_i64(data, &["forever"]).unwrap_or(0) > 0;
+        let is_priv = json_i64(data, &["is_privilege"]).unwrap_or(0) > 0;
+        let priv_obj = data.get("privilege").filter(|v| v.is_object());
+        let priv_state = priv_obj
+            .and_then(|p| p.get("state"))
+            .map(|v| match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                Value::String(s) => s == "true" || s == "1",
+                _ => false,
+            })
+            .unwrap_or(false);
+        let priv_expire = priv_obj
+            .and_then(|p| json_i64(p, &["expire"]))
+            .unwrap_or(0);
+        let vip_num = json_i64(data, &["vip", "is_vip"]).unwrap_or(0) > 0;
+        let vip_expire = json_i64(data, &["expire"])
+            .filter(|&e| e > 0)
+            .unwrap_or(priv_expire);
+        let is_vip = forever || vip_num || is_priv || priv_state;
+        let face = json_str(data, &["face"]).unwrap_or_default();
         Ok(UserInfo {
             user_id,
             user_name: json_str(data, &["user_name", "name"]).unwrap_or_default(),
-            is_vip: json_i64(data, &["vip", "is_vip"]).unwrap_or(0) > 0,
-            vip_expire: json_i64(data, &["expire"]).unwrap_or(0),
+            is_vip,
+            vip_expire,
+            face,
         })
     }
 
@@ -422,13 +541,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let space = json
             .get("data")
             .and_then(|d| d.get("space_info"))
@@ -458,13 +574,10 @@ impl Pan115Client {
             .get(API_QRCODE_TOKEN)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let data = json.get("data").cloned().unwrap_or(Value::Null);
         serde_json::from_value(data).map_err(|e| HexError::Serialization(e.to_string()))
     }
@@ -481,13 +594,10 @@ impl Pan115Client {
             ])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let data = json.get("data").cloned().unwrap_or(Value::Null);
         serde_json::from_value(data).map_err(|e| HexError::Serialization(e.to_string()))
     }
@@ -504,13 +614,10 @@ impl Pan115Client {
             .form(&[("account", session.uid.as_str()), ("app", app)])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let cookie_obj = json
             .get("data")
             .and_then(|d| d.get("cookie"))
@@ -524,10 +631,10 @@ impl Pan115Client {
 
     // ---- Low-Request Directory, Flat Scan & Incremental Behavior APIs ----
 
-    /// Single-request path -> CID lookup (`GET /files/getid`).
+    /// Single-request path -> CID lookup (`GET /files/getid`, leading `/` stripped to match Go p115).
     pub async fn dir_name_to_cid(&self, path: &str) -> Result<String> {
-        let clean = path.trim();
-        if clean.is_empty() || clean == "/" {
+        let clean = path.trim().trim_start_matches('/').trim_end_matches('/');
+        if clean.is_empty() {
             return Ok("0".to_owned());
         }
         let headers = self.auth_headers(None)?;
@@ -538,13 +645,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let id = json_str(&json, &["id"]).unwrap_or_default();
         if id.is_empty() || id == "0" {
             return Err(HexError::NotFound(format!("115 directory not found: {clean}")));
@@ -561,13 +665,10 @@ impl Pan115Client {
             .form(&[("pid", parent_id), ("cname", name)])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         json_str(&json, &["cid", "file_id"])
             .ok_or_else(|| HexError::Upstream {
                 code: 0,
@@ -575,23 +676,24 @@ impl Pan115Client {
             })
     }
 
-    /// Fetch one page of files (`show_dir = true` for single level, `false` for flat recursive).
-    /// Supports `limit=1150` and optional server-side `file_type=4` (video only).
-    pub async fn list_page(
+    /// Fetch one page of files returning `(parsed_items, total_count, raw_page_len)`.
+    /// Uses `asc=1&fc_mix=0` matching Go p115 for stable deterministic pagination.
+    pub async fn list_page_raw(
         &self,
         dir_id: &str,
         offset: usize,
         limit: usize,
         show_dir: bool,
         file_type: Option<u8>,
-    ) -> Result<(Vec<VfsFile>, usize)> {
+    ) -> Result<(Vec<VfsFile>, usize, usize)> {
         let cid = if dir_id.is_empty() { "0" } else { dir_id };
         let eff_limit = limit.clamp(1, MAX_DIR_PAGE_LIMIT);
         let mut query = vec![
             ("aid", "1".to_owned()),
             ("cid", cid.to_owned()),
             ("o", "user_ptime".to_owned()),
-            ("asc", "0".to_owned()),
+            ("asc", "1".to_owned()),
+            ("fc_mix", "0".to_owned()),
             ("offset", offset.to_string()),
             ("show_dir", if show_dir { "1" } else { "0" }.to_owned()),
             ("limit", eff_limit.to_string()),
@@ -612,13 +714,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let total = json_i64(&json, &["count"]).unwrap_or(0).max(0) as usize;
         // 115 silently falls back to root ("0") when the requested cid has been deleted or is invalid.
@@ -632,12 +731,77 @@ impl Pan115Client {
                 "115 directory {cid} not found (upstream fell back to cid={returned_cid})"
             )));
         }
-        let items = json
-            .get("data")
-            .and_then(Value::as_array)
+        let raw_arr = json.get("data").and_then(Value::as_array);
+        let raw_len = raw_arr.map(Vec::len).unwrap_or(0);
+        let items = raw_arr
             .map(|arr| arr.iter().filter_map(parse_file_item).collect())
             .unwrap_or_default();
+        Ok((items, total, raw_len))
+    }
+
+    /// Fetch one page of files (`show_dir = true` for single level, `false` for flat recursive).
+    /// Supports `limit=1150` and optional server-side `file_type=4` (video only).
+    pub async fn list_page(
+        &self,
+        dir_id: &str,
+        offset: usize,
+        limit: usize,
+        show_dir: bool,
+        file_type: Option<u8>,
+    ) -> Result<(Vec<VfsFile>, usize)> {
+        let (items, total, _) = self
+            .list_page_raw(dir_id, offset, limit, show_dir, file_type)
+            .await?;
         Ok((items, total))
+    }
+
+    /// Single page of `proapi/downfolders` (5000/page, Browser UA) so callers can pace & charge every page.
+    pub async fn download_dir_folders_page(
+        &self,
+        root_pick_code: &str,
+        page: usize,
+    ) -> Result<(Vec<DownFolderItem>, bool)> {
+        let headers = self.auth_headers(Some(UA_115_BROWSER))?;
+        let resp = self
+            .http
+            .get(API_DOWNFOLDERS)
+            .query(&[
+                ("pickcode", root_pick_code),
+                ("per_page", &DOWNFOLDERS_PER_PAGE.to_string()),
+                ("page", &page.max(1).to_string()),
+            ])
+            .headers(headers)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_err)?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
+
+        let data = json.get("data").unwrap_or(&json);
+        let list = data
+            .get("list")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut items = Vec::with_capacity(list.len());
+        for item in &list {
+            let fid = json_str(item, &["fid", "cid"]).unwrap_or_default();
+            let pid = json_str(item, &["pid"]).unwrap_or_default();
+            let name = json_str(item, &["fn", "n"]).unwrap_or_default();
+            if !fid.is_empty() {
+                items.push(DownFolderItem { fid, pid, name });
+            }
+        }
+        let has_next = data
+            .get("has_next_page")
+            .map(|v| match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                _ => false,
+            })
+            .unwrap_or(false);
+        Ok((items, has_next && !list.is_empty()))
     }
 
     /// High-throughput recursive folder hierarchy pull (`proapi/downfolders`, 5000/page).
@@ -645,54 +809,61 @@ impl Pan115Client {
         let mut all = Vec::new();
         let mut page = 1usize;
         loop {
-            let headers = self.auth_headers(Some(UA_115_DISK))?;
-            let resp = self
-                .http
-                .get(API_DOWNFOLDERS)
-                .query(&[
-                    ("pickcode", root_pick_code),
-                    ("per_page", &DOWNFOLDERS_PER_PAGE.to_string()),
-                    ("page", &page.to_string()),
-                ])
-                .headers(headers)
-                .send()
-                .await
-                .map_err(|e| HexError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let json: Value = resp
-                .json()
-                .await
-                .map_err(|e| HexError::Serialization(e.to_string()))?;
-            Self::check_http_and_json_status(status, &json)?;
-
-            let data = json.get("data").unwrap_or(&json);
-            let list = data
-                .get("list")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for item in &list {
-                let fid = json_str(item, &["fid", "cid"]).unwrap_or_default();
-                let pid = json_str(item, &["pid"]).unwrap_or_default();
-                let name = json_str(item, &["fn", "n"]).unwrap_or_default();
-                if !fid.is_empty() {
-                    all.push(DownFolderItem { fid, pid, name });
-                }
-            }
-            let has_next = data
-                .get("has_next_page")
-                .map(|v| match v {
-                    Value::Bool(b) => *b,
-                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                    _ => false,
-                })
-                .unwrap_or(false);
-            if !has_next || list.is_empty() {
+            let (items, has_next) = self.download_dir_folders_page(root_pick_code, page).await?;
+            all.extend(items);
+            if !has_next {
                 break;
             }
             page += 1;
         }
         Ok(all)
+    }
+
+    /// Lightweight single-file/directory info lookup (`GET /files/get_info?file_id=<id>`).
+    pub async fn get_file_info(&self, file_id: &str) -> Result<VfsFile> {
+        let headers = self.auth_headers(None)?;
+        let resp = self
+            .http
+            .get(API_FILE_INFO)
+            .query(&[("file_id", file_id)])
+            .headers(headers)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_err)?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
+        let item = json
+            .get("data")
+            .and_then(|d| {
+                if let Some(arr) = d.as_array() {
+                    arr.first()
+                } else if d.is_object() {
+                    Some(d)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(&json);
+        let is_dir = json_str(item, &["file_category"]).as_deref() == Some("0")
+            || item.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
+        let id = json_str(item, &["file_id", "cid", "fid"]).unwrap_or_else(|| file_id.to_owned());
+        let name = json_str(item, &["file_name", "name", "n"]).unwrap_or_default();
+        let pick_code = json_str(item, &["pick_code", "pickcode", "pc"]).unwrap_or_default();
+        let sha1 = json_str(item, &["sha1", "sha"]).unwrap_or_default();
+        let size = json_i64(item, &["size_byte", "file_size", "size", "s"]).unwrap_or(0);
+        let parent_id = json_str(item, &["parent_id", "pid", "cid"]).unwrap_or_else(|| "0".into());
+        Ok(VfsFile {
+            id,
+            parent_id,
+            name,
+            path: String::new(),
+            size,
+            is_dir,
+            pick_code,
+            sha1,
+            ..Default::default()
+        })
     }
 
     /// Single-request directory stats & ancestor path chain (`GET /category/get`).
@@ -705,13 +876,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let mut parents = Vec::new();
         if let Some(arr) = json.get("paths").and_then(Value::as_array) {
@@ -742,13 +910,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let name = json_str(&json, &["file_name", "name"]).unwrap_or_default();
         let mut parent_id = String::from("0");
@@ -802,13 +967,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let raw_list = json
             .get("data")
@@ -820,12 +982,13 @@ impl Pan115Client {
 
         let mut events = Vec::with_capacity(raw_list.len());
         for item in raw_list {
+            let raw_name = json_str(&item, &["file_name"]).unwrap_or_default();
             events.push(BehaviorEvent {
                 id: json_i64(&item, &["id"]).unwrap_or(0),
                 event_type: json_i64(&item, &["type"]).unwrap_or(0) as i32,
                 file_id: json_str(&item, &["file_id"]).unwrap_or_default(),
                 parent_id: json_str(&item, &["parent_id"]).unwrap_or_default(),
-                file_name: json_str(&item, &["file_name"]).unwrap_or_default(),
+                file_name: unescape_html_entities(&raw_name),
                 pick_code: json_str(&item, &["pick_code"]).unwrap_or_default(),
                 sha1: json_str(&item, &["sha1"]).unwrap_or_default(),
                 update_time: json_i64(&item, &["update_time"]).unwrap_or(0),
@@ -868,13 +1031,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         Ok(json
             .get("data")
             .and_then(Value::as_array)
@@ -950,13 +1110,11 @@ impl Pan115Client {
             .form(form)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let _ = Self::parse_checked_json(status, &body)?;
+        Ok(())
     }
 
     // ---- Share & Offline Operations ----
@@ -989,13 +1147,10 @@ impl Pan115Client {
             ])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let list = json
             .get("data")
             .and_then(|d| d.get("list"))
@@ -1048,13 +1203,11 @@ impl Pan115Client {
             ])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let _ = Self::parse_checked_json(status, &body)?;
+        Ok(())
     }
 
     pub async fn list_offline_tasks(&self, page: u64) -> Result<Vec<OfflineTaskItem>> {
@@ -1066,13 +1219,10 @@ impl Pan115Client {
             .query(&[("page", page.to_string())])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
         let tasks = json
             .get("tasks")
             .and_then(Value::as_array)
@@ -1093,11 +1243,8 @@ impl Pan115Client {
             .collect())
     }
 
-    pub async fn add_offline_uris(&self, uris: &[String], save_dir_id: &str) -> Result<Vec<String>> {
-        if uris.is_empty() {
-            return Ok(Vec::new());
-        }
-        let user_id = self.ensure_user_id().await?;
+    /// Fetch offline `(sign, time)` token from `GET /?ct=offline&ac=space`.
+    pub async fn fetch_offline_space(&self) -> Result<(String, String)> {
         let mut space_headers = self.auth_headers(None)?;
         space_headers.insert(REFERER, HeaderValue::from_static("https://115.com/"));
         let space_resp = self
@@ -1107,13 +1254,10 @@ impl Pan115Client {
             .query(&[("_", now_millis().to_string())])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let space_status = space_resp.status().as_u16();
-        let space_json: Value = space_resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(space_status, &space_json)?;
+        let space_body = space_resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let space_json = Self::parse_checked_json(space_status, &space_body)?;
 
         let sign = json_str(&space_json, &["sign"]).unwrap_or_default();
         let time_val = json_str(&space_json, &["time"]).unwrap_or_default();
@@ -1123,7 +1267,21 @@ impl Pan115Client {
                 message: "115 offline space response missing sign/time".into(),
             });
         }
+        Ok((sign, time_val))
+    }
 
+    /// Submit single or batched offline URIs using an already-fetched `(user_id, sign, time)`.
+    pub async fn submit_offline_uris_with_sign(
+        &self,
+        user_id: i64,
+        sign: &str,
+        time_val: &str,
+        uris: &[String],
+        save_dir_id: &str,
+    ) -> Result<Vec<String>> {
+        if uris.is_empty() {
+            return Ok(Vec::new());
+        }
         let wp_path_id = if save_dir_id.trim().is_empty() {
             "0"
         } else {
@@ -1132,12 +1290,12 @@ impl Pan115Client {
         let mut form = vec![
             ("wp_path_id".to_owned(), wp_path_id.to_owned()),
             ("uid".to_owned(), user_id.to_string()),
-            ("sign".to_owned(), sign),
-            ("time".to_owned(), time_val),
+            ("sign".to_owned(), sign.to_owned()),
+            ("time".to_owned(), time_val.to_owned()),
+            ("savepath".to_owned(), String::new()),
         ];
         let endpoint = if uris.len() == 1 {
             form.push(("url".to_owned(), uris[0].clone()));
-            form.push(("savepath".to_owned(), String::new()));
             API_OFFLINE_ADD_SINGLE
         } else {
             for (i, u) in uris.iter().enumerate() {
@@ -1155,26 +1313,52 @@ impl Pan115Client {
             .form(&form)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let mut hashes = Vec::new();
         if let Some(h) = json_str(&json, &["info_hash"]) {
             hashes.push(h);
         }
         if let Some(arr) = json.get("result").and_then(Value::as_array) {
+            let mut failed_msgs = Vec::new();
             for item in arr {
+                let item_ok = item
+                    .get("state")
+                    .map(|v| match v {
+                        Value::Bool(b) => *b,
+                        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                        _ => true,
+                    })
+                    .unwrap_or(true);
                 if let Some(h) = json_str(item, &["info_hash"]) {
                     hashes.push(h);
+                } else if !item_ok {
+                    let msg = json_str(item, &["error_msg", "msg", "error"])
+                        .unwrap_or_else(|| "offline item rejected".into());
+                    failed_msgs.push(msg);
                 }
+            }
+            if hashes.is_empty() && !failed_msgs.is_empty() {
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: failed_msgs.join("; "),
+                });
             }
         }
         Ok(hashes)
+    }
+
+    pub async fn add_offline_uris(&self, uris: &[String], save_dir_id: &str) -> Result<Vec<String>> {
+        if uris.is_empty() {
+            return Ok(Vec::new());
+        }
+        let user_id = self.ensure_user_id().await?;
+        let (sign, time_val) = self.fetch_offline_space().await?;
+        self.submit_offline_uris_with_sign(user_id, &sign, &time_val, uris, save_dir_id)
+            .await
     }
 
     // ---- 302 Direct Download URL Resolution (m115 encrypted) ----
@@ -1201,14 +1385,11 @@ impl Pan115Client {
             .form(&[("data", encoded)])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let response_cookie = extract_set_cookie_header(resp.headers());
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let encoded_data = json
             .get("data")
@@ -1278,14 +1459,11 @@ impl Pan115Client {
             .form(&[("data", encoded)])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let response_cookie = extract_set_cookie_header(resp.headers());
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let encoded_data = json
             .get("data")
@@ -1316,24 +1494,35 @@ impl Pan115Client {
         })
     }
 
+    /// Compute 115 Android daily points sign-in token: `SHA1("<uid>-Points_Sign@#115-<ts>")`.
+    pub fn build_points_sign_token(user_id: i64, ts: i64) -> String {
+        let raw = format!("{user_id}-Points_Sign@#115-{ts}");
+        hex::encode(Sha1::digest(raw.as_bytes()))
+    }
+
     /// Perform real 115 daily points check-in (`POST proapi.115.com/android/2.0/user/points_sign`).
     pub async fn points_sign_in(&self) -> Result<Value> {
-        let headers = self.auth_headers(Some(UA_115_DISK))?;
+        let user_id = self.ensure_user_id().await?;
+        if user_id <= 0 {
+            return Err(HexError::Auth("115 points sign-in requires valid numeric UID".into()));
+        }
+        let ts = now_secs();
+        let token = Self::build_points_sign_token(user_id, ts);
+        let ts_str = ts.to_string();
+        let mut headers = self.auth_headers(Some(UA_115_DISK))?;
+        headers.insert(ORIGIN, HeaderValue::from_static("https://proapi.115.com"));
+        headers.insert(REFERER, HeaderValue::from_static("https://proapi.115.com/"));
         let resp = self
             .http
             .post(API_POINTS_SIGN_IN)
             .headers(headers)
-            .form(&[("token", "sign_in")])
+            .form(&[("token", token.as_str()), ("token_time", ts_str.as_str())])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
-        Ok(json)
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        Self::parse_checked_json(status, &body)
     }
 
     // ---- Upload (Rapid SHA-1 + Range Challenge + Aliyun OSS PutObject / Multipart) ----
@@ -1352,13 +1541,10 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_http_and_json_status(status, &json)?;
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
 
         let user_id = json_i64(&json, &["user_id"]).unwrap_or(0);
         let user_key = json_str(&json, &["userkey"]).unwrap_or_default();
@@ -1375,10 +1561,14 @@ impl Pan115Client {
         Ok((user_id, user_key, size_limit))
     }
 
-    async fn ensure_user_id(&self) -> Result<i64> {
+    pub async fn ensure_user_id(&self) -> Result<i64> {
         let existing = self.upload_meta.read().user_id;
         if existing > 0 {
             return Ok(existing);
+        }
+        if let Some(uid) = self.cred.read().as_ref().and_then(Credential::numeric_user_id) {
+            self.upload_meta.write().user_id = uid;
+            return Ok(uid);
         }
         let info = self.get_user().await?;
         Ok(info.user_id)
@@ -1392,19 +1582,11 @@ impl Pan115Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        if status >= 400 {
-            return Err(HexError::Upstream {
-                code: status as i64,
-                message: format!("115 gettoken HTTP {status}"),
-            });
-        }
-        let access_key_id = json_str(&json, &["AccessKeyId"]).unwrap_or_default();
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = Self::parse_checked_json(status, &body)?;
+        let access_key_id = json_str(&json, &["AccessKeyId", "AccessKeyID"]).unwrap_or_default();
         let access_key_secret = json_str(&json, &["AccessKeySecret"]).unwrap_or_default();
         let security_token = json_str(&json, &["SecurityToken"]).unwrap_or_default();
         if access_key_id.is_empty() || access_key_secret.is_empty() {
@@ -1519,22 +1701,15 @@ impl Pan115Client {
             .body(encrypted_body)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let raw_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
-        if status >= 400 {
-            return Err(HexError::Upstream {
-                code: status as i64,
-                message: format!("initupload HTTP {status}"),
-            });
-        }
+        let raw_bytes = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        Self::check_raw_http_status(status, &raw_bytes)?;
 
         let decrypted = cipher.decrypt(&raw_bytes)?;
         let json: Value = serde_json::from_slice(&decrypted)
             .map_err(|e| HexError::Serialization(e.to_string()))?;
+        Self::check_upload_init_status(&json)?;
 
         let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
         let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
@@ -1624,22 +1799,15 @@ impl Pan115Client {
                 .body(encrypted_body)
                 .send()
                 .await
-                .map_err(|e| HexError::Network(e.to_string()))?;
+                .map_err(Self::map_reqwest_err)?;
             let status = resp.status().as_u16();
-            let raw_bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| HexError::Network(e.to_string()))?;
-            if status >= 400 {
-                return Err(HexError::Upstream {
-                    code: status as i64,
-                    message: format!("initupload HTTP {status}"),
-                });
-            }
+            let raw_bytes = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            Self::check_raw_http_status(status, &raw_bytes)?;
 
             let decrypted = cipher.decrypt(&raw_bytes)?;
             let json: Value = serde_json::from_slice(&decrypted)
                 .map_err(|e| HexError::Serialization(e.to_string()))?;
+            Self::check_upload_init_status(&json)?;
 
             let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
             let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
@@ -1780,6 +1948,52 @@ impl Pan115Client {
             pick_code: None,
         })
     }
+
+    fn check_upload_init_status(json: &Value) -> Result<()> {
+        let code = json_i64(json, &["statuscode", "errno", "errcode"]).unwrap_or(0);
+        let msg = json_str(json, &["statusmsg", "message", "msg"]).unwrap_or_default();
+        if !msg.is_empty() {
+            if Self::is_rate_limit_message(&msg) {
+                return Err(HexError::RateLimited(format!(
+                    "115 initupload rate limited ({code}): {msg}"
+                )));
+            }
+            if Self::is_risk_message(&msg) {
+                return Err(HexError::RiskBlocked(format!(
+                    "115 initupload risk blocked ({code}): {msg}"
+                )));
+            }
+        }
+        if matches!(code, 405 | 429 | 911) {
+            return Err(HexError::RiskBlocked(format!(
+                "115 initupload risk/rate error ({code}): {msg}"
+            )));
+        }
+        if matches!(
+            code,
+            99 | 990001 | 40101017 | 40101030 | 40101032 | 40101035 | 40101037 | 40101038
+        ) {
+            return Err(HexError::Auth(format!(
+                "115 initupload auth error ({code}): {msg}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn unescape_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
 }
 
 fn extract_set_cookie_header(headers: &HeaderMap) -> Option<String> {
@@ -1902,5 +2116,51 @@ mod tests {
             "30.5.1",
         );
         assert_eq!(tok.len(), 32);
+    }
+
+    #[test]
+    fn html_405_429_and_waf_pages_are_classified_before_json_parsing() {
+        let waf_html = b"<!DOCTYPE html><html><title>405</title><body>errors.aliyun.com</body></html>";
+        assert!(matches!(
+            Pan115Client::parse_checked_json(405, waf_html),
+            Err(HexError::RateLimited(_))
+        ));
+        assert!(matches!(
+            Pan115Client::parse_checked_json(429, b"<html>too many requests</html>"),
+            Err(HexError::RateLimited(_))
+        ));
+        assert!(matches!(
+            Pan115Client::parse_checked_json(200, waf_html),
+            Err(HexError::RiskBlocked(_))
+        ));
+        let chinese_rate = br#"{"state":false,"errno":0,"error":"\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5"}"#;
+        assert!(matches!(
+            Pan115Client::parse_checked_json(200, chinese_rate),
+            Err(HexError::RateLimited(_))
+        ));
+        // 990002 is parameter error, NOT RiskBlocked
+        let param_err = br#"{"state":false,"errno":990002,"error":"invalid param"}"#;
+        assert!(matches!(
+            Pan115Client::parse_checked_json(200, param_err),
+            Err(HexError::Upstream { code: 990002, .. })
+        ));
+        // 40101035 is kickout Auth error
+        let kickout = br#"{"state":false,"errno":40101035,"error":"kicked"}"#;
+        assert!(matches!(
+            Pan115Client::parse_checked_json(200, kickout),
+            Err(HexError::Auth(_))
+        ));
+    }
+
+    #[test]
+    fn points_sign_token_matches_go_sha1_format_and_html_unescape_works() {
+        let tok = Pan115Client::build_points_sign_token(123456, 1700000000);
+        let expected = hex::encode(Sha1::digest(b"123456-Points_Sign@#115-1700000000"));
+        assert_eq!(tok, expected);
+        assert_eq!(tok.len(), 40);
+        assert_eq!(
+            unescape_html_entities("Tom &amp; Jerry &#39;2025&#39;.mkv"),
+            "Tom & Jerry '2025'.mkv"
+        );
     }
 }

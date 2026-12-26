@@ -18,6 +18,11 @@ use crate::sdk::UA_115_DISK;
 
 pub const PICKCODE_REF_PREFIX: &str = "pickcode:";
 pub const DEFAULT_INSTANT_TARGET_DIR: &str = "Hexgate秒传缓存";
+const MAX_REDIRECT_CACHE_ENTRIES: usize = 4096;
+const MAX_SOURCE_INFO_CACHE_ENTRIES: usize = 4096;
+const SOURCE_INFO_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_SOURCE_DL_CACHE_ENTRIES: usize = 2048;
+const SOURCE_DL_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
 
 /// Outcome of a cross-account rapid upload attempt.
 #[derive(Debug, Clone)]
@@ -146,6 +151,8 @@ pub struct InstantTransferManager {
     guest_last_used: Arc<Mutex<HashMap<String, Instant>>>,
     active_playback: Arc<DashMap<String, Instant>>,
     redirect_cache: Arc<DashMap<String, CachedInstantRedirect>>,
+    source_info_cache: Arc<DashMap<String, (VfsFile, Instant)>>,
+    source_dl_cache: Arc<DashMap<String, (DownloadInfo, Instant)>>,
     inflight: Arc<DashMap<String, (u64, InstantInflightSender)>>,
     inflight_gen: Arc<std::sync::atomic::AtomicU64>,
     target_dir: Arc<Mutex<String>>,
@@ -172,6 +179,8 @@ impl InstantTransferManager {
             guest_last_used: Arc::new(Mutex::new(HashMap::new())),
             active_playback: Arc::new(DashMap::new()),
             redirect_cache: Arc::new(DashMap::new()),
+            source_info_cache: Arc::new(DashMap::new()),
+            source_dl_cache: Arc::new(DashMap::new()),
             inflight: Arc::new(DashMap::new()),
             inflight_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             target_dir: Arc::new(Mutex::new(target_dir)),
@@ -204,6 +213,115 @@ impl InstantTransferManager {
 
     pub fn invalidate_cache(&self) {
         self.redirect_cache.clear();
+        self.source_info_cache.clear();
+        self.source_dl_cache.clear();
+    }
+
+    pub fn get_cached_source_download(&self, key: &str) -> Option<DownloadInfo> {
+        let now = Instant::now();
+        if let Some(entry) = self.source_dl_cache.get(key) {
+            if now < entry.value().1 {
+                return Some(entry.value().0.clone());
+            }
+            drop(entry);
+            self.source_dl_cache.remove(key);
+        }
+        None
+    }
+
+    pub fn put_cached_source_download(&self, key: String, info: DownloadInfo, ttl: Duration) {
+        let now = Instant::now();
+        let capped_ttl = ttl.min(SOURCE_DL_CACHE_MAX_TTL).max(Duration::from_secs(10));
+        if self.source_dl_cache.len() >= MAX_SOURCE_DL_CACHE_ENTRIES {
+            self.source_dl_cache.retain(|_, v| now < v.1);
+            if self.source_dl_cache.len() >= MAX_SOURCE_DL_CACHE_ENTRIES {
+                let mut entries: Vec<(String, Instant)> = self
+                    .source_dl_cache
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().1))
+                    .collect();
+                entries.sort_by_key(|(_, exp)| *exp);
+                for (k, _) in entries.into_iter().take(MAX_SOURCE_DL_CACHE_ENTRIES / 4) {
+                    self.source_dl_cache.remove(&k);
+                }
+            }
+        }
+        self.source_dl_cache
+            .insert(key, (info, now + capped_ttl));
+    }
+
+    async fn get_source_file_info<A: InstantTransferAdapter + ?Sized>(
+        &self,
+        adapter: &A,
+        source_account: &str,
+        source_path: &str,
+        force_refresh: bool,
+    ) -> Result<VfsFile> {
+        let key = format!("{}|{}", source_account.trim(), normalize_source_ref(source_path));
+        let now = Instant::now();
+        if !force_refresh
+            && let Some(entry) = self.source_info_cache.get(&key)
+        {
+            if now < entry.value().1 {
+                return Ok(entry.value().0.clone());
+            }
+            drop(entry);
+            self.source_info_cache.remove(&key);
+        }
+        let info = adapter
+            .get_file_info(source_account, source_path)
+            .await
+            .map_err(|e| {
+                if e.is_rate_limited_or_risk() || e.is_auth() {
+                    e
+                } else {
+                    HexError::Other(format!("get source file info failed: {e}"))
+                }
+            })?;
+        if info.size > 0 && !info.sha1.trim().is_empty() {
+            if self.source_info_cache.len() >= MAX_SOURCE_INFO_CACHE_ENTRIES {
+                self.source_info_cache.retain(|_, v| now < v.1);
+                if self.source_info_cache.len() >= MAX_SOURCE_INFO_CACHE_ENTRIES {
+                    let mut entries: Vec<(String, Instant)> = self
+                        .source_info_cache
+                        .iter()
+                        .map(|e| (e.key().clone(), e.value().1))
+                        .collect();
+                    entries.sort_by_key(|(_, exp)| *exp);
+                    for (k, _) in entries.into_iter().take(MAX_SOURCE_INFO_CACHE_ENTRIES / 4) {
+                        self.source_info_cache.remove(&k);
+                    }
+                }
+            }
+            self.source_info_cache
+                .insert(key, (info.clone(), Instant::now() + SOURCE_INFO_CACHE_TTL));
+        }
+        Ok(info)
+    }
+
+    fn insert_redirect_cache(&self, key: String, result: InstantTransferResult, ttl: Duration) {
+        let now = Instant::now();
+        if self.redirect_cache.len() >= MAX_REDIRECT_CACHE_ENTRIES {
+            self.redirect_cache.retain(|_, v| now < v.expires_at);
+            if self.redirect_cache.len() >= MAX_REDIRECT_CACHE_ENTRIES {
+                let mut entries: Vec<(String, Instant)> = self
+                    .redirect_cache
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().expires_at))
+                    .collect();
+                entries.sort_by_key(|(_, exp)| *exp);
+                for (k, _) in entries.into_iter().take(MAX_REDIRECT_CACHE_ENTRIES / 4) {
+                    self.redirect_cache.remove(&k);
+                }
+            }
+        }
+        self.redirect_cache.insert(
+            key,
+            CachedInstantRedirect {
+                result,
+                expires_at: now + ttl,
+            },
+        );
     }
 
     pub fn stats(&self) -> InstantTransferStats {
@@ -294,6 +412,10 @@ impl InstantTransferManager {
 
     /// Resolve a 302 redirect URL by rapid-transferring the source file into a guest account,
     /// handling `status=7` Range SHA-1 callbacks and singleflight coalescing automatically.
+    ///
+    /// Fast path: checks `redirect_cache` keyed by `(source_account, source_path, guest_key, ua)`
+    /// BEFORE issuing any upstream `get_file_info` call, so warm hits trigger 0 upstream requests.
+    /// Cold misses coalesce `get_file_info` + rapid-upload + `get_download_info` inside singleflight.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_redirect<A: InstantTransferAdapter + ?Sized>(
         &self,
@@ -314,31 +436,10 @@ impl InstantTransferManager {
             ));
         }
 
-        let source_file = adapter
-            .get_file_info(source_account, source_path)
-            .await
-            .map_err(|e| HexError::Other(format!("get source file info failed: {e}")))?;
-        if source_file.size <= 0 || source_file.sha1.trim().is_empty() {
-            return Err(HexError::InvalidInput(
-                "source file metadata incomplete (size/sha1 required for instant transfer)".into(),
-            ));
-        }
-        let filename = if !filename_override.trim().is_empty() {
-            filename_override.trim().to_owned()
-        } else {
-            source_file.name.clone()
-        };
-        if filename.is_empty() {
-            return Err(HexError::InvalidInput(
-                "source file filename is empty".into(),
-            ));
-        }
-
-        let target_dir = self.target_dir.lock().clone();
-
         // Fast path: check in-memory redirect cache across all candidate guests in priority
-        // order before performing any upstream rapid-upload network call.
+        // order BEFORE touching `adapter.get_file_info` (0 upstream calls on warm cache hits!).
         if !force_refresh {
+            let now = Instant::now();
             for guest in target_guests {
                 if guest.name.trim().is_empty() {
                     continue;
@@ -348,24 +449,26 @@ impl InstantTransferManager {
                 } else {
                     &guest.account_key
                 };
-                let cache_key = instant_redirect_cache_key(
+                let cache_key = instant_redirect_cache_key_by_path(
+                    source_account,
                     source_path,
-                    source_file.size,
-                    &source_file.sha1,
                     state_key,
                     user_agent,
                 );
                 if let Some(cached) = self.redirect_cache.get(&cache_key)
-                    && Instant::now() < cached.expires_at && !cached.result.target_url.is_empty() {
-                        let mut hit = cached.result.clone();
-                        hit.cache_hit = true;
-                        hit.trace = "instant cache hit".into();
-                        self.mark_account_playing(&guest.name);
-                        return Ok(hit);
-                    }
+                    && now < cached.expires_at
+                    && !cached.result.target_url.is_empty()
+                {
+                    let mut hit = cached.result.clone();
+                    hit.cache_hit = true;
+                    hit.trace = "instant cache hit".into();
+                    self.mark_account_playing(&guest.name);
+                    return Ok(hit);
+                }
             }
         }
 
+        let target_dir = self.target_dir.lock().clone();
         let mut failures = Vec::new();
 
         for guest in target_guests {
@@ -377,23 +480,24 @@ impl InstantTransferManager {
             } else {
                 &guest.account_key
             };
-            let cache_key = instant_redirect_cache_key(
+            let cache_key = instant_redirect_cache_key_by_path(
+                source_account,
                 source_path,
-                source_file.size,
-                &source_file.sha1,
                 state_key,
                 user_agent,
             );
 
             if !force_refresh
                 && let Some(cached) = self.redirect_cache.get(&cache_key)
-                    && Instant::now() < cached.expires_at && !cached.result.target_url.is_empty() {
-                        let mut hit = cached.result.clone();
-                        hit.cache_hit = true;
-                        hit.trace = "instant cache hit".into();
-                        self.mark_account_playing(&guest.name);
-                        return Ok(hit);
-                    }
+                && Instant::now() < cached.expires_at
+                && !cached.result.target_url.is_empty()
+            {
+                let mut hit = cached.result.clone();
+                hit.cache_hit = true;
+                hit.trace = "instant cache hit".into();
+                self.mark_account_playing(&guest.name);
+                return Ok(hit);
+            }
 
             let flight_key = if force_refresh {
                 format!("force|{cache_key}")
@@ -439,6 +543,38 @@ impl InstantTransferManager {
                 key: flight_key.clone(),
                 gen_id,
             };
+
+            // Fetch source metadata INSIDE singleflight + 5m cache so concurrent cold misses
+            // execute at most 1 upstream `get_file_info` call.
+            let source_file = match self
+                .get_source_file_info(adapter, source_account, source_path, force_refresh)
+                .await
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = tx.send(Err(msg));
+                    return Err(err);
+                }
+            };
+            if source_file.size <= 0 || source_file.sha1.trim().is_empty() {
+                let err = HexError::InvalidInput(
+                    "source file metadata incomplete (size/sha1 required for instant transfer)"
+                        .into(),
+                );
+                let _ = tx.send(Err(err.to_string()));
+                return Err(err);
+            }
+            let filename = if !filename_override.trim().is_empty() {
+                filename_override.trim().to_owned()
+            } else {
+                source_file.name.clone()
+            };
+            if filename.is_empty() {
+                let err = HexError::InvalidInput("source file filename is empty".into());
+                let _ = tx.send(Err(err.to_string()));
+                return Err(err);
+            }
 
             let attempt = self
                 .resolve_for_single_guest(
@@ -561,14 +697,16 @@ impl InstantTransferManager {
             cache_hit: false,
         };
 
-        self.redirect_cache.insert(
-            cache_key.to_owned(),
-            CachedInstantRedirect {
-                result: res.clone(),
-                expires_at: Instant::now() + ttl,
-            },
-        );
+        self.insert_redirect_cache(cache_key.to_owned(), res.clone(), ttl);
         Ok(res)
+    }
+}
+
+fn normalize_source_ref(source_path: &str) -> String {
+    if let Some(pc) = cut_pickcode_ref(source_path) {
+        format!("{PICKCODE_REF_PREFIX}{pc}")
+    } else {
+        clean_115_path(source_path)
     }
 }
 
@@ -578,6 +716,21 @@ pub fn cut_pickcode_ref(input: &str) -> Option<&str> {
         .strip_prefix(PICKCODE_REF_PREFIX)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+pub fn instant_redirect_cache_key_by_path(
+    source_account: &str,
+    source_path: &str,
+    target_state_key: &str,
+    user_agent: &str,
+) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        source_account.trim(),
+        normalize_source_ref(source_path),
+        target_state_key.trim(),
+        user_agent.trim()
+    )
 }
 
 pub fn instant_redirect_cache_key(
@@ -685,6 +838,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockInstantAdapter {
+        get_info_calls: AtomicUsize,
         range_challenges: AtomicUsize,
         rapid_calls: AtomicUsize,
         fail_guest: Option<String>,
@@ -693,6 +847,7 @@ mod tests {
     #[async_trait]
     impl InstantTransferAdapter for MockInstantAdapter {
         async fn get_file_info(&self, _account_name: &str, path: &str) -> Result<VfsFile> {
+            self.get_info_calls.fetch_add(1, Ordering::SeqCst);
             Ok(VfsFile {
                 id: "src_1".into(),
                 name: "Episode01.mkv".into(),
@@ -796,6 +951,7 @@ mod tests {
     async fn handles_status7_range_challenge_failover_and_caching() {
         let mgr = InstantTransferManager::default();
         let adapter = MockInstantAdapter {
+            get_info_calls: AtomicUsize::new(0),
             range_challenges: AtomicUsize::new(0),
             rapid_calls: AtomicUsize::new(0),
             fail_guest: Some("guest_bad".into()),
@@ -821,16 +977,18 @@ mod tests {
             .unwrap();
         assert_eq!(first.account_name, "guest_ok");
         assert!(!first.cache_hit);
+        assert_eq!(adapter.get_info_calls.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.range_challenges.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.rapid_calls.load(Ordering::SeqCst), 3); // 1 fail + 1 status7 + 1 retry
 
-        // Second call hits instant cache with 0 extra rapid calls.
+        // Second call hits instant cache with 0 extra get_file_info AND 0 extra rapid calls!
         let second = mgr
             .resolve_redirect(&adapter, "main", &guests, "/Shows/Episode01.mkv", "", "Infuse", false)
             .await
             .unwrap();
         assert!(second.cache_hit);
         assert_eq!(second.target_url, first.target_url);
+        assert_eq!(adapter.get_info_calls.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.rapid_calls.load(Ordering::SeqCst), 3);
     }
 }

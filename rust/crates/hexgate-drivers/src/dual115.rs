@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hexgate_core::{
-    BehaviorEvent, DownloadInfo, Result, SpaceInfo, StorageDriver, UploadOutcome, VfsFile, VfsKind,
+    BehaviorEvent, DownloadInfo, RequestPriority, Result, SpaceInfo, StorageDriver, UploadOutcome,
+    VfsFile, VfsKind,
 };
 use hexgate_p115::{Driver115, Open115Client};
 
@@ -51,8 +52,24 @@ impl StorageDriver for DualDriver115 {
         self.cookie_driver.get_dir_by_path(path).await
     }
 
+    async fn get_dir_by_path_with_priority(
+        &self,
+        path: &str,
+        priority: RequestPriority,
+    ) -> Result<VfsFile> {
+        self.cookie_driver
+            .get_dir_by_path_with_priority(path, priority)
+            .await
+    }
+
     async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
         self.cookie_driver.list_dir(dir_id).await
+    }
+
+    async fn search_file_in_dir(&self, parent_dir_id: &str, name: &str) -> Result<Option<VfsFile>> {
+        self.cookie_driver
+            .search_file_in_dir(parent_dir_id, name)
+            .await
     }
 
     async fn list_flat_tree(
@@ -66,8 +83,30 @@ impl StorageDriver for DualDriver115 {
             .await
     }
 
+    async fn list_flat_tree_with_dirs(
+        &self,
+        dir_id: &str,
+        root_path: &str,
+        file_type: Option<u8>,
+    ) -> Result<(Vec<VfsFile>, HashMap<String, String>)> {
+        self.cookie_driver
+            .list_flat_tree_with_dirs(dir_id, root_path, file_type)
+            .await
+    }
+
     async fn resolve_download(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo> {
         self.cookie_driver.resolve_download(pick_code, user_agent).await
+    }
+
+    async fn resolve_download_with_priority(
+        &self,
+        pick_code: &str,
+        user_agent: &str,
+        priority: RequestPriority,
+    ) -> Result<DownloadInfo> {
+        self.cookie_driver
+            .resolve_download_with_priority(pick_code, user_agent, priority)
+            .await
     }
 
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
@@ -78,12 +117,66 @@ impl StorageDriver for DualDriver115 {
         self.cookie_driver.move_files(dst_dir_id, file_ids).await
     }
 
+    async fn copy_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+        self.cookie_driver.copy_files(dst_dir_id, file_ids).await
+    }
+
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
         self.cookie_driver.batch_rename(renames).await
     }
 
     async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
         self.cookie_driver.delete_files(file_ids).await
+    }
+
+    async fn list_share_files(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        cid: &str,
+    ) -> Result<Vec<VfsFile>> {
+        self.cookie_driver
+            .list_share_files(share_code, receive_code, cid)
+            .await
+    }
+
+    async fn receive_share(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        target_dir_id: &str,
+    ) -> Result<()> {
+        self.cookie_driver
+            .receive_share(share_code, receive_code, target_dir_id)
+            .await
+    }
+
+    async fn receive_share_selective(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        target_dir_id: &str,
+        file_ids: Option<&[String]>,
+    ) -> Result<()> {
+        self.cookie_driver
+            .receive_share_selective(share_code, receive_code, target_dir_id, file_ids)
+            .await
+    }
+
+    async fn add_offline_download(&self, url: &str, target_dir_id: &str) -> Result<String> {
+        self.cookie_driver
+            .add_offline_download(url, target_dir_id)
+            .await
+    }
+
+    async fn add_offline_downloads(
+        &self,
+        urls: &[String],
+        target_dir_id: &str,
+    ) -> Result<Vec<String>> {
+        self.cookie_driver
+            .add_offline_downloads(urls, target_dir_id)
+            .await
     }
 
     async fn upload_file(

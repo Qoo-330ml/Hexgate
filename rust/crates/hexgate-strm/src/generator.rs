@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt};
+use hexgate_core::budget::RequestPriority;
 use hexgate_core::{
     build_ext_set, normalize_cloud_path, safe_output_path, strip_path_prefix, EventBus, HexError,
     Result, StorageDriver, StrmConfig, StrmTaskConfig, VfsFile,
@@ -12,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tracing::{info, warn};
 
-use crate::baseline::{save_baseline_snapshot, BaselineSnapshot, ObservedFile};
+use crate::baseline::{
+    load_baseline_snapshot, save_baseline_snapshot, BaselineFileEntry, BaselineSnapshot,
+    ObservedFile,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StrmRunReport {
@@ -104,8 +108,11 @@ impl StrmGenerator {
         } else {
             None
         };
-        let files = match driver.list_flat_tree(&root_dir.id, &root_path, file_type).await {
-            Ok(f) => f,
+        let (files, mut dir_map) = match driver
+            .list_flat_tree_with_dirs(&root_dir.id, &root_path, file_type)
+            .await
+        {
+            Ok(res) => res,
             Err(e) => {
                 let msg = format!("list_flat_tree {root_path} failed: {e}");
                 let _ = self
@@ -115,6 +122,9 @@ impl StrmGenerator {
                 return Err(e);
             }
         };
+        dir_map
+            .entry(root_dir.id.clone())
+            .or_insert_with(|| root_path.clone());
 
         report.total_remote_files = files.len();
         let output_root = PathBuf::from(&task.output_dir);
@@ -134,13 +144,17 @@ impl StrmGenerator {
                 .await?;
         }
 
-        // 2. Partition into STRM targets and optional metadata sidecars
+        // 2. Partition into STRM targets and optional metadata sidecars, and build incremental index
         let mut expected_strm_paths = HashSet::new();
         let mut strm_jobs: Vec<(PathBuf, String)> = Vec::new();
         let mut meta_jobs: Vec<(VfsFile, PathBuf)> = Vec::new();
+        let mut file_map: HashMap<String, BaselineFileEntry> = HashMap::with_capacity(files.len());
 
         for f in files {
             if f.is_dir {
+                if !f.id.is_empty() && !f.path.is_empty() {
+                    dir_map.entry(f.id.clone()).or_insert_with(|| f.path.clone());
+                }
                 continue;
             }
             let ext = Path::new(&f.name)
@@ -149,8 +163,23 @@ impl StrmGenerator {
                 .map(|e| format!(".{}", e.to_ascii_lowercase()))
                 .unwrap_or_default();
 
+            let is_media = strm_exts.contains(&ext);
+            if !f.id.is_empty() {
+                file_map.insert(
+                    f.id.clone(),
+                    BaselineFileEntry {
+                        path: f.path.clone(),
+                        pick_code: f.pick_code.clone(),
+                        name: f.name.clone(),
+                        size: f.size,
+                        sha1: f.sha1.clone(),
+                        is_media,
+                    },
+                );
+            }
+
             let stripped = strip_path_prefix(&f.path, task.strip_prefix);
-            if strm_exts.contains(&ext) {
+            if is_media {
                 let out_path = safe_output_path(&output_root, &stripped, Some(".strm"));
                 let content = render_strm_content(&f, global_cfg, task);
                 expected_strm_paths.insert(out_path.clone());
@@ -187,15 +216,17 @@ impl StrmGenerator {
             }
         }
 
-        // 4. Optional metadata downloads (paced at <= 1 QPS to avoid starving 302 playback)
+        // 4. Optional metadata downloads (paced at <= 1 QPS, Background priority, skip existing non-empty)
         if task.download_metadata && !meta_jobs.is_empty() {
             let mut last_dl_at: Option<tokio::time::Instant> = None;
             for (file, out_path) in meta_jobs {
                 if let Ok(meta) = fs::metadata(&out_path).await
-                    && meta.len() as i64 == file.size && file.size > 0 {
-                        report.metadata_skipped += 1;
-                        continue;
-                    }
+                    && meta.is_file()
+                    && meta.len() > 0
+                {
+                    report.metadata_skipped += 1;
+                    continue;
+                }
                 if let Some(prev) = last_dl_at {
                     let elapsed = prev.elapsed();
                     if elapsed < std::time::Duration::from_secs(1) {
@@ -267,11 +298,16 @@ impl StrmGenerator {
 
         let processed = (report.strm_written + report.strm_unchanged) as i64;
         if !task.name.trim().is_empty() {
+            let now_ts = chrono::Utc::now().timestamp();
             let snapshot = BaselineSnapshot {
                 task_key: task.name.clone(),
                 root_path: root_path.clone(),
-                cursor: chrono::Utc::now().timestamp().to_string(),
+                root_dir_id: root_dir.id.clone(),
+                cursor: now_ts.to_string(),
+                captured_at: now_ts,
                 files: report.observed_files.clone(),
+                dir_map,
+                file_map,
             };
             if let Err(e) = save_baseline_snapshot(
                 &self.store,
@@ -320,6 +356,244 @@ impl StrmGenerator {
         Ok(report)
     }
 
+    /// Generate or update a single `.strm` file (and upsert its `path -> pick_code` mapping)
+    /// without running a full cloud tree scan. Returns `Ok(true)` if the `.strm` file was written.
+    pub async fn apply_single_file(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        file: &VfsFile,
+        binding_generation: i64,
+    ) -> Result<bool> {
+        if file.is_dir || file.name.trim().is_empty() || file.path.trim().is_empty() {
+            return Ok(false);
+        }
+        let strm_exts = build_ext_set(&global_cfg.strm_exts);
+        let ext = Path::new(&file.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !strm_exts.contains(&ext) {
+            return Ok(false);
+        }
+
+        if !file.pick_code.is_empty() {
+            let _ = self
+                .store
+                .upsert_path_pickcodes_batch(
+                    &[(file.path.clone(), file.pick_code.clone())],
+                    binding_generation,
+                )
+                .await?;
+        }
+
+        let output_root = PathBuf::from(&task.output_dir);
+        fs::create_dir_all(&output_root).await?;
+        let stripped = strip_path_prefix(&file.path, task.strip_prefix);
+        let out_path = safe_output_path(&output_root, &stripped, Some(".strm"));
+        let content = render_strm_content(file, global_cfg, task);
+        write_strm_with_mode(&out_path, &content, self.skip_existing)
+            .await
+            .map_err(HexError::Other)
+    }
+
+    /// Safely remove a single `.strm` file corresponding to `cloud_path` (with canonical path
+    /// confinement inside `task.output_dir`). Returns `Ok(true)` if a file was deleted.
+    pub async fn remove_single_file(
+        &self,
+        task: &StrmTaskConfig,
+        cloud_path: &str,
+    ) -> Result<bool> {
+        let output_root = PathBuf::from(&task.output_dir);
+        if !fs::try_exists(&output_root).await.unwrap_or(false) {
+            return Ok(false);
+        }
+        let stripped = strip_path_prefix(cloud_path, task.strip_prefix);
+        let out_path = safe_output_path(&output_root, &stripped, Some(".strm"));
+        let Ok(meta) = fs::symlink_metadata(&out_path).await else {
+            return Ok(false);
+        };
+        if !meta.file_type().is_file() {
+            return Ok(false);
+        }
+        let canon_root =
+            std::fs::canonicalize(&output_root).unwrap_or_else(|_| output_root.clone());
+        let Ok(canon_p) = std::fs::canonicalize(&out_path) else {
+            return Ok(false);
+        };
+        if !canon_p.starts_with(&canon_root) || canon_p == canon_root {
+            warn!(path = %out_path.display(), "refusing to remove strm outside output_root");
+            return Ok(false);
+        }
+        fs::remove_file(&canon_p).await?;
+        Ok(true)
+    }
+
+    /// Targeted STRM refresh for a known set of newly organized/uploaded cloud paths without
+    /// scanning the entire library tree (replaces full `run_task` in post-organizer pipelines).
+    pub async fn apply_targeted_paths(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        cloud_paths: &[String],
+        binding_generation: i64,
+    ) -> Result<StrmRunReport> {
+        let mut report = StrmRunReport {
+            task_name: task.name.clone(),
+            ..Default::default()
+        };
+        let root_path = normalize_cloud_path(&task.path);
+        let strm_exts = build_ext_set(&global_cfg.strm_exts);
+        let mut dir_cache: HashMap<String, String> = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut updated_snapshot = if !task.name.trim().is_empty() {
+            load_baseline_snapshot(&self.store, &task.name)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let mut snap_dirty = false;
+
+        for raw in cloud_paths {
+            let norm = normalize_cloud_path(raw);
+            if norm.is_empty() || !seen.insert(norm.clone()) {
+                continue;
+            }
+            if root_path != "/"
+                && norm != root_path
+                && !norm.starts_with(&format!("{}/", root_path.trim_end_matches('/')))
+            {
+                continue;
+            }
+            let Some((parent_raw, file_name)) = norm.rsplit_once('/') else {
+                continue;
+            };
+            if file_name.is_empty() {
+                continue;
+            }
+            let ext = Path::new(file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if !strm_exts.contains(&ext) {
+                continue;
+            }
+            let parent_path = if parent_raw.is_empty() {
+                "/".to_owned()
+            } else {
+                parent_raw.to_owned()
+            };
+            let dir_id = if let Some(cached) = dir_cache.get(&parent_path) {
+                cached.clone()
+            } else {
+                match driver.get_dir_by_path(&parent_path).await {
+                    Ok(dir) => {
+                        dir_cache.insert(parent_path.clone(), dir.id.clone());
+                        if let Some(ref mut snap) = updated_snapshot {
+                            snap.dir_map.insert(dir.id.clone(), parent_path.clone());
+                            snap_dirty = true;
+                        }
+                        dir.id
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("resolve parent {parent_path}: {e}"));
+                        continue;
+                    }
+                }
+            };
+
+            let mut file = match driver.search_file_in_dir(&dir_id, file_name).await {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    report.errors.push(format!("targeted file not found: {norm}"));
+                    continue;
+                }
+                Err(e) => {
+                    report.errors.push(format!("lookup {norm}: {e}"));
+                    continue;
+                }
+            };
+            if file.path.is_empty() {
+                file.path = norm.clone();
+            }
+            report.total_remote_files += 1;
+            if !file.pick_code.is_empty() {
+                report.pickcodes_cached += 1;
+            }
+            match self
+                .apply_single_file(global_cfg, task, &file, binding_generation)
+                .await
+            {
+                Ok(true) => report.strm_written += 1,
+                Ok(false) => report.strm_unchanged += 1,
+                Err(e) => {
+                    report.errors.push(format!("write strm {norm}: {e}"));
+                    continue;
+                }
+            }
+            let obs = ObservedFile {
+                file_id: file.id.clone(),
+                path: file.path.clone(),
+                name: file.name.clone(),
+                size: file.size,
+                sha1: file.sha1.clone(),
+                pick_code: file.pick_code.clone(),
+            };
+            if let Some(ref mut snap) = updated_snapshot {
+                if !file.id.is_empty() {
+                    snap.file_map.insert(
+                        file.id.clone(),
+                        BaselineFileEntry {
+                            path: file.path.clone(),
+                            pick_code: file.pick_code.clone(),
+                            name: file.name.clone(),
+                            size: file.size,
+                            sha1: file.sha1.clone(),
+                            is_media: true,
+                        },
+                    );
+                }
+                snap.files.retain(|x| x.path != obs.path);
+                snap.files.push(obs.clone());
+                snap_dirty = true;
+            }
+            report.observed_files.push(obs);
+        }
+
+        if snap_dirty
+            && let Some(ref snap) = updated_snapshot
+            && let Err(e) = save_baseline_snapshot(
+                &self.store,
+                driver.account_name(),
+                &task.output_dir,
+                binding_generation,
+                &snap.root_dir_id,
+                snap,
+            )
+            .await
+        {
+            warn!(task = %task.name, error = %e, "failed to update baseline after targeted STRM refresh");
+        }
+
+        if report.strm_written > 0 {
+            self.events.publish(
+                "strm.completed",
+                serde_json::json!({
+                    "task_name": task.name,
+                    "created": report.strm_written,
+                    "deleted": 0,
+                    "targeted": true,
+                }),
+            );
+        }
+        Ok(report)
+    }
+
     async fn download_sidecar(
         &self,
         driver: &Arc<dyn StorageDriver>,
@@ -331,7 +605,11 @@ impl StrmGenerator {
             return Err(HexError::InvalidInput("missing pick_code for sidecar".into()));
         }
         let info = driver
-            .resolve_download(&file.pick_code, SIDECAR_USER_AGENT)
+            .resolve_download_with_priority(
+                &file.pick_code,
+                SIDECAR_USER_AGENT,
+                RequestPriority::Background,
+            )
             .await?;
         let mut req = self.http.get(&info.url);
         let has_ua = info

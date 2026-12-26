@@ -242,6 +242,34 @@ pub struct LuxIntegrationConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrmLifeEventsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_life_events_poll_secs")]
+    pub poll_interval_seconds: u64,
+}
+
+impl Default for StrmLifeEventsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_interval_seconds: default_life_events_poll_secs(),
+        }
+    }
+}
+
+impl StrmLifeEventsConfig {
+    pub fn effective_poll_interval_secs(&self) -> u64 {
+        let raw = if self.poll_interval_seconds == 0 {
+            default_life_events_poll_secs()
+        } else {
+            self.poll_interval_seconds
+        };
+        raw.clamp(60, 86_400)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrmConfig {
     #[serde(default = "default_strm_exts")]
     pub strm_exts: Vec<String>,
@@ -249,6 +277,8 @@ pub struct StrmConfig {
     pub metadata_exts: Vec<String>,
     #[serde(default)]
     pub redirect_host: String,
+    #[serde(default)]
+    pub life_events: StrmLifeEventsConfig,
     #[serde(default)]
     pub tasks: Vec<StrmTaskConfig>,
 }
@@ -259,6 +289,7 @@ impl Default for StrmConfig {
             strm_exts: default_strm_exts(),
             metadata_exts: default_metadata_exts(),
             redirect_host: String::new(),
+            life_events: StrmLifeEventsConfig::default(),
             tasks: Vec::new(),
         }
     }
@@ -793,6 +824,9 @@ fn default_lux_url() -> String {
 }
 fn default_strm_mode() -> String {
     "url".to_owned()
+}
+fn default_life_events_poll_secs() -> u64 {
+    1800
 }
 fn default_strm_format() -> String {
     "path".to_owned()

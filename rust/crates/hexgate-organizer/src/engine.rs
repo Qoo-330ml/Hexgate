@@ -14,6 +14,17 @@ use crate::parser::{parse_media_filename, MediaKind, ParsedMedia};
 use crate::template::render_target_path;
 use crate::tmdb::{TmdbClient, TmdbMatch};
 
+const BATCH_RENAME_CHUNK: usize = 100;
+
+fn is_fatal_cloud_err(err: &HexError) -> bool {
+    err.is_rate_limited_or_risk()
+        || err.is_auth()
+        || matches!(
+            err,
+            HexError::RateLimitCooldown { .. } | HexError::DailyBudgetExceeded { .. }
+        )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizePlanItem {
     pub file: VfsFile,
@@ -177,11 +188,14 @@ impl OrganizerEngine {
 
         // Execute safely:
         // 1. Detect duplicate target paths inside the batch so we never overwrite another item.
-        // 2. Rename BEFORE moving to avoid target-directory filename collisions.
-        // 3. For path-keyed drivers (Local/WebDAV), update the file ID after rename so the
+        // 2. Check existing remote target directory entries (cached per dir, 0 list_dir calls for
+        //    newly created dirs) to prevent silent overwrites of pre-existing remote files.
+        // 3. Rename BEFORE moving (chunked <= 100/call) to avoid target-directory collisions.
+        // 4. For path-keyed drivers (Local/WebDAV), update the file ID after rename so the
         //    subsequent move references the renamed path instead of failing with NotFound.
         let path_keyed_driver = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
         let mut dir_cache: HashMap<String, String> = HashMap::new();
+        let mut target_entries_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut failed_reasons: HashMap<String, String> = HashMap::new();
         let mut claimed_targets: HashSet<String> = HashSet::new();
         let mut prepared: Vec<(&OrganizePlanItem, String)> = Vec::new();
@@ -194,16 +208,61 @@ impl OrganizerEngine {
                 failed_reasons.insert(item.file.id.clone(), msg);
                 continue;
             }
-            let dst_dir_id = match ensure_cloud_dir(&driver, &mut dir_cache, &item.target_dir).await
+            let (dst_dir_id, newly_created) =
+                match ensure_cloud_dir(&driver, &mut dir_cache, &item.target_dir).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let msg = format!("mkdir {}: {e}", item.target_dir);
+                        report.errors.push(msg.clone());
+                        failed_reasons.insert(item.file.id.clone(), msg);
+                        continue;
+                    }
+                };
+
+            // Remote target conflict check (skip list_dir completely for brand-new folders).
+            if newly_created {
+                target_entries_cache.entry(dst_dir_id.clone()).or_default();
+            } else if !target_entries_cache.contains_key(&dst_dir_id) {
+                let mut map = HashMap::new();
+                match driver.list_dir(&dst_dir_id).await {
+                    Ok(entries) => {
+                        for e in entries {
+                            if !e.is_dir {
+                                map.insert(e.name.to_ascii_lowercase(), e.id);
+                            }
+                        }
+                    }
+                    Err(e) if is_fatal_cloud_err(&e) => {
+                        let msg = format!("list target dir {}: {e}", item.target_dir);
+                        report.errors.push(msg.clone());
+                        failed_reasons.insert(item.file.id.clone(), msg);
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+                target_entries_cache.insert(dst_dir_id.clone(), map);
+            }
+
+            let target_lc = item.target_name.to_ascii_lowercase();
+            if let Some(existing_id) = target_entries_cache
+                .get(&dst_dir_id)
+                .and_then(|m| m.get(&target_lc))
             {
-                Ok(id) => id,
-                Err(e) => {
-                    let msg = format!("mkdir {}: {e}", item.target_dir);
+                if existing_id != &item.file.id {
+                    let msg = format!("remote target already exists: {norm_target}");
                     report.errors.push(msg.clone());
                     failed_reasons.insert(item.file.id.clone(), msg);
                     continue;
                 }
-            };
+                if item.file.name == item.target_name {
+                    // Already at target directory with exact target name -> no remote write needed.
+                    continue;
+                }
+            }
+            if let Some(entries) = target_entries_cache.get_mut(&dst_dir_id) {
+                entries.insert(target_lc, item.file.id.clone());
+            }
+
             prepared.push((item, dst_dir_id));
         }
 
@@ -238,24 +297,30 @@ impl OrganizerEngine {
                 }
             }
         } else {
-            let mut renames: HashMap<String, String> = HashMap::new();
+            let mut renames: Vec<(String, String)> = Vec::new();
             let mut moves_by_dir: HashMap<String, Vec<String>> = HashMap::new();
             for (item, dst_dir_id) in prepared {
                 if item.file.name != item.target_name {
-                    renames.insert(item.file.id.clone(), item.target_name.clone());
+                    renames.push((item.file.id.clone(), item.target_name.clone()));
                 }
-                moves_by_dir
-                    .entry(dst_dir_id)
-                    .or_default()
-                    .push(item.file.id.clone());
+                if item.file.parent_id != dst_dir_id {
+                    moves_by_dir
+                        .entry(dst_dir_id)
+                        .or_default()
+                        .push(item.file.id.clone());
+                }
             }
-            if !renames.is_empty()
-                && let Err(e) = driver.batch_rename(&renames).await
-            {
-                let msg = format!("batch_rename: {e}");
-                report.errors.push(msg.clone());
-                for fid in renames.keys() {
-                    failed_reasons.insert(fid.clone(), msg.clone());
+            for chunk in renames.chunks(BATCH_RENAME_CHUNK) {
+                let chunk_map: HashMap<String, String> = chunk.iter().cloned().collect();
+                if let Err(e) = driver.batch_rename(&chunk_map).await {
+                    let msg = format!("batch_rename: {e}");
+                    report.errors.push(msg.clone());
+                    for (fid, _) in chunk {
+                        failed_reasons.insert(fid.clone(), msg.clone());
+                    }
+                    if is_fatal_cloud_err(&e) {
+                        break;
+                    }
                 }
             }
             for (dst_id, file_ids) in &moves_by_dir {
@@ -272,6 +337,9 @@ impl OrganizerEngine {
                     report.errors.push(msg.clone());
                     for fid in pending_ids {
                         failed_reasons.insert(fid, msg.clone());
+                    }
+                    if is_fatal_cloud_err(&e) {
+                        break;
                     }
                 }
             }
@@ -531,7 +599,7 @@ impl OrganizerEngine {
         if !rec.remote_file_id.is_empty() {
             let path_keyed = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
             let mut dir_cache = HashMap::new();
-            let dst_dir_id = ensure_cloud_dir(&driver, &mut dir_cache, &new_dir).await?;
+            let (dst_dir_id, _) = ensure_cloud_dir(&driver, &mut dir_cache, &new_dir).await?;
             let mut file_id = rec.remote_file_id.clone();
             if new_name != rec.target_name {
                 let mut rename_map = HashMap::new();
@@ -594,29 +662,38 @@ impl OrganizerEngine {
     }
 }
 
+/// Ensure a cloud directory path exists, returning `(dir_id, was_newly_created)`.
+/// - Stops issuing guaranteed-miss `get_dir_by_path` probes once any ancestor segment is created
+/// - Propagates rate-limit, risk, auth, and budget errors instead of falling through to `mkdir`
 async fn ensure_cloud_dir(
     driver: &Arc<dyn StorageDriver>,
     cache: &mut HashMap<String, String>,
     remote_path: &str,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let root_id = match driver.kind() {
         VfsKind::Local | VfsKind::WebDav => "/",
         _ => "0",
     };
     let norm = normalize_cloud_path(remote_path);
     if let Some(id) = cache.get(&norm) {
-        return Ok(id.clone());
+        return Ok((id.clone(), false));
     }
     if norm == "/" {
         cache.insert("/".into(), root_id.into());
-        return Ok(root_id.into());
+        return Ok((root_id.into(), false));
     }
-    if let Ok(d) = driver.get_dir_by_path(&norm).await {
-        cache.insert(norm, d.id.clone());
-        return Ok(d.id);
+    match driver.get_dir_by_path(&norm).await {
+        Ok(d) => {
+            cache.insert(norm, d.id.clone());
+            return Ok((d.id, false));
+        }
+        Err(e) if is_fatal_cloud_err(&e) => return Err(e),
+        Err(_) => {}
     }
+
     let mut cur = root_id.to_owned();
     let mut built = String::new();
+    let mut created_any = false;
     for seg in norm.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
         built.push('/');
         built.push_str(seg);
@@ -624,13 +701,21 @@ async fn ensure_cloud_dir(
             cur = c.clone();
             continue;
         }
-        cur = match driver.get_dir_by_path(&built).await {
-            Ok(d) => d.id,
-            Err(_) => driver.mkdir(&cur, seg).await?,
-        };
+        if created_any {
+            cur = driver.mkdir(&cur, seg).await?;
+        } else {
+            cur = match driver.get_dir_by_path(&built).await {
+                Ok(d) => d.id,
+                Err(e) if is_fatal_cloud_err(&e) => return Err(e),
+                Err(_) => {
+                    created_any = true;
+                    driver.mkdir(&cur, seg).await?
+                }
+            };
+        }
         cache.insert(built.clone(), cur.clone());
     }
-    Ok(cur)
+    Ok((cur, created_any))
 }
 
 #[cfg(test)]
@@ -1070,5 +1155,154 @@ mod tests {
                 .unwrap()
                 .contains("/Media/Movies/Inception (2010)/Inception (2010).mkv")
         );
+    }
+
+    #[tokio::test]
+    async fn organize_directory_skips_remote_conflict_and_avoids_redundant_dir_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ConflictAndProbeDriver {
+            dir_probes: AtomicUsize,
+            mkdir_calls: AtomicUsize,
+            list_calls: AtomicUsize,
+            renames: Mutex<HashMap<String, String>>,
+            moves: Mutex<Vec<(String, Vec<String>)>>,
+            existing_target_dir: String,
+            existing_target_files: Vec<VfsFile>,
+            source_files: Vec<VfsFile>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for ConflictAndProbeDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "probe115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.dir_probes.fetch_add(1, Ordering::SeqCst);
+                let norm = normalize_cloud_path(path);
+                if norm == "/Inbox" || norm == self.existing_target_dir {
+                    Ok(VfsFile {
+                        id: format!("dir:{norm}"),
+                        name: norm.clone(),
+                        path: norm,
+                        is_dir: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Err(HexError::NotFound(norm))
+                }
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                if dir_id == format!("dir:{}", self.existing_target_dir) {
+                    Ok(self.existing_target_files.clone())
+                } else {
+                    Ok(vec![])
+                }
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.source_files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                self.mkdir_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("dir:new:{n}"))
+            }
+            async fn move_files(&self, dst: &str, ids: &[String]) -> Result<()> {
+                self.moves
+                    .lock()
+                    .unwrap()
+                    .push((dst.to_owned(), ids.to_vec()));
+                Ok(())
+            }
+            async fn batch_rename(&self, r: &HashMap<String, String>) -> Result<()> {
+                self.renames.lock().unwrap().extend(r.clone());
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        );
+        let driver = Arc::new(ConflictAndProbeDriver {
+            dir_probes: AtomicUsize::new(0),
+            mkdir_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+            renames: Mutex::new(HashMap::new()),
+            moves: Mutex::new(Vec::new()),
+            existing_target_dir: "/Media/Movies/Inception (2010)".into(),
+            existing_target_files: vec![VfsFile {
+                id: "fid-existing".into(),
+                parent_id: "dir:/Media/Movies/Inception (2010)".into(),
+                name: "Inception (2010).mkv".into(),
+                path: "/Media/Movies/Inception (2010)/Inception (2010).mkv".into(),
+                size: 4_000_000_000,
+                ..Default::default()
+            }],
+            source_files: vec![
+                // Collides with pre-existing remote file -> must NOT be renamed or moved!
+                VfsFile {
+                    id: "fid-dup".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "Inception.2010.2160p.mkv".into(),
+                    path: "/Inbox/Inception.2010.2160p.mkv".into(),
+                    size: 5_000_000_000,
+                    ..Default::default()
+                },
+                // Targets brand-new nested dir -> skips guaranteed-miss probes & skips list_dir!
+                VfsFile {
+                    id: "fid-fresh".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "Dune.2021.2160p.mkv".into(),
+                    path: "/Inbox/Dune.2021.2160p.mkv".into(),
+                    size: 6_000_000_000,
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let report = engine
+            .organize_directory(driver.clone(), "wave5-check", "/Inbox", false)
+            .await
+            .unwrap();
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.failed, 1);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("remote target already exists"))
+        );
+        assert!(!driver.renames.lock().unwrap().contains_key("fid-dup"));
+        assert!(driver.renames.lock().unwrap().contains_key("fid-fresh"));
+        // Only 1 list_dir call (for pre-existing Inception dir); brand-new Dune dir makes 0 list_dir calls!
+        assert_eq!(driver.list_calls.load(Ordering::SeqCst), 1);
+        // mkdir created /Media, Movies, Dune (2021) without probing child segments after /Media missed.
+        assert_eq!(driver.mkdir_calls.load(Ordering::SeqCst), 3);
     }
 }
