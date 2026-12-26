@@ -15,6 +15,7 @@ axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 hexgate-core.workspace = true
 hexgate-db.workspace = true
@@ -38,14 +39,18 @@ serde_yaml_ng.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+tar.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tokio-util.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 urlencoding.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

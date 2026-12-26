@@ -2,13 +2,24 @@
 //! declarative/script rule executor, read-only preview mode, and built-in AI guide
 //! (aligned with Go `pkg/ptadapter/{spec,sandbox,ai_guide}.go`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use boa_engine::error::{EngineError, PanicError, RuntimeLimitError};
+use boa_engine::object::builtins::JsArray;
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
+use boa_engine::property::{Attribute, PropertyKey};
+use boa_engine::{
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, JsVariant,
+    NativeFunction, Source,
+};
 use hexgate_core::{HexError, Result};
+use quick_xml::events::Event;
+use quick_xml::Reader;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -24,6 +35,16 @@ pub const MAX_HTTP_REQUESTS: u32 = 32;
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TORRENT_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 10;
+pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(20);
+pub const MAX_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PREVIEW_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_CALL_STACK_SIZE: usize = 128;
+pub const MAX_STACK_SIZE: usize = 1024;
+pub const MAX_LOOP_ITERATIONS: u64 = 200_000;
+
+const MAX_COMPILED_SELECTORS: usize = 512;
+const MAX_HTML_NODES: usize = 65_536;
+const MAX_JSON_DEPTH: usize = 64;
 
 pub const VALID_OPERATIONS: &[&str] = &["latest", "search", "rss", "download", "profile", "messages"];
 pub const PREVIEW_OPS: &[&str] = &["latest", "search", "rss", "profile"];
@@ -472,8 +493,35 @@ pub struct SandboxHttpClient {
     http: reqwest::Client,
 }
 
+fn effective_exec_timeout(raw: Duration) -> Duration {
+    if raw.is_zero() {
+        DEFAULT_EXEC_TIMEOUT
+    } else {
+        raw.min(MAX_EXEC_TIMEOUT)
+    }
+}
+
 impl SandboxHttpClient {
     pub fn new(pkg: &AdapterPackage, opts: &RuntimeOptions) -> Result<Self> {
+        let timeout = effective_exec_timeout(opts.timeout);
+        // Disable automatic redirects so every hop is manually validated and stripped on cross-domain.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(|e| HexError::Network(e.to_string()))?;
+
+        Self::new_with_client(pkg, opts, http)
+    }
+
+    /// Construct a sandbox HTTP client backed by a caller-provided `reqwest::Client`
+    /// (for example to inherit proxy or TLS settings from `PtSource`).
+    /// Note: callers should configure `reqwest::redirect::Policy::none()` on `http`.
+    pub fn new_with_client(
+        pkg: &AdapterPackage,
+        opts: &RuntimeOptions,
+        http: reqwest::Client,
+    ) -> Result<Self> {
         let base_url = if opts.base_url.trim().is_empty() {
             pkg.primary_base_url()
         } else {
@@ -504,13 +552,6 @@ impl SandboxHttpClient {
             network_set.insert(low);
         }
 
-        // Disable automatic redirects so every hop is manually validated and stripped on cross-domain.
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(opts.timeout.min(Duration::from_secs(30)))
-            .build()
-            .map_err(|e| HexError::Network(e.to_string()))?;
-
         Ok(Self {
             base_url,
             creds: opts.credentials.clone(),
@@ -520,6 +561,10 @@ impl SandboxHttpClient {
             req_count: AtomicU32::new(0),
             http,
         })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     pub fn is_host_allowed(&self, host: &str) -> bool {
@@ -578,6 +623,24 @@ impl SandboxHttpClient {
             .map_err(|e| HexError::InvalidInput(format!("invalid relative url {raw:?}: {e}")))
     }
 
+    pub fn resolve_url_with_base(&self, path: &str, custom_base: Option<&str>) -> String {
+        let base_str = custom_base
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.base_url);
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return base_str.to_owned();
+        }
+        if let Ok(abs) = reqwest::Url::parse(trimmed) {
+            return abs.to_string();
+        }
+        match reqwest::Url::parse(base_str).and_then(|b| b.join(trimmed)) {
+            Ok(joined) => joined.to_string(),
+            Err(_) => trimmed.to_owned(),
+        }
+    }
+
     fn build_headers_for_url(
         &self,
         url: &reqwest::Url,
@@ -598,7 +661,7 @@ impl SandboxHttpClient {
             let lk = k.trim().to_ascii_lowercase();
             if FORBIDDEN_MANUAL_HEADERS.contains(&lk.as_str()) {
                 return Err(HexError::RiskBlocked(format!(
-                    "manual {k:?} header is forbidden; use auth mode instead"
+                    "manual {k:?} header is forbidden; use opts.auth instead"
                 )));
             }
             if lk.is_empty() {
@@ -642,6 +705,22 @@ impl SandboxHttpClient {
         auth_mode: &str,
         max_bytes: usize,
     ) -> Result<SandboxHttpResponse> {
+        self.request_with_deadline(method, raw_url, body, extra_headers, auth_mode, max_bytes, None)
+            .await
+    }
+
+    /// Execute an HTTP request with an optional wall-clock deadline.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_with_deadline(
+        &self,
+        method: &str,
+        raw_url: &str,
+        body: Option<Vec<u8>>,
+        extra_headers: &BTreeMap<String, String>,
+        auth_mode: &str,
+        max_bytes: usize,
+        deadline: Option<Instant>,
+    ) -> Result<SandboxHttpResponse> {
         let count = self.req_count.fetch_add(1, Ordering::SeqCst) + 1;
         if count > MAX_HTTP_REQUESTS {
             return Err(HexError::RateLimited(format!(
@@ -657,6 +736,11 @@ impl SandboxHttpClient {
         let mut cur_body = body;
 
         for hop in 0..=MAX_REDIRECTS {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(HexError::Other("execution timeout or cancelled".into()));
+            }
             self.validate_target_url(&cur_url)?;
             let headers = self.build_headers_for_url(&cur_url, extra_headers, auth_mode)?;
             let req_method = reqwest::Method::from_bytes(cur_method.as_bytes())
@@ -665,10 +749,24 @@ impl SandboxHttpClient {
             if let Some(ref b) = cur_body {
                 req = req.body(b.clone());
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| HexError::Network(format!("adapter HTTP request failed: {e}")))?;
+
+            let send_fut = req.send();
+            let mut resp = if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(HexError::Other("execution timeout or cancelled".into()));
+                }
+                tokio::time::timeout(rem, send_fut)
+                    .await
+                    .map_err(|_| HexError::Other("execution timeout or cancelled".into()))?
+                    .map_err(|e| {
+                        HexError::Network(format!("HTTP request failed: {}", e.without_url()))
+                    })?
+            } else {
+                send_fut.await.map_err(|e| {
+                    HexError::Network(format!("HTTP request failed: {}", e.without_url()))
+                })?
+            };
 
             let status = resp.status();
             if status.is_redirection()
@@ -688,69 +786,80 @@ impl SandboxHttpClient {
                 continue;
             }
 
-            let mut resp_headers = HashMap::new();
+            let mut resp_headers: HashMap<String, String> = HashMap::new();
             for (k, v) in resp.headers() {
                 let lk = k.as_str().to_ascii_lowercase();
                 if lk == "set-cookie" {
                     continue;
                 }
                 if let Ok(s) = v.to_str() {
-                    resp_headers.insert(lk, s.to_owned());
+                    resp_headers
+                        .entry(lk)
+                        .and_modify(|existing| {
+                            existing.push_str(", ");
+                            existing.push_str(s);
+                        })
+                        .or_insert_with(|| s.to_owned());
                 }
             }
 
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| HexError::Network(format!("read adapter response: {e}")))?;
-            if bytes.len() > max_bytes {
-                return Err(HexError::InvalidInput(format!(
-                    "HTTP response exceeded size limit ({max_bytes} bytes)"
-                )));
+            let mut body_buf = Vec::new();
+            loop {
+                let next_chunk = if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(HexError::Other("execution timeout or cancelled".into()));
+                    }
+                    tokio::time::timeout(rem, resp.chunk())
+                        .await
+                        .map_err(|_| HexError::Other("execution timeout or cancelled".into()))?
+                        .map_err(|_| {
+                            HexError::Network("failed reading HTTP response body".into())
+                        })?
+                } else {
+                    resp.chunk()
+                        .await
+                        .map_err(|_| HexError::Network("failed reading HTTP response body".into()))?
+                };
+                let Some(chunk) = next_chunk else {
+                    break;
+                };
+                if body_buf.len() + chunk.len() > max_bytes {
+                    return Err(HexError::InvalidInput(format!(
+                        "HTTP response exceeded size limit ({max_bytes} bytes)"
+                    )));
+                }
+                body_buf.extend_from_slice(&chunk);
             }
 
             return Ok(SandboxHttpResponse {
                 status: status.as_u16(),
                 final_url: cur_url.to_string(),
                 headers: resp_headers,
-                body: bytes.to_vec(),
+                body: body_buf,
             });
         }
         Err(HexError::Network("redirect limit exceeded".into()))
     }
 }
 
-/// Resolve declarative rules either from `pkg.rules` or from a JSON-encoded `pkg.script`
-/// or simple JS helper conventions (`http_get(absolute_url("..."))`).
+/// Resolve declarative rules either from `pkg.rules` or from a JSON-encoded `pkg.script`.
 fn resolve_declarative_rule(pkg: &AdapterPackage, operation: &str) -> Option<DeclarativeOpRule> {
     if let Some(rule) = pkg.rules.get(operation) {
         return Some(rule.clone());
     }
     let trimmed = pkg.script.trim();
-    if trimmed.starts_with('{')
-        && let Ok(map) = serde_json::from_str::<BTreeMap<String, DeclarativeOpRule>>(trimmed)
-        && let Some(rule) = map.get(operation)
-    {
-        return Some(rule.clone());
-    }
-    // Lightweight heuristic fallback for simple RSS/download JS scripts when `rss` or `download` is requested.
-    if operation == "rss" && trimmed.contains("rss_items(") {
-        return Some(DeclarativeOpRule {
-            method: "GET".into(),
-            url: "{rss_url}".into(),
-            auth: "all".into(),
-            format: "rss".into(),
-            ..Default::default()
-        });
-    }
-    if operation == "download" && trimmed.contains("torrent_get(") {
-        return Some(DeclarativeOpRule {
-            method: "GET".into(),
-            url: "{download_url}".into(),
-            auth: "all".into(),
-            format: "torrent".into(),
-            ..Default::default()
-        });
+    if trimmed.starts_with('{') {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, DeclarativeOpRule>>(trimmed)
+            && let Some(rule) = map.get(operation)
+        {
+            return Some(rule.clone());
+        }
+        if let Ok(single) = serde_json::from_str::<DeclarativeOpRule>(trimmed)
+            && !single.url.trim().is_empty()
+        {
+            return Some(single);
+        }
     }
     None
 }
@@ -875,12 +984,1263 @@ fn build_effective_settings(pkg: &AdapterPackage, creds: &AdapterCredentials) ->
     settings
 }
 
-/// Execute `latest`, `search`, or `rss` on a validated `AdapterPackage`.
+// ============================================================================
+// Boa JS Sandbox Runtime (`boa_engine 0.22` + `scraper 0.29`)
+// ============================================================================
+
+fn compile_css_selector(selector: &str) -> std::result::Result<scraper::Selector, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, scraper::Selector>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(sel) = guard.get(selector)
+    {
+        return Ok(sel.clone());
+    }
+    let parsed = scraper::Selector::parse(selector)
+        .map_err(|_| format!("invalid CSS selector {selector:?}"))?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_COMPILED_SELECTORS {
+            guard.clear();
+        }
+        guard.insert(selector.to_owned(), parsed.clone());
+    }
+    Ok(parsed)
+}
+
+fn resolve_html_element<'a>(
+    doc: &'a scraper::Html,
+    path: &[usize],
+) -> Option<scraper::ElementRef<'a>> {
+    let mut cur = doc.tree.root();
+    for &child_idx in path {
+        cur = cur.children().nth(child_idx)?;
+    }
+    scraper::ElementRef::wrap(cur)
+}
+
+fn collect_matching_html_paths(
+    doc: &scraper::Html,
+    scope_path: Option<&[usize]>,
+    selector: &scraper::Selector,
+) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let (start_node, scope_elem, base_path) = match scope_path {
+        Some(p) => {
+            let Some(el) = resolve_html_element(doc, p) else {
+                return out;
+            };
+            (*el, Some(el), p.to_vec())
+        }
+        None => (doc.tree.root(), None, Vec::new()),
+    };
+
+    // Iterative pre-order DFS to preserve exact document order without risking stack overflow.
+    let mut stack = Vec::new();
+    let first_children: Vec<_> = start_node.children().enumerate().collect();
+    for (idx, child) in first_children.into_iter().rev() {
+        let mut p = Vec::with_capacity(base_path.len() + 1);
+        p.extend_from_slice(&base_path);
+        p.push(idx);
+        stack.push((child, p));
+    }
+
+    while let Some((node, path)) = stack.pop() {
+        if let Some(el) = scraper::ElementRef::wrap(node)
+            && selector.matches_with_scope(&el, scope_elem)
+        {
+            out.push(path.clone());
+        }
+        let children: Vec<_> = node.children().enumerate().collect();
+        for (idx, child) in children.into_iter().rev() {
+            let mut p = Vec::with_capacity(path.len() + 1);
+            p.extend_from_slice(&path);
+            p.push(idx);
+            stack.push((child, p));
+        }
+    }
+    out
+}
+
+struct HtmlNodeEntry {
+    doc_idx: usize,
+    path: Vec<usize>,
+    text_cache: Option<String>,
+    html_cache: Option<String>,
+}
+
+struct SandboxRuntimeState {
+    http: Arc<SandboxHttpClient>,
+    rt: tokio::runtime::Handle,
+    deadline: Instant,
+    html_docs: RefCell<Vec<scraper::Html>>,
+    html_nodes: RefCell<Vec<HtmlNodeEntry>>,
+}
+
+fn check_sandbox_deadline(ctx: &Context) -> JsResult<()> {
+    if let Some(st) = ctx.get_data::<SandboxRuntimeState>()
+        && Instant::now() >= st.deadline
+    {
+        return Err(JsError::from(PanicError::new(
+            "execution timeout or cancelled",
+        )));
+    }
+    Ok(())
+}
+
+fn build_html_node_object(ctx: &mut Context, doc_idx: usize, path: Vec<usize>) -> JsResult<JsObject> {
+    let node_id = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        let mut nodes = st.html_nodes.borrow_mut();
+        if nodes.len() >= MAX_HTML_NODES {
+            return Err(JsNativeError::range()
+                .with_message("HTML selection node limit exceeded")
+                .into());
+        }
+        let id = nodes.len();
+        nodes.push(HtmlNodeEntry {
+            doc_idx,
+            path,
+            text_cache: None,
+            html_cache: None,
+        });
+        id
+    };
+
+    let text_getter = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, &id, ctx| html_node_get_text(id, ctx),
+            node_id,
+        ),
+    )
+    .name(JsString::from("get text"))
+    .length(0)
+    .constructor(false)
+    .build();
+
+    let html_getter = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, &id, ctx| html_node_get_html(id, ctx),
+            node_id,
+        ),
+    )
+    .name(JsString::from("get html"))
+    .length(0)
+    .constructor(false)
+    .build();
+
+    let attrs_getter = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, &id, ctx| html_node_get_attrs(id, ctx),
+            node_id,
+        ),
+    )
+    .name(JsString::from("get attrs"))
+    .length(0)
+    .constructor(false)
+    .build();
+
+    let select_fn = NativeFunction::from_copy_closure_with_captures(
+        |_this, args, &id, ctx| html_node_select(id, args, ctx),
+        node_id,
+    );
+
+    let accessor_attr = Attribute::ENUMERABLE | Attribute::CONFIGURABLE;
+    let obj = ObjectInitializer::new(ctx)
+        .accessor(JsString::from("text"), Some(text_getter), None, accessor_attr)
+        .accessor(JsString::from("html"), Some(html_getter), None, accessor_attr)
+        .accessor(JsString::from("attrs"), Some(attrs_getter), None, accessor_attr)
+        .function(select_fn, JsString::from("select"), 1)
+        .build();
+    Ok(obj)
+}
+
+fn build_html_selection_array(
+    ctx: &mut Context,
+    doc_idx: usize,
+    paths: Vec<Vec<usize>>,
+) -> JsResult<JsValue> {
+    let mut vals = Vec::with_capacity(paths.len());
+    for p in paths {
+        let obj = build_html_node_object(ctx, doc_idx, p)?;
+        vals.push(obj.into());
+    }
+    Ok(JsArray::from_iter(vals, ctx).into())
+}
+
+fn html_node_get_text(node_id: usize, ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    let text = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        let mut nodes = st.html_nodes.borrow_mut();
+        let entry = nodes
+            .get_mut(node_id)
+            .ok_or_else(|| JsNativeError::error().with_message("invalid HTML node handle"))?;
+        if let Some(ref cached) = entry.text_cache {
+            cached.clone()
+        } else {
+            let docs = st.html_docs.borrow();
+            let computed = docs
+                .get(entry.doc_idx)
+                .and_then(|d| resolve_html_element(d, &entry.path))
+                .map(|el| el.text().collect::<String>().trim().to_owned())
+                .unwrap_or_default();
+            entry.text_cache = Some(computed.clone());
+            computed
+        }
+    };
+    Ok(JsString::from(text.as_str()).into())
+}
+
+fn html_node_get_html(node_id: usize, ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    let html = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        let mut nodes = st.html_nodes.borrow_mut();
+        let entry = nodes
+            .get_mut(node_id)
+            .ok_or_else(|| JsNativeError::error().with_message("invalid HTML node handle"))?;
+        if let Some(ref cached) = entry.html_cache {
+            cached.clone()
+        } else {
+            let docs = st.html_docs.borrow();
+            let computed = docs
+                .get(entry.doc_idx)
+                .and_then(|d| resolve_html_element(d, &entry.path))
+                .map(|el| el.html())
+                .unwrap_or_default();
+            entry.html_cache = Some(computed.clone());
+            computed
+        }
+    };
+    Ok(JsString::from(html.as_str()).into())
+}
+
+fn html_node_get_attrs(node_id: usize, ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    let pairs: Vec<(String, String)> = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        let nodes = st.html_nodes.borrow();
+        let entry = nodes
+            .get(node_id)
+            .ok_or_else(|| JsNativeError::error().with_message("invalid HTML node handle"))?;
+        let docs = st.html_docs.borrow();
+        docs.get(entry.doc_idx)
+            .and_then(|d| resolve_html_element(d, &entry.path))
+            .map(|el| {
+                el.value()
+                    .attrs()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut init = ObjectInitializer::new(ctx);
+    for (k, v) in pairs {
+        init.property(JsString::from(k.as_str()), JsString::from(v.as_str()), Attribute::all());
+    }
+    Ok(init.build().into())
+}
+
+fn html_node_select(node_id: usize, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Ok(JsArray::from_iter(Vec::new(), ctx).into());
+    }
+    let selector_str = args[0].to_string(ctx)?.to_std_string_escaped();
+    let selector = compile_css_selector(&selector_str)
+        .map_err(|msg| JsNativeError::error().with_message(msg))?;
+    let (doc_idx, paths) = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        let nodes = st.html_nodes.borrow();
+        let entry = nodes
+            .get(node_id)
+            .ok_or_else(|| JsNativeError::error().with_message("invalid HTML node handle"))?;
+        let doc_idx = entry.doc_idx;
+        let docs = st.html_docs.borrow();
+        let paths = docs
+            .get(doc_idx)
+            .map(|d| collect_matching_html_paths(d, Some(&entry.path), &selector))
+            .unwrap_or_default();
+        (doc_idx, paths)
+    };
+    build_html_selection_array(ctx, doc_idx, paths)
+}
+
+/// Convert any Boa `JsValue` into `serde_json::Value`, invoking own property getters
+/// and omitting `undefined` / callable values consistently with ECMAScript JSON rules.
+fn js_value_to_json(val: &JsValue, ctx: &mut Context) -> JsResult<Option<Value>> {
+    let mut seen = HashSet::new();
+    js_value_to_json_inner(val, ctx, &mut seen, 0)
+}
+
+fn js_value_to_json_inner(
+    val: &JsValue,
+    ctx: &mut Context,
+    seen: &mut HashSet<JsObject>,
+    depth: usize,
+) -> JsResult<Option<Value>> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(JsNativeError::range()
+            .with_message("maximum JSON nesting depth exceeded")
+            .into());
+    }
+    match val.variant() {
+        JsVariant::Undefined | JsVariant::Symbol(_) => Ok(None),
+        JsVariant::Null => Ok(Some(Value::Null)),
+        JsVariant::Boolean(b) => Ok(Some(Value::Bool(b))),
+        JsVariant::String(s) => Ok(Some(Value::String(s.to_std_string_escaped()))),
+        JsVariant::Integer32(i) => Ok(Some(Value::Number(i.into()))),
+        JsVariant::Float64(f) => {
+            if !f.is_finite() {
+                Ok(Some(Value::Null))
+            } else if f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
+                Ok(Some(Value::Number((f as i64).into())))
+            } else {
+                Ok(Some(
+                    serde_json::Number::from_f64(f)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null),
+                ))
+            }
+        }
+        JsVariant::BigInt(bi) => Ok(Some(Value::String(bi.to_string()))),
+        JsVariant::Object(obj) => {
+            if obj.is_callable() {
+                return Ok(None);
+            }
+            if !seen.insert(obj.clone()) {
+                return Err(JsNativeError::typ()
+                    .with_message("cyclic object value")
+                    .into());
+            }
+            let out = if obj.is_array() {
+                let js_arr = JsArray::from_object(obj.clone())?;
+                let len = js_arr.length(ctx)?;
+                let mut arr = Vec::with_capacity((len as usize).min(4096));
+                for idx in 0..len {
+                    let elem = obj.get(idx, ctx)?;
+                    let v = js_value_to_json_inner(&elem, ctx, seen, depth + 1)?
+                        .unwrap_or(Value::Null);
+                    arr.push(v);
+                }
+                Ok(Some(Value::Array(arr)))
+            } else {
+                let keys = obj.own_property_keys(ctx)?;
+                let mut enum_keys = Vec::with_capacity(keys.len());
+                {
+                    let borrowed = obj.borrow();
+                    let props = borrowed.properties();
+                    for key in keys {
+                        if matches!(key, PropertyKey::Symbol(_)) {
+                            continue;
+                        }
+                        let is_enum = props
+                            .get(&key)
+                            .and_then(|d| d.enumerable())
+                            .unwrap_or(true);
+                        if is_enum {
+                            enum_keys.push(key);
+                        }
+                    }
+                }
+                let mut map = serde_json::Map::with_capacity(enum_keys.len());
+                for key in enum_keys {
+                    let key_str = match &key {
+                        PropertyKey::String(s) => s.to_std_string_escaped(),
+                        PropertyKey::Index(i) => i.get().to_string(),
+                        PropertyKey::Symbol(_) => continue,
+                    };
+                    let prop_val = obj.get(key, ctx)?;
+                    if let Some(jv) = js_value_to_json_inner(&prop_val, ctx, seen, depth + 1)? {
+                        map.insert(key_str, jv);
+                    }
+                }
+                Ok(Some(Value::Object(map)))
+            };
+            seen.remove(&obj);
+            out
+        }
+    }
+}
+
+fn extract_http_opts(
+    val: Option<&JsValue>,
+    ctx: &mut Context,
+) -> JsResult<(String, BTreeMap<String, String>)> {
+    let mut auth_mode = "all".to_owned();
+    let mut headers = BTreeMap::new();
+    let Some(v) = val else {
+        return Ok((auth_mode, headers));
+    };
+    if v.is_undefined() || v.is_null() {
+        return Ok((auth_mode, headers));
+    }
+    let Some(obj) = v.as_object() else {
+        return Ok((auth_mode, headers));
+    };
+
+    let raw_auth = obj.get(JsString::from("auth"), ctx)?;
+    if !raw_auth.is_undefined() && !raw_auth.is_null() {
+        let s = raw_auth.to_string(ctx)?.to_std_string_escaped();
+        if !s.trim().is_empty() {
+            auth_mode = s.trim().to_owned();
+        }
+    }
+
+    let raw_headers = obj.get(JsString::from("headers"), ctx)?;
+    if let Some(hdr_obj) = raw_headers.as_object() {
+        let keys = hdr_obj.own_property_keys(ctx)?;
+        for key in keys {
+            let key_str = match &key {
+                PropertyKey::String(s) => s.to_std_string_escaped(),
+                PropertyKey::Index(i) => i.get().to_string(),
+                PropertyKey::Symbol(_) => continue,
+            };
+            let hv = hdr_obj.get(key, ctx)?;
+            if !hv.is_undefined() && !hv.is_null() {
+                let hvs = hv.to_string(ctx)?.to_std_string_escaped();
+                headers.insert(key_str, hvs);
+            }
+        }
+    }
+    Ok((auth_mode, headers))
+}
+
+fn sandbox_http_response_to_js(resp: SandboxHttpResponse, ctx: &mut Context) -> JsResult<JsValue> {
+    let mut hdrs_init = ObjectInitializer::new(ctx);
+    for (k, v) in resp.headers {
+        hdrs_init.property(
+            JsString::from(k.as_str()),
+            JsString::from(v.as_str()),
+            Attribute::all(),
+        );
+    }
+    let hdrs_obj = hdrs_init.build();
+    let body_str = String::from_utf8_lossy(&resp.body);
+    let out = ObjectInitializer::new(ctx)
+        .property(JsString::from("status"), i32::from(resp.status), Attribute::all())
+        .property(
+            JsString::from("url"),
+            JsString::from(resp.final_url.as_str()),
+            Attribute::all(),
+        )
+        .property(JsString::from("headers"), hdrs_obj, Attribute::all())
+        .property(
+            JsString::from("body"),
+            JsString::from(body_str.as_ref()),
+            Attribute::all(),
+        )
+        .build();
+    Ok(out.into())
+}
+
+fn map_sandbox_http_err(err: HexError) -> JsError {
+    match err {
+        HexError::Other(ref msg) if msg.contains("execution timeout") => {
+            JsError::from(PanicError::new(msg.as_str()))
+        }
+        other => JsNativeError::error().with_message(other.to_string()).into(),
+    }
+}
+
+fn js_http_get(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message("http_get requires url argument")
+            .into());
+    }
+    let raw_url = args[0].to_string(ctx)?.to_std_string_escaped();
+    let (auth_mode, extra_headers) = extract_http_opts(args.get(1), ctx)?;
+    let (http, rt, deadline) = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        (Arc::clone(&st.http), st.rt.clone(), st.deadline)
+    };
+    let resp = rt
+        .block_on(http.request_with_deadline(
+            "GET",
+            &raw_url,
+            None,
+            &extra_headers,
+            &auth_mode,
+            MAX_RESPONSE_BYTES,
+            Some(deadline),
+        ))
+        .map_err(map_sandbox_http_err)?;
+    sandbox_http_response_to_js(resp, ctx)
+}
+
+fn js_http_post(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message("http_post requires url argument")
+            .into());
+    }
+    let raw_url = args[0].to_string(ctx)?.to_std_string_escaped();
+    let body_bytes = match args.get(1) {
+        Some(v) if !v.is_undefined() && !v.is_null() => {
+            if let Some(s) = v.as_string() {
+                Some(s.to_std_string_escaped().into_bytes())
+            } else {
+                let jv = js_value_to_json(v, ctx)?.unwrap_or(Value::Null);
+                let encoded = serde_json::to_vec(&jv).map_err(|_| {
+                    JsNativeError::typ().with_message("failed to serialize http_post body")
+                })?;
+                Some(encoded)
+            }
+        }
+        _ => None,
+    };
+    let (auth_mode, extra_headers) = extract_http_opts(args.get(2), ctx)?;
+    let (http, rt, deadline) = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        (Arc::clone(&st.http), st.rt.clone(), st.deadline)
+    };
+    let resp = rt
+        .block_on(http.request_with_deadline(
+            "POST",
+            &raw_url,
+            body_bytes,
+            &extra_headers,
+            &auth_mode,
+            MAX_RESPONSE_BYTES,
+            Some(deadline),
+        ))
+        .map_err(map_sandbox_http_err)?;
+    sandbox_http_response_to_js(resp, ctx)
+}
+
+fn js_torrent_get(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message("torrent_get requires url argument")
+            .into());
+    }
+    let raw_url = args[0].to_string(ctx)?.to_std_string_escaped();
+    let (auth_mode, extra_headers) = extract_http_opts(args.get(1), ctx)?;
+    let (http, rt, deadline) = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        (Arc::clone(&st.http), st.rt.clone(), st.deadline)
+    };
+    let resp = rt
+        .block_on(http.request_with_deadline(
+            "GET",
+            &raw_url,
+            None,
+            &extra_headers,
+            &auth_mode,
+            MAX_TORRENT_BYTES,
+            Some(deadline),
+        ))
+        .map_err(map_sandbox_http_err)?;
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(JsNativeError::error()
+            .with_message(format!(
+                "torrent_get received non-2xx HTTP status {}",
+                resp.status
+            ))
+            .into());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&resp.body);
+    Ok(JsString::from(b64.as_str()).into())
+}
+
+fn js_html_select(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.len() < 2 {
+        return Err(JsNativeError::typ()
+            .with_message("html_select requires (html, selector)")
+            .into());
+    }
+    let raw_html = args[0].to_string(ctx)?.to_std_string_escaped();
+    let selector_str = args[1].to_string(ctx)?.to_std_string_escaped();
+    let selector = compile_css_selector(&selector_str)
+        .map_err(|msg| JsNativeError::error().with_message(msg))?;
+    let doc = scraper::Html::parse_document(&raw_html);
+    let paths = collect_matching_html_paths(&doc, None, &selector);
+    let doc_idx = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        let mut docs = st.html_docs.borrow_mut();
+        let idx = docs.len();
+        docs.push(doc);
+        idx
+    };
+    build_html_selection_array(ctx, doc_idx, paths)
+}
+
+fn parse_rss_xml_for_js(raw_xml: &str) -> std::result::Result<Vec<Value>, &'static str> {
+    let trimmed = raw_xml.trim();
+    if trimmed.is_empty() || !trimmed.contains('<') {
+        return Err("invalid RSS XML");
+    }
+    let mut reader = Reader::from_str(trimmed);
+    let mut buf = Vec::new();
+    let mut seen_feed_root = false;
+    let mut in_item = false;
+    let mut is_atom = false;
+    let mut cur_tag = String::new();
+
+    let mut title = String::new();
+    let mut guid = String::new();
+    let mut link = String::new();
+    let mut alt_link = String::new();
+    let mut enclosure_url = String::new();
+    let mut enclosure_len: i64 = 0;
+    let mut pub_date = String::new();
+    let mut description = String::new();
+
+    let mut out = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
+                if matches!(local.as_str(), "rss" | "channel" | "feed" | "rdf") {
+                    seen_feed_root = true;
+                }
+                if local == "item" || local == "entry" {
+                    seen_feed_root = true;
+                    in_item = true;
+                    is_atom = local == "entry";
+                    cur_tag.clear();
+                    title.clear();
+                    guid.clear();
+                    link.clear();
+                    alt_link.clear();
+                    enclosure_url.clear();
+                    enclosure_len = 0;
+                    pub_date.clear();
+                    description.clear();
+                } else if in_item {
+                    if local == "enclosure" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = attr
+                                .unescape_value()
+                                .map(|c| c.into_owned())
+                                .unwrap_or_else(|_| {
+                                    String::from_utf8_lossy(&attr.value).into_owned()
+                                });
+                            if k == "url" {
+                                enclosure_url = v;
+                            } else if k == "length" {
+                                enclosure_len = v.trim().parse::<i64>().unwrap_or(0);
+                            }
+                        }
+                    } else if is_atom && local == "link" {
+                        parse_atom_link_attrs(
+                            &e,
+                            &mut link,
+                            &mut alt_link,
+                            &mut enclosure_url,
+                            &mut enclosure_len,
+                        );
+                    }
+                    cur_tag = local;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if !in_item {
+                    buf.clear();
+                    continue;
+                }
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local = tag.rsplit(':').next().unwrap_or(&tag);
+                if local == "enclosure" {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr
+                            .unescape_value()
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                        if k == "url" {
+                            enclosure_url = v;
+                        } else if k == "length" {
+                            enclosure_len = v.trim().parse::<i64>().unwrap_or(0);
+                        }
+                    }
+                } else if is_atom && local == "link" {
+                    parse_atom_link_attrs(
+                        &e,
+                        &mut link,
+                        &mut alt_link,
+                        &mut enclosure_url,
+                        &mut enclosure_len,
+                    );
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if in_item {
+                    let raw = e.decode().unwrap_or_default();
+                    let txt = quick_xml::escape::unescape(&raw)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
+                    match cur_tag.as_str() {
+                        "title" => title.push_str(&txt),
+                        "link" if !is_atom => link.push_str(&txt),
+                        "guid" | "id" => guid.push_str(&txt),
+                        "pubdate" | "published" => pub_date.push_str(&txt),
+                        "updated" if pub_date.is_empty() => pub_date.push_str(&txt),
+                        "description" | "summary" | "content" => description.push_str(&txt),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if in_item {
+                    let resolved = match e.resolve_char_ref() {
+                        Ok(Some(ch)) => ch.to_string(),
+                        _ => match e.decode().unwrap_or_default().as_ref() {
+                            "amp" => "&".to_owned(),
+                            "lt" => "<".to_owned(),
+                            "gt" => ">".to_owned(),
+                            "quot" => "\"".to_owned(),
+                            "apos" => "'".to_owned(),
+                            other => format!("&{other};"),
+                        },
+                    };
+                    match cur_tag.as_str() {
+                        "title" => title.push_str(&resolved),
+                        "link" if !is_atom => link.push_str(&resolved),
+                        "guid" | "id" => guid.push_str(&resolved),
+                        "description" | "summary" | "content" => description.push_str(&resolved),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if in_item {
+                    let txt = String::from_utf8_lossy(&e);
+                    match cur_tag.as_str() {
+                        "title" => title.push_str(&txt),
+                        "link" if !is_atom => link.push_str(&txt),
+                        "guid" | "id" => guid.push_str(&txt),
+                        "description" | "summary" | "content" => description.push_str(&txt),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local = tag.rsplit(':').next().unwrap_or(&tag);
+                if (local == "item" || local == "entry") && in_item {
+                    in_item = false;
+                    let page_url = if is_atom && !alt_link.trim().is_empty() {
+                        alt_link.trim().to_owned()
+                    } else {
+                        link.trim().to_owned()
+                    };
+                    let dl_url = if !enclosure_url.trim().is_empty() {
+                        enclosure_url.trim().to_owned()
+                    } else {
+                        page_url.clone()
+                    };
+                    out.push(serde_json::json!({
+                        "title": title.trim(),
+                        "guid": guid.trim(),
+                        "page_url": page_url,
+                        "download_url": dl_url,
+                        "size": enclosure_len,
+                        "publish_time": pub_date.trim(),
+                        "description": description.trim(),
+                    }));
+                } else if in_item && local == cur_tag {
+                    cur_tag.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return Err("invalid RSS XML"),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !seen_feed_root {
+        return Err("invalid RSS XML");
+    }
+    Ok(out)
+}
+
+fn parse_atom_link_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    link: &mut String,
+    alt_link: &mut String,
+    enclosure_url: &mut String,
+    enclosure_len: &mut i64,
+) {
+    let mut rel = String::new();
+    let mut href = String::new();
+    let mut length: i64 = 0;
+    for attr in e.attributes().flatten() {
+        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+        let v = attr
+            .unescape_value()
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+        match k.as_str() {
+            "rel" => rel = v.trim().to_ascii_lowercase(),
+            "href" => href = v.trim().to_owned(),
+            "length" => length = v.trim().parse::<i64>().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if href.is_empty() {
+        return;
+    }
+    if rel == "enclosure" {
+        *enclosure_url = href;
+        if length > 0 {
+            *enclosure_len = length;
+        }
+    } else if rel == "alternate" || rel.is_empty() {
+        if alt_link.is_empty() {
+            *alt_link = href.clone();
+        }
+        if link.is_empty() {
+            *link = href;
+        }
+    }
+}
+
+fn js_rss_items(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message("rss_items requires xml string")
+            .into());
+    }
+    let raw_xml = args[0].to_string(ctx)?.to_std_string_escaped();
+    let items =
+        parse_rss_xml_for_js(&raw_xml).map_err(|msg| JsNativeError::error().with_message(msg))?;
+    JsValue::from_json(&Value::Array(items), ctx)
+}
+
+fn js_json_parse(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Ok(JsValue::null());
+    }
+    let text = args[0].to_string(ctx)?.to_std_string_escaped();
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|_| JsNativeError::error().with_message("invalid JSON string"))?;
+    JsValue::from_json(&val, ctx)
+}
+
+fn js_json_stringify(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Ok(JsString::from("null").into());
+    }
+    let jv = js_value_to_json(args.get_or_undefined(0), ctx)?.unwrap_or(Value::Null);
+    let s = serde_json::to_string(&jv)
+        .map_err(|_| JsNativeError::error().with_message("failed to stringify JSON"))?;
+    Ok(JsString::from(s.as_str()).into())
+}
+
+fn js_absolute_url(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    let http = {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        Arc::clone(&st.http)
+    };
+    if args.is_empty() {
+        return Ok(JsString::from(http.base_url()).into());
+    }
+    let path = args[0].to_string(ctx)?.to_std_string_escaped();
+    let custom_base = match args.get(1) {
+        Some(v) if !v.is_undefined() && !v.is_null() => {
+            let s = v.to_string(ctx)?.to_std_string_escaped();
+            if s.trim().is_empty() { None } else { Some(s) }
+        }
+        _ => None,
+    };
+    let resolved = http.resolve_url_with_base(&path, custom_base.as_deref());
+    Ok(JsString::from(resolved.as_str()).into())
+}
+
+/// Match Go `net/url.QueryEscape` (`application/x-www-form-urlencoded`, space -> `+`).
+fn query_escape(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn js_url_encode(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    check_sandbox_deadline(ctx)?;
+    if args.is_empty() {
+        return Ok(JsString::from("").into());
+    }
+    let text = args[0].to_string(ctx)?.to_std_string_escaped();
+    let encoded = query_escape(&text);
+    Ok(JsString::from(encoded.as_str()).into())
+}
+
+fn register_sandbox_builtins(ctx: &mut Context) -> JsResult<()> {
+    ctx.register_global_builtin_callable(
+        JsString::from("http_get"),
+        2,
+        NativeFunction::from_fn_ptr(js_http_get),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("http_post"),
+        3,
+        NativeFunction::from_fn_ptr(js_http_post),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("torrent_get"),
+        2,
+        NativeFunction::from_fn_ptr(js_torrent_get),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("html_select"),
+        2,
+        NativeFunction::from_fn_ptr(js_html_select),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("rss_items"),
+        1,
+        NativeFunction::from_fn_ptr(js_rss_items),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("json_parse"),
+        1,
+        NativeFunction::from_fn_ptr(js_json_parse),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("json_stringify"),
+        1,
+        NativeFunction::from_fn_ptr(js_json_stringify),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("absolute_url"),
+        2,
+        NativeFunction::from_fn_ptr(js_absolute_url),
+    )?;
+    ctx.register_global_builtin_callable(
+        JsString::from("url_encode"),
+        1,
+        NativeFunction::from_fn_ptr(js_url_encode),
+    )?;
+    Ok(())
+}
+
+fn re_url_query() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(https?://[^\s?#]+)\?[^\s#]+").unwrap())
+}
+
+fn redact_and_truncate(raw: &str, creds: &AdapterCredentials, max_chars: usize) -> String {
+    let mut s = raw.trim().to_owned();
+    for secret in [
+        creds.cookie.trim(),
+        creds.authorization.trim(),
+        creds.api_key.trim(),
+        creds.passkey.trim(),
+    ] {
+        if secret.len() >= 4 {
+            s = s.replace(secret, "[REDACTED]");
+        }
+    }
+    s = re_url_query().replace_all(&s, "$1?[REDACTED]").into_owned();
+    if s.chars().count() > max_chars {
+        let mut truncated: String = s.chars().take(max_chars).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        s
+    }
+}
+
+fn sanitize_script_error(err: JsError, ctx: &mut Context, creds: &AdapterCredentials) -> HexError {
+    if let Some(engine_err) = err.as_engine() {
+        return match engine_err {
+            EngineError::RuntimeLimit(RuntimeLimitError::LoopIteration) => {
+                HexError::Other("脚本执行中断: 超过最大循环次数或超时限制".into())
+            }
+            EngineError::RuntimeLimit(
+                RuntimeLimitError::Recursion | RuntimeLimitError::StackSize,
+            ) => HexError::InvalidInput("脚本执行中断: 超过最大调用栈深度限制".into()),
+            EngineError::Panic(p) => HexError::Other(format!(
+                "脚本执行中断: {}",
+                redact_and_truncate(p.message(), creds, 200)
+            )),
+        };
+    }
+
+    let raw_msg = if let Ok(native) = err.try_native(ctx) {
+        let m = native.message().trim();
+        if m.is_empty() {
+            native.to_string()
+        } else {
+            m.to_owned()
+        }
+    } else if let Some(opaque) = err.as_opaque() {
+        opaque
+            .to_string(ctx)
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or_else(|_| err.to_string())
+    } else {
+        err.to_string()
+    };
+
+    let clean = redact_and_truncate(&raw_msg, creds, 200);
+    let low = clean.to_ascii_lowercase();
+    if low.contains("forbidden") || low.contains("allowlist") {
+        HexError::RiskBlocked(format!("脚本执行异常: {clean}"))
+    } else if low.contains("quota exceeded") {
+        HexError::RateLimited(format!("脚本执行异常: {clean}"))
+    } else {
+        HexError::InvalidInput(format!("脚本执行异常: {clean}"))
+    }
+}
+
+async fn execute_js_operation(
+    pkg: &AdapterPackage,
+    operation: &str,
+    input: &ExecutionInput,
+    opts: &RuntimeOptions,
+    http_client: Option<reqwest::Client>,
+) -> Result<Value> {
+    if pkg.script.trim().is_empty() {
+        return Err(HexError::Unsupported(format!(
+            "适配包 {:?} 缺少可执行的 script 脚本或声明式规则",
+            pkg.id
+        )));
+    }
+    let timeout = effective_exec_timeout(opts.timeout);
+    let deadline = Instant::now() + timeout;
+    let sandbox_http = Arc::new(match http_client {
+        Some(client) => SandboxHttpClient::new_with_client(pkg, opts, client)?,
+        None => SandboxHttpClient::new(pkg, opts)?,
+    });
+    let settings = build_effective_settings(pkg, &opts.credentials);
+    let ctx_json = serde_json::json!({
+        "base_url": sandbox_http.base_url(),
+        "rss_url": opts.credentials.rss_url.trim(),
+        "settings": settings,
+        "input": {
+            "query": input.query,
+            "imdb_id": input.imdb_id,
+            "tmdb_id": input.tmdb_id,
+            "media_type": input.media_type,
+            "page": input.page.max(1),
+            "max_pages": input.max_pages.max(1),
+            "limit": if input.limit == 0 { 50 } else { input.limit },
+            "torrent_id": input.torrent_id,
+            "download_url": input.download_url,
+        }
+    });
+
+    let script = pkg.script.clone();
+    let op = operation.to_owned();
+    let creds = opts.credentials.clone();
+    let rt = tokio::runtime::Handle::current();
+
+    let join = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let mut js_ctx = Context::default();
+        {
+            let limits = js_ctx.runtime_limits_mut();
+            limits.set_recursion_limit(MAX_CALL_STACK_SIZE);
+            limits.set_stack_size_limit(MAX_STACK_SIZE);
+            limits.set_loop_iteration_limit(MAX_LOOP_ITERATIONS);
+            limits.set_backtrace_limit(20);
+        }
+        js_ctx.insert_data(SandboxRuntimeState {
+            http: sandbox_http,
+            rt,
+            deadline,
+            html_docs: RefCell::new(Vec::new()),
+            html_nodes: RefCell::new(Vec::new()),
+        });
+        if let Err(e) = register_sandbox_builtins(&mut js_ctx) {
+            return Err(sanitize_script_error(e, &mut js_ctx, &creds));
+        }
+
+        if let Err(e) = js_ctx.eval(Source::from_bytes(script.as_bytes())) {
+            return Err(sanitize_script_error(e, &mut js_ctx, &creds));
+        }
+
+        let fn_val = match js_ctx
+            .global_object()
+            .get(JsString::from(op.as_str()), &mut js_ctx)
+        {
+            Ok(v) => v,
+            Err(e) => return Err(sanitize_script_error(e, &mut js_ctx, &creds)),
+        };
+        let Some(fn_obj) = fn_val.as_object().filter(|o| o.is_callable()) else {
+            return Err(HexError::InvalidInput(format!(
+                "脚本中未找到顶层函数 {op}(ctx)"
+            )));
+        };
+
+        let js_arg = match JsValue::from_json(&ctx_json, &mut js_ctx) {
+            Ok(v) => v,
+            Err(e) => return Err(sanitize_script_error(e, &mut js_ctx, &creds)),
+        };
+        let res = match fn_obj.call(&JsValue::undefined(), &[js_arg], &mut js_ctx) {
+            Ok(v) => v,
+            Err(e) => return Err(sanitize_script_error(e, &mut js_ctx, &creds)),
+        };
+        if res.is_undefined() || res.is_null() {
+            return Ok(Value::Null);
+        }
+        match js_value_to_json(&res, &mut js_ctx) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Ok(Value::Null),
+            Err(e) => Err(sanitize_script_error(e, &mut js_ctx, &creds)),
+        }
+    });
+
+    match tokio::time::timeout(timeout, join).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(join_err)) => Err(HexError::Other(format!(
+            "脚本执行任务异常中止: {join_err}"
+        ))),
+        Err(_) => Err(HexError::Other(
+            "脚本执行中断: execution timeout or cancelled".into(),
+        )),
+    }
+}
+
+fn decode_js_adapter_items(raw: Value) -> Result<Vec<AdapterItem>> {
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let list_val = match raw {
+        Value::Object(mut map) => match map.remove("items") {
+            Some(inner) => inner,
+            None => Value::Object(map),
+        },
+        other => other,
+    };
+    if list_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Value::Array(arr) = list_val else {
+        return Err(HexError::Parse(
+            "脚本返回条目格式不符合契约: 期望数组或 { items: [...] }".into(),
+        ));
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr {
+        if elem.is_null() {
+            out.push(AdapterItem::default());
+            continue;
+        }
+        let Value::Object(map) = elem else {
+            return Err(HexError::Parse(
+                "脚本返回条目格式不符合契约: 数组元素必须为对象".into(),
+            ));
+        };
+        out.push(AdapterItem {
+            torrent_id: val_as_string(map.get("torrent_id")),
+            title: val_as_string(map.get("title")),
+            subtitle: val_as_string(map.get("subtitle")),
+            page_url: val_as_string(map.get("page_url")),
+            download_url: val_as_string(map.get("download_url")),
+            size_bytes: val_as_i64(map.get("size_bytes")),
+            seeders: val_as_i64(map.get("seeders")) as i32,
+            leechers: val_as_i64(map.get("leechers")) as i32,
+            publish_time: val_as_string(map.get("publish_time")),
+            imdb_id: val_as_string(map.get("imdb_id")),
+            free: val_as_bool(map.get("free")),
+            free_factor: val_as_f64(map.get("free_factor")),
+            hr: val_as_bool(map.get("hr")),
+            category: val_as_string(map.get("category")),
+        });
+    }
+    Ok(out)
+}
+
+fn decode_js_adapter_download(raw: Value) -> Result<AdapterDownloadResult> {
+    if raw.is_null() {
+        return Ok(AdapterDownloadResult::default());
+    }
+    let Value::Object(map) = raw else {
+        return Err(HexError::Parse("download 返回格式不符合契约: 期望对象".into()));
+    };
+    Ok(AdapterDownloadResult {
+        torrent_base64: val_as_string(map.get("torrent_base64")),
+        download_url: val_as_string(map.get("download_url")),
+        file_name: val_as_string(map.get("file_name")),
+    })
+}
+
+fn decode_js_adapter_profile(raw: Value) -> Result<AdapterProfile> {
+    if raw.is_null() {
+        return Ok(AdapterProfile::default());
+    }
+    let Value::Object(map) = raw else {
+        return Err(HexError::Parse("profile 返回格式不符合契约: 期望对象".into()));
+    };
+    Ok(AdapterProfile {
+        username: val_as_string(map.get("username")),
+        user_level: val_as_string(map.get("user_level")),
+        uploaded_bytes: val_as_i64(map.get("uploaded_bytes")),
+        downloaded_bytes: val_as_i64(map.get("downloaded_bytes")),
+        ratio: val_as_f64(map.get("ratio")),
+        bonus: val_as_f64(map.get("bonus")),
+        unread_messages: val_as_i64(map.get("unread_messages")) as i32,
+    })
+}
+
+/// Execute `latest`, `search`, or `rss` on a validated `AdapterPackage`
+/// (supports declarative `rules`/JSON scripts and real JavaScript via Boa sandbox).
 pub async fn execute_items(
     pkg: &AdapterPackage,
     operation: &str,
     input: &ExecutionInput,
     opts: &RuntimeOptions,
+) -> Result<Vec<AdapterItem>> {
+    execute_items_with_http_client(pkg, operation, input, opts, None).await
+}
+
+pub(crate) async fn execute_items_with_http_client(
+    pkg: &AdapterPackage,
+    operation: &str,
+    input: &ExecutionInput,
+    opts: &RuntimeOptions,
+    http_client: Option<reqwest::Client>,
 ) -> Result<Vec<AdapterItem>> {
     let mut validated = pkg.clone();
     validated.normalize_and_validate()?;
@@ -891,14 +2251,16 @@ pub async fn execute_items(
             validated.id
         )));
     }
-    let rule = resolve_declarative_rule(&validated, &op).ok_or_else(|| {
-        HexError::Unsupported(format!(
-            "适配包 {:?} 的操作 {op:?} 缺少声明式规则配置（请在 rules.{op} 或 JSON script 中定义）",
-            validated.id
-        ))
-    })?;
 
-    let client = SandboxHttpClient::new(&validated, opts)?;
+    let Some(rule) = resolve_declarative_rule(&validated, &op) else {
+        let raw = execute_js_operation(&validated, &op, input, opts, http_client).await?;
+        return decode_js_adapter_items(raw);
+    };
+
+    let client = match http_client {
+        Some(c) => SandboxHttpClient::new_with_client(&validated, opts, c)?,
+        None => SandboxHttpClient::new(&validated, opts)?,
+    };
     let settings = build_effective_settings(&validated, &opts.credentials);
     let url = interpolate_template(&rule.url, &client.base_url, &opts.credentials, input, &settings);
     let body_bytes = rule.body.as_ref().map(|b| {
@@ -1044,11 +2406,20 @@ pub async fn execute_items(
     Ok(out)
 }
 
-/// Execute `download` operation and validate `.torrent` bencode or magnet URI.
+/// Execute `download` operation (supports declarative rules and Boa JS `download(ctx)`).
 pub async fn execute_download(
     pkg: &AdapterPackage,
     input: &ExecutionInput,
     opts: &RuntimeOptions,
+) -> Result<AdapterDownloadResult> {
+    execute_download_with_http_client(pkg, input, opts, None).await
+}
+
+pub(crate) async fn execute_download_with_http_client(
+    pkg: &AdapterPackage,
+    input: &ExecutionInput,
+    opts: &RuntimeOptions,
+    http_client: Option<reqwest::Client>,
 ) -> Result<AdapterDownloadResult> {
     let mut validated = pkg.clone();
     validated.normalize_and_validate()?;
@@ -1058,10 +2429,16 @@ pub async fn execute_download(
             validated.id
         )));
     }
-    let rule = resolve_declarative_rule(&validated, "download").ok_or_else(|| {
-        HexError::Unsupported(format!("适配包 {:?} 缺少 download 规则", validated.id))
-    })?;
-    let client = SandboxHttpClient::new(&validated, opts)?;
+
+    let Some(rule) = resolve_declarative_rule(&validated, "download") else {
+        let raw = execute_js_operation(&validated, "download", input, opts, http_client).await?;
+        return decode_js_adapter_download(raw);
+    };
+
+    let client = match http_client {
+        Some(c) => SandboxHttpClient::new_with_client(&validated, opts, c)?,
+        None => SandboxHttpClient::new(&validated, opts)?,
+    };
     let settings = build_effective_settings(&validated, &opts.credentials);
     let target = interpolate_template(&rule.url, &client.base_url, &opts.credentials, input, &settings);
 
@@ -1105,10 +2482,18 @@ pub async fn execute_download(
     })
 }
 
-/// Execute `profile` operation.
+/// Execute `profile` operation (supports declarative rules and Boa JS `profile(ctx)`).
 pub async fn execute_profile(
     pkg: &AdapterPackage,
     opts: &RuntimeOptions,
+) -> Result<AdapterProfile> {
+    execute_profile_with_http_client(pkg, opts, None).await
+}
+
+pub(crate) async fn execute_profile_with_http_client(
+    pkg: &AdapterPackage,
+    opts: &RuntimeOptions,
+    http_client: Option<reqwest::Client>,
 ) -> Result<AdapterProfile> {
     let mut validated = pkg.clone();
     validated.normalize_and_validate()?;
@@ -1118,10 +2503,23 @@ pub async fn execute_profile(
             validated.id
         )));
     }
-    let rule = resolve_declarative_rule(&validated, "profile").ok_or_else(|| {
-        HexError::Unsupported(format!("适配包 {:?} 缺少 profile 规则", validated.id))
-    })?;
-    let client = SandboxHttpClient::new(&validated, opts)?;
+
+    let Some(rule) = resolve_declarative_rule(&validated, "profile") else {
+        let raw = execute_js_operation(
+            &validated,
+            "profile",
+            &ExecutionInput::default(),
+            opts,
+            http_client,
+        )
+        .await?;
+        return decode_js_adapter_profile(raw);
+    };
+
+    let client = match http_client {
+        Some(c) => SandboxHttpClient::new_with_client(&validated, opts, c)?,
+        None => SandboxHttpClient::new(&validated, opts)?,
+    };
     let settings = build_effective_settings(&validated, &opts.credentials);
     let url = interpolate_template(
         &rule.url,
@@ -1177,7 +2575,7 @@ pub async fn execute_profile(
 }
 
 /// Strictly read-only preview execution (ONLY allows `latest`, `search`, `rss`, `profile`,
-/// refuses `download`, and caps output at `MAX_PREVIEW_ITEMS`).
+/// refuses `download`, enforces 15s default / 30s max timeout, and caps output at `MAX_PREVIEW_ITEMS`).
 pub async fn execute_preview(
     pkg: &AdapterPackage,
     operation: &str,
@@ -1191,15 +2589,22 @@ pub async fn execute_preview(
             PREVIEW_OPS.join(", ")
         )));
     }
+    let mut preview_opts = opts.clone();
+    if preview_opts.timeout.is_zero() || preview_opts.timeout == DEFAULT_EXEC_TIMEOUT {
+        preview_opts.timeout = PREVIEW_EXEC_TIMEOUT;
+    } else if preview_opts.timeout > MAX_EXEC_TIMEOUT {
+        preview_opts.timeout = MAX_EXEC_TIMEOUT;
+    }
+
     if op == "profile" {
-        let profile = execute_profile(pkg, opts).await?;
+        let profile = execute_profile(pkg, &preview_opts).await?;
         return Ok(AdapterPreviewResult::Profile { profile });
     }
     let mut bounded_input = input.clone();
     if bounded_input.limit == 0 || bounded_input.limit > MAX_PREVIEW_ITEMS + 1 {
         bounded_input.limit = MAX_PREVIEW_ITEMS + 1;
     }
-    let mut items = execute_items(pkg, &op, &bounded_input, opts).await?;
+    let mut items = execute_items(pkg, &op, &bounded_input, &preview_opts).await?;
     let truncated = items.len() > MAX_PREVIEW_ITEMS;
     if truncated {
         items.truncate(MAX_PREVIEW_ITEMS);
@@ -1212,8 +2617,8 @@ pub async fn execute_preview(
 }
 
 /// Built-in AI authoring specification for `.hexgate-site.json` v1 adapters
-/// (aligned with Go `pkg/ptadapter/ai_guide.go`).
-pub const AI_GUIDE_MARKDOWN: &str = r#"# Hexgate 自定义 PT 站点适配开发规范（v1 · 沙箱规范）
+/// (aligned 1:1 with Go `pkg/ptadapter/ai_guide.go`).
+pub const AI_GUIDE_MARKDOWN: &str = r#"# Hexgate 自定义 PT 站点适配开发规范（v1 · JS 沙箱）
 
 > 将本说明文档与目标 PT 站的页面 HTML 片段 / API 返回 JSON 一并发送给大模型，即可生成可直接导入 Hexgate 的 `*.hexgate-site.json` 适配包。
 
@@ -1250,26 +2655,155 @@ pub const AI_GUIDE_MARKDOWN: &str = r#"# Hexgate 自定义 PT 站点适配开发
 - `domains`：站点主域名数组（至少 1 个），自动允许网络访问与宿主凭据注入。
 - `network_domains`：可选，脚本需要访问的附加域名白名单（默认不注入凭据）。
 - `credential_domains`：可选，允许宿主跨域注入凭据的附加域名（**仅限标准 HTTPS 443 端口**）。
-- `operations`：声明支持的操作，可选值：`latest`、`search`、`rss`、`download`、`profile`、`messages`。
+- `operations`：声明脚本已实现的顶层函数，可选值：`latest`、`search`、`rss`、`download`、`profile`、`messages`。
 - `settings_fields`：可选的站点自定义扩展参数（导出适配包时永远不包含用户填写的本机值与密钥）。
 
 ---
 
-## 2. 标准契约
+## 2. 必须实现的脚本入口函数
 
-1. `latest` / `search` / `rss` 返回条目数组：
-   `torrent_id`, `title`, `subtitle`, `page_url`, `download_url`, `size_bytes`, `seeders`, `leechers`, `publish_time`, `imdb_id`, `free`, `free_factor`, `hr`, `category`。
-2. `download` 返回：`torrent_base64`（经 Bencode 校验）、`download_url`、`file_name`。
-3. `profile` 返回：`username`, `user_level`, `uploaded_bytes`, `downloaded_bytes`, `ratio`, `bonus`, `unread_messages`。
+每个在 `operations` 中声明的操作，都必须在 `script` 中定义同名顶层 JavaScript 函数 `function <op>(ctx)`：
+
+### `ctx` 上下文对象结构
+```js
+{
+  base_url: "https://example-pt.org",   // 当前站点实例根地址
+  rss_url: "...",                       // 可选自定义 RSS 地址
+  settings: { passkey: "..." },         // 用户在 settings_fields 中填写的配置
+  input: {
+    query: "沙丘",                       // search 关键词
+    imdb_id: "tt15239678",              // 可选 IMDb ID
+    tmdb_id: 693134,                    // 可选 TMDB ID
+    media_type: "movie",                // movie / tv
+    page: 1,
+    max_pages: 2,
+    limit: 50,
+    torrent_id: "123456",               // download 时传入的稳定种子 ID
+    download_url: ""                    // 可选候选下载链接
+  }
+}
+```
+
+### 各函数标准返回格式
+1. `latest(ctx)` / `search(ctx)` / `rss(ctx)`：返回数组 `Array<Item>`（或 `{ items: [...] }`）：
+   ```js
+   {
+     torrent_id: "123456",              // 必填：稳定唯一 ID
+     title: "Dune.Part.Two.2024.2160p", // 必填：主标题
+     subtitle: "沙丘2 / 简繁中字",        // 可选：副标题
+     page_url: "https://example-pt.org/details.php?id=123456",
+     download_url: "https://example-pt.org/download.php?id=123456",
+     size_bytes: 21474836480,           // 整数（字节）
+     seeders: 42,
+     leechers: 3,
+     publish_time: "2026-01-01T12:00:00Z",
+     imdb_id: "tt15239678",
+     free: true,                        // 是否免费（2xFree / Free）
+     free_factor: 0.0,                  // 下载计费系数：0=Free, 0.5=50%, 1=正常
+     hr: false,                         // 是否含 H&R 考核
+     category: "movie"
+   }
+   ```
+2. `download(ctx)`：根据 `ctx.input.torrent_id` 或 `ctx.input.download_url` 拉取真实 `.torrent` 并返回：
+   ```js
+   return {
+     torrent_base64: torrent_get(url),
+     file_name: ctx.input.torrent_id + ".torrent"
+   };
+   ```
+3. `profile(ctx)`：返回用户统计对象：
+   ```js
+   return {
+     username: "alice",
+     user_level: "Power User",
+     uploaded_bytes: 1099511627776,
+     downloaded_bytes: 107374182400,
+     ratio: 10.24,
+     bonus: 12345.6,
+     unread_messages: 0
+   };
+   ```
 
 ---
 
-## 3. 安全硬限制（违反将直接中断执行）
+## 3. 沙箱内置辅助函数（禁止使用 Node/浏览器外部 API）
 
-1. **严禁手动设置凭据头**：禁止在请求头中手动传入 `Cookie`、`Authorization`、`X-API-Key`、`Proxy-Authorization`，必须由宿主按 `auth` 模式（`all | cookie | authorization | api_key | none`）统一注入。
-2. **严格域名白名单**：只能请求 `domains` 与 `network_domains` 内的域名；HTTP 重定向每一跳都会重新校验白名单并在跨域时剥离凭据；`credential_domains` 仅允许 HTTPS 443 端口。
-3. **执行配额**：单次调用最多 **32 次 HTTP 请求**、单响应上限 **16 MB**、种子上限 **10 MB**、执行硬超时 **20 秒**。
+| 函数 | 说明 |
+| :--- | :--- |
+| `http_get(url, opts?)` | 发起受控 GET 请求，返回 `{ status, url, headers, body }`。`opts` 支持 `{ headers, auth }`，其中 `auth` 可选 `"all" | "cookie" | "authorization" | "api_key" | "none"`。 |
+| `http_post(url, body, opts?)` | 发起受控 POST 请求（`body` 为字符串或自动转 JSON 的对象）。 |
+| `torrent_get(url, opts?)` | 拉取真实 `.torrent` 二进制并转 Base64（自动校验 2xx，上限 10 MB）。 |
+| `html_select(html, css)` | CSS 选择器解析 HTML，返回 `[{ text, html, attrs, select(subCss) }]`，支持链式子查询。 |
+| `rss_items(xml)` | 解析 RSS 2.0 / Atom XML，返回 `[{ title, guid, page_url, download_url, size, publish_time, description }]`。 |
+| `json_parse(text)` / `json_stringify(val)` | JSON 解析与序列化。 |
+| `absolute_url(path, base?)` | 将相对路径拼接为绝对 URL（默认以 `ctx.base_url` 为基准）。 |
+| `url_encode(text)` | URL Query 参数编码。 |
+
+---
+
+## 4. 安全硬限制（违反将直接中断执行）
+
+1. **严禁手动设置凭据头**：脚本调用 `http_get/http_post/torrent_get` 时**禁止**在 `opts.headers` 中传入 `Cookie`、`Authorization`、`X-API-Key`、`Proxy-Authorization`，必须由宿主按 `opts.auth` 统一注入。
+2. **严格域名白名单**：只能请求 `domains` 与 `network_domains` 内的域名；HTTP 重定向每一跳都会重新校验白名单并在跨域时剥离凭据；`credential_domains` 仅允许标准 HTTPS 443 端口。
+3. **执行配额**：单次调用最多 **32 次 HTTP 请求**、单响应上限 **16 MB**、种子上限 **10 MB**、执行硬超时 **20 秒**、最大调用栈 **128 层**。
 4. **生命周期安全**：新导入或替换的适配包默认停用；预览接口（Preview）仅允许执行只读操作（`latest`/`search`/`rss`/`profile`），最多返回 20 条，绝不触发 `download` 或下载器。
+
+---
+
+## 5. 完整最小可运行示例
+
+```js
+function parseSize(text) {
+  var m = String(text || "").match(/([\d.]+)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB)/i);
+  if (!m) return 0;
+  var n = parseFloat(m[1]);
+  var u = m[2].toUpperCase();
+  if (u.indexOf("T") === 0) return Math.round(n * 1099511627776);
+  if (u.indexOf("G") === 0) return Math.round(n * 1073741824);
+  if (u.indexOf("M") === 0) return Math.round(n * 1048576);
+  return Math.round(n * 1024);
+}
+
+function search(ctx) {
+  var q = url_encode(ctx.input.query || "");
+  var resp = http_get(absolute_url("/api/torrents?q=" + q), { auth: "api_key" });
+  if (resp.status !== 200) throw new Error("HTTP " + resp.status);
+  var data = json_parse(resp.body);
+  var list = (data && data.items) || [];
+  return list.map(function (it) {
+    return {
+      torrent_id: String(it.id),
+      title: String(it.title || ""),
+      subtitle: String(it.subtitle || ""),
+      page_url: absolute_url("/torrent/" + it.id),
+      download_url: absolute_url("/download/" + it.id),
+      size_bytes: Number(it.size || 0),
+      seeders: Number(it.seeders || 0),
+      leechers: Number(it.leechers || 0),
+      free: Boolean(it.is_free),
+      free_factor: it.is_free ? 0 : 1,
+      hr: Boolean(it.has_hr)
+    };
+  });
+}
+
+function latest(ctx) {
+  return search({
+    base_url: ctx.base_url,
+    rss_url: ctx.rss_url,
+    settings: ctx.settings,
+    input: { query: "", page: 1, max_pages: 1, limit: ctx.input.limit || 30 }
+  });
+}
+
+function download(ctx) {
+  var target = ctx.input.download_url || absolute_url("/download/" + encodeURIComponent(ctx.input.torrent_id));
+  return {
+    torrent_base64: torrent_get(target, { auth: "all" }),
+    file_name: (ctx.input.torrent_id || "item") + ".torrent"
+  };
+}
+```
 "#;
 
 #[cfg(test)]
@@ -1341,5 +2875,594 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, HexError::RiskBlocked(_)));
+    }
+
+    async fn spawn_mock_http<F>(handler: F) -> String
+    where
+        F: Fn(String, String, HashMap<String, String>, Vec<u8>) -> (u16, Vec<(String, String)>, Vec<u8>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = head_str.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_owned();
+                    let path = parts.next().unwrap_or("/").to_owned();
+                    let mut headers = HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                        }
+                    }
+                    let content_len = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut body = buf[(header_end + 4)..].to_vec();
+                    while body.len() < content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let (status, resp_hdrs, resp_body) = h(method, path, headers, body);
+                    let reason = match status {
+                        200 => "OK",
+                        302 => "Found",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let mut head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp_body.len()
+                    );
+                    for (k, v) in resp_hdrs {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn js_sandbox_html_search_latest_rss_download_and_profile() {
+        let seen_cookie = Arc::new(Mutex::new(String::new()));
+        let seen_api_key = Arc::new(Mutex::new(String::new()));
+        let seen_post_body = Arc::new(Mutex::new(String::new()));
+        let seen_query_path = Arc::new(Mutex::new(String::new()));
+
+        let c_cookie = Arc::clone(&seen_cookie);
+        let c_apikey = Arc::clone(&seen_api_key);
+        let c_post = Arc::clone(&seen_post_body);
+        let c_qpath = Arc::clone(&seen_query_path);
+
+        let base_url = spawn_mock_http(move |method, path, hdrs, body| {
+            if path.starts_with("/torrents") {
+                *c_cookie.lock().unwrap() = hdrs.get("cookie").cloned().unwrap_or_default();
+                *c_qpath.lock().unwrap() = path.clone();
+                return (
+                    200,
+                    vec![
+                        ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                        ("Set-Cookie".into(), "secret_session=should_be_stripped".into()),
+                        ("X-Custom-Resp".into(), "ok-hdr".into()),
+                    ],
+                    r#"
+                    <table>
+                      <tr class="row" data-id="101">
+                        <td class="title">
+                          <a href="/details.php?id=101">Dune.2024.2160p</a>
+                          <span class="sub">沙丘2 / 简繁中字</span>
+                        </td>
+                        <td class="seed">18</td>
+                        <td class="leech">3</td>
+                      </tr>
+                    </table>
+                    "#
+                    .as_bytes()
+                    .to_vec(),
+                );
+            }
+            if path == "/rss.xml" {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/xml".into())],
+                    br#"<?xml version="1.0" encoding="UTF-8"?>
+                    <rss version="2.0"><channel>
+                      <item>
+                        <title>Severance.S02E01.2160p &amp; HDR</title>
+                        <guid>guid-202</guid>
+                        <link>https://example.invalid/details/202</link>
+                        <enclosure url="/download/202" length="4294967296" type="application/x-bittorrent" />
+                        <pubDate>Mon, 01 Jan 2026 00:00:00 +0000</pubDate>
+                        <description><![CDATA[High quality release]]></description>
+                      </item>
+                      <item>
+                        <title>FallbackLink.2026</title>
+                        <guid>guid-203</guid>
+                        <link>https://example.invalid/dl/203.torrent</link>
+                      </item>
+                    </channel></rss>"#
+                        .to_vec(),
+                );
+            }
+            if path == "/download/101" {
+                *c_apikey.lock().unwrap() = hdrs.get("x-api-key").cloned().unwrap_or_default();
+                return (200, vec![], b"d8:announce15:http://tracker/e".to_vec());
+            }
+            if method == "POST" && path == "/api/profile" {
+                *c_post.lock().unwrap() = String::from_utf8_lossy(&body).to_string();
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"user":{"name":"alice","level":"VIP","up":1099511627776,"down":107374182400,"ratio":10.24,"bonus":8888.5,"unread":2}}"#
+                        .to_vec(),
+                );
+            }
+            (404, vec![], b"not found".to_vec())
+        })
+        .await;
+
+        let pkg = AdapterPackage {
+            format_version: 1,
+            id: "demo-pt".into(),
+            name: "Demo PT".into(),
+            version: "1.0.0".into(),
+            domains: vec!["127.0.0.1".into()],
+            operations: vec![
+                "search".into(),
+                "latest".into(),
+                "rss".into(),
+                "download".into(),
+                "profile".into(),
+            ],
+            settings_fields: vec![SettingField {
+                key: "mode".into(),
+                label: "Mode".into(),
+                default: "hd".into(),
+                ..Default::default()
+            }],
+            script: r#"
+function search(ctx) {
+  if (typeof console !== "undefined" || typeof fetch !== "undefined" || typeof setTimeout !== "undefined" || typeof require !== "undefined") {
+    throw new Error("unexpected host globals leaked");
+  }
+  var resp = http_get(absolute_url("/torrents?q=" + url_encode(ctx.input.query) + "&mode=" + url_encode(ctx.settings.mode)), { auth: "cookie" });
+  if (resp.headers["set-cookie"]) {
+    throw new Error("set-cookie header was not stripped");
+  }
+  if (resp.headers["x-custom-resp"] !== "ok-hdr") {
+    throw new Error("missing custom response header");
+  }
+  var rows = html_select(resp.body, "tr.row");
+  return rows.map(function (row) {
+    var link = row.select("td.title a")[0];
+    var sub = row.select("span.sub")[0];
+    var seed = row.select("td.seed")[0];
+    var leech = row.select("td.leech")[0];
+    if (link.html.indexOf("<a ") === -1 || link.html.indexOf("Dune.2024.2160p") === -1) {
+      throw new Error("bad outer html: " + link.html);
+    }
+    return {
+      torrent_id: row.attrs["data-id"],
+      title: link.text,
+      subtitle: sub.text,
+      page_url: absolute_url(link.attrs.href),
+      download_url: absolute_url("/download/" + row.attrs["data-id"]),
+      seeders: parseInt(seed.text, 10),
+      leechers: parseInt(leech.text, 10),
+      free: true,
+      free_factor: 0
+    };
+  });
+}
+
+function latest(ctx) {
+  return { items: search(ctx) };
+}
+
+function rss(ctx) {
+  var resp = http_get(absolute_url("/rss.xml"), { auth: "none" });
+  return rss_items(resp.body).map(function (it) {
+    return {
+      torrent_id: it.guid,
+      title: it.title,
+      subtitle: it.description,
+      page_url: it.page_url,
+      download_url: absolute_url(it.download_url),
+      size_bytes: it.size,
+      publish_time: it.publish_time
+    };
+  });
+}
+
+function download(ctx) {
+  return {
+    torrent_base64: torrent_get(absolute_url("/download/" + ctx.input.torrent_id), { auth: "api_key" }),
+    file_name: ctx.input.torrent_id + ".torrent"
+  };
+}
+
+function profile(ctx) {
+  var payload = { action: "me", mode: ctx.settings.mode };
+  var serialized = json_stringify(payload);
+  var resp = http_post(absolute_url("/api/profile"), payload, {
+    auth: "authorization",
+    headers: { "Content-Type": "application/json", "X-Payload-Len": String(serialized.length) }
+  });
+  var data = json_parse(resp.body);
+  return {
+    username: data.user.name,
+    user_level: data.user.level,
+    uploaded_bytes: data.user.up,
+    downloaded_bytes: data.user.down,
+    ratio: data.user.ratio,
+    bonus: data.user.bonus,
+    unread_messages: data.user.unread
+  };
+}
+"#
+            .into(),
+            ..Default::default()
+        };
+
+        let opts = RuntimeOptions {
+            base_url: base_url.clone(),
+            credentials: AdapterCredentials {
+                cookie: "uid=7; pass=secret".into(),
+                api_key: "my-api-key".into(),
+                authorization: "Bearer tok-123".into(),
+                ..Default::default()
+            },
+            timeout: Duration::from_secs(10),
+            allow_http_local_ports: true,
+        };
+
+        // 1. HTML search + chained .select() + .text/.html/.attrs + url_encode (space -> '+') + Set-Cookie stripping
+        let items = execute_items(
+            &pkg,
+            "search",
+            &ExecutionInput {
+                query: "Dune Part Two".into(),
+                ..Default::default()
+            },
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*seen_cookie.lock().unwrap(), "uid=7; pass=secret");
+        assert_eq!(*seen_query_path.lock().unwrap(), "/torrents?q=Dune+Part+Two&mode=hd");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].torrent_id, "101");
+        assert_eq!(items[0].title, "Dune.2024.2160p");
+        assert_eq!(items[0].subtitle, "沙丘2 / 简繁中字");
+        assert_eq!(items[0].seeders, 18);
+        assert_eq!(items[0].leechers, 3);
+        assert!(items[0].free);
+        assert_eq!(items[0].free_factor, 0.0);
+        assert_eq!(items[0].page_url, format!("{base_url}/details.php?id=101"));
+
+        // 2. latest returning `{ items: [...] }` wrapper
+        let latest = execute_items(&pkg, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].title, "Dune.2024.2160p");
+
+        // 3. RSS parsing + enclosure fallback + GeneralRef entity unescaping + CData
+        let rss_list = execute_items(&pkg, "rss", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap();
+        assert_eq!(rss_list.len(), 2);
+        assert_eq!(rss_list[0].torrent_id, "guid-202");
+        assert_eq!(rss_list[0].title, "Severance.S02E01.2160p & HDR");
+        assert_eq!(rss_list[0].subtitle, "High quality release");
+        assert_eq!(rss_list[0].size_bytes, 4_294_967_296);
+        assert_eq!(rss_list[0].download_url, format!("{base_url}/download/202"));
+        assert_eq!(rss_list[1].torrent_id, "guid-203");
+        assert_eq!(rss_list[1].download_url, "https://example.invalid/dl/203.torrent");
+
+        // 4. download via torrent_get + api_key injection
+        let dl = execute_download(
+            &pkg,
+            &ExecutionInput {
+                torrent_id: "101".into(),
+                ..Default::default()
+            },
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*seen_api_key.lock().unwrap(), "my-api-key");
+        assert_eq!(dl.file_name, "101.torrent");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&dl.torrent_base64)
+            .unwrap();
+        assert_eq!(decoded, b"d8:announce15:http://tracker/e");
+
+        // 5. profile via http_post + json_parse/json_stringify
+        let prof = execute_profile(&pkg, &opts).await.unwrap();
+        assert_eq!(prof.username, "alice");
+        assert_eq!(prof.user_level, "VIP");
+        assert_eq!(prof.uploaded_bytes, 1_099_511_627_776);
+        assert_eq!(prof.downloaded_bytes, 107_374_182_400);
+        assert!((prof.ratio - 10.24).abs() < 1e-6);
+        assert!((prof.bonus - 8888.5).abs() < 1e-6);
+        assert_eq!(prof.unread_messages, 2);
+        let posted: Value = serde_json::from_str(&seen_post_body.lock().unwrap()).unwrap();
+        assert_eq!(posted["action"], "me");
+        assert_eq!(posted["mode"], "hd");
+    }
+
+    #[tokio::test]
+    async fn js_sandbox_enforces_security_boundaries_and_limits() {
+        let base_url = spawn_mock_http(|_method, path, _hdrs, _body| {
+            if path == "/redirect-evil" {
+                return (
+                    302,
+                    vec![("Location".into(), "https://evil.example.com/steal".into())],
+                    Vec::new(),
+                );
+            }
+            (
+                200,
+                vec![("Set-Cookie".into(), "sid=topsecret".into())],
+                b"ok".to_vec(),
+            )
+        })
+        .await;
+
+        let make_pkg = |id: &str, script: &str| AdapterPackage {
+            format_version: 1,
+            id: id.into(),
+            name: id.into(),
+            domains: vec!["127.0.0.1".into()],
+            operations: vec!["latest".into()],
+            script: script.into(),
+            ..Default::default()
+        };
+        let opts = RuntimeOptions {
+            base_url: base_url.clone(),
+            credentials: AdapterCredentials {
+                cookie: "uid=1; secret=supersecretvalue".into(),
+                authorization: "Bearer secretauthval".into(),
+                api_key: "secretapikeyval".into(),
+                ..Default::default()
+            },
+            timeout: Duration::from_secs(5),
+            allow_http_local_ports: true,
+        };
+
+        // 1. Forbidden manual Cookie / Authorization / X-Api-Key headers
+        for hdr in ["Cookie", "Authorization", "X-Api-Key"] {
+            let pkg = make_pkg(
+                "bad-hdr",
+                &format!(
+                    r#"function latest(ctx) {{ http_get(absolute_url("/"), {{ headers: {{ "{hdr}": "steal=1" }} }}); return []; }}"#
+                ),
+            );
+            let err = execute_items(&pkg, "latest", &ExecutionInput::default(), &opts)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, HexError::RiskBlocked(_)) && err.to_string().contains("forbidden"),
+                "expected forbidden header error for {hdr}, got: {err:?}"
+            );
+        }
+
+        // 2. Domain outside allowlist
+        let pkg_evil = make_pkg(
+            "evil-host",
+            r#"function latest(ctx) { http_get("https://not-allowed.example.com/a"); return []; }"#,
+        );
+        let err = execute_items(&pkg_evil, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HexError::RiskBlocked(_)) && err.to_string().contains("allowlist"),
+            "expected allowlist rejection, got: {err:?}"
+        );
+
+        // 3. Redirect to unauthorized host blocked
+        let pkg_redir = make_pkg(
+            "evil-redir",
+            r#"function latest(ctx) { http_get(absolute_url("/redirect-evil")); return []; }"#,
+        );
+        let err = execute_items(&pkg_redir, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HexError::RiskBlocked(_)) && err.to_string().contains("allowlist"),
+            "expected redirect allowlist rejection, got: {err:?}"
+        );
+
+        // 4. Infinite loop interrupted cleanly & swiftly (< 2s)
+        let pkg_loop = make_pkg("loop-site", "function latest(ctx) { while (true) {} }");
+        let started = Instant::now();
+        let err = execute_items(&pkg_loop, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("中断"),
+            "expected loop interrupt error, got: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "infinite loop took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 5. Deep recursion rejected cleanly
+        let pkg_rec = make_pkg(
+            "rec-site",
+            "function dive(n) { return dive(n + 1); } function latest(ctx) { return dive(0); }",
+        );
+        let err = execute_items(&pkg_rec, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("中断") || err.to_string().contains("调用栈"),
+            "expected recursion limit error, got: {err:?}"
+        );
+
+        // 6. Preview caps output at MAX_PREVIEW_ITEMS (20) with truncated=true
+        let pkg_many = make_pkg(
+            "many-items",
+            r#"
+function latest(ctx) {
+  var out = [];
+  for (var i = 1; i <= 30; i++) {
+    out.push({ torrent_id: String(i), title: "Release." + i });
+  }
+  return out;
+}
+"#,
+        );
+        let prev = execute_preview(&pkg_many, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap();
+        match prev {
+            AdapterPreviewResult::Items {
+                items, truncated, ..
+            } => {
+                assert_eq!(items.len(), MAX_PREVIEW_ITEMS);
+                assert!(truncated);
+            }
+            other => panic!("expected Items preview, got: {other:?}"),
+        }
+
+        // 7. Redirect to a `network_domains` host strips all credentials (`Cookie`, `Authorization`, `x-api-key`)
+        let net_seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let net_seen_clone = Arc::clone(&net_seen_auth);
+        let net_base = spawn_mock_http(move |_method, _path, hdrs, _body| {
+            let mut leaked = Vec::new();
+            for k in ["cookie", "authorization", "x-api-key"] {
+                if let Some(v) = hdrs.get(k) {
+                    leaked.push(format!("{k}={v}"));
+                }
+            }
+            *net_seen_clone.lock().unwrap() = leaked;
+            (200, vec![], b"net-ok".to_vec())
+        })
+        .await;
+        let net_localhost_url = net_base.replace("127.0.0.1", "localhost");
+        let redir_target = format!("{net_localhost_url}/landed");
+        let primary_base = spawn_mock_http(move |_method, path, _hdrs, _body| {
+            if path == "/hop" {
+                return (
+                    302,
+                    vec![("Location".into(), redir_target.clone())],
+                    Vec::new(),
+                );
+            }
+            (200, vec![], b"primary".to_vec())
+        })
+        .await;
+        let pkg_strip = AdapterPackage {
+            format_version: 1,
+            id: "strip-redir".into(),
+            name: "Strip Redir".into(),
+            domains: vec!["127.0.0.1".into()],
+            network_domains: vec!["localhost".into()],
+            operations: vec!["latest".into()],
+            script: r#"
+function latest(ctx) {
+  var r = http_get(absolute_url("/hop"), { auth: "all" });
+  if (r.body !== "net-ok") throw new Error("unexpected body: " + r.body);
+  return [];
+}
+"#
+            .into(),
+            ..Default::default()
+        };
+        let strip_opts = RuntimeOptions {
+            base_url: primary_base,
+            ..opts.clone()
+        };
+        execute_items(&pkg_strip, "latest", &ExecutionInput::default(), &strip_opts)
+            .await
+            .unwrap();
+        assert!(
+            net_seen_auth.lock().unwrap().is_empty(),
+            "credentials should be stripped on redirect to network_domains host, got: {:?}",
+            *net_seen_auth.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn declarative_rules_remain_backwards_compatible() {
+        let base_url = spawn_mock_http(|_method, _path, _hdrs, _body| {
+            (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"items":[{"id":"55","title":"Declarative.2026","size":1024,"seeders":9,"is_free":true}]}"#
+                    .to_vec(),
+            )
+        })
+        .await;
+
+        let mut rules = BTreeMap::new();
+        rules.insert(
+            "latest".into(),
+            DeclarativeOpRule {
+                method: "GET".into(),
+                url: "{base_url}/api/latest".into(),
+                auth: "none".into(),
+                format: "json".into(),
+                ..Default::default()
+            },
+        );
+        let pkg = AdapterPackage {
+            format_version: 1,
+            id: "decl-pt".into(),
+            name: "Decl PT".into(),
+            domains: vec!["127.0.0.1".into()],
+            operations: vec!["latest".into()],
+            rules,
+            ..Default::default()
+        };
+        let opts = RuntimeOptions {
+            base_url,
+            ..Default::default()
+        };
+        let items = execute_items(&pkg, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].torrent_id, "55");
+        assert_eq!(items[0].title, "Declarative.2026");
+        assert!(items[0].free);
     }
 }

@@ -8,7 +8,7 @@
 //! - Low-frequency keepalive & optional check-in engine (`PtKeepaliveEngine`) with M-Team `manual_only` guardrail.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,9 +25,12 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bencode::{extract_magnet_info_hash, parse_torrent_metadata, MAX_TORRENT_BYTES};
+use crate::ptadapter::{
+    self, AdapterCredentials, AdapterItem, AdapterPackage, ExecutionInput, RuntimeOptions,
+};
 use crate::ptcatalog::{
-    load_site_config, SitePreset, DRIVER_MTEAM_API, DRIVER_NEXUSPHP, DRIVER_TORZNAB,
-    KEEPALIVE_MODE_MANUAL_ONLY,
+    load_site_config, SitePreset, DRIVER_CUSTOM_SCRIPT, DRIVER_MTEAM_API, DRIVER_NEXUSPHP,
+    DRIVER_TORZNAB, KEEPALIVE_MODE_MANUAL_ONLY,
 };
 use crate::{
     configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse,
@@ -2880,27 +2883,131 @@ struct RssCacheState {
 }
 
 /// Unified PT source supporting NexusPHP, M-Team official API, Torznab XML,
-/// RSS auto-discovery with ETag/304, detail lazy hydration, mandatory announcement confirmation,
-/// `.torrent` binary payload fetch, keepalive, and check-in.
+/// custom JS script adapters (`custom_script`), RSS auto-discovery with ETag/304,
+/// detail lazy hydration, mandatory announcement confirmation, `.torrent` binary payload fetch,
+/// keepalive, and check-in.
 pub struct PtSource {
     id: String,
     preset: SitePreset,
     base_url: String,
     api_url: String,
     cookie: String,
+    authorization: String,
     api_key: String,
     passkey: String,
     rss_url: String,
     feed_mode: String,
     auto_confirm_announcement: bool,
     user_agent: String,
+    custom_adapter: Option<AdapterPackage>,
+    custom_settings: BTreeMap<String, String>,
     http: reqwest::Client,
     rss_state: Mutex<RssCacheState>,
     announce_lock: AsyncMutex<Option<Instant>>,
 }
 
+fn custom_adapter_dirs(state_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(sd) = state_dir {
+        dirs.push(sd.join("custom-adapters"));
+        if let Some(parent) = sd.parent() {
+            dirs.push(parent.join("custom-adapters"));
+            if let Some(grandparent) = parent.parent() {
+                dirs.push(grandparent.join("custom-adapters"));
+            }
+        }
+    }
+    dirs.push(PathBuf::from("data").join("custom-adapters"));
+    dirs
+}
+
+fn load_custom_adapter_from_disk(
+    adapter_id: &str,
+    state_dir: Option<&Path>,
+) -> Option<Result<(AdapterPackage, BTreeMap<String, String>)>> {
+    let id = adapter_id.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return None;
+    }
+    for dir in custom_adapter_dirs(state_dir) {
+        let pkg_path = dir.join(format!("{id}.json"));
+        let Ok(raw) = std::fs::read(&pkg_path) else {
+            continue;
+        };
+        let pkg = match ptadapter::parse_package_json(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                return Some(Err(HexError::InvalidInput(format!(
+                    "解析自定义适配包 {} 失败: {e}",
+                    pkg_path.display()
+                ))));
+            }
+        };
+        let mut settings = BTreeMap::new();
+        let settings_path = dir.join(format!("{id}.settings.json"));
+        if let Ok(s_raw) = std::fs::read(&settings_path)
+            && !s_raw.is_empty()
+            && let Ok(parsed) = serde_json::from_slice::<BTreeMap<String, String>>(&s_raw)
+        {
+            settings = parsed;
+        }
+        return Some(Ok((pkg, settings)));
+    }
+    None
+}
+
+fn parse_adapter_publish_time(raw: &str) -> i64 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    if s.chars().all(|c| c.is_ascii_digit())
+        && let Ok(n) = s.parse::<i64>()
+    {
+        return if n > 10_000_000_000 { n / 1000 } else { n };
+    }
+    let ts = parse_rss_pubdate(s);
+    if ts > 0 {
+        return ts;
+    }
+    // Tolerate RFC1123/RFC2822 strings with mismatched weekday names (matching Go time.Parse)
+    let without_wd = s
+        .split_once(", ")
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(s);
+    if let Ok(dt) = DateTime::parse_from_str(without_wd, "%d %b %Y %H:%M:%S %z") {
+        return dt.timestamp();
+    }
+    if let Some(stripped) = without_wd
+        .strip_suffix(" UTC")
+        .or_else(|| without_wd.strip_suffix(" GMT"))
+        && let Ok(ndt) = NaiveDateTime::parse_from_str(stripped.trim(), "%d %b %Y %H:%M:%S")
+    {
+        return Utc.from_utc_datetime(&ndt).timestamp();
+    }
+    0
+}
+
+enum CustomPayloadAction {
+    Resolved(SourcePayload),
+    UseDownloadUrl(String),
+}
+
 impl PtSource {
     pub fn from_config(cfg: PtSourceConfig) -> Result<Self> {
+        Self::from_config_with_custom_adapter(cfg, None, BTreeMap::new(), String::new())
+    }
+
+    /// Construct a `PtSource` with optional pre-loaded custom JS adapter package, settings,
+    /// and `Authorization` header (for `driver == "custom_script"`).
+    /// When `custom_adapter` is `None` and `driver == "custom_script"`, attempts to auto-load
+    /// `<state_dir>/custom-adapters/<site_id>.json` + `<site_id>.settings.json`.
+    pub fn from_config_with_custom_adapter(
+        cfg: PtSourceConfig,
+        custom_adapter: Option<AdapterPackage>,
+        custom_settings: BTreeMap<String, String>,
+        authorization: impl Into<String>,
+    ) -> Result<Self> {
         let site_id = if cfg.site_id.trim().is_empty() {
             cfg.id.trim()
         } else {
@@ -2909,14 +3016,46 @@ impl PtSource {
         let drv_override = (!cfg.driver.trim().is_empty()).then_some(cfg.driver.as_str());
         let inline_yaml = (!cfg.site_config_yaml.trim().is_empty())
             .then_some(cfg.site_config_yaml.as_str());
-        let preset = load_site_config(site_id, drv_override, cfg.state_dir.as_deref(), inline_yaml)?;
+        let mut preset =
+            load_site_config(site_id, drv_override, cfg.state_dir.as_deref(), inline_yaml)?;
 
-        let base_url = if cfg.base_url.trim().is_empty() {
-            preset.base_url.clone()
+        let is_custom_script = preset.driver.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT);
+        if is_custom_script {
+            preset.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
+        }
+
+        let (resolved_adapter, resolved_settings) = if is_custom_script {
+            if let Some(mut pkg) = custom_adapter {
+                pkg.normalize_and_validate()?;
+                (Some(pkg), custom_settings)
+            } else if let Some(loaded) =
+                load_custom_adapter_from_disk(site_id, cfg.state_dir.as_deref())
+            {
+                let (pkg, mut disk_settings) = loaded?;
+                for (k, v) in custom_settings {
+                    disk_settings.insert(k, v);
+                }
+                (Some(pkg), disk_settings)
+            } else {
+                (None, custom_settings)
+            }
         } else {
-            cfg.base_url.trim().trim_end_matches('/').to_owned()
+            (custom_adapter, custom_settings)
         };
-        if base_url.is_empty() {
+
+        let base_url = if !cfg.base_url.trim().is_empty() {
+            cfg.base_url.trim().trim_end_matches('/').to_owned()
+        } else if !preset.base_url.trim().is_empty() {
+            preset.base_url.clone()
+        } else if is_custom_script {
+            resolved_adapter
+                .as_ref()
+                .map(AdapterPackage::primary_base_url)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !is_custom_script && base_url.is_empty() {
             return Err(HexError::InvalidInput("站点 Web 地址不能为空".into()));
         }
         let api_url = if cfg.api_url.trim().is_empty() {
@@ -2953,11 +3092,14 @@ impl PtSource {
             .build()
             .map_err(|e| HexError::Network(e.to_string()))?;
 
+        let token = cfg.token.trim().to_owned();
         let (cookie, api_key) =
             if preset.driver == DRIVER_MTEAM_API || preset.driver == DRIVER_TORZNAB {
-                (String::new(), cfg.token.trim().to_owned())
+                (String::new(), token)
+            } else if is_custom_script {
+                (token.clone(), token)
             } else {
-                (cfg.token.trim().to_owned(), String::new())
+                (token, String::new())
             };
 
         let feed_mode = match cfg.feed_mode.trim().to_ascii_lowercase().as_str() {
@@ -2977,16 +3119,277 @@ impl PtSource {
             base_url,
             api_url,
             cookie,
+            authorization: authorization.into().trim().to_owned(),
             api_key,
             passkey: cfg.passkey.trim().to_owned(),
             rss_url: cfg.rss_url.trim().to_owned(),
             feed_mode,
             auto_confirm_announcement: cfg.auto_confirm_announcement,
             user_agent: ua,
+            custom_adapter: resolved_adapter,
+            custom_settings: resolved_settings,
             http,
             rss_state: Mutex::new(RssCacheState::default()),
             announce_lock: AsyncMutex::new(None),
         })
+    }
+
+    /// Attach or override the custom JS adapter package, settings, and `Authorization` credential.
+    pub fn with_custom_adapter(
+        mut self,
+        mut pkg: AdapterPackage,
+        settings: BTreeMap<String, String>,
+        authorization: impl Into<String>,
+    ) -> Self {
+        let _ = pkg.normalize_and_validate();
+        if self.base_url.trim().is_empty() {
+            self.base_url = pkg.primary_base_url();
+        }
+        self.custom_adapter = Some(pkg);
+        self.custom_settings = settings;
+        let auth = authorization.into();
+        if !auth.trim().is_empty() {
+            self.authorization = auth.trim().to_owned();
+        }
+        self
+    }
+
+    pub fn custom_adapter(&self) -> Option<&AdapterPackage> {
+        self.custom_adapter.as_ref()
+    }
+
+    fn custom_script_opts(&self) -> RuntimeOptions {
+        let mut settings = self.custom_settings.clone();
+        if !self.passkey.is_empty()
+            && settings
+                .get("passkey")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty()
+        {
+            settings.insert("passkey".into(), self.passkey.clone());
+        }
+        RuntimeOptions {
+            base_url: self.base_url.clone(),
+            credentials: AdapterCredentials {
+                cookie: self.cookie.clone(),
+                authorization: self.authorization.clone(),
+                api_key: self.api_key.clone(),
+                passkey: self.passkey.clone(),
+                rss_url: self.rss_url.clone(),
+                user_agent: self.user_agent.clone(),
+                settings,
+            },
+            timeout: ptadapter::DEFAULT_EXEC_TIMEOUT,
+            allow_http_local_ports: true,
+        }
+    }
+
+    /// Convert custom adapter `AdapterItem` records into normalized `SourceItem`s.
+    pub fn convert_adapter_items(&self, items: Vec<AdapterItem>) -> Vec<SourceItem> {
+        let provider = if !self.preset.id.is_empty() {
+            self.preset.id.clone()
+        } else if let Some(ref pkg) = self.custom_adapter {
+            pkg.id.clone()
+        } else {
+            self.id.clone()
+        };
+
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let title = it.title.trim().to_owned();
+            if title.is_empty() {
+                continue;
+            }
+            let download_url = it.download_url.trim().to_owned();
+            let is_magnet = download_url.to_ascii_lowercase().starts_with("magnet:?");
+            let source_kind = if is_magnet { "magnet" } else { "torrent" };
+            let info_hash = if is_magnet {
+                extract_magnet_info_hash(&download_url).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let published_at = parse_adapter_publish_time(&it.publish_time);
+            let download_factor = if it.free {
+                Some(0.0)
+            } else if it.free_factor > 0.0 {
+                Some(it.free_factor)
+            } else {
+                Some(1.0)
+            };
+            out.push(SourceItem {
+                external_id: it.torrent_id.trim().to_owned(),
+                source_kind: source_kind.into(),
+                provider: provider.clone(),
+                category: it.category.trim().to_owned(),
+                title,
+                subtitle: it.subtitle.trim().to_owned(),
+                detail_url: it.page_url.trim().to_owned(),
+                download_url,
+                info_hash,
+                imdb_id: it.imdb_id.trim().to_owned(),
+                size_bytes: it.size_bytes,
+                seeders: Some(it.seeders),
+                leechers: Some(it.leechers),
+                published_at,
+                download_factor,
+                hit_and_run: Some(it.hr),
+                ..Default::default()
+            });
+        }
+        out
+    }
+
+    async fn search_custom_script(
+        &self,
+        query: &SearchQuery,
+        limit: usize,
+    ) -> Result<Vec<SourceItem>> {
+        let Some(pkg) = self.custom_adapter.as_ref() else {
+            return Err(HexError::InvalidInput("自定义脚本适配包未加载".into()));
+        };
+        let op = if pkg.supports_operation("search") {
+            "search"
+        } else if pkg.supports_operation("latest") {
+            "latest"
+        } else {
+            return Err(HexError::Unsupported(format!(
+                "适配包 {} 未实现 search 操作",
+                pkg.id
+            )));
+        };
+        let input = ExecutionInput {
+            query: query.keyword.clone(),
+            imdb_id: query.imdb_id.clone().unwrap_or_default(),
+            tmdb_id: query.tmdb_id.unwrap_or(0),
+            media_type: query.media_type.clone(),
+            page: 1,
+            max_pages: 2,
+            limit: if limit == 0 { 50 } else { limit },
+            torrent_id: String::new(),
+            download_url: String::new(),
+        };
+        let items = ptadapter::execute_items_with_http_client(
+            pkg,
+            op,
+            &input,
+            &self.custom_script_opts(),
+            Some(self.http.clone()),
+        )
+        .await?;
+        Ok(self.convert_adapter_items(items))
+    }
+
+    async fn feed_custom_script(
+        &self,
+        since_unix: i64,
+        limit: usize,
+    ) -> Result<Vec<SourceItem>> {
+        let Some(pkg) = self.custom_adapter.as_ref() else {
+            return Err(HexError::InvalidInput("自定义脚本适配包未加载".into()));
+        };
+        let op = if self.feed_mode == "rss_only" && pkg.supports_operation("rss") {
+            "rss"
+        } else if self.feed_mode == "web_only" && pkg.supports_operation("latest") {
+            "latest"
+        } else if !self.rss_url.trim().is_empty() && pkg.supports_operation("rss") {
+            "rss"
+        } else if pkg.supports_operation("latest") {
+            "latest"
+        } else if pkg.supports_operation("rss") {
+            "rss"
+        } else {
+            return Err(HexError::Unsupported(format!(
+                "适配包 {} 未实现 latest 或 rss 操作",
+                pkg.id
+            )));
+        };
+        let input = ExecutionInput {
+            page: 1,
+            max_pages: 1,
+            limit: if limit == 0 { 50 } else { limit },
+            ..Default::default()
+        };
+        let items = ptadapter::execute_items_with_http_client(
+            pkg,
+            op,
+            &input,
+            &self.custom_script_opts(),
+            Some(self.http.clone()),
+        )
+        .await?;
+        let mut out = self.convert_adapter_items(items);
+        if since_unix > 0 {
+            out.retain(|it| it.published_at == 0 || it.published_at >= since_unix);
+        }
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+
+    async fn payload_custom_script(
+        &self,
+        download_url: &str,
+        external_id: &str,
+    ) -> Result<Option<CustomPayloadAction>> {
+        let Some(pkg) = self.custom_adapter.as_ref() else {
+            return Ok(None);
+        };
+        if !pkg.supports_operation("download") {
+            return Ok(None);
+        }
+        let res = ptadapter::execute_download_with_http_client(
+            pkg,
+            &ExecutionInput {
+                torrent_id: external_id.trim().to_owned(),
+                download_url: download_url.trim().to_owned(),
+                ..Default::default()
+            },
+            &self.custom_script_opts(),
+            Some(self.http.clone()),
+        )
+        .await?;
+        let b64 = res.torrent_base64.trim();
+        if !b64.is_empty() {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| {
+                    HexError::InvalidInput(format!("脚本返回的 torrent_base64 解码失败: {e}"))
+                })?;
+            if raw.len() > ptadapter::MAX_TORRENT_BYTES {
+                return Err(HexError::InvalidInput("种子载荷超过 10 MiB 安全上限".into()));
+            }
+            let meta = parse_torrent_metadata(&raw).map_err(|e| {
+                HexError::Parse(format!("脚本返回的种子 Bencode 校验失败: {e}"))
+            })?;
+            let file_name = if !res.file_name.trim().is_empty() {
+                res.file_name.trim().to_owned()
+            } else {
+                meta.name
+            };
+            return Ok(Some(CustomPayloadAction::Resolved(SourcePayload {
+                kind: "torrent".into(),
+                payload_b64: b64.to_owned(),
+                info_hash: meta.info_hash,
+                file_name,
+                size_bytes: meta.total_size,
+                ..Default::default()
+            })));
+        }
+        let dl = res.download_url.trim();
+        if !dl.is_empty() {
+            if dl.to_ascii_lowercase().starts_with("magnet:?") {
+                return Ok(Some(CustomPayloadAction::Resolved(SourcePayload {
+                    kind: "magnet".into(),
+                    info_hash: extract_magnet_info_hash(dl).unwrap_or_default(),
+                    magnet: dl.to_owned(),
+                    ..Default::default()
+                })));
+            }
+            return Ok(Some(CustomPayloadAction::UseDownloadUrl(dl.to_owned())));
+        }
+        Ok(None)
     }
 
     pub fn preset(&self) -> &SitePreset {
@@ -3797,6 +4200,14 @@ impl PtSource {
         external_id: &str,
     ) -> Result<SourcePayload> {
         let mut dl_url = download_url.trim().to_owned();
+        if self.preset.driver == DRIVER_CUSTOM_SCRIPT
+            && let Some(action) = self.payload_custom_script(&dl_url, external_id).await?
+        {
+            match action {
+                CustomPayloadAction::Resolved(payload) => return Ok(payload),
+                CustomPayloadAction::UseDownloadUrl(next_url) => dl_url = next_url,
+            }
+        }
         if let Some(tid) = dl_url.strip_prefix("mteam-id://") {
             dl_url = self.resolve_mteam_download_url(tid).await?;
         } else if dl_url.is_empty()
@@ -4262,6 +4673,7 @@ impl ResourceSource for PtSource {
 
     async fn search_rich(&self, query: &SearchQuery) -> Result<SourceItemsResponse> {
         let items = match self.preset.driver.as_str() {
+            DRIVER_CUSTOM_SCRIPT => self.search_custom_script(query, 50).await?,
             DRIVER_MTEAM_API => self.search_mteam_api(query, None, 50).await?,
             DRIVER_TORZNAB => {
                 let tz = PtTorznabSource::new(&self.id, &self.base_url, &self.api_key, &self.cookie);
@@ -4277,6 +4689,10 @@ impl ResourceSource for PtSource {
 
     async fn fetch_feed(&self, since_unix: i64, limit: usize) -> Result<SourceItemsResponse> {
         let mut warnings = Vec::new();
+        if self.preset.driver == DRIVER_CUSTOM_SCRIPT {
+            let items = self.feed_custom_script(since_unix, limit).await?;
+            return Ok(SourceItemsResponse { items, warnings });
+        }
         if self.preset.driver == DRIVER_MTEAM_API {
             if !self.rss_url.is_empty() && self.feed_mode != "web_only" {
                 let items = self
@@ -4351,6 +4767,132 @@ impl ResourceSource for PtSource {
                 self.preset.id, self.preset.driver, self.preset.timezone
             ),
         }];
+        if self.preset.driver == DRIVER_CUSTOM_SCRIPT {
+            let Some(pkg) = self.custom_adapter.as_ref() else {
+                let msg = "自定义脚本适配包未加载".to_owned();
+                checks.push(DiagnoseCheck {
+                    name: "custom_adapter".into(),
+                    ok: false,
+                    message: msg.clone(),
+                });
+                return Ok(SourceDiagnoseResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis() as i64,
+                    message: msg,
+                    sample_count: 0,
+                    checks,
+                });
+            };
+            checks.push(DiagnoseCheck {
+                name: "custom_adapter".into(),
+                ok: true,
+                message: format!(
+                    "id={} version={} ops={}",
+                    pkg.id,
+                    pkg.version,
+                    pkg.operations.join(",")
+                ),
+            });
+            if pkg.supports_operation("latest") || pkg.supports_operation("rss") {
+                match self.fetch_feed(0, 10).await {
+                    Ok(res) => {
+                        checks.push(DiagnoseCheck {
+                            name: "site_fetch".into(),
+                            ok: true,
+                            message: format!(
+                                "通道=custom_script，成功解析 {} 条种子样本",
+                                res.items.len()
+                            ),
+                        });
+                        return Ok(SourceDiagnoseResult {
+                            ok: true,
+                            latency_ms: start.elapsed().as_millis() as i64,
+                            message: format!(
+                                "站点 {} (custom_script) 连接正常，解析 {} 条样本",
+                                self.preset.id,
+                                res.items.len()
+                            ),
+                            sample_count: res.items.len(),
+                            checks,
+                        });
+                    }
+                    Err(e) => {
+                        checks.push(DiagnoseCheck {
+                            name: "site_fetch".into(),
+                            ok: false,
+                            message: format!("[custom_script] {e}"),
+                        });
+                        return Ok(SourceDiagnoseResult {
+                            ok: false,
+                            latency_ms: start.elapsed().as_millis() as i64,
+                            message: e.to_string(),
+                            sample_count: 0,
+                            checks,
+                        });
+                    }
+                }
+            } else if pkg.supports_operation("profile") {
+                match ptadapter::execute_profile_with_http_client(
+                    pkg,
+                    &self.custom_script_opts(),
+                    Some(self.http.clone()),
+                )
+                .await
+                {
+                    Ok(prof) => {
+                        checks.push(DiagnoseCheck {
+                            name: "site_fetch".into(),
+                            ok: true,
+                            message: format!(
+                                "通道=custom_script/profile，用户={} 分享率={:.2}",
+                                prof.username, prof.ratio
+                            ),
+                        });
+                        return Ok(SourceDiagnoseResult {
+                            ok: true,
+                            latency_ms: start.elapsed().as_millis() as i64,
+                            message: format!(
+                                "站点 {} (custom_script/profile) 连接正常",
+                                self.preset.id
+                            ),
+                            sample_count: 0,
+                            checks,
+                        });
+                    }
+                    Err(e) => {
+                        checks.push(DiagnoseCheck {
+                            name: "site_fetch".into(),
+                            ok: false,
+                            message: format!("[custom_script/profile] {e}"),
+                        });
+                        return Ok(SourceDiagnoseResult {
+                            ok: false,
+                            latency_ms: start.elapsed().as_millis() as i64,
+                            message: e.to_string(),
+                            sample_count: 0,
+                            checks,
+                        });
+                    }
+                }
+            } else {
+                let msg = format!(
+                    "适配包 {} 未声明 latest/rss/profile 操作，无法诊断",
+                    pkg.id
+                );
+                checks.push(DiagnoseCheck {
+                    name: "site_fetch".into(),
+                    ok: false,
+                    message: msg.clone(),
+                });
+                return Ok(SourceDiagnoseResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis() as i64,
+                    message: msg,
+                    sample_count: 0,
+                    checks,
+                });
+            }
+        }
         match self.fetch_feed(0, 10).await {
             Ok(res) => {
                 checks.push(DiagnoseCheck {
@@ -5132,5 +5674,286 @@ mod tests {
             .unwrap();
         assert!(act2.ok);
         assert_eq!(act2.data.get("found").and_then(Value::as_bool), Some(true));
+    }
+
+    #[tokio::test]
+    async fn custom_script_pt_source_end_to_end_search_feed_payload_diagnose_and_disk_autoload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Valid minimal Bencode .torrent payload with `info` dict (name + length + piece length + pieces)
+        let pieces_20 = [0xABu8; 20];
+        let mut valid_torrent = Vec::new();
+        valid_torrent.extend_from_slice(
+            b"d8:announce22:http://tracker.local/a4:infod6:lengthi1048576e4:name14:Dune.2024.mkv!12:piece lengthi262144e6:pieces20:",
+        );
+        valid_torrent.extend_from_slice(&pieces_20);
+        valid_torrent.extend_from_slice(b"ee");
+        let torrent_bytes = std::sync::Arc::new(valid_torrent);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tb = std::sync::Arc::clone(&torrent_bytes);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let tb = std::sync::Arc::clone(&tb);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body): (&str, Vec<u8>) = if path.starts_with("/search") {
+                        (
+                            "text/html",
+                            r#"<table>
+                              <tr class="item" data-id="701">
+                                <td class="t"><a href="/details/701">Dune.Part.Two.2024.2160p</a><span class="s">沙丘2</span></td>
+                                <td class="seeds">64</td>
+                              </tr>
+                            </table>"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if path.starts_with("/rss") {
+                        (
+                            "application/xml",
+                            br#"<rss version="2.0"><channel>
+                              <item>
+                                <title>Feed.Item.2026.2160p</title>
+                                <guid>702</guid>
+                                <link>http://127.0.0.1/details/702</link>
+                                <enclosure url="/dl/702.torrent" length="2147483648" type="application/x-bittorrent" />
+                                <pubDate>Mon, 01 Jan 2026 00:00:00 +0000</pubDate>
+                              </item>
+                            </channel></rss>"#
+                                .to_vec(),
+                        )
+                    } else if path.starts_with("/dl/") {
+                        ("application/x-bittorrent", (*tb).clone())
+                    } else {
+                        ("text/plain", b"not found".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let pkg = AdapterPackage {
+            format_version: 1,
+            id: "my-custom-pt".into(),
+            name: "My Custom PT".into(),
+            version: "1.2.0".into(),
+            domains: vec!["127.0.0.1".into()],
+            operations: vec![
+                "search".into(),
+                "latest".into(),
+                "rss".into(),
+                "download".into(),
+            ],
+            script: r#"
+function search(ctx) {
+  var resp = http_get(absolute_url("/search?q=" + url_encode(ctx.input.query) + "&pk=" + url_encode(ctx.settings.passkey || "")), { auth: "cookie" });
+  return html_select(resp.body, "tr.item").map(function (row) {
+    var a = row.select("td.t a")[0];
+    var s = row.select("span.s")[0];
+    var seeds = row.select("td.seeds")[0];
+    return {
+      torrent_id: row.attrs["data-id"],
+      title: a.text,
+      subtitle: s.text,
+      page_url: absolute_url(a.attrs.href),
+      download_url: absolute_url("/dl/" + row.attrs["data-id"] + ".torrent"),
+      size_bytes: 10737418240,
+      seeders: parseInt(seeds.text, 10),
+      leechers: 4,
+      publish_time: "2026-01-01T12:00:00Z",
+      imdb_id: "tt15239678",
+      free: true,
+      free_factor: 0,
+      hr: false,
+      category: "movie"
+    };
+  });
+}
+
+function latest(ctx) {
+  return search(ctx);
+}
+
+function rss(ctx) {
+  var resp = http_get(ctx.rss_url || absolute_url("/rss"), { auth: "none" });
+  return rss_items(resp.body).map(function (it) {
+    return {
+      torrent_id: it.guid,
+      title: it.title,
+      page_url: it.page_url,
+      download_url: absolute_url(it.download_url),
+      size_bytes: it.size,
+      publish_time: it.publish_time,
+      free: false,
+      free_factor: 0
+    };
+  });
+}
+
+function download(ctx) {
+  if (ctx.input.torrent_id === "mag-1") {
+    return { download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" };
+  }
+  var target = ctx.input.download_url || absolute_url("/dl/" + ctx.input.torrent_id + ".torrent");
+  return {
+    torrent_base64: torrent_get(target, { auth: "all" }),
+    file_name: "custom-" + ctx.input.torrent_id + ".torrent"
+  };
+}
+"#
+            .into(),
+            ..Default::default()
+        };
+
+        // 1. Test builder wiring with `with_custom_adapter`
+        let src = PtSource::from_config(PtSourceConfig {
+            id: "inst-custom-1".into(),
+            site_id: "my-custom-pt".into(),
+            driver: DRIVER_CUSTOM_SCRIPT.into(),
+            base_url: base_url.clone(),
+            token: "uid=99; pass=abc".into(),
+            passkey: "pk-fallback-1".into(),
+            rss_url: format!("{base_url}/rss"),
+            feed_mode: "auto".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_custom_adapter(pkg.clone(), BTreeMap::new(), "Bearer auth-1");
+
+        // search_rich
+        let search_res = src
+            .search_rich(&SearchQuery {
+                keyword: "Dune".into(),
+                imdb_id: Some("tt15239678".into()),
+                media_type: "movie".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(search_res.items.len(), 1);
+        let item = &search_res.items[0];
+        assert_eq!(item.external_id, "701");
+        assert_eq!(item.title, "Dune.Part.Two.2024.2160p");
+        assert_eq!(item.subtitle, "沙丘2");
+        assert_eq!(item.seeders, Some(64));
+        assert_eq!(item.leechers, Some(4));
+        assert_eq!(item.download_factor, Some(0.0));
+        assert_eq!(item.hit_and_run, Some(false));
+        assert_eq!(item.imdb_id, "tt15239678");
+        assert!(item.published_at > 0);
+
+        // fetch_feed (auto with rss_url -> picks rss op; free=false & free_factor=0 -> 1.0)
+        let feed_res = src.fetch_feed(0, 10).await.unwrap();
+        assert_eq!(feed_res.items.len(), 1);
+        assert_eq!(feed_res.items[0].external_id, "702");
+        assert_eq!(feed_res.items[0].title, "Feed.Item.2026.2160p");
+        assert_eq!(feed_res.items[0].download_factor, Some(1.0));
+        assert_eq!(feed_res.items[0].size_bytes, 2_147_483_648);
+        assert!(feed_res.items[0].published_at > 0);
+
+        // fetch_torrent_payload with torrent_base64 (validates Bencode metadata!)
+        let payload = src
+            .fetch_torrent_payload(&format!("{base_url}/dl/701.torrent"), "701")
+            .await
+            .unwrap();
+        assert_eq!(payload.kind, "torrent");
+        assert_eq!(payload.file_name, "custom-701.torrent");
+        assert_eq!(payload.size_bytes, 1_048_576);
+        assert_eq!(payload.info_hash.len(), 40);
+        assert!(!payload.payload_b64.is_empty());
+
+        // fetch_torrent_payload returning magnet:? from download(ctx)
+        let mag = src.fetch_torrent_payload("", "mag-1").await.unwrap();
+        assert_eq!(mag.kind, "magnet");
+        assert_eq!(mag.info_hash, "0123456789abcdef0123456789abcdef01234567");
+
+        // diagnose
+        let diag = src.diagnose().await.unwrap();
+        assert!(diag.ok);
+        assert_eq!(diag.sample_count, 1);
+        assert!(diag.checks.iter().any(|c| c.name == "custom_adapter" && c.ok));
+        assert!(diag.checks.iter().any(|c| c.name == "site_fetch" && c.ok));
+
+        // 2. Test auto-loading from `<state_dir>/custom-adapters/<site_id>.json` + `.settings.json`
+        //    with empty base_url & empty token!
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let adapters_dir = tmp_dir.path().join("custom-adapters");
+        std::fs::create_dir_all(&adapters_dir).unwrap();
+        std::fs::write(
+            adapters_dir.join("my-custom-pt.json"),
+            pkg.marshal_export_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            adapters_dir.join("my-custom-pt.settings.json"),
+            r#"{"passkey":"disk-pk-99"}"#,
+        )
+        .unwrap();
+
+        let disk_src = PtSource::from_config(PtSourceConfig {
+            id: "inst-disk".into(),
+            site_id: "my-custom-pt".into(),
+            driver: DRIVER_CUSTOM_SCRIPT.into(),
+            state_dir: Some(tmp_dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(disk_src.custom_adapter().is_some());
+        assert_eq!(disk_src.base_url, "https://127.0.0.1");
+        assert_eq!(
+            disk_src.custom_settings.get("passkey").map(String::as_str),
+            Some("disk-pk-99")
+        );
+
+        // 3. Test convert_adapter_items date parsing & factor mapping
+        let converted = disk_src.convert_adapter_items(vec![
+            AdapterItem {
+                torrent_id: "1".into(),
+                title: "FreeItem".into(),
+                publish_time: "2026-01-01 12:30:00".into(),
+                free: true,
+                free_factor: 0.0,
+                ..Default::default()
+            },
+            AdapterItem {
+                torrent_id: "2".into(),
+                title: "HalfItem".into(),
+                publish_time: "1735689600".into(),
+                free: false,
+                free_factor: 0.5,
+                ..Default::default()
+            },
+            AdapterItem {
+                torrent_id: "3".into(),
+                title: "NormalItem".into(),
+                publish_time: "2026-01-01T00:00:00Z".into(),
+                free: false,
+                free_factor: 0.0,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(converted.len(), 3);
+        assert_eq!(converted[0].download_factor, Some(0.0));
+        assert!(converted[0].published_at > 0);
+        assert_eq!(converted[1].download_factor, Some(0.5));
+        assert_eq!(converted[1].published_at, 1_735_689_600);
+        assert_eq!(converted[2].download_factor, Some(1.0));
+        assert!(converted[2].published_at > 0);
     }
 }

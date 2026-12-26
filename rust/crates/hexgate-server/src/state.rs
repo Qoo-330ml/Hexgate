@@ -43,10 +43,13 @@ use hexgate_services::{
     NotificationChannel, NotificationMessage, NotificationService, PaymentReconciler,
     ReconcileReport, RichNotificationMessage, RichNotificationPayload, ServicesHub,
 };
+use hexgate_sources::ptadapter::{parse_package_json, AdapterPackage};
+use hexgate_sources::ptcatalog::DRIVER_CUSTOM_SCRIPT;
 use hexgate_sources::{
     AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Source, DownloaderClient, PanSouConfig,
     PanSouSource, PtKeepaliveEngine, PtSource, PtSourceConfig, PtTorznabSource, QBittorrentClient,
-    ResourceSource, TgChannelConfig, TgChannelSource, TgIndexStore, TransmissionClient,
+    ResourceSource, TgChannelConfig, TgChannelSource, TgIndexStore, TgMtprotoOptions,
+    TgQrAuthManager, TransmissionClient,
 };
 use hexgate_strm::{
     resolve_strm_output_path, IncrementalSyncer, MediaServerNotifier, StrmGenerator, StrmRunOptions,
@@ -60,10 +63,15 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 
 use crate::auth::{EmbyTokenCacheEntry, PublicRateLimiter};
+use crate::pluginhost::{
+    PluginHostManager, PluginInstaller, RemoteDownloaderClient, RemoteSourceClient,
+    RemoteVfsDriver,
+};
 use crate::redirect302::{CdnOutboundGuard, DeviceReadSlotGuard};
 
 const PT_PAYLOAD_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -104,6 +112,12 @@ pub struct PluginOAuthPendingState {
     pub code_verifier: String,
     pub created_at: Instant,
 }
+
+/// Cached enabled custom PT adapter entry `(AdapterPackage, settings_map)`.
+pub type CustomPtAdapterEntry = (AdapterPackage, BTreeMap<String, String>);
+
+/// In-memory cache of enabled custom PT site adapters (`adapter_id -> (AdapterPackage, settings)`).
+pub type CustomPtAdaptersCache = Arc<RwLock<HashMap<String, CustomPtAdapterEntry>>>;
 
 /// Point-in-time host/process telemetry snapshot for Dashboard CPU%, memory, and network RX/TX B/s.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -557,6 +571,12 @@ pub struct AppState {
     pub pt_keepalive_lock: Arc<tokio::sync::Mutex<()>>,
     pub pt_rss_lock: Arc<tokio::sync::Mutex<()>>,
     pub plugin_oauth_states: Arc<DashMap<String, PluginOAuthPendingState>>,
+    // Wave 14 Stage 2a runtimes (long-lived TG sources, QR auth, UDS plugin host/installer, custom PT adapters)
+    pub tg_sources: Arc<DashMap<String, (String, Arc<TgChannelSource>)>>,
+    pub tg_qr_auth: Arc<TgQrAuthManager>,
+    pub plugin_host: Arc<PluginHostManager>,
+    pub plugin_installer: Arc<PluginInstaller>,
+    pub custom_pt_adapters_cache: CustomPtAdaptersCache,
     // Internal runtime caches & shared HTTP clients
     pub(crate) emby_token_cache: Arc<DashMap<String, EmbyTokenCacheEntry>>,
     pub(crate) emby_source_cache: Arc<DashMap<String, (String, Instant)>>,
@@ -1338,6 +1358,286 @@ pub(crate) fn effective_emby_detail_preheat_debounce_ms(cfg: &HexgateConfig) -> 
     cfg.emby.effective_detail_preheat_debounce_ms()
 }
 
+/// Built-in compiled Rust plugin IDs registered with `PluginHostManager` so external UDS
+/// binaries sharing one of these IDs are classified as `"override"` with built-in fallback.
+pub fn builtin_plugin_ids() -> HashSet<String> {
+    [
+        "115",
+        "webdav",
+        "alipan",
+        "123pan",
+        "cloud189",
+        "openlist",
+        "guangyapan",
+        "local",
+        "pansou",
+        "dian115",
+        "tg",
+        "anime",
+        "pt",
+        "qbittorrent",
+        "transmission",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn is_safe_adapter_filename_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn parse_settings_json_map(raw: &str) -> BTreeMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return BTreeMap::new();
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let key = k.trim();
+        if key.is_empty() || v.is_null() {
+            continue;
+        }
+        let val = match v {
+            Value::String(s) => s,
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            other => other.to_string(),
+        };
+        out.insert(key.to_owned(), val);
+    }
+    out
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8], secret_mode: bool) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("adapter");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, bytes)?;
+    #[cfg(unix)]
+    if secret_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = secret_mode;
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn write_canonical_json(val: &Value, out: &mut String) {
+    match val {
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(encoded) = serde_json::to_string(k) {
+                    out.push_str(&encoded);
+                }
+                out.push(':');
+                write_canonical_json(&map[k], out);
+            }
+            out.push('}');
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        other => {
+            if let Ok(encoded) = serde_json::to_string(other) {
+                out.push_str(&encoded);
+            }
+        }
+    }
+}
+
+fn yaml_extra_str(inst: &PluginInstanceConfig, key: &str) -> String {
+    inst.extra
+        .get(key)
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn yaml_as_bool(v: &serde_yaml_ng::Value) -> Option<bool> {
+    if let Some(b) = v.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(s) = v.as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => return Some(true),
+            "false" | "0" | "no" | "off" => return Some(false),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn yaml_extra_bool(inst: &PluginInstanceConfig, key: &str, default: bool) -> bool {
+    inst.extra
+        .get(key)
+        .and_then(yaml_as_bool)
+        .unwrap_or(default)
+}
+
+fn yaml_as_u64_allow_zero(v: &serde_yaml_ng::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n.max(0) as u64);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(f as u64);
+        }
+        return None;
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(n);
+        }
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return Some(n.max(0) as u64);
+        }
+    }
+    None
+}
+
+fn yaml_extra_u64(inst: &PluginInstanceConfig, key: &str, default: u64) -> u64 {
+    inst.extra
+        .get(key)
+        .and_then(yaml_as_u64_allow_zero)
+        .unwrap_or(default)
+}
+
+fn yaml_as_i32(v: &serde_yaml_ng::Value) -> Option<i32> {
+    if let Some(n) = v.as_i64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(n) = v.as_u64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= i32::MIN as f64 && f <= i32::MAX as f64 {
+            return Some(f as i32);
+        }
+        return None;
+    }
+    v.as_str().and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+fn yaml_extra_list_delimited(inst: &PluginInstanceConfig, key: &str) -> Vec<String> {
+    const DELIMS: [char; 6] = [',', ';', '\n', '\r', '，', '；'];
+    let mut out = Vec::new();
+    match inst.extra.get(key) {
+        Some(v) if v.is_sequence() => {
+            if let Some(seq) = v.as_sequence() {
+                for item in seq {
+                    if let Some(s) = item.as_str() {
+                        for part in s.split(DELIMS) {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                    } else if let Some(n) = item.as_i64() {
+                        out.push(n.to_string());
+                    } else if let Some(n) = item.as_u64() {
+                        out.push(n.to_string());
+                    }
+                }
+            }
+        }
+        Some(v) => {
+            if let Some(s) = v.as_str() {
+                for part in s.split(DELIMS) {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_owned());
+                    }
+                }
+            } else if let Some(n) = v.as_i64() {
+                out.push(n.to_string());
+            } else if let Some(n) = v.as_u64() {
+                out.push(n.to_string());
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+fn build_remote_plugin_instance_json(
+    inst: &PluginInstanceConfig,
+    id: &str,
+    plugin_id: &str,
+    effective_proxy: &str,
+) -> Value {
+    let mut extra_map = match serde_json::to_value(&inst.extra) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    if !effective_proxy.trim().is_empty()
+        && !extra_map.contains_key("proxy_url")
+        && !extra_map.contains_key("proxy")
+    {
+        extra_map.insert(
+            "proxy_url".to_owned(),
+            Value::String(effective_proxy.trim().to_owned()),
+        );
+    }
+    json!({
+        "id": id,
+        "name": inst.name,
+        "type": plugin_id,
+        "enabled": inst.enabled,
+        "base_url": inst.base_url,
+        "username": inst.username,
+        "password": inst.password,
+        "token": inst.token,
+        "root_path": inst.root_path,
+        "stream_mode": inst.stream_mode,
+        "insecure_tls": inst.insecure_tls,
+        "extra": Value::Object(extra_map),
+    })
+}
+
 impl AppState {
     pub async fn initialize(config_path: PathBuf, db: Database) -> Result<Self> {
         let cfg = HexgateConfig::load_or_default(&config_path)?;
@@ -1674,6 +1974,17 @@ impl AppState {
             })));
         }
 
+        // Wave 14: External UDS plugin host & hot-installer (15 built-in compiled plugins)
+        let plugin_host = Arc::new(PluginHostManager::from_data_dir(
+            &data_dir,
+            builtin_plugin_ids(),
+        ));
+        let initial_global_proxy =
+            (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
+        let plugin_installer = Arc::new(
+            PluginInstaller::new(plugin_host.clone()).with_proxy_url(initial_global_proxy),
+        );
+
         let state = Self {
             config_path,
             config: config_arc,
@@ -1714,6 +2025,11 @@ impl AppState {
             pt_keepalive_lock: Arc::new(tokio::sync::Mutex::new(())),
             pt_rss_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_oauth_states: Arc::new(DashMap::new()),
+            tg_sources: Arc::new(DashMap::new()),
+            tg_qr_auth: Arc::new(TgQrAuthManager::new()),
+            plugin_host,
+            plugin_installer,
+            custom_pt_adapters_cache: Arc::new(RwLock::new(HashMap::new())),
             emby_token_cache: Arc::new(DashMap::new()),
             emby_source_cache: Arc::new(DashMap::new()),
             emby_item_user_cache: Arc::new(DashMap::new()),
@@ -1732,6 +2048,16 @@ impl AppState {
             jwt_secret: Arc::new(RwLock::new(jwt_secret)),
             strm_sign_secret: Arc::new(RwLock::new(strm_sign_secret)),
         };
+
+        // Start any installed external UDS plugin binaries & hydrate custom PT adapters BEFORE
+        // building live runtime instances so overrides & custom scripts are ready immediately on boot.
+        state.plugin_host.start_all().await;
+        if let Err(e) = state.refresh_custom_pt_adapters_cache_and_mirror().await {
+            warn!(
+                error = %e,
+                "failed to sync custom PT adapters during AppState::initialize"
+            );
+        }
 
         state.sync_runtime_from_config()?;
         // Synchronously finish async HexPool config sync during async initialization
@@ -1769,6 +2095,339 @@ impl AppState {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("./data"))
+    }
+
+    /// Return the disk mirror directory for enabled custom PT site adapters (`<data_dir>/custom-adapters`).
+    pub fn custom_adapters_dir(&self) -> PathBuf {
+        self.data_dir().join("custom-adapters")
+    }
+
+    async fn refresh_custom_pt_adapters_cache_and_mirror(&self) -> Result<()> {
+        let rows = self.store.list_custom_pt_adapters().await?;
+        let mut fresh_map: HashMap<String, (AdapterPackage, BTreeMap<String, String>)> =
+            HashMap::new();
+        let mut existing_ids: HashSet<String> = HashSet::new();
+        let mut enabled_ids: HashSet<String> = HashSet::new();
+
+        for row in rows {
+            let id = row.id.trim().to_ascii_lowercase();
+            if !is_safe_adapter_filename_id(&id) {
+                continue;
+            }
+            existing_ids.insert(id.clone());
+            if !row.enabled {
+                continue;
+            }
+            match parse_package_json(row.package_json.as_bytes()) {
+                Ok(pkg) => {
+                    let settings = parse_settings_json_map(&row.settings_json);
+                    enabled_ids.insert(id.clone());
+                    fresh_map.insert(id, (pkg, settings));
+                }
+                Err(e) => {
+                    warn!(
+                        adapter_id = %id,
+                        error = %e,
+                        "skipping invalid enabled custom PT adapter package_json"
+                    );
+                }
+            }
+        }
+
+        // Sync disk mirror `<data_dir>/custom-adapters/`
+        let dir = self.custom_adapters_dir();
+        if !fresh_map.is_empty() {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "failed to create custom-adapters mirror directory"
+                );
+            } else {
+                for (id, (pkg, settings)) in &fresh_map {
+                    if let Ok(canonical_json) = pkg.marshal_export_json() {
+                        let pkg_path = dir.join(format!("{id}.json"));
+                        if let Err(e) = write_file_atomic(&pkg_path, canonical_json.as_bytes(), false)
+                        {
+                            warn!(
+                                path = %pkg_path.display(),
+                                error = %e,
+                                "failed to mirror custom PT adapter package JSON"
+                            );
+                        }
+                    }
+                    let settings_path = dir.join(format!("{id}.settings.json"));
+                    if settings.is_empty() {
+                        let _ = std::fs::remove_file(&settings_path);
+                    } else if let Ok(s_json) = serde_json::to_string_pretty(settings)
+                        && let Err(e) = write_file_atomic(&settings_path, s_json.as_bytes(), true)
+                    {
+                        warn!(
+                            path = %settings_path.display(),
+                            error = %e,
+                            "failed to mirror custom PT adapter settings JSON"
+                        );
+                    }
+                }
+            }
+        }
+
+        if dir.exists()
+            && let Ok(entries) = std::fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(id) = fname.strip_suffix(".settings.json") {
+                    if !existing_ids.contains(id) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                } else if let Some(id) = fname.strip_suffix(".json")
+                    && !enabled_ids.contains(id)
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+
+        *self.custom_pt_adapters_cache.write() = fresh_map;
+        Ok(())
+    }
+
+    /// Reload all enabled custom PT adapters from SQLite, sync `<data_dir>/custom-adapters/`,
+    /// update the in-memory cache, and rebuild live runtime PT sources.
+    pub async fn sync_custom_pt_adapters_runtime(&self) -> Result<()> {
+        self.refresh_custom_pt_adapters_cache_and_mirror().await?;
+        let _ = self.sync_runtime_from_config()?;
+        Ok(())
+    }
+
+    /// Look up an enabled custom PT adapter package + settings from the in-memory cache,
+    /// falling back to `<data_dir>/custom-adapters/<adapter_id>.json` (+ `.settings.json`) on disk.
+    pub fn load_custom_pt_adapter(
+        &self,
+        adapter_id: &str,
+    ) -> Option<(AdapterPackage, BTreeMap<String, String>)> {
+        let id = adapter_id.trim().to_ascii_lowercase();
+        if !is_safe_adapter_filename_id(&id) {
+            return None;
+        }
+        if let Some(hit) = self.custom_pt_adapters_cache.read().get(&id).cloned() {
+            return Some(hit);
+        }
+        let dir = self.custom_adapters_dir();
+        let pkg_path = dir.join(format!("{id}.json"));
+        let raw = std::fs::read(&pkg_path).ok()?;
+        let pkg = parse_package_json(&raw).ok()?;
+        let settings_path = dir.join(format!("{id}.settings.json"));
+        let settings = std::fs::read_to_string(&settings_path)
+            .ok()
+            .map(|s| parse_settings_json_map(&s))
+            .unwrap_or_default();
+        Some((pkg, settings))
+    }
+
+    /// Deterministic SHA-256 hex digest of a TG plugin instance configuration + global proxy so
+    /// `sync_runtime_from_config` only rebuilds live TG instances when their effective config changes.
+    pub fn tg_instance_fingerprint(
+        inst: &PluginInstanceConfig,
+        global_proxy: Option<&str>,
+    ) -> String {
+        let extra_val = serde_json::to_value(&inst.extra).unwrap_or(Value::Null);
+        let payload = json!({
+            "id": inst.id.trim(),
+            "enabled": inst.enabled,
+            "base_url": inst.base_url.trim(),
+            "token": inst.token.trim(),
+            "insecure_tls": inst.insecure_tls,
+            "global_proxy": global_proxy.map(str::trim).unwrap_or(""),
+            "extra": extra_val,
+        });
+        let mut canonical = String::new();
+        write_canonical_json(&payload, &mut canonical);
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    /// Build a fully configured `TgChannelSource` extracting all 16 Go TG fields and attaching
+    /// `self.tg_history` when `enable_history_index` is enabled.
+    pub fn build_tg_channel_source(
+        &self,
+        inst: &PluginInstanceConfig,
+        global_proxy: Option<&str>,
+    ) -> Result<TgChannelSource> {
+        let id = if !inst.id.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else {
+            "tg".to_owned()
+        };
+
+        let proxy_url = {
+            let p1 = yaml_extra_str(inst, "proxy_url");
+            if !p1.is_empty() {
+                p1
+            } else {
+                let p2 = yaml_extra_str(inst, "proxy");
+                if !p2.is_empty() {
+                    p2
+                } else {
+                    global_proxy.map(str::trim).unwrap_or("").to_owned()
+                }
+            }
+        };
+
+        let base_url = if !inst.base_url.trim().is_empty() {
+            inst.base_url.clone()
+        } else {
+            yaml_extra_str(inst, "base_url")
+        };
+
+        let cfg = TgChannelConfig {
+            id,
+            channels: yaml_extra_list_delimited(inst, "channels"),
+            channel_preset: yaml_extra_str(inst, "channel_preset"),
+            base_url,
+            cloud_types: yaml_extra_list_delimited(inst, "cloud_types"),
+            search_pages: yaml_extra_u64(inst, "search_pages", 2) as usize,
+            concurrency: yaml_extra_u64(inst, "concurrency", 4) as usize,
+            proxy_url,
+            insecure_tls: inst.insecure_tls || yaml_extra_bool(inst, "insecure_tls", false),
+            timeout_sec: yaml_extra_u64(inst, "timeout_sec", 20),
+            state_dir: Some(self.data_dir().join("plugins").join("state")),
+        };
+
+        let fetch_mode = {
+            let m = yaml_extra_str(inst, "fetch_mode");
+            if m.is_empty() { "auto".to_owned() } else { m }
+        };
+        let api_id = inst
+            .extra
+            .get("api_id")
+            .and_then(yaml_as_i32)
+            .unwrap_or(0);
+        let api_hash = yaml_extra_str(inst, "api_hash");
+        let token = if !inst.token.trim().is_empty() {
+            inst.token.trim().to_owned()
+        } else {
+            yaml_extra_str(inst, "token")
+        };
+        let enable_history_index = yaml_extra_bool(inst, "enable_history_index", true);
+        let enable_global_search = yaml_extra_bool(inst, "enable_global_search", true);
+        let enable_realtime_monitor = yaml_extra_bool(inst, "enable_realtime_monitor", true);
+        let realtime_scope = {
+            let s = yaml_extra_str(inst, "realtime_scope");
+            if s.is_empty() {
+                "configured".to_owned()
+            } else {
+                s
+            }
+        };
+        let history_backfill_pages =
+            yaml_extra_u64(inst, "history_backfill_pages", 20) as usize;
+        // Preserve explicit `0` to disable periodic sync; default to `180` when absent/empty.
+        let history_sync_interval_sec = match inst.extra.get("history_sync_interval_sec") {
+            Some(v) if !v.is_null() => yaml_as_u64_allow_zero(v).unwrap_or(180),
+            _ => 180,
+        };
+
+        let opts = TgMtprotoOptions {
+            fetch_mode,
+            api_id,
+            api_hash,
+            token,
+            enable_history_index,
+            enable_global_search,
+            enable_realtime_monitor,
+            realtime_scope,
+            history_backfill_pages,
+            history_sync_interval_sec,
+        };
+
+        let mut src = TgChannelSource::from_config_with_options(cfg, opts)?;
+        if enable_history_index
+            && let Some(ref hist) = self.tg_history
+        {
+            src = src.with_history(hist.clone());
+        }
+        Ok(src)
+    }
+
+    /// Return an already-live `TgChannelSource` instance by `instance_id`, if active.
+    pub fn get_live_tg_source(&self, instance_id: &str) -> Option<Arc<TgChannelSource>> {
+        let key = instance_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.tg_sources.get(key).map(|entry| entry.value().1.clone())
+    }
+
+    /// Return the live `TgChannelSource` matching `inst`'s current config fingerprint, or build
+    /// one on demand (registering and starting background workers only when `inst.enabled` is true).
+    pub fn get_or_build_tg_source(
+        &self,
+        inst: &PluginInstanceConfig,
+    ) -> Result<Arc<TgChannelSource>> {
+        let id = if !inst.id.trim().is_empty() {
+            inst.id.trim()
+        } else {
+            inst.name.trim()
+        };
+        let global_proxy = {
+            let cfg = self.config.read();
+            (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
+        };
+        let fp = Self::tg_instance_fingerprint(inst, global_proxy.as_deref());
+
+        if !id.is_empty()
+            && let Some(entry) = self.tg_sources.get(id)
+            && entry.value().0 == fp
+        {
+            return Ok(entry.value().1.clone());
+        }
+
+        let src = Arc::new(self.build_tg_channel_source(inst, global_proxy.as_deref())?);
+        if inst.enabled && !id.is_empty() {
+            let replaced = self.tg_sources.insert(id.to_owned(), (fp, src.clone()));
+            if let Some((_, old_src)) = replaced
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    old_src.shutdown().await;
+                });
+            }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                src.start_background_workers();
+            }
+        }
+        Ok(src)
+    }
+
+    /// Gracefully shut down all live TG background workers/MTProto sessions and stop all running
+    /// external UDS plugin child processes.
+    pub async fn shutdown_runtime_plugins(&self) {
+        let tg_keys: Vec<String> = self
+            .tg_sources
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut tg_instances = Vec::with_capacity(tg_keys.len());
+        for key in tg_keys {
+            if let Some((_, (_, src))) = self.tg_sources.remove(&key) {
+                tg_instances.push(src);
+            }
+        }
+        for src in tg_instances {
+            src.shutdown().await;
+        }
+        self.plugin_host.stop_all().await;
     }
 
     /// Write a system log entry to `LogBatcher` with `hexgate.log.v1` structured JSON metadata
@@ -2898,10 +3557,28 @@ impl AppState {
             self.drivers.register("local", Arc::new(local));
         }
 
-        // 4. Register all enabled plugin instances (6 cloud drivers, 5 sources, 2 downloaders)
+        // 4. Register all enabled plugin instances (external UDS overrides/extensions + built-ins)
         let state_dir = self.data_dir().join("plugins").join("state");
+        let mut active_tg_ids = HashSet::new();
         for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
-            self.register_plugin_instance(inst, &state_dir, proxy.as_deref());
+            self.register_plugin_instance(inst, &state_dir, proxy.as_deref(), &mut active_tg_ids);
+        }
+
+        // Remove and asynchronously shut down any TG instances that are no longer enabled
+        let stale_tg_keys: Vec<String> = self
+            .tg_sources
+            .iter()
+            .filter(|e| !active_tg_ids.contains(e.key()))
+            .map(|e| e.key().clone())
+            .collect();
+        for stale_key in stale_tg_keys {
+            if let Some((_, (_, old_src))) = self.tg_sources.remove(&stale_key)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    old_src.shutdown().await;
+                });
+            }
         }
 
         // 5. Sync configuration across ServicesHub domain services
@@ -2995,6 +3672,7 @@ impl AppState {
         inst: &PluginInstanceConfig,
         state_dir: &Path,
         global_proxy: Option<&str>,
+        active_tg_ids: &mut HashSet<String>,
     ) {
         let id = if inst.id.trim().is_empty() {
             inst.name.trim()
@@ -3006,61 +3684,10 @@ impl AppState {
         }
         let kind = inst.plugin_type.trim().to_ascii_lowercase();
 
-        let extra_str = |key: &str| -> String {
-            inst.extra
-                .get(key)
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| v.as_i64().map(|n| n.to_string()))
-                })
-                .unwrap_or_default()
-                .trim()
-                .to_owned()
-        };
-        let extra_bool = |key: &str, default: bool| -> bool {
-            inst.extra
-                .get(key)
-                .and_then(|v| {
-                    v.as_bool().or_else(|| {
-                        v.as_str().map(|s| {
-                            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-                        })
-                    })
-                })
-                .unwrap_or(default)
-        };
-        let extra_u64 = |key: &str, default: u64| -> u64 {
-            inst.extra
-                .get(key)
-                .and_then(|v| {
-                    v.as_u64()
-                        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-                })
-                .unwrap_or(default)
-        };
-        let extra_vec_str = |key: &str| -> Vec<String> {
-            match inst.extra.get(key) {
-                Some(v) if v.is_sequence() => v
-                    .as_sequence()
-                    .map(|seq| {
-                        seq.iter()
-                            .filter_map(|item| item.as_str().map(|s| s.trim().to_owned()))
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                Some(v) => v
-                    .as_str()
-                    .unwrap_or("")
-                    .split([',', '\n', '\r'])
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                None => Vec::new(),
-            }
-        };
+        let extra_str = |key: &str| -> String { yaml_extra_str(inst, key) };
+        let extra_bool = |key: &str, default: bool| -> bool { yaml_extra_bool(inst, key, default) };
+        let extra_u64 = |key: &str, default: u64| -> u64 { yaml_extra_u64(inst, key, default) };
+        let extra_vec_str = |key: &str| -> Vec<String> { yaml_extra_list_delimited(inst, key) };
 
         let effective_proxy = {
             let p = extra_str("proxy_url");
@@ -3076,11 +3703,65 @@ impl AppState {
             }
         };
 
-        // 1. Storage drivers (all 6 cloud drivers built via Stage 2B `::from_plugin_instance(...)`
-        //    so `extra.access_token`, `root_path`, and `insecure_tls` are consistently honored).
         let effective_insecure_tls = inst.insecure_tls || extra_bool("insecure_tls", false);
         let mode = inst.stream_mode.trim().to_ascii_lowercase();
         let alias = inst.name.trim();
+
+        // 0. External UDS plugin override/extension support (takes precedence over built-ins)
+        if let Some(ext) = self.plugin_host.get_running_plugin(&kind) {
+            let cfg_json = build_remote_plugin_instance_json(inst, id, &kind, &effective_proxy);
+            let host_policy = Some(Arc::new(self.services.filemanager.host_policies().clone()));
+            match ext.category.as_str() {
+                "storage" => {
+                    let drv: Arc<dyn StorageDriver> = Arc::new(RemoteVfsDriver::new(
+                        self.plugin_host.clone(),
+                        &kind,
+                        id,
+                        cfg_json,
+                        host_policy,
+                    ));
+                    if !mode.is_empty() {
+                        self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
+                    }
+                    self.drivers
+                        .register_with_tls(id, drv.clone(), effective_insecure_tls);
+                    if !alias.is_empty() && alias != id {
+                        self.drivers
+                            .register_with_tls(alias, drv, effective_insecure_tls);
+                        if !mode.is_empty() {
+                            self.plugin_stream_modes.insert(alias.to_owned(), mode);
+                        }
+                    }
+                    return;
+                }
+                "source" => {
+                    let src: Arc<dyn ResourceSource> = Arc::new(RemoteSourceClient::new(
+                        self.plugin_host.clone(),
+                        &kind,
+                        id,
+                        cfg_json,
+                        host_policy,
+                    ));
+                    self.sources.insert(id.to_owned(), src);
+                    return;
+                }
+                "downloader" => {
+                    let dl: Arc<dyn DownloaderClient> = Arc::new(RemoteDownloaderClient::new(
+                        self.plugin_host.clone(),
+                        &kind,
+                        id,
+                        cfg_json,
+                        host_policy,
+                    ));
+                    self.downloaders.insert(id.to_owned(), dl);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Storage drivers (all 6 cloud drivers built via Stage 2B `::from_plugin_instance(...)`
+        //    so `extra.access_token`, `root_path`, and `insecure_tls` are consistently honored).
 
         match kind.as_str() {
             "webdav" if !inst.base_url.trim().is_empty() => {
@@ -3197,29 +3878,39 @@ impl AppState {
                 }
             }
             "tg" | "telegram" => {
-                let cfg = TgChannelConfig {
-                    id: id.to_owned(),
-                    channels: extra_vec_str("channels"),
-                    channel_preset: extra_str("channel_preset"),
-                    base_url: inst.base_url.clone(),
-                    cloud_types: extra_vec_str("cloud_types"),
-                    search_pages: extra_u64("search_pages", 2) as usize,
-                    concurrency: extra_u64("concurrency", 4) as usize,
-                    proxy_url: effective_proxy.clone(),
-                    insecure_tls: inst.insecure_tls,
-                    timeout_sec: extra_u64("timeout_sec", 20),
-                    state_dir: Some(state_dir.to_path_buf()),
-                };
-                match TgChannelSource::from_config(cfg) {
-                    Ok(mut src) => {
-                        if let Some(ref hist) = self.tg_history {
-                            src = src.with_history(hist.clone());
+                let fp = Self::tg_instance_fingerprint(inst, global_proxy);
+                let existing = self
+                    .tg_sources
+                    .get(id)
+                    .filter(|entry| entry.value().0 == fp)
+                    .map(|entry| entry.value().1.clone());
+                if let Some(live) = existing {
+                    active_tg_ids.insert(id.to_owned());
+                    Some(live as Arc<dyn ResourceSource>)
+                } else {
+                    match self.build_tg_channel_source(inst, global_proxy) {
+                        Ok(src) => {
+                            let arc_src = Arc::new(src);
+                            let replaced = self
+                                .tg_sources
+                                .insert(id.to_owned(), (fp, arc_src.clone()));
+                            active_tg_ids.insert(id.to_owned());
+                            if let Some((_, old_src)) = replaced
+                                && let Ok(handle) = tokio::runtime::Handle::try_current()
+                            {
+                                handle.spawn(async move {
+                                    old_src.shutdown().await;
+                                });
+                            }
+                            if tokio::runtime::Handle::try_current().is_ok() {
+                                arc_src.start_background_workers();
+                            }
+                            Some(arc_src as Arc<dyn ResourceSource>)
                         }
-                        Some(Arc::new(src))
-                    }
-                    Err(e) => {
-                        warn!(id, error = %e, "failed to initialize TgChannelSource from_config");
-                        None
+                        Err(e) => {
+                            warn!(id, error = %e, "failed to initialize TgChannelSource");
+                            None
+                        }
                     }
                 }
             }
@@ -3280,13 +3971,21 @@ impl AppState {
                         String::new()
                     }
                 };
+                let site_id = {
+                    let s = extra_str("site_id");
+                    if !s.is_empty() { s } else { id.to_owned() }
+                };
+                let cached_custom = self.load_custom_pt_adapter(&site_id);
+                let resolved_driver =
+                    if driver_hint.trim().is_empty() && cached_custom.is_some() {
+                        DRIVER_CUSTOM_SCRIPT.to_owned()
+                    } else {
+                        driver_hint.clone()
+                    };
                 let cfg = PtSourceConfig {
                     id: id.to_owned(),
-                    site_id: {
-                        let s = extra_str("site_id");
-                        if !s.is_empty() { s } else { id.to_owned() }
-                    },
-                    driver: driver_hint,
+                    site_id: site_id.clone(),
+                    driver: resolved_driver.clone(),
                     base_url: inst.base_url.clone(),
                     api_url: extra_str("api_url"),
                     token: token.clone(),
@@ -3300,7 +3999,44 @@ impl AppState {
                     state_dir: Some(state_dir.to_path_buf()),
                     site_config_yaml: extra_str("site_config_yaml"),
                 };
-                match PtSource::from_config(cfg) {
+                let built_pt = if resolved_driver.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT) {
+                    let inline_json = extra_str("custom_adapter_json");
+                    let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
+                        match parse_package_json(inline_json.as_bytes()) {
+                            Ok(pkg) => {
+                                let cached_settings =
+                                    cached_custom.map(|(_, s)| s).unwrap_or_default();
+                                (Some(pkg), cached_settings)
+                            }
+                            Err(e) => {
+                                warn!(
+                                    id,
+                                    site_id = %site_id,
+                                    error = %e,
+                                    "failed to parse inline custom_adapter_json; falling back to stored adapter"
+                                );
+                                match cached_custom {
+                                    Some((pkg, settings)) => (Some(pkg), settings),
+                                    None => (None, BTreeMap::new()),
+                                }
+                            }
+                        }
+                    } else {
+                        match cached_custom {
+                            Some((pkg, settings)) => (Some(pkg), settings),
+                            None => (None, BTreeMap::new()),
+                        }
+                    };
+                    PtSource::from_config_with_custom_adapter(
+                        cfg,
+                        custom_pkg,
+                        custom_settings,
+                        extra_str("authorization"),
+                    )
+                } else {
+                    PtSource::from_config(cfg)
+                };
+                match built_pt {
                     Ok(src) => Some(Arc::new(src)),
                     Err(e) => {
                         if !inst.base_url.trim().is_empty() {
@@ -3761,5 +4497,359 @@ mod tests {
         assert_eq!(state.non115_url_cache.len(), 1);
         state.sync_after_config_saved().await;
         assert!(state.non115_url_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave14_stage2a_tg_lifecycle_fingerprint_and_16_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. Fingerprint determinism across key orders and sensitivity to config/proxy edits
+        let mut inst_a = PluginInstanceConfig {
+            id: "tg_main".into(),
+            plugin_type: "tg".into(),
+            name: "TG Main".into(),
+            enabled: true,
+            extra: [
+                (
+                    "channels".into(),
+                    serde_yaml_ng::Value::String("chan_a，chan_b;chan_c\nchan_d".into()),
+                ),
+                (
+                    "history_sync_interval_sec".into(),
+                    serde_yaml_ng::Value::Number(0.into()),
+                ),
+                (
+                    "enable_history_index".into(),
+                    serde_yaml_ng::Value::Bool(true),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let inst_a_clone = inst_a.clone();
+        let fp1 = AppState::tg_instance_fingerprint(&inst_a, None);
+        let fp2 = AppState::tg_instance_fingerprint(&inst_a_clone, None);
+        assert_eq!(fp1.len(), 64);
+        assert_eq!(fp1, fp2);
+        assert_ne!(
+            fp1,
+            AppState::tg_instance_fingerprint(&inst_a, Some("http://127.0.0.1:7890"))
+        );
+
+        // 2. build_tg_channel_source extracts Chinese-comma channels + explicit 0 sync interval vs default 180
+        let built_zero = state.build_tg_channel_source(&inst_a, None).unwrap();
+        assert_eq!(built_zero.channels().len(), 4);
+        assert!(built_zero.history().is_some());
+        assert!(!built_zero.sync_latest_snapshot().enabled);
+        assert_eq!(built_zero.sync_latest_snapshot().interval_sec, 0);
+
+        // Absent history_sync_interval_sec defaults to 180
+        inst_a.extra.remove("history_sync_interval_sec");
+        let built_default = state.build_tg_channel_source(&inst_a, None).unwrap();
+        assert!(built_default.sync_latest_snapshot().enabled);
+        assert_eq!(built_default.sync_latest_snapshot().interval_sec, 180);
+
+        // enable_history_index = false skips attaching tg_history
+        let mut inst_no_hist = inst_a.clone();
+        inst_no_hist.extra.insert(
+            "enable_history_index".into(),
+            serde_yaml_ng::Value::Bool(false),
+        );
+        let built_no_hist = state.build_tg_channel_source(&inst_no_hist, None).unwrap();
+        assert!(built_no_hist.history().is_none());
+
+        // 3. Long-lived TG instance persists across unrelated config reloads
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances = vec![inst_a.clone()];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let live1 = state
+            .get_live_tg_source("tg_main")
+            .expect("live TG source should be registered");
+        let via_get_or_build = state.get_or_build_tg_source(&inst_a).unwrap();
+        assert!(Arc::ptr_eq(&live1, &via_get_or_build));
+
+        // Unrelated config change keeps the exact same Arc<TgChannelSource>
+        state.config.write().system.host = "http://127.0.0.1:9999".into();
+        state.sync_runtime_from_config().unwrap();
+        let live2 = state
+            .get_live_tg_source("tg_main")
+            .expect("live TG source should survive unrelated reload");
+        assert!(Arc::ptr_eq(&live1, &live2));
+
+        // Changing TG config rebuilds the live instance
+        inst_a.extra.insert(
+            "search_pages".into(),
+            serde_yaml_ng::Value::Number(3.into()),
+        );
+        state.config.write().plugins.instances = vec![inst_a.clone()];
+        state.sync_runtime_from_config().unwrap();
+        let live3 = state
+            .get_live_tg_source("tg_main")
+            .expect("rebuilt TG source should be registered");
+        assert!(!Arc::ptr_eq(&live2, &live3));
+
+        // Disabled TG instance in get_or_build_tg_source does NOT insert into tg_sources
+        let mut disabled_inst = inst_a.clone();
+        disabled_inst.id = "tg_disabled".into();
+        disabled_inst.enabled = false;
+        let _ = state.get_or_build_tg_source(&disabled_inst).unwrap();
+        assert!(state.get_live_tg_source("tg_disabled").is_none());
+
+        // Disabling active TG instance removes it from tg_sources
+        state.config.write().plugins.instances[0].enabled = false;
+        state.sync_runtime_from_config().unwrap();
+        assert!(state.get_live_tg_source("tg_main").is_none());
+
+        // Re-enable and verify shutdown_runtime_plugins drains cleanly
+        state.config.write().plugins.instances[0].enabled = true;
+        state.sync_runtime_from_config().unwrap();
+        assert!(state.get_live_tg_source("tg_main").is_some());
+        state.shutdown_runtime_plugins().await;
+        assert!(state.tg_sources.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave14_stage2a_custom_pt_adapter_cache_mirror_and_custom_script_wiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let pkg_json = json!({
+            "format_version": 1,
+            "id": "demo_custom_pt",
+            "name": "Demo Custom PT",
+            "version": "1.0.0",
+            "domains": ["pt.demo.example"],
+            "operations": ["latest", "search"],
+            "script": "function latest(ctx, input) { return []; } function search(ctx, input) { return []; }"
+        })
+        .to_string();
+
+        let row = hexgate_db::CustomPtAdapterRow {
+            id: "demo_custom_pt".into(),
+            name: "Demo Custom PT".into(),
+            version: "1.0.0".into(),
+            description: "test adapter".into(),
+            enabled: false,
+            package_json: pkg_json.clone(),
+            previous_package_json: String::new(),
+            previous_version: String::new(),
+            settings_json: r#"{"site_flag":"enabled","max_pages":3}"#.into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        state.store.upsert_custom_pt_adapter(&row).await.unwrap();
+        state
+            .store
+            .set_custom_pt_adapter_enabled("demo_custom_pt", true)
+            .await
+            .unwrap();
+
+        // Configure a PT plugin instance using DRIVER_CUSTOM_SCRIPT
+        state.config.write().plugins.instances = vec![PluginInstanceConfig {
+            id: "pt_custom_1".into(),
+            plugin_type: "pt".into(),
+            name: "Custom PT Instance".into(),
+            enabled: true,
+            extra: [
+                (
+                    "site_id".into(),
+                    serde_yaml_ng::Value::String("demo_custom_pt".into()),
+                ),
+                (
+                    "driver".into(),
+                    serde_yaml_ng::Value::String(DRIVER_CUSTOM_SCRIPT.into()),
+                ),
+                (
+                    "authorization".into(),
+                    serde_yaml_ng::Value::String("Bearer demo-token".into()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }];
+
+        state.sync_custom_pt_adapters_runtime().await.unwrap();
+
+        // Cache, disk mirror, and live source must all be populated
+        let (cached_pkg, cached_settings) = state
+            .load_custom_pt_adapter("demo_custom_pt")
+            .expect("enabled adapter should be cached");
+        assert_eq!(cached_pkg.id, "demo_custom_pt");
+        assert_eq!(
+            cached_settings.get("site_flag").map(String::as_str),
+            Some("enabled")
+        );
+        assert_eq!(cached_settings.get("max_pages").map(String::as_str), Some("3"));
+
+        let mirror_dir = state.custom_adapters_dir();
+        let pkg_file = mirror_dir.join("demo_custom_pt.json");
+        let settings_file = mirror_dir.join("demo_custom_pt.settings.json");
+        assert!(pkg_file.exists(), "canonical adapter JSON should be mirrored");
+        assert!(settings_file.exists(), "settings JSON should be mirrored");
+        assert!(
+            state.sources.contains_key("pt_custom_1"),
+            "custom_script PT instance should register via sync_custom_pt_adapters_runtime"
+        );
+
+        // Disk fallback works even if in-memory cache is cleared
+        state.custom_pt_adapters_cache.write().clear();
+        assert!(state.load_custom_pt_adapter("demo_custom_pt").is_some());
+
+        // Disabling removes <id>.json from mirror and cache while keeping <id>.settings.json
+        state
+            .store
+            .set_custom_pt_adapter_enabled("demo_custom_pt", false)
+            .await
+            .unwrap();
+        state.sync_custom_pt_adapters_runtime().await.unwrap();
+        assert!(state.load_custom_pt_adapter("demo_custom_pt").is_none());
+        assert!(!pkg_file.exists(), "disabled adapter .json must be removed");
+        assert!(
+            settings_file.exists(),
+            "disabled adapter still in DB keeps .settings.json"
+        );
+
+        // Deleting from DB removes <id>.settings.json as well
+        state
+            .store
+            .delete_custom_pt_adapter("demo_custom_pt")
+            .await
+            .unwrap();
+        state.sync_custom_pt_adapters_runtime().await.unwrap();
+        assert!(
+            !settings_file.exists(),
+            "deleted adapter must remove .settings.json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave14_stage2a_external_uds_plugin_override_and_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        async fn spawn_mock_uds(sock_path: PathBuf, plugin_id: &'static str, category: &'static str) {
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.contains("GET /v1/health") {
+                            json!({
+                                "status": "ok",
+                                "boot_id": format!("boot-{plugin_id}"),
+                                "api_version": "vfs.v1"
+                            })
+                            .to_string()
+                        } else if req.contains("GET /v1/manifest") {
+                            json!({
+                                "id": plugin_id,
+                                "category": category,
+                                "display_name": format!("Mock {plugin_id}"),
+                                "version": "1.0.0",
+                                "api_version": "vfs.v1"
+                            })
+                            .to_string()
+                        } else {
+                            json!({"ok": true}).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        assert!(state.plugin_host.has_builtin("115"));
+        assert!(state.plugin_host.has_builtin("transmission"));
+        assert!(!state.plugin_host.has_builtin("extcloud"));
+
+        let s_sock = dir.path().join("s.sock");
+        let r_sock = dir.path().join("r.sock");
+        let d_sock = dir.path().join("d.sock");
+        spawn_mock_uds(s_sock.clone(), "extcloud", "storage").await;
+        spawn_mock_uds(r_sock.clone(), "extsrc", "source").await;
+        spawn_mock_uds(d_sock.clone(), "extdl", "downloader").await;
+
+        state
+            .plugin_host
+            .attach_socket("extcloud", &s_sock)
+            .await
+            .unwrap();
+        state
+            .plugin_host
+            .attach_socket("extsrc", &r_sock)
+            .await
+            .unwrap();
+        state
+            .plugin_host
+            .attach_socket("extdl", &d_sock)
+            .await
+            .unwrap();
+
+        state.config.write().plugins.instances = vec![
+            PluginInstanceConfig {
+                id: "ext_drv_1".into(),
+                plugin_type: "extcloud".into(),
+                name: "ExtCloudAlias".into(),
+                enabled: true,
+                stream_mode: "proxy".into(),
+                ..Default::default()
+            },
+            PluginInstanceConfig {
+                id: "ext_src_1".into(),
+                plugin_type: "extsrc".into(),
+                name: "ExtSrc".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            PluginInstanceConfig {
+                id: "ext_dl_1".into(),
+                plugin_type: "extdl".into(),
+                name: "ExtDl".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        state.sync_runtime_from_config().unwrap();
+        assert!(state.drivers.get("ext_drv_1").is_some());
+        assert!(state.drivers.get("ExtCloudAlias").is_some());
+        assert_eq!(
+            state.storage_stream_mode("ext_drv_1").as_deref(),
+            Some("proxy")
+        );
+        assert_eq!(
+            state.storage_stream_mode("ExtCloudAlias").as_deref(),
+            Some("proxy")
+        );
+        assert!(state.sources.contains_key("ext_src_1"));
+        assert!(state.downloaders.contains_key("ext_dl_1"));
+
+        state.shutdown_runtime_plugins().await;
+        assert!(state.plugin_host.list_running_plugins().is_empty());
     }
 }

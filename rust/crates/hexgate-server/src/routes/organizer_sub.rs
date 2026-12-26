@@ -33,9 +33,9 @@ use hexgate_organizer::{
 };
 use hexgate_services::{BrowseQuery, HexPoolGatewayClient};
 use hexgate_sources::{
-    extract_magnet_info_hash, parse_torrent_metadata, AnimeRssConfig, AnimeRssSource, AnimeSite,
-    Dian115Source, PtSource, PtSourceConfig, SearchQuery, SourceItem, SourcePayload,
-    TorrentMetadata,
+    extract_magnet_info_hash, parse_torrent_metadata, ptadapter::parse_package_json,
+    ptcatalog::DRIVER_CUSTOM_SCRIPT, AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Source,
+    PtSource, PtSourceConfig, SearchQuery, SourceItem, SourcePayload, TorrentMetadata,
 };
 use hexgate_strm::{resolve_strm_output_path, StrmRunOptions};
 use hexgate_subscription::{
@@ -608,6 +608,7 @@ enum FetchedTorrentPayload {
 }
 
 fn build_pt_source_from_instance(
+    state: &AppState,
     inst: &PluginInstanceConfig,
     state_dir: &StdPath,
     global_proxy: &str,
@@ -658,7 +659,7 @@ fn build_pt_source_from_instance(
     } else {
         inst.id.trim().to_owned()
     };
-    let cfg = PtSourceConfig {
+    let mut cfg = PtSourceConfig {
         id: id.clone(),
         site_id: {
             let s = extra_str("site_id");
@@ -678,7 +679,39 @@ fn build_pt_source_from_instance(
         state_dir: Some(state_dir.to_path_buf()),
         site_config_yaml: extra_str("site_config_yaml"),
     };
-    PtSource::from_config(cfg).ok()
+    let cached_custom = state.load_custom_pt_adapter(&cfg.site_id);
+    if cfg.driver.trim().is_empty() && cached_custom.is_some() {
+        cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
+    }
+    if cfg.driver.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT) {
+        let inline_json = extra_str("custom_adapter_json");
+        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
+            match parse_package_json(inline_json.as_bytes()) {
+                Ok(pkg) => {
+                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
+                    (Some(pkg), cached_settings)
+                }
+                Err(_) => match cached_custom {
+                    Some((pkg, settings)) => (Some(pkg), settings),
+                    None => (None, BTreeMap::new()),
+                },
+            }
+        } else {
+            match cached_custom {
+                Some((pkg, settings)) => (Some(pkg), settings),
+                None => (None, BTreeMap::new()),
+            }
+        };
+        PtSource::from_config_with_custom_adapter(
+            cfg,
+            custom_pkg,
+            custom_settings,
+            extra_str("authorization"),
+        )
+        .ok()
+    } else {
+        PtSource::from_config(cfg).ok()
+    }
 }
 
 fn build_anime_source_from_instance(
@@ -742,7 +775,8 @@ async fn fetch_torrent_payload_bytes(
     if let Some(inst) = find_plugin_instance_for_source(&cfg, source_id, trimmed) {
         let kind = inst.plugin_type.trim().to_ascii_lowercase();
         if matches!(kind.as_str(), "pt" | "torznab")
-            && let Some(pt) = build_pt_source_from_instance(inst, &state_dir, &global_proxy)
+            && let Some(pt) =
+                build_pt_source_from_instance(state, inst, &state_dir, &global_proxy)
         {
             let payload = pt.fetch_torrent_payload(trimmed, external_id).await?;
             if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty() {

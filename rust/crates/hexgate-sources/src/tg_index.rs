@@ -1,6 +1,6 @@
 //! Telegram local SQLite WAL + FTS5 historical index, channel backfill cursors,
-//! preset channel groups, and recent-feed ring buffer cache
-//! (aligned with Go `sources/tg/{history_index,backfill,sync_latest}.go`).
+//! preset channel groups, synopsis-noise scoring helpers, and recent-feed ring buffer cache
+//! (aligned with Go `sources/tg/{history_index,backfill,sync_latest,main}.go`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,11 +12,31 @@ use hexgate_core::{HexError, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row as _, SqlitePool};
+use sqlx::{QueryBuilder, Row as _, Sqlite, SqlitePool};
 
 use crate::SourceItem;
 
 const HISTORY_DB_NAME: &str = "history_index.db";
+
+const TG_SUBTITLE_NOISE_MARKERS: &[&str] = &[
+    "简介",
+    "剧情",
+    "评分",
+    "主演",
+    "演员",
+    "导演",
+    "编剧",
+    "语言",
+    "地区",
+    "制片国家",
+    "类型",
+    "首播",
+    "上映",
+    "又名",
+    "豆瓣",
+    "imdb",
+    "tmdb",
+];
 
 fn re_detail_msg_id() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -39,6 +59,146 @@ fn re_year_suffix() -> &'static Regex {
 fn re_subtitle_split() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"\s*[:：\-—–|｜]\s*").unwrap())
+}
+
+/// Normalize a Telegram channel identifier/key into canonical form:
+/// - `"public:<lower>"` for public usernames (`@Lsp115`, `Lsp115`, `t.me/s/Lsp115`, `public:Lsp115`)
+/// - `"id:<bare>"` for numeric IDs (`-1001234567890`, `id:1234567890`, `t.me/c/1234567890/55`, `1234567890`)
+/// - `"invite:<hash>"` for invite links (`+hash`, `t.me/+hash`, `t.me/joinchat/hash`, `invite:hash`)
+pub fn normalize_channel_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("public:") {
+        let user = rest
+            .trim()
+            .trim_start_matches('@')
+            .trim_matches(['/', ' ']);
+        if user.is_empty() {
+            return String::new();
+        }
+        return format!("public:{user}");
+    }
+    if lower.starts_with("invite:") {
+        let hash = trimmed[7..]
+            .trim()
+            .trim_start_matches('+')
+            .split(['/', '?'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if hash.is_empty() {
+            return String::new();
+        }
+        return format!("invite:{hash}");
+    }
+    if lower.starts_with("id:") {
+        let num_str = trimmed[3..].trim();
+        if let Some(id) = parse_bare_channel_id(num_str) {
+            return format!("id:{id}");
+        }
+    }
+
+    let mut s = trimmed;
+    if let Some(idx) = lower.find("t.me/") {
+        s = &trimmed[idx + 5..];
+    } else if let Some(idx) = lower.find("telegram.me/") {
+        s = &trimmed[idx + 12..];
+    }
+    if let Some((before_q, _)) = s.split_once('?') {
+        s = before_q;
+    }
+    s = s.trim_matches(['/', ' ']);
+    if s.is_empty() {
+        return String::new();
+    }
+    let s_lower = s.to_ascii_lowercase();
+
+    if s_lower.starts_with("c/") {
+        let seg = s[2..].split('/').next().unwrap_or("").trim();
+        if let Ok(id) = seg.parse::<i64>()
+            && id > 0
+        {
+            return format!("id:{id}");
+        }
+    }
+    if let Some(rest) = s.strip_prefix('+') {
+        let hash = rest.split('/').next().unwrap_or("").trim();
+        if !hash.is_empty() {
+            return format!("invite:{hash}");
+        }
+    }
+    if s_lower.starts_with("joinchat/") {
+        let hash = s[9..].split('/').next().unwrap_or("").trim();
+        if !hash.is_empty() {
+            return format!("invite:{hash}");
+        }
+    }
+    if let Some(id) = parse_bare_channel_id(s) {
+        return format!("id:{id}");
+    }
+
+    let mut user = s.trim_start_matches('@');
+    if user.len() >= 2 && user[..2].eq_ignore_ascii_case("s/") {
+        user = &user[2..];
+    }
+    let user = user.split('/').next().unwrap_or("").trim_matches(['/', ' ', '@']);
+    if user.is_empty() {
+        String::new()
+    } else {
+        format!("public:{}", user.to_ascii_lowercase())
+    }
+}
+
+fn parse_bare_channel_id(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("-100")
+        && !rest.is_empty()
+        && let Ok(id) = rest.parse::<i64>()
+        && id > 0
+    {
+        return Some(id);
+    }
+    if let Some(rest) = s.strip_prefix('-')
+        && !rest.is_empty()
+        && let Ok(id) = rest.parse::<i64>()
+        && id > 0
+    {
+        return Some(id);
+    }
+    if s.len() >= 6
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(id) = s.parse::<i64>()
+        && id > 0
+    {
+        return Some(id);
+    }
+    None
+}
+
+fn expand_channel_key_filter(keys: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in keys {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canon = normalize_channel_key(trimmed);
+        if !canon.is_empty() && seen.insert(canon.clone()) {
+            out.push(canon);
+        }
+        // Keep raw form as fallback so pre-existing rows stored before canonicalization still match.
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 /// Built-in Telegram channel presets matching Go `presetChannelGroups`.
@@ -172,7 +332,12 @@ impl TgFeedRingBuffer {
         }
     }
 
-    pub fn recent(&self, allowed_providers: &[String], since_unix: i64, limit: usize) -> Vec<SourceItem> {
+    pub fn recent(
+        &self,
+        allowed_providers: &[String],
+        since_unix: i64,
+        limit: usize,
+    ) -> Vec<SourceItem> {
         let Ok(q) = self.buf.lock() else {
             return Vec::new();
         };
@@ -220,7 +385,10 @@ pub type TgIndexStore = TgHistoryIndex;
 fn is_sqlx_busy_error(err: &sqlx::Error) -> bool {
     if let sqlx::Error::Database(db_err) = err {
         if let Some(code) = db_err.code()
-            && matches!(code.as_ref(), "5" | "6" | "261" | "517" | "773" | "SQLITE_BUSY" | "SQLITE_LOCKED")
+            && matches!(
+                code.as_ref(),
+                "5" | "6" | "261" | "517" | "773" | "SQLITE_BUSY" | "SQLITE_LOCKED"
+            )
         {
             return true;
         }
@@ -287,7 +455,7 @@ impl TgHistoryIndex {
 
     /// Acquire a `BEGIN IMMEDIATE` SQLite write transaction with bounded retry on busy/locked errors.
     /// Prevents concurrent DEFERRED transactions from deadlocking with `SQLITE_BUSY` on read->write upgrades.
-    async fn begin_immediate(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+    async fn begin_immediate(&self) -> Result<sqlx::Transaction<'_, Sqlite>> {
         const MAX_ATTEMPTS: u32 = 8;
         let mut last_err = None;
         for attempt in 1..=MAX_ATTEMPTS {
@@ -386,9 +554,8 @@ impl TgHistoryIndex {
         Ok(())
     }
 
-    /// Upsert items for one channel into the local SQLite + FTS5 index; returns newly inserted count.
-    pub async fn upsert_items(
-        &self,
+    async fn upsert_items_in_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         channel_key: &str,
         channel_label: &str,
         items: &[SourceItem],
@@ -396,10 +563,11 @@ impl TgHistoryIndex {
         if items.is_empty() {
             return Ok(0);
         }
-        let ck = if channel_key.trim().is_empty() {
+        let ck_norm = normalize_channel_key(channel_key);
+        let ck = if ck_norm.is_empty() {
             "unknown"
         } else {
-            channel_key.trim()
+            ck_norm.as_str()
         };
         let cl = if channel_label.trim().is_empty() {
             ck
@@ -407,7 +575,6 @@ impl TgHistoryIndex {
             channel_label.trim()
         };
         let now = Utc::now().timestamp();
-        let mut tx = self.begin_immediate().await?;
         let mut inserted = 0usize;
 
         for it in items {
@@ -446,7 +613,7 @@ impl TgHistoryIndex {
             .bind(douban)
             .bind(&raw_json)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|e| HexError::Database(e.to_string()))?;
 
@@ -495,215 +662,29 @@ impl TgHistoryIndex {
                 .bind(&raw_json)
                 .bind(now)
                 .bind(ext_id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| HexError::Database(e.to_string()))?;
             }
         }
-        tx.commit()
-            .await
-            .map_err(|e| HexError::Database(e.to_string()))?;
         Ok(inserted)
     }
 
-    /// Search local SQLite + FTS5 history index in milliseconds.
-    pub async fn search(&self, opts: &TgHistorySearchOptions) -> Result<Vec<SourceItem>> {
-        let limit = if opts.limit == 0 {
-            40
-        } else {
-            opts.limit.min(200)
-        };
-        let mut results: HashMap<String, (SourceItem, i32)> = HashMap::new();
-
-        let allowed_channels: HashSet<String> = if opts.include_all_channels {
-            HashSet::new()
-        } else {
-            opts.channel_keys
-                .iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-        let allowed_providers: HashSet<String> = opts
-            .providers
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let filter_row = |ch_key: &str, prov: &str| -> bool {
-            if !allowed_channels.is_empty() && !allowed_channels.contains(ch_key) {
-                return false;
-            }
-            if !allowed_providers.is_empty() && !allowed_providers.contains(prov) {
-                return false;
-            }
-            true
-        };
-
-        // 1. Exact media ID match (TMDB / IMDb / Douban)
-        if opts.tmdb_id > 0 || !opts.imdb_id.trim().is_empty() || !opts.douban_id.trim().is_empty()
-        {
-            let rows = sqlx::query(
-                "SELECT external_id, channel_key, provider, item_json FROM tg_history_items
-                 WHERE (? > 0 AND tmdb_id = ?)
-                    OR (? != '' AND imdb_id = ?)
-                    OR (? != '' AND douban_id = ?)
-                 ORDER BY published_at DESC LIMIT ?",
-            )
-            .bind(opts.tmdb_id)
-            .bind(opts.tmdb_id)
-            .bind(opts.imdb_id.trim().to_ascii_lowercase())
-            .bind(opts.imdb_id.trim().to_ascii_lowercase())
-            .bind(opts.douban_id.trim())
-            .bind(opts.douban_id.trim())
-            .bind((limit * 2) as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| HexError::Database(e.to_string()))?;
-            for row in rows {
-                let ext: String = row.get(0);
-                let ck: String = row.get(1);
-                let prov: String = row.get(2);
-                let json_str: String = row.get(3);
-                if !filter_row(&ck, &prov) {
-                    continue;
-                }
-                if let Ok(item) = serde_json::from_str::<SourceItem>(&json_str) {
-                    results.insert(ext, (item, 100));
-                }
-            }
-        }
-
-        // 2. Query variants using FTS5 trigram (>= 3 chars) or LIKE fallback
-        let variants = build_query_variants(&opts.query);
-        for (idx, v) in variants.iter().enumerate() {
-            let norm = normalize_search_text(v);
-            if norm.is_empty() {
-                continue;
-            }
-            let boost = (80 - (idx as i32) * 15).max(20);
-            let rows = if self.fts_enabled && norm.chars().count() >= 3 {
-                let fts_q = format!("\"{}\"", norm.replace('"', "\"\""));
-                sqlx::query(
-                    "SELECT external_id, channel_key, provider, item_json FROM tg_history_items
-                     WHERE rowid IN (SELECT rowid FROM tg_history_fts WHERE tg_history_fts MATCH ?)
-                     ORDER BY published_at DESC LIMIT ?",
-                )
-                .bind(fts_q)
-                .bind((limit * 2) as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| HexError::Database(e.to_string()))?
-            } else {
-                let like_pat = format!("%{}%", escape_like(&norm));
-                sqlx::query(
-                    "SELECT external_id, channel_key, provider, item_json FROM tg_history_items
-                     WHERE search_text LIKE ? ESCAPE '\\'
-                     ORDER BY published_at DESC LIMIT ?",
-                )
-                .bind(like_pat)
-                .bind((limit * 2) as i64)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| HexError::Database(e.to_string()))?
-            };
-
-            for row in rows {
-                let ext: String = row.get(0);
-                let ck: String = row.get(1);
-                let prov: String = row.get(2);
-                let json_str: String = row.get(3);
-                if !filter_row(&ck, &prov) {
-                    continue;
-                }
-                if results.get(&ext).is_some_and(|(_, sc)| *sc >= boost + 10) {
-                    continue;
-                }
-                if let Ok(item) = serde_json::from_str::<SourceItem>(&json_str) {
-                    results.insert(ext, (item, boost + 10));
-                }
-            }
-
-            if results.len() >= limit * 2 && idx >= 1 {
-                break;
-            }
-        }
-
-        // 3. No constraints -> newest indexed items
-        if variants.is_empty()
-            && opts.tmdb_id <= 0
-            && opts.imdb_id.trim().is_empty()
-            && opts.douban_id.trim().is_empty()
-        {
-            let rows = sqlx::query(
-                "SELECT external_id, channel_key, provider, item_json FROM tg_history_items
-                 ORDER BY published_at DESC LIMIT ?",
-            )
-            .bind((limit * 2) as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| HexError::Database(e.to_string()))?;
-            for row in rows {
-                let ext: String = row.get(0);
-                let ck: String = row.get(1);
-                let prov: String = row.get(2);
-                let json_str: String = row.get(3);
-                if !filter_row(&ck, &prov) {
-                    continue;
-                }
-                if let Ok(item) = serde_json::from_str::<SourceItem>(&json_str) {
-                    results.insert(ext, (item, 10));
-                }
-            }
-        }
-
-        let mut ranked: Vec<(SourceItem, i32)> = results.into_values().collect();
-        ranked.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.0.published_at.cmp(&a.0.published_at))
-        });
-        ranked.truncate(limit);
-        Ok(ranked.into_iter().map(|(it, _)| it).collect())
-    }
-
-    pub async fn get_cursor(&self, channel_key: &str) -> Result<Option<TgChannelCursor>> {
-        let row = sqlx::query(
-            "SELECT channel_key, channel_label, oldest_msg_id, newest_msg_id,
-                    scanned_messages, exhausted, last_backfill_at, last_error
-             FROM tg_channel_cursors WHERE channel_key = ?",
-        )
-        .bind(channel_key.trim())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| HexError::Database(e.to_string()))?;
-
-        Ok(row.map(|r| TgChannelCursor {
-            channel_key: r.get(0),
-            channel_label: r.get(1),
-            oldest_msg_id: r.get(2),
-            newest_msg_id: r.get(3),
-            scanned_messages: r.get(4),
-            indexed_items: 0,
-            exhausted: r.get::<i64, _>(5) != 0,
-            last_backfill_at: r.get(6),
-            last_error: r.get(7),
-        }))
-    }
-
-    pub async fn update_cursor(&self, upd: &TgCursorUpdate) -> Result<()> {
-        let key = upd.channel_key.trim();
+    async fn update_cursor_in_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        upd: &TgCursorUpdate,
+    ) -> Result<()> {
+        let key = normalize_channel_key(&upd.channel_key);
         if key.is_empty() {
             return Ok(());
         }
-        let mut tx = self.begin_immediate().await?;
         let existing_row = sqlx::query(
             "SELECT channel_label, oldest_msg_id, newest_msg_id,
                     scanned_messages, exhausted, last_backfill_at, last_error
              FROM tg_channel_cursors WHERE channel_key = ?",
         )
-        .bind(key)
-        .fetch_optional(&mut *tx)
+        .bind(&key)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|e| HexError::Database(e.to_string()))?;
 
@@ -726,7 +707,7 @@ impl TgHistoryIndex {
         } else if !old_label.is_empty() {
             old_label
         } else {
-            key.to_owned()
+            key.clone()
         };
         let new_min = if upd.oldest_msg_id > 0 && (old_min == 0 || upd.oldest_msg_id < old_min) {
             upd.oldest_msg_id
@@ -773,7 +754,7 @@ impl TgHistoryIndex {
                 last_backfill_at = excluded.last_backfill_at,
                 last_error = excluded.last_error",
         )
-        .bind(key)
+        .bind(&key)
         .bind(label)
         .bind(new_min)
         .bind(new_max)
@@ -781,43 +762,419 @@ impl TgHistoryIndex {
         .bind(new_exhausted)
         .bind(new_last_at)
         .bind(new_err)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| HexError::Database(e.to_string()))?;
 
+        Ok(())
+    }
+
+    /// Upsert items for one channel into the local SQLite + FTS5 index; returns newly inserted count.
+    pub async fn upsert_items(
+        &self,
+        channel_key: &str,
+        channel_label: &str,
+        items: &[SourceItem],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_immediate().await?;
+        let inserted = Self::upsert_items_in_tx(&mut tx, channel_key, channel_label, items).await?;
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
+        Ok(inserted)
+    }
+
+    /// Upsert multiple channels' item batches in a single atomic `BEGIN IMMEDIATE` transaction.
+    pub async fn upsert_channel_batches(
+        &self,
+        batches: &[(String, String, Vec<SourceItem>)],
+    ) -> Result<usize> {
+        if batches.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_immediate().await?;
+        let mut total = 0usize;
+        for (ck, cl, items) in batches {
+            if !items.is_empty() {
+                total += Self::upsert_items_in_tx(&mut tx, ck, cl, items).await?;
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
+        Ok(total)
+    }
+
+    /// Atomically upsert items and update the channel cursor inside a single `BEGIN IMMEDIATE` transaction.
+    pub async fn upsert_items_and_update_cursor(
+        &self,
+        items: &[SourceItem],
+        cursor: &TgCursorUpdate,
+    ) -> Result<usize> {
+        let mut tx = self.begin_immediate().await?;
+        let inserted = if items.is_empty() {
+            0
+        } else {
+            Self::upsert_items_in_tx(&mut tx, &cursor.channel_key, &cursor.channel_label, items)
+                .await?
+        };
+        if !cursor.channel_key.trim().is_empty() {
+            Self::update_cursor_in_tx(&mut tx, cursor).await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
+        Ok(inserted)
+    }
+
+    /// Search local SQLite + FTS5 history index in milliseconds with tokenized AND matching.
+    pub async fn search(&self, opts: &TgHistorySearchOptions) -> Result<Vec<SourceItem>> {
+        let limit = if opts.limit == 0 {
+            40
+        } else {
+            opts.limit.min(200)
+        };
+        let mut results: HashMap<String, (SourceItem, i32)> = HashMap::new();
+
+        let channel_filter: Vec<String> = if opts.include_all_channels {
+            Vec::new()
+        } else {
+            expand_channel_key_filter(&opts.channel_keys)
+        };
+        let provider_filter: Vec<String> = opts
+            .providers
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let append_base_filters = |qb: &mut QueryBuilder<Sqlite>, has_where: &mut bool| {
+            if !channel_filter.is_empty() {
+                qb.push(if *has_where { " AND " } else { " WHERE " });
+                *has_where = true;
+                qb.push("channel_key IN (");
+                let mut sep = qb.separated(", ");
+                for ck in &channel_filter {
+                    sep.push_bind(ck.clone());
+                }
+                qb.push(")");
+            }
+            if !provider_filter.is_empty() {
+                qb.push(if *has_where { " AND " } else { " WHERE " });
+                *has_where = true;
+                qb.push("provider IN (");
+                let mut sep = qb.separated(", ");
+                for p in &provider_filter {
+                    sep.push_bind(p.clone());
+                }
+                qb.push(")");
+            }
+        };
+
+        let record_rows = |rows: Vec<sqlx::sqlite::SqliteRow>,
+                           boost: i32,
+                           results: &mut HashMap<String, (SourceItem, i32)>| {
+            for row in rows {
+                let ext: String = row.get(0);
+                if results.get(&ext).is_some_and(|(_, sc)| *sc >= boost) {
+                    continue;
+                }
+                let json_str: String = row.get(1);
+                if let Ok(item) = serde_json::from_str::<SourceItem>(&json_str) {
+                    results.insert(ext, (item, boost));
+                }
+            }
+        };
+
+        // 1. Exact media ID match (TMDB / IMDb / Douban)
+        let imdb = opts.imdb_id.trim().to_ascii_lowercase();
+        let douban = opts.douban_id.trim().to_owned();
+        if opts.tmdb_id > 0 || !imdb.is_empty() || !douban.is_empty() {
+            let mut qb: QueryBuilder<Sqlite> =
+                QueryBuilder::new("SELECT external_id, item_json FROM tg_history_items");
+            let mut has_where = false;
+            append_base_filters(&mut qb, &mut has_where);
+            qb.push(if has_where { " AND (" } else { " WHERE (" });
+            let mut any_id = false;
+            if opts.tmdb_id > 0 {
+                qb.push("tmdb_id = ").push_bind(opts.tmdb_id);
+                any_id = true;
+            }
+            if !imdb.is_empty() {
+                if any_id {
+                    qb.push(" OR ");
+                }
+                qb.push("imdb_id = ").push_bind(imdb.clone());
+                any_id = true;
+            }
+            if !douban.is_empty() {
+                if any_id {
+                    qb.push(" OR ");
+                }
+                qb.push("douban_id = ").push_bind(douban.clone());
+            }
+            qb.push(") ORDER BY published_at DESC LIMIT ")
+                .push_bind((limit * 2) as i64);
+
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| HexError::Database(e.to_string()))?;
+            record_rows(rows, 100, &mut results);
+        }
+
+        // 2. Query variants: exact normalized phrase first, then tokenized AND match.
+        let variants = build_query_variants(&opts.query);
+        for (idx, v) in variants.iter().enumerate() {
+            let norm = normalize_search_text(v);
+            if norm.is_empty() {
+                continue;
+            }
+            let boost = (80 - (idx as i32) * 15).max(20);
+
+            // (a) Full phrase match (FTS5 trigram when >= 3 chars, LIKE fallback otherwise)
+            {
+                let mut qb: QueryBuilder<Sqlite> =
+                    QueryBuilder::new("SELECT external_id, item_json FROM tg_history_items");
+                let mut has_where = false;
+                append_base_filters(&mut qb, &mut has_where);
+                qb.push(if has_where { " AND " } else { " WHERE " });
+                if self.fts_enabled && norm.chars().count() >= 3 {
+                    let fts_q = fts_trigram_quote(&norm);
+                    qb.push(
+                        "rowid IN (SELECT rowid FROM tg_history_fts WHERE tg_history_fts MATCH ",
+                    )
+                    .push_bind(fts_q)
+                    .push(")");
+                } else {
+                    let like_pat = format!("%{}%", escape_like(&norm));
+                    qb.push("search_text LIKE ")
+                        .push_bind(like_pat)
+                        .push(" ESCAPE '\\'");
+                }
+                qb.push(" ORDER BY published_at DESC LIMIT ")
+                    .push_bind((limit * 2) as i64);
+                let rows = qb
+                    .build()
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| HexError::Database(e.to_string()))?;
+                record_rows(rows, boost + 10, &mut results);
+            }
+
+            // (b) Tokenized AND search: split on whitespace so "三体 2023" requires EVERY token to match.
+            let tokens: Vec<&str> = norm.split_whitespace().collect();
+            if tokens.len() > 1 {
+                let mut fts_tokens: Vec<String> = Vec::new();
+                let mut like_tokens: Vec<String> = Vec::new();
+                for tk in tokens {
+                    let n_chars = tk.chars().count();
+                    if n_chars == 0 {
+                        continue;
+                    }
+                    if self.fts_enabled && n_chars >= 3 {
+                        fts_tokens.push(fts_trigram_quote(tk));
+                    } else {
+                        like_tokens.push(format!("%{}%", escape_like(tk)));
+                    }
+                }
+                if !fts_tokens.is_empty() || !like_tokens.is_empty() {
+                    let mut qb: QueryBuilder<Sqlite> =
+                        QueryBuilder::new("SELECT external_id, item_json FROM tg_history_items");
+                    let mut has_where = false;
+                    append_base_filters(&mut qb, &mut has_where);
+                    qb.push(if has_where { " AND (" } else { " WHERE (" });
+                    let mut any_cond = false;
+                    if !fts_tokens.is_empty() {
+                        let fts_expr = fts_tokens.join(" AND ");
+                        qb.push(
+                            "rowid IN (SELECT rowid FROM tg_history_fts WHERE tg_history_fts MATCH ",
+                        )
+                        .push_bind(fts_expr)
+                        .push(")");
+                        any_cond = true;
+                    }
+                    for lp in like_tokens {
+                        if any_cond {
+                            qb.push(" AND ");
+                        }
+                        qb.push("search_text LIKE ")
+                            .push_bind(lp)
+                            .push(" ESCAPE '\\'");
+                        any_cond = true;
+                    }
+                    qb.push(") ORDER BY published_at DESC LIMIT ")
+                        .push_bind((limit * 2) as i64);
+
+                    let rows = qb
+                        .build()
+                        .fetch_all(&self.pool)
+                        .await
+                        .map_err(|e| HexError::Database(e.to_string()))?;
+                    record_rows(rows, boost, &mut results);
+                }
+            }
+
+            if results.len() >= limit * 2 && idx >= 1 {
+                break;
+            }
+        }
+
+        // 3. No constraints -> newest indexed items
+        if variants.is_empty() && opts.tmdb_id <= 0 && imdb.is_empty() && douban.is_empty() {
+            let mut qb: QueryBuilder<Sqlite> =
+                QueryBuilder::new("SELECT external_id, item_json FROM tg_history_items");
+            let mut has_where = false;
+            append_base_filters(&mut qb, &mut has_where);
+            qb.push(" ORDER BY published_at DESC LIMIT ")
+                .push_bind((limit * 2) as i64);
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| HexError::Database(e.to_string()))?;
+            record_rows(rows, 10, &mut results);
+        }
+
+        let mut ranked: Vec<(SourceItem, i32)> = results.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.published_at.cmp(&a.0.published_at))
+        });
+        ranked.truncate(limit);
+        Ok(ranked.into_iter().map(|(it, _)| it).collect())
+    }
+
+    pub async fn get_cursor(&self, channel_key: &str) -> Result<Option<TgChannelCursor>> {
+        let canon = normalize_channel_key(channel_key);
+        let raw = channel_key.trim();
+        let row = sqlx::query(
+            "SELECT channel_key, channel_label, oldest_msg_id, newest_msg_id,
+                    scanned_messages, exhausted, last_backfill_at, last_error
+             FROM tg_channel_cursors WHERE channel_key = ? OR channel_key = ?
+             ORDER BY CASE WHEN channel_key = ? THEN 0 ELSE 1 END LIMIT 1",
+        )
+        .bind(&canon)
+        .bind(raw)
+        .bind(&canon)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| HexError::Database(e.to_string()))?;
+
+        Ok(row.map(|r| TgChannelCursor {
+            channel_key: r.get(0),
+            channel_label: r.get(1),
+            oldest_msg_id: r.get(2),
+            newest_msg_id: r.get(3),
+            scanned_messages: r.get(4),
+            indexed_items: 0,
+            exhausted: r.get::<i64, _>(5) != 0,
+            last_backfill_at: r.get(6),
+            last_error: r.get(7),
+        }))
+    }
+
+    pub async fn update_cursor(&self, upd: &TgCursorUpdate) -> Result<()> {
+        if upd.channel_key.trim().is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_immediate().await?;
+        Self::update_cursor_in_tx(&mut tx, upd).await?;
         tx.commit()
             .await
             .map_err(|e| HexError::Database(e.to_string()))?;
         Ok(())
     }
 
-    pub async fn reset_cursors(&self) -> Result<()> {
+    /// Reset `oldest_msg_id = 0, exhausted = 0, last_error = ''` ONLY for matching `channel_keys`
+    /// (or ALL channels when empty), preserving `newest_msg_id` and indexed items.
+    pub async fn reset_cursors_for_channels(&self, channel_keys: &[String]) -> Result<u64> {
         let mut tx = self.begin_immediate().await?;
-        sqlx::query(
-            "UPDATE tg_channel_cursors SET oldest_msg_id = 0, exhausted = 0, last_error = ''",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| HexError::Database(e.to_string()))?;
+        let affected = if channel_keys.is_empty() {
+            let res = sqlx::query(
+                "UPDATE tg_channel_cursors SET oldest_msg_id = 0, exhausted = 0, last_error = ''",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
+            res.rows_affected()
+        } else {
+            let expanded = expand_channel_key_filter(channel_keys);
+            let mut total = 0u64;
+            for ck in expanded {
+                let res = sqlx::query(
+                    "UPDATE tg_channel_cursors
+                     SET oldest_msg_id = 0, exhausted = 0, last_error = ''
+                     WHERE channel_key = ?",
+                )
+                .bind(&ck)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Database(e.to_string()))?;
+                total += res.rows_affected();
+            }
+            total
+        };
         tx.commit()
             .await
             .map_err(|e| HexError::Database(e.to_string()))?;
+        Ok(affected)
+    }
+
+    pub async fn reset_cursors(&self) -> Result<()> {
+        let _ = self.reset_cursors_for_channels(&[]).await?;
         Ok(())
     }
 
     pub async fn stats(&self) -> Result<TgHistoryStats> {
-        let row = sqlx::query(
+        self.stats_for_channels(None).await
+    }
+
+    /// Return history statistics, optionally scoped to `channel_keys` (matching Go `Stats(filterChannelKeys)`).
+    pub async fn stats_for_channels(
+        &self,
+        channel_keys: Option<&[String]>,
+    ) -> Result<TgHistoryStats> {
+        let filter_keys: Vec<String> = channel_keys
+            .filter(|ks| !ks.is_empty())
+            .map(expand_channel_key_filter)
+            .unwrap_or_default();
+
+        let append_in = |qb: &mut QueryBuilder<Sqlite>| {
+            if !filter_keys.is_empty() {
+                qb.push(" WHERE channel_key IN (");
+                let mut sep = qb.separated(", ");
+                for ck in &filter_keys {
+                    sep.push_bind(ck.clone());
+                }
+                qb.push(")");
+            }
+        };
+
+        let mut summary_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT COUNT(*), COUNT(DISTINCT channel_key),
                     COALESCE(MIN(CASE WHEN published_at > 0 THEN published_at END), 0),
                     COALESCE(MAX(published_at), 0)
              FROM tg_history_items",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| HexError::Database(e.to_string()))?;
+        );
+        append_in(&mut summary_qb);
+        let row = summary_qb
+            .build()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
 
         let mut provider_counts = BTreeMap::new();
-        let p_rows = sqlx::query("SELECT provider, COUNT(*) FROM tg_history_items GROUP BY provider")
+        let mut p_qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT provider, COUNT(*) FROM tg_history_items");
+        append_in(&mut p_qb);
+        p_qb.push(" GROUP BY provider");
+        let p_rows = p_qb
+            .build()
             .fetch_all(&self.pool)
             .await
             .map_err(|e| HexError::Database(e.to_string()))?;
@@ -830,25 +1187,32 @@ impl TgHistoryIndex {
         }
 
         let mut item_counts: HashMap<String, (String, i64)> = HashMap::new();
-        let c_rows = sqlx::query(
-            "SELECT channel_key, MAX(channel_label), COUNT(*) FROM tg_history_items GROUP BY channel_key",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| HexError::Database(e.to_string()))?;
+        let mut c_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT channel_key, MAX(channel_label), COUNT(*) FROM tg_history_items",
+        );
+        append_in(&mut c_qb);
+        c_qb.push(" GROUP BY channel_key");
+        let c_rows = c_qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
         for cr in c_rows {
             item_counts.insert(cr.get(0), (cr.get(1), cr.get(2)));
         }
 
         let mut cursor_map: HashMap<String, TgChannelCursor> = HashMap::new();
-        let cur_rows = sqlx::query(
+        let mut cur_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT channel_key, channel_label, oldest_msg_id, newest_msg_id,
                     scanned_messages, exhausted, last_backfill_at, last_error
              FROM tg_channel_cursors",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| HexError::Database(e.to_string()))?;
+        );
+        append_in(&mut cur_qb);
+        let cur_rows = cur_qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
         for r in cur_rows {
             let ck: String = r.get(0);
             let cnt = item_counts.get(&ck).map(|(_, c)| *c).unwrap_or(0);
@@ -868,12 +1232,14 @@ impl TgHistoryIndex {
             );
         }
         for (ck, (cl, cnt)) in item_counts {
-            cursor_map.entry(ck.clone()).or_insert_with(|| TgChannelCursor {
-                channel_key: ck,
-                channel_label: cl,
-                indexed_items: cnt,
-                ..Default::default()
-            });
+            cursor_map
+                .entry(ck.clone())
+                .or_insert_with(|| TgChannelCursor {
+                    channel_key: ck,
+                    channel_label: cl,
+                    indexed_items: cnt,
+                    ..Default::default()
+                });
         }
         let mut channels: Vec<TgChannelCursor> = cursor_map.into_values().collect();
         channels.sort_by(|a, b| {
@@ -913,20 +1279,17 @@ impl TgHistoryIndex {
                 .map_err(|e| HexError::Database(e.to_string()))?;
             res.rows_affected()
         } else {
+            let expanded = expand_channel_key_filter(channel_keys);
             let mut total = 0u64;
-            for ck in channel_keys {
-                let k = ck.trim();
-                if k.is_empty() {
-                    continue;
-                }
+            for k in expanded {
                 let res = sqlx::query("DELETE FROM tg_history_items WHERE channel_key = ?")
-                    .bind(k)
+                    .bind(&k)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| HexError::Database(e.to_string()))?;
                 total += res.rows_affected();
                 sqlx::query("DELETE FROM tg_channel_cursors WHERE channel_key = ?")
-                    .bind(k)
+                    .bind(&k)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| HexError::Database(e.to_string()))?;
@@ -965,6 +1328,165 @@ pub fn extract_msg_id_from_detail_url(detail_url: &str) -> i64 {
         .captures(detail_url.trim())
         .and_then(|c| c[1].parse::<i64>().ok())
         .unwrap_or(0)
+}
+
+/// Extract the clean header portion of a Telegram item's subtitle before plot-synopsis / cast /
+/// metadata noise markers (aligned with Go `sources/tg/main.go::extractTGSubtitleHeader`).
+/// Returns empty string if the remaining header exceeds 80 characters or is pure synopsis prose.
+pub fn extract_tg_subtitle_header(title: &str, subtitle: &str) -> String {
+    let _ = title;
+    let mut s = subtitle.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(idx) = s.find(['\r', '\n']) {
+        s = s[..idx].trim();
+    }
+    // Strip trailing channel suffix (`· tg:@...`) before checking length/markers.
+    if let Some(idx) = s.find("· tg:@") {
+        s = s[..idx].trim();
+    } else if s.starts_with("tg:@") {
+        return String::new();
+    }
+    let lower = s.to_lowercase();
+    let mut cut = s.len();
+    for marker in TG_SUBTITLE_NOISE_MARKERS {
+        if let Some(pos) = lower.find(marker)
+            && pos < cut
+            && s.is_char_boundary(pos)
+        {
+            cut = pos;
+        }
+    }
+    let cleaned = s[..cut]
+        .trim()
+        .trim_end_matches(['|', '｜', '·', ':', '：', '-', '—', '–', ' '])
+        .trim();
+    if cleaned.chars().count() > 80 {
+        return String::new();
+    }
+    cleaned.to_owned()
+}
+
+struct PreparedTgVariant {
+    norm: String,
+    compact: String,
+    has_compact: bool,
+}
+
+fn prepare_tg_variants(variants: &[String]) -> Vec<PreparedTgVariant> {
+    variants
+        .iter()
+        .filter_map(|v| {
+            let nv = normalize_search_text(v);
+            if nv.is_empty() {
+                return None;
+            }
+            let cv = nv.replace(' ', "");
+            let has_compact = cv.chars().count() >= 2;
+            Some(PreparedTgVariant {
+                norm: nv,
+                compact: cv,
+                has_compact,
+            })
+        })
+        .collect()
+}
+
+fn match_prepared_variants(text: &str, variants: &[PreparedTgVariant]) -> Option<usize> {
+    if variants.is_empty() {
+        return None;
+    }
+    let nt = normalize_search_text(text);
+    if nt.is_empty() {
+        return None;
+    }
+    let mut compact_text: Option<String> = None;
+    for (idx, v) in variants.iter().enumerate() {
+        if nt.contains(&v.norm) {
+            return Some(idx);
+        }
+        if v.has_compact {
+            let ct = compact_text.get_or_insert_with(|| nt.replace(' ', ""));
+            if ct.contains(&v.compact) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Score a Telegram search hit against query variants and optional exact media IDs,
+/// penalizing/filtering pure plot-synopsis noise matches (aligned with Go `scoreSearchItemPrepared`).
+/// Returns `(score, relevant)`.
+pub fn score_tg_search_item(
+    item: &SourceItem,
+    query: &str,
+    tmdb_id: i64,
+    imdb_id: &str,
+    douban_id: &str,
+    base: i32,
+) -> (i32, bool) {
+    let variants = build_query_variants(query);
+    let prepared = prepare_tg_variants(&variants);
+    let has_constraint = !prepared.is_empty()
+        || tmdb_id > 0
+        || !imdb_id.trim().is_empty()
+        || !douban_id.trim().is_empty();
+    if !has_constraint {
+        return (base, true);
+    }
+
+    let mut score = base;
+    let mut matched = false;
+    if tmdb_id > 0 && item.tmdb_id == tmdb_id {
+        score += 100;
+        matched = true;
+    }
+    if !imdb_id.trim().is_empty() && item.imdb_id.eq_ignore_ascii_case(imdb_id.trim()) {
+        score += 100;
+        matched = true;
+    }
+    if !douban_id.trim().is_empty() && item.douban_id.trim() == douban_id.trim() {
+        score += 100;
+        matched = true;
+    }
+    if let Some(idx) = match_prepared_variants(&item.title, &prepared) {
+        score += (45 - (idx as i32) * 12).max(15);
+        matched = true;
+    }
+    if !matched {
+        let sub_header = extract_tg_subtitle_header(&item.title, &item.subtitle);
+        if !sub_header.is_empty()
+            && let Some(idx) = match_prepared_variants(&sub_header, &prepared)
+        {
+            score += (26 - (idx as i32) * 8).max(10);
+            matched = true;
+        }
+    }
+    if !matched {
+        // Penalize pure plot-synopsis matches that did not hit title, clean subtitle header, or IDs.
+        score -= 25;
+    }
+    (score, matched)
+}
+
+/// Returns `true` when `query` only matches inside the synopsis/noise body of `item.subtitle`,
+/// NOT in `item.title` or the clean subtitle header.
+pub fn is_tg_synopsis_only_match(item: &SourceItem, query: &str) -> bool {
+    let variants = build_query_variants(query);
+    let prepared = prepare_tg_variants(&variants);
+    if prepared.is_empty() {
+        return false;
+    }
+    if match_prepared_variants(&item.title, &prepared).is_some() {
+        return false;
+    }
+    let header = extract_tg_subtitle_header(&item.title, &item.subtitle);
+    if !header.is_empty() && match_prepared_variants(&header, &prepared).is_some() {
+        return false;
+    }
+    match_prepared_variants(&item.subtitle, &prepared).is_some()
 }
 
 fn build_item_search_text(item: &SourceItem, channel_label: &str) -> String {
@@ -1035,13 +1557,17 @@ pub fn build_query_variants(raw: &str) -> Vec<String> {
     if stripped.chars().count() >= 2 {
         add(stripped);
     }
-    if let Some((head, _)) = re_subtitle_split().split(stripped).next().map(|h| (h, ())) {
+    if let Some(head) = re_subtitle_split().split(stripped).next() {
         let h = head.trim();
         if h != stripped && h.chars().count() >= 2 {
             add(h);
         }
     }
     out
+}
+
+fn fts_trigram_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 fn escape_like(s: &str) -> String {
@@ -1053,6 +1579,59 @@ fn escape_like(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_channel_keys_consistently() {
+        assert_eq!(normalize_channel_key("@Lsp115"), "public:lsp115");
+        assert_eq!(normalize_channel_key("Lsp115"), "public:lsp115");
+        assert_eq!(normalize_channel_key("public:Lsp115"), "public:lsp115");
+        assert_eq!(normalize_channel_key("https://t.me/s/Lsp115"), "public:lsp115");
+        assert_eq!(normalize_channel_key("-1001234567890"), "id:1234567890");
+        assert_eq!(normalize_channel_key("id:1234567890"), "id:1234567890");
+        assert_eq!(
+            normalize_channel_key("https://t.me/c/1234567890/55"),
+            "id:1234567890"
+        );
+        assert_eq!(normalize_channel_key("+AbCdEf123"), "invite:AbCdEf123");
+        assert_eq!(
+            normalize_channel_key("https://t.me/joinchat/AbCdEf123"),
+            "invite:AbCdEf123"
+        );
+        assert_eq!(normalize_channel_key("invite:AbCdEf123"), "invite:AbCdEf123");
+    }
+
+    #[test]
+    fn extract_subtitle_header_and_synopsis_noise_penalty() {
+        let header = extract_tg_subtitle_header(
+            "Dune Part Two",
+            "沙丘2 | 简介：保罗·厄崔迪在三体宇宙里冒险 · tg:@Lsp115",
+        );
+        assert_eq!(header, "沙丘2");
+
+        let noisy_item = SourceItem {
+            external_id: "noisy-1".into(),
+            title: "某部科幻电影 2024 4K".into(),
+            subtitle: "简介：本片风格酷似三体，讲述外星文明故事 · tg:@Lsp115".into(),
+            ..Default::default()
+        };
+        assert!(is_tg_synopsis_only_match(&noisy_item, "三体"));
+        let (noisy_score, noisy_relevant) =
+            score_tg_search_item(&noisy_item, "三体", 0, "", "", 20);
+        assert!(!noisy_relevant);
+        assert!(noisy_score < 0);
+
+        let clean_item = SourceItem {
+            external_id: "clean-1".into(),
+            title: "Three Body (2023) 4K".into(),
+            subtitle: "三体 2023 | 简介：经典科幻改编 · tg:@Lsp115".into(),
+            ..Default::default()
+        };
+        assert!(!is_tg_synopsis_only_match(&clean_item, "三体"));
+        let (clean_score, clean_relevant) =
+            score_tg_search_item(&clean_item, "三体", 0, "", "", 20);
+        assert!(clean_relevant);
+        assert!(clean_score > 20);
+    }
 
     #[tokio::test]
     async fn fts5_history_index_upserts_searches_and_tracks_cursors() {
@@ -1088,7 +1667,10 @@ mod tests {
             },
         ];
 
-        let inserted = idx.upsert_items("Lsp115", "@Lsp115", &items[..1]).await.unwrap();
+        let inserted = idx
+            .upsert_items("Lsp115", "@Lsp115", &items[..1])
+            .await
+            .unwrap();
         assert_eq!(inserted, 1);
         idx.upsert_items("Quark_Movies", "@Quark_Movies", &items[1..])
             .await
@@ -1152,14 +1734,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tokenized_and_search_atomic_upsert_scoped_reset_and_stats_for_channels() {
+        let idx = TgHistoryIndex::open_in_memory().await.unwrap();
+
+        let atomic_items = [
+            SourceItem {
+                external_id: "santi-2023".into(),
+                source_kind: "cloud_share".into(),
+                provider: "115".into(),
+                title: "三体 4K 杜比视界 (2023) 全30集".into(),
+                detail_url: "https://t.me/Lsp115/501".into(),
+                download_url: "https://115cdn.com/s/sw3santi2023".into(),
+                published_at: 1_740_000_500,
+                ..Default::default()
+            },
+            SourceItem {
+                external_id: "santi-2024".into(),
+                source_kind: "cloud_share".into(),
+                provider: "115".into(),
+                title: "三体 网飞版 (2024) 4K".into(),
+                detail_url: "https://t.me/Lsp115/502".into(),
+                download_url: "https://115cdn.com/s/sw3santi2024".into(),
+                published_at: 1_740_000_600,
+                ..Default::default()
+            },
+        ];
+        let inserted = idx
+            .upsert_items_and_update_cursor(
+                &atomic_items,
+                &TgCursorUpdate {
+                    channel_key: "public:lsp115".into(),
+                    channel_label: "Lsp115".into(),
+                    oldest_msg_id: 501,
+                    newest_msg_id: 502,
+                    scanned_delta: 2,
+                    exhausted: true,
+                    mark_backfill_run: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted, 2);
+
+        idx.upsert_items_and_update_cursor(
+            &[SourceItem {
+                external_id: "priv-1".into(),
+                source_kind: "cloud_share".into(),
+                provider: "quark".into(),
+                title: "流浪地球2 (2023) 4K".into(),
+                detail_url: "https://t.me/c/99887766/77".into(),
+                download_url: "https://pan.quark.cn/s/wandering2".into(),
+                published_at: 1_740_000_700,
+                ..Default::default()
+            }],
+            &TgCursorUpdate {
+                channel_key: "id:99887766".into(),
+                channel_label: "-10099887766".into(),
+                oldest_msg_id: 50,
+                newest_msg_id: 77,
+                scanned_delta: 10,
+                exhausted: true,
+                mark_backfill_run: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Tokenized AND search: "三体 2023" must match non-contiguous "三体 4K 杜比视界 (2023)"
+        // and rank it above "三体 (2024)" (while strictly matching both tokens).
+        let hits = idx
+            .search(&TgHistorySearchOptions {
+                query: "三体 2023".into(),
+                include_all_channels: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].external_id, "santi-2023");
+
+        // Scoped stats_for_channels only includes requested channel
+        let priv_stats = idx
+            .stats_for_channels(Some(&["id:99887766".into()]))
+            .await
+            .unwrap();
+        assert_eq!(priv_stats.total_items, 1);
+        assert_eq!(priv_stats.total_channels, 1);
+        assert_eq!(priv_stats.channels.len(), 1);
+        assert_eq!(priv_stats.channels[0].channel_key, "id:99887766");
+
+        // Scoped reset_cursors_for_channels resets oldest/exhausted ONLY for lsp115, preserving newest_msg_id & items
+        let reset_count = idx
+            .reset_cursors_for_channels(&["public:lsp115".into()])
+            .await
+            .unwrap();
+        assert_eq!(reset_count, 1);
+        let c1 = idx.get_cursor("public:lsp115").await.unwrap().unwrap();
+        assert_eq!(c1.oldest_msg_id, 0);
+        assert_eq!(c1.newest_msg_id, 502); // preserved!
+        assert!(!c1.exhausted);
+
+        let c2 = idx.get_cursor("id:99887766").await.unwrap().unwrap();
+        assert_eq!(c2.oldest_msg_id, 50); // untouched!
+        assert!(c2.exhausted);
+        assert_eq!(idx.stats().await.unwrap().total_items, 3); // items preserved!
+    }
+
+    #[tokio::test]
     async fn concurrent_reads_and_writes_succeed_without_sqlite_busy_using_begin_immediate() {
-        let dir = std::env::temp_dir().join(format!(
-            "hexgate_tg_idx_imm_{}_{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = std::sync::Arc::new(TgIndexStore::open(&dir).await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(TgIndexStore::open(dir.path()).await.unwrap());
 
         let mut handles = Vec::new();
         for worker in 0..6 {
@@ -1205,6 +1891,5 @@ mod tests {
         let stats = store.stats().await.unwrap();
         assert_eq!(stats.total_items, 60);
         assert_eq!(stats.total_channels, 6);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,11 +6,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path as FsPath;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -37,8 +37,8 @@ use hexgate_sources::downloaders::{
 };
 use hexgate_sources::pt::{fetch_pt_rss_feed, PtRssFeedItem, PtSource, PtSourceConfig};
 use hexgate_sources::ptadapter::{
-    execute_preview, parse_package_json, AdapterCredentials, AdapterPackage, ExecutionInput,
-    RuntimeOptions, AI_GUIDE_MARKDOWN,
+    execute_preview, parse_package_json, AdapterCredentials, AdapterPackage, AdapterPreviewResult,
+    ExecutionInput, RuntimeOptions, SettingField, AI_GUIDE_MARKDOWN,
 };
 use hexgate_sources::ptcatalog;
 use hexgate_sources::SearchQuery;
@@ -2586,22 +2586,27 @@ fn build_pt_source_from_instance(
             if !p2.is_empty() { p2 } else { global_proxy }
         }
     };
+    let site_id = {
+        let s = extra_str("site_id");
+        if !s.is_empty() { s } else { id.to_owned() }
+    };
+    let cached_custom = state.load_custom_pt_adapter(&site_id);
+    let driver = {
+        let d = extra_str("driver");
+        if !d.is_empty() {
+            d
+        } else if cached_custom.is_some() {
+            ptcatalog::DRIVER_CUSTOM_SCRIPT.to_owned()
+        } else if kind == "torznab" {
+            "torznab".into()
+        } else {
+            String::new()
+        }
+    };
     let cfg = PtSourceConfig {
         id: id.to_owned(),
-        site_id: {
-            let s = extra_str("site_id");
-            if !s.is_empty() { s } else { id.to_owned() }
-        },
-        driver: {
-            let d = extra_str("driver");
-            if !d.is_empty() {
-                d
-            } else if kind == "torznab" {
-                "torznab".into()
-            } else {
-                String::new()
-            }
-        },
+        site_id: site_id.clone(),
+        driver: driver.clone(),
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
         token,
@@ -2615,7 +2620,43 @@ fn build_pt_source_from_instance(
         state_dir: Some(state.data_dir().join("plugins").join("state")),
         site_config_yaml: extra_str("site_config_yaml"),
     };
-    PtSource::from_config(cfg).ok()
+    if driver.eq_ignore_ascii_case(ptcatalog::DRIVER_CUSTOM_SCRIPT) {
+        let inline_json = extra_str("custom_adapter_json");
+        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
+            match parse_package_json(inline_json.as_bytes()) {
+                Ok(pkg) => {
+                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
+                    (Some(pkg), cached_settings)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        id,
+                        site_id = %site_id,
+                        error = %e,
+                        "failed to parse inline custom_adapter_json; falling back to stored adapter"
+                    );
+                    match cached_custom {
+                        Some((pkg, settings)) => (Some(pkg), settings),
+                        None => (None, BTreeMap::new()),
+                    }
+                }
+            }
+        } else {
+            match cached_custom {
+                Some((pkg, settings)) => (Some(pkg), settings),
+                None => (None, BTreeMap::new()),
+            }
+        };
+        PtSource::from_config_with_custom_adapter(
+            cfg,
+            custom_pkg,
+            custom_settings,
+            extra_str("authorization"),
+        )
+        .ok()
+    } else {
+        PtSource::from_config(cfg).ok()
+    }
 }
 
 #[derive(Clone)]
@@ -4840,11 +4881,14 @@ async fn pt_ext_sites(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return resp;
     }
     let builtin = builtin_pt_site_catalog();
-    let custom = state
+    let custom: Vec<Value> = state
         .store
         .list_custom_pt_adapters()
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .iter()
+        .map(|row| build_custom_pt_adapter_view(row, false))
+        .collect();
     let (instances, ext_auto_create) = {
         let cfg = state.config.read();
         (
@@ -5259,11 +5303,14 @@ async fn pt_ext_push_cookies(
 async fn pt_site_catalog(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let presets = ptcatalog::builtin_presets();
     let instances = state.config.read().plugins.instances.clone();
-    let custom = state
+    let custom: Vec<Value> = state
         .store
         .list_custom_pt_adapters()
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .iter()
+        .map(|row| build_custom_pt_adapter_view(row, false))
+        .collect();
 
     let enriched_sites: Vec<Value> = presets
         .iter()
@@ -5304,22 +5351,121 @@ async fn pt_site_catalog(_auth: AdminAuth, State(state): State<AppState>) -> Res
     }))
 }
 
-async fn custom_pt_adapter_ai_guide(_auth: AdminAuth) -> Response {
-    api_ok(json!({
-        "format_version": 1,
-        "markdown": AI_GUIDE_MARKDOWN,
-        "content": AI_GUIDE_MARKDOWN,
-        "data": {
-            "format_version": 1,
-            "markdown": AI_GUIDE_MARKDOWN,
-            "content": AI_GUIDE_MARKDOWN,
+fn parse_adapter_settings_json(raw: &str) -> BTreeMap<String, String> {
+    if raw.trim().is_empty() {
+        return BTreeMap::new();
+    }
+    serde_json::from_str::<serde_json::Map<String, Value>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let val = match v {
+                Value::String(s) => s,
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => return None,
+                other => other.to_string(),
+            };
+            Some((k, val))
+        })
+        .collect()
+}
+
+fn build_custom_pt_adapter_view(row: &CustomPtAdapterRow, include_package_json: bool) -> Value {
+    let raw_settings = parse_adapter_settings_json(&row.settings_json);
+    let mut domains: Vec<String> = Vec::new();
+    let mut network_domains: Vec<String> = Vec::new();
+    let mut credential_domains: Vec<String> = Vec::new();
+    let mut operations: Vec<String> = Vec::new();
+    let mut settings_fields: Vec<SettingField> = Vec::new();
+    let mut non_secret_settings: BTreeMap<String, String> = BTreeMap::new();
+    let mut secret_set_keys: Vec<String> = Vec::new();
+
+    if let Ok(pkg) = parse_package_json(row.package_json.as_bytes()) {
+        let secret_keys: HashSet<String> = pkg
+            .settings_fields
+            .iter()
+            .filter(|f| f.secret || f.field_type.trim().eq_ignore_ascii_case("password"))
+            .map(|f| f.key.clone())
+            .collect();
+        for (k, v) in raw_settings {
+            if secret_keys.contains(&k) {
+                if !v.trim().is_empty() {
+                    secret_set_keys.push(k);
+                }
+            } else {
+                non_secret_settings.insert(k, v);
+            }
         }
-    }))
+        domains = pkg.domains;
+        network_domains = pkg.network_domains;
+        credential_domains = pkg.credential_domains;
+        operations = pkg.operations;
+        settings_fields = pkg.settings_fields;
+    }
+
+    let mut view = json!({
+        "id": row.id,
+        "name": row.name,
+        "version": row.version,
+        "description": row.description,
+        "enabled": row.enabled,
+        "domains": domains,
+        "network_domains": network_domains,
+        "credential_domains": credential_domains,
+        "operations": operations,
+        "settings_fields": settings_fields,
+        "settings": non_secret_settings,
+        "secret_set_keys": secret_set_keys,
+        "has_rollback": !row.previous_package_json.trim().is_empty(),
+        "previous_version": row.previous_version,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    });
+    if include_package_json
+        && let Some(obj) = view.as_object_mut()
+    {
+        obj.insert("package_json".into(), json!(row.package_json));
+    }
+    view
+}
+
+#[derive(Deserialize, Default)]
+struct AiInstructionsQuery {
+    #[serde(default)]
+    format: String,
+}
+
+async fn custom_pt_adapter_ai_guide(
+    _auth: AdminAuth,
+    Query(q): Query<AiInstructionsQuery>,
+) -> Response {
+    if q.format.trim().eq_ignore_ascii_case("json") {
+        return api_ok(json!({
+            "filename": "Hexgate-自定义站点-AI适配说明.md",
+            "content": AI_GUIDE_MARKDOWN,
+        }));
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            r#"attachment; filename="Hexgate-PT-AI-Guide.md"; filename*=UTF-8''Hexgate-%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AB%99%E7%82%B9-AI%E9%80%82%E9%85%8D%E8%AF%B4%E6%98%8E.md"#,
+        )
+        .body(Body::from(AI_GUIDE_MARKDOWN))
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn list_custom_pt_adapters(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     match state.store.list_custom_pt_adapters().await {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(rows) => {
+            let views: Vec<Value> = rows
+                .iter()
+                .map(|row| build_custom_pt_adapter_view(row, false))
+                .collect();
+            api_ok(json!({ "adapters": views }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -5330,7 +5476,10 @@ async fn get_custom_pt_adapter(
     Path(id): Path<String>,
 ) -> Response {
     match state.store.get_custom_pt_adapter(&id).await {
-        Ok(Some(row)) => api_ok(json!({ "data": row, "adapter": row })),
+        Ok(Some(row)) => {
+            let view = build_custom_pt_adapter_view(&row, true);
+            api_ok(json!({ "data": view, "adapter": view }))
+        }
         Ok(None) => api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -5369,19 +5518,32 @@ async fn import_custom_pt_adapter(
             row.settings_json = existing.settings_json;
         }
         return match state.store.upsert_custom_pt_adapter(&row).await {
-            Ok(()) => api_ok(json!({ "saved": true, "id": row.id, "enabled": row.enabled })),
+            Ok(()) => {
+                let _ = state.sync_custom_pt_adapters_runtime().await;
+                api_ok(json!({ "saved": true, "id": row.id, "enabled": false }))
+            }
             Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
     }
 
-    let pkg_bytes: Vec<u8> = if let Some(s) = raw.get("package_json").and_then(Value::as_str) {
+    let pkg_bytes: Vec<u8> = if let Some(s) = raw
+        .get("package_json")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         s.as_bytes().to_vec()
-    } else if let Some(pkg_obj) = raw.get("package") {
+    } else if let Some(pkg_obj) = raw.get("package").filter(|v| !v.is_null()) {
         if let Some(s) = pkg_obj.as_str() {
-            s.as_bytes().to_vec()
+            s.trim().as_bytes().to_vec()
         } else {
             serde_json::to_vec(pkg_obj).unwrap_or_default()
         }
+    } else if raw.get("package_json").is_some() || raw.get("package").is_some() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "请提供 .hexgate-site.json 适配包内容",
+        );
     } else {
         serde_json::to_vec(&raw).unwrap_or_default()
     };
@@ -5406,14 +5568,30 @@ async fn import_custom_pt_adapter(
         )
         .await
     {
-        Ok((saved, replaced)) => api_ok(json!({
-            "saved": true,
-            "replaced": replaced,
-            "id": saved.id,
-            "enabled": saved.enabled,
-            "adapter": saved,
-            "data": saved,
-        })),
+        Ok((saved, replaced)) => {
+            let _ = state.sync_custom_pt_adapters_runtime().await;
+            state.events.publish(
+                "subscriptions",
+                json!({
+                    "action": "custom_pt_adapter_imported",
+                    "id": saved.id,
+                    "replaced": replaced,
+                }),
+            );
+            let message = if replaced {
+                "已更新自定义站点适配包（已自动停用，请验证后重新启用）"
+            } else {
+                "已导入自定义站点适配包（默认停用，请先预览测试再启用）"
+            };
+            api_ok(json!({
+                "message": message,
+                "replaced": replaced,
+                "saved": true,
+                "id": saved.id,
+                "enabled": saved.enabled,
+                "adapter": build_custom_pt_adapter_view(&saved, true),
+            }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -5424,12 +5602,36 @@ async fn set_custom_pt_adapter_enabled(
     Path(id): Path<String>,
     Json(req): Json<ToggleReq>,
 ) -> Response {
-    match state
+    let norm_id = id.trim().to_ascii_lowercase();
+    match state.store.get_custom_pt_adapter(&norm_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    if let Err(e) = state
         .store
-        .set_custom_pt_adapter_enabled(&id, req.enabled)
+        .set_custom_pt_adapter_enabled(&norm_id, req.enabled)
         .await
     {
-        Ok(()) => api_ok(json!({ "ok": true, "id": id, "enabled": req.enabled })),
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let _ = state.sync_custom_pt_adapters_runtime().await;
+    state.events.publish(
+        "subscriptions",
+        json!({
+            "action": "custom_pt_adapter_toggled",
+            "id": norm_id,
+            "enabled": req.enabled,
+        }),
+    );
+    match state.store.get_custom_pt_adapter(&norm_id).await {
+        Ok(Some(updated)) => api_ok(json!({
+            "ok": true,
+            "id": updated.id,
+            "enabled": updated.enabled,
+            "adapter": build_custom_pt_adapter_view(&updated, false),
+        })),
+        Ok(None) => api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -5440,34 +5642,74 @@ async fn update_custom_pt_adapter_settings(
     Path(id): Path<String>,
     Json(raw): Json<Value>,
 ) -> Response {
-    let existing = match state.store.get_custom_pt_adapter(&id).await {
+    let norm_id = id.trim().to_ascii_lowercase();
+    let existing = match state.store.get_custom_pt_adapter(&norm_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
     let patch = match raw.get("settings") {
-        Some(inner) if inner.is_object() => inner.clone(),
-        _ => raw,
+        Some(inner) if inner.is_object() => inner,
+        Some(_) => return api_err(StatusCode::BAD_REQUEST, "settings must be an object"),
+        None => &raw,
     };
-    let mut merged: serde_json::Map<String, Value> =
-        serde_json::from_str(&existing.settings_json).unwrap_or_default();
-    if let Some(obj) = patch.as_object() {
-        for (k, v) in obj {
-            // Preserve masked secrets
-            if v.as_str().is_some_and(|s| s == "********") {
-                continue;
+    let Some(obj) = patch.as_object() else {
+        return api_err(StatusCode::BAD_REQUEST, "settings payload must be an object");
+    };
+
+    let mut merged = parse_adapter_settings_json(&existing.settings_json);
+    for (raw_key, v) in obj {
+        let k = raw_key.trim();
+        if k.is_empty() {
+            continue;
+        }
+        match v {
+            Value::String(s) => {
+                if s == "__CLEAR__" {
+                    merged.remove(k);
+                } else if s.trim().is_empty() || s == "********" {
+                    // Preserve existing stored value when empty or masked sentinel
+                } else {
+                    merged.insert(k.to_owned(), s.clone());
+                }
             }
-            merged.insert(k.clone(), v.clone());
+            Value::Null => {
+                // Preserve existing stored value
+            }
+            Value::Number(n) => {
+                merged.insert(k.to_owned(), n.to_string());
+            }
+            Value::Bool(b) => {
+                merged.insert(k.to_owned(), b.to_string());
+            }
+            other => {
+                let s = other.to_string();
+                if !s.trim().is_empty() {
+                    merged.insert(k.to_owned(), s);
+                }
+            }
         }
     }
-    let next_json = Value::Object(merged).to_string();
+
+    let next_json = match serde_json::to_string(&merged) {
+        Ok(s) => s,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     match state
         .store
-        .update_custom_pt_adapter_settings(&id, &next_json)
+        .update_custom_pt_adapter_settings(&norm_id, &next_json)
         .await
     {
-        Ok(Some(saved)) => api_ok(json!({ "ok": true, "saved": true, "data": saved })),
+        Ok(Some(saved)) => {
+            let _ = state.sync_custom_pt_adapters_runtime().await;
+            api_ok(json!({
+                "ok": true,
+                "saved": true,
+                "message": "已保存自定义站点配置",
+                "adapter": build_custom_pt_adapter_view(&saved, false),
+            }))
+        }
         Ok(None) => api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -5478,8 +5720,41 @@ async fn rollback_custom_pt_adapter(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.store.rollback_custom_pt_adapter(&id).await {
-        Ok(ok) => api_ok(json!({ "rolled_back": ok, "id": id })),
+    let norm_id = id.trim().to_ascii_lowercase();
+    let existing = match state.store.get_custom_pt_adapter(&norm_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if existing.previous_package_json.trim().is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "没有可回滚的历史版本");
+    }
+    match state.store.rollback_custom_pt_adapter(&norm_id).await {
+        Ok(false) => return api_err(StatusCode::BAD_REQUEST, "没有可回滚的历史版本"),
+        Ok(true) => {}
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    // Ensure rolled-back adapter is disabled before syncing runtime
+    let _ = state
+        .store
+        .set_custom_pt_adapter_enabled(&norm_id, false)
+        .await;
+    let _ = state.sync_custom_pt_adapters_runtime().await;
+    state.events.publish(
+        "subscriptions",
+        json!({
+            "action": "custom_pt_adapter_rolled_back",
+            "id": norm_id,
+        }),
+    );
+    match state.store.get_custom_pt_adapter(&norm_id).await {
+        Ok(Some(updated)) => api_ok(json!({
+            "rolled_back": true,
+            "id": updated.id,
+            "message": "已回滚至上一版本并自动停用",
+            "adapter": build_custom_pt_adapter_view(&updated, false),
+        })),
+        Ok(None) => api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -5489,29 +5764,36 @@ async fn export_custom_pt_adapter(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.store.get_custom_pt_adapter(&id).await {
-        Ok(Some(r)) => {
-            // Export clean `.hexgate-site.json` without any local settings or secrets
-            if let Ok(pkg) = parse_package_json(r.package_json.as_bytes())
-                && let Ok(clean_json) = pkg.marshal_export_json()
-                && let Ok(val) = serde_json::from_str::<Value>(&clean_json)
-            {
-                return api_ok(json!({
-                    "id": r.id,
-                    "name": r.name,
-                    "version": r.version,
-                    "package": val,
-                    "package_json": clean_json,
-                }));
-            }
-            // Fallback for non-v1 legacy row: strip settings_json
-            api_ok(json!({
-                "id": r.id,
-                "name": r.name,
-                "version": r.version,
-                "description": r.description,
-                "package_json": r.package_json,
-            }))
+    let norm_id = id.trim().to_ascii_lowercase();
+    match state.store.get_custom_pt_adapter(&norm_id).await {
+        Ok(Some(row)) => {
+            let pkg = match parse_package_json(row.package_json.as_bytes()) {
+                Ok(p) => p,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            let clean_json = match pkg.marshal_export_json() {
+                Ok(j) => j,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            let sanitized_id: String = pkg
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let filename_id = if sanitized_id.is_empty() {
+                "adapter"
+            } else {
+                sanitized_id.as_str()
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!(r#"attachment; filename="{filename_id}.hexgate-site.json""#),
+                )
+                .body(Body::from(clean_json))
+                .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         }
         Ok(None) => api_err(StatusCode::NOT_FOUND, "adapter not found"),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -5541,15 +5823,48 @@ struct AdapterPreviewReq {
     #[serde(default)]
     limit: usize,
     #[serde(default)]
+    cookie: String,
+    #[serde(default)]
+    authorization: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    passkey: String,
+    #[serde(default)]
+    rss_url: String,
+    #[serde(default)]
+    user_agent: String,
+    #[serde(default)]
     credentials: AdapterCredentials,
 }
 fn default_preview_op() -> String {
     "latest".into()
 }
 
+fn merge_flat_preview_credentials(req: &mut AdapterPreviewReq) {
+    if !req.cookie.trim().is_empty() {
+        req.credentials.cookie = req.cookie.trim().to_owned();
+    }
+    if !req.authorization.trim().is_empty() {
+        req.credentials.authorization = req.authorization.trim().to_owned();
+    }
+    if !req.api_key.trim().is_empty() {
+        req.credentials.api_key = req.api_key.trim().to_owned();
+    }
+    if !req.passkey.trim().is_empty() {
+        req.credentials.passkey = req.passkey.trim().to_owned();
+    }
+    if !req.rss_url.trim().is_empty() {
+        req.credentials.rss_url = req.rss_url.trim().to_owned();
+    }
+    if !req.user_agent.trim().is_empty() {
+        req.credentials.user_agent = req.user_agent.trim().to_owned();
+    }
+}
+
 async fn preview_custom_pt_adapter_inline(
     _auth: AdminAuth,
-    Json(req): Json<AdapterPreviewReq>,
+    Json(mut req): Json<AdapterPreviewReq>,
 ) -> Response {
     let raw_bytes = if !req.package_json.trim().is_empty() {
         req.package_json.as_bytes().to_vec()
@@ -5565,6 +5880,7 @@ async fn preview_custom_pt_adapter_inline(
         Ok(p) => p,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    merge_flat_preview_credentials(&mut req);
     run_adapter_preview(&pkg, req, None).await
 }
 
@@ -5574,7 +5890,8 @@ async fn preview_custom_pt_adapter_by_id(
     Path(id): Path<String>,
     body: Option<Json<AdapterPreviewReq>>,
 ) -> Response {
-    let row = match state.store.get_custom_pt_adapter(&id).await {
+    let norm_id = id.trim().to_ascii_lowercase();
+    let row = match state.store.get_custom_pt_adapter(&norm_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return api_err(StatusCode::NOT_FOUND, format!("adapter not found: {id}")),
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -5583,13 +5900,63 @@ async fn preview_custom_pt_adapter_by_id(
         Ok(p) => p,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let stored_settings: BTreeMap<String, String> =
-        serde_json::from_str::<serde_json::Map<String, Value>>(&row.settings_json)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
-            .collect();
+    let mut req = body.map(|b| b.0).unwrap_or_default();
+    merge_flat_preview_credentials(&mut req);
+
+    // Auto-fallback to saved PT plugin instance credentials matching `site_id` or `id`
+    // when neither `cookie` nor `api_key` was explicitly provided (Go parity: pt_custom_adapters.go:445-465).
+    if req.credentials.cookie.trim().is_empty() && req.credentials.api_key.trim().is_empty() {
+        let instances = state.config.read().plugins.instances.clone();
+        if let Some(inst) = instances.iter().find(|i| {
+            i.plugin_type.trim().eq_ignore_ascii_case("pt")
+                && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(&pkg.id)
+                    || i.id.trim().eq_ignore_ascii_case(&pkg.id))
+        }) {
+            if req.base_url.trim().is_empty() && !inst.base_url.trim().is_empty() {
+                req.base_url = inst.base_url.trim().to_owned();
+            }
+            let inst_token = inst.token.trim();
+            if !inst_token.is_empty() {
+                req.credentials.cookie = inst_token.to_owned();
+                req.credentials.api_key = inst_token.to_owned();
+            } else {
+                let extra_cookie = pt_extra_str(inst, "cookie");
+                if !extra_cookie.is_empty() {
+                    req.credentials.cookie = extra_cookie;
+                }
+                let extra_api_key = pt_extra_str(inst, "api_key");
+                if !extra_api_key.is_empty() {
+                    req.credentials.api_key = extra_api_key;
+                }
+            }
+            if req.credentials.authorization.trim().is_empty() {
+                let auth = pt_extra_str(inst, "authorization");
+                if !auth.is_empty() {
+                    req.credentials.authorization = auth;
+                }
+            }
+            if req.credentials.passkey.trim().is_empty() {
+                let pk = pt_extra_str(inst, "passkey");
+                if !pk.is_empty() {
+                    req.credentials.passkey = pk;
+                }
+            }
+            if req.credentials.rss_url.trim().is_empty() {
+                let rss = pt_extra_str(inst, "rss_url");
+                if !rss.is_empty() {
+                    req.credentials.rss_url = rss;
+                }
+            }
+            if req.credentials.user_agent.trim().is_empty() {
+                let ua = pt_extra_str(inst, "user_agent");
+                if !ua.is_empty() {
+                    req.credentials.user_agent = ua;
+                }
+            }
+        }
+    }
+
+    let stored_settings = parse_adapter_settings_json(&row.settings_json);
     run_adapter_preview(&pkg, req, Some(stored_settings)).await
 }
 
@@ -5603,11 +5970,19 @@ async fn run_adapter_preview(
             req.credentials.settings.entry(k).or_insert(v);
         }
     }
+    let op = {
+        let trimmed = req.operation.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "latest".to_owned()
+        } else {
+            trimmed
+        }
+    };
     let input = ExecutionInput {
-        query: req.query,
-        imdb_id: req.imdb_id,
+        query: req.query.trim().to_owned(),
+        imdb_id: req.imdb_id.trim().to_owned(),
         tmdb_id: req.tmdb_id,
-        media_type: req.media_type,
+        media_type: req.media_type.trim().to_owned(),
         page: req.page,
         max_pages: 1,
         limit: req.limit,
@@ -5615,19 +5990,52 @@ async fn run_adapter_preview(
         download_url: String::new(),
     };
     let opts = RuntimeOptions {
-        base_url: req.base_url,
+        base_url: req.base_url.trim().to_owned(),
         credentials: req.credentials,
-        timeout: Duration::from_secs(20),
+        timeout: Duration::from_secs(15),
         allow_http_local_ports: false,
     };
+    let started = Instant::now();
     // Strictly read-only: `execute_preview` blocks `"download"` with `HexError::RiskBlocked`
-    match execute_preview(pkg, &req.operation, &input, &opts).await {
-        Ok(res) => api_ok(json!({ "ok": true, "data": res, "result": res })),
-        Err(HexError::RiskBlocked(msg)) => api_err(StatusCode::FORBIDDEN, msg),
-        Err(HexError::InvalidInput(msg)) | Err(HexError::Unsupported(msg)) => {
-            api_err(StatusCode::BAD_REQUEST, msg)
-        }
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    let result = execute_preview(pkg, &op, &input, &opts).await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(AdapterPreviewResult::Profile { profile }) => api_ok(json!({
+            "ok": true,
+            "operation": op,
+            "duration_ms": duration_ms,
+            "profile": profile,
+        })),
+        Ok(AdapterPreviewResult::Items {
+            operation,
+            items,
+            truncated,
+        }) => api_ok(json!({
+            "ok": true,
+            "operation": operation,
+            "duration_ms": duration_ms,
+            "count": items.len(),
+            "truncated": truncated,
+            "items": items,
+        })),
+        Err(HexError::RiskBlocked(msg)) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": msg,
+                "duration_ms": duration_ms,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": err.to_string(),
+                "duration_ms": duration_ms,
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -5636,8 +6044,24 @@ async fn delete_custom_pt_adapter(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.store.delete_custom_pt_adapter(&id).await {
-        Ok(n) => api_ok(json!({ "deleted": n, "id": id })),
+    let norm_id = id.trim().to_ascii_lowercase();
+    match state.store.delete_custom_pt_adapter(&norm_id).await {
+        Ok(0) => api_err(StatusCode::NOT_FOUND, "adapter not found"),
+        Ok(n) => {
+            let _ = state.sync_custom_pt_adapters_runtime().await;
+            state.events.publish(
+                "subscriptions",
+                json!({
+                    "action": "custom_pt_adapter_deleted",
+                    "id": norm_id,
+                }),
+            );
+            api_ok(json!({
+                "deleted": n,
+                "id": norm_id,
+                "message": "已删除自定义站点适配包",
+            }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -12295,5 +12719,714 @@ mod tests {
             .unwrap();
         assert_eq!(bad_check["connected"], false);
         assert_eq!(bad_check["readable"], false);
+    }
+
+    async fn call_raw(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let mut req_builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token {
+            req_builder = req_builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let body_bytes = if let Some(v) = body {
+            req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+            serde_json::to_vec(&v).unwrap()
+        } else {
+            Vec::new()
+        };
+        let req = req_builder.body(Body::from(body_bytes)).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, headers, bytes)
+    }
+
+    fn make_js_custom_adapter_pkg(id: &str, version: &str, domain: &str) -> Value {
+        json!({
+            "format_version": 1,
+            "id": id,
+            "name": format!("Mock PT {version}"),
+            "version": version,
+            "description": format!("Mock JS adapter v{version}"),
+            "domains": [domain],
+            "network_domains": ["cdn.example.test"],
+            "credential_domains": ["api.example.test"],
+            "operations": ["latest", "search", "profile", "download"],
+            "settings_fields": [
+                {
+                    "key": "category_filter",
+                    "label": "分类过滤",
+                    "type": "text",
+                    "secret": false,
+                    "default": "movies"
+                },
+                {
+                    "key": "passkey",
+                    "label": "RSS Passkey",
+                    "type": "text",
+                    "secret": true
+                },
+                {
+                    "key": "site_pin",
+                    "label": "站点 PIN",
+                    "type": "password",
+                    "secret": false
+                }
+            ],
+            "script": r#"
+function latest(ctx) {
+  return search(ctx);
+}
+function search(ctx) {
+  if (ctx.input.query === "__BOOM__") {
+    throw new Error("script boom");
+  }
+  var url = absolute_url("/api/search?q=" + url_encode(ctx.input.query) + "&cat=" + url_encode(ctx.settings.category_filter || "") + "&pk=" + url_encode(ctx.settings.passkey || ""));
+  var resp = http_get(url, { auth: "all" });
+  var data = json_parse(resp.body);
+  return data.items || [];
+}
+function profile(ctx) {
+  var url = absolute_url("/api/profile?rss=" + url_encode(ctx.rss_url || ""));
+  var resp = http_get(url, { auth: "all" });
+  return json_parse(resp.body);
+}
+function download(ctx) {
+  return { download_url: absolute_url("/download/" + ctx.input.torrent_id) };
+}
+"#
+        })
+    }
+
+    #[tokio::test]
+    async fn custom_pt_adapters_crud_view_settings_export_rollback_and_delete() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        // 1. AI instructions: raw markdown attachment vs ?format=json
+        let (st, hdrs, raw_md) = call_raw(
+            &app,
+            "GET",
+            "/api/pt/custom-adapters/ai-instructions",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            hdrs.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/markdown; charset=utf-8")
+        );
+        let disp = hdrs
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(disp.contains(r#"filename="Hexgate-PT-AI-Guide.md""#), "disp={disp}");
+        assert!(disp.contains("filename*=UTF-8''Hexgate-"), "disp={disp}");
+        assert_eq!(std::str::from_utf8(&raw_md).unwrap(), AI_GUIDE_MARKDOWN);
+
+        let (st, ai_json) = call_json(
+            &app,
+            "GET",
+            "/api/pt/custom-adapters/ai-instructions?format=json",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ai_json["filename"], "Hexgate-自定义站点-AI适配说明.md");
+        assert_eq!(ai_json["content"], AI_GUIDE_MARKDOWN);
+
+        // 2. Import v1 package -> enabled=false, replaced=false, returns view with package_json
+        let pkg_v1 = make_js_custom_adapter_pkg("mock-site", "1.0.0", "127.0.0.1");
+        let (st, imp1) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters",
+            Some(&tok),
+            Some(json!({ "package_json": pkg_v1.to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "imp1={imp1}");
+        assert_eq!(imp1["saved"], true);
+        assert_eq!(imp1["replaced"], false);
+        assert_eq!(imp1["id"], "mock-site");
+        assert_eq!(imp1["enabled"], false);
+        assert!(imp1["message"].as_str().unwrap().contains("默认停用"));
+        assert_eq!(imp1["adapter"]["id"], "mock-site");
+        assert_eq!(imp1["adapter"]["version"], "1.0.0");
+        assert_eq!(imp1["adapter"]["has_rollback"], false);
+        assert!(imp1["adapter"]["package_json"].is_string());
+
+        // 3. PUT /settings: store non-secret + secret + password fields, preserve on ""/"********", clear on "__CLEAR__"
+        let (st, set1) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/mock-site/settings",
+            Some(&tok),
+            Some(json!({
+                "settings": {
+                    "category_filter": "4k-remux",
+                    "passkey": "super-secret-passkey-123",
+                    "site_pin": "pin-9999"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "set1={set1}");
+        assert_eq!(set1["ok"], true);
+        assert_eq!(set1["saved"], true);
+        assert_eq!(set1["message"], "已保存自定义站点配置");
+        // Secrets must NEVER appear in response JSON
+        let set1_str = set1.to_string();
+        assert!(!set1_str.contains("super-secret-passkey-123"));
+        assert!(!set1_str.contains("pin-9999"));
+        assert_eq!(set1["adapter"]["settings"]["category_filter"], "4k-remux");
+        assert!(set1["adapter"]["settings"].get("passkey").is_none());
+        assert!(set1["adapter"]["settings"].get("site_pin").is_none());
+        let secret_keys: Vec<String> = set1["adapter"]["secret_set_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(secret_keys, vec!["passkey".to_owned(), "site_pin".to_owned()]);
+
+        // Empty string and "********" preserve existing; "__CLEAR__" removes key
+        let (st, set2) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/mock-site/settings",
+            Some(&tok),
+            Some(json!({
+                "settings": {
+                    "category_filter": "",
+                    "passkey": "********",
+                    "site_pin": "__CLEAR__"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "set2={set2}");
+        assert_eq!(set2["adapter"]["settings"]["category_filter"], "4k-remux");
+        assert_eq!(set2["adapter"]["secret_set_keys"], json!(["passkey"]));
+        // Verify raw DB still holds original passkey and deleted site_pin
+        let raw_row = state
+            .store
+            .get_custom_pt_adapter("mock-site")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored_map = parse_adapter_settings_json(&raw_row.settings_json);
+        assert_eq!(stored_map.get("passkey").map(String::as_str), Some("super-secret-passkey-123"));
+        assert_eq!(stored_map.get("category_filter").map(String::as_str), Some("4k-remux"));
+        assert!(!stored_map.contains_key("site_pin"));
+
+        // 4. GET /api/pt/custom-adapters returns { "adapters": [CustomPTAdapterView] }
+        let (st, list_resp) =
+            call_json(&app, "GET", "/api/pt/custom-adapters", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(list_resp.is_object(), "must wrap in object, never bare array");
+        let adapters = list_resp["adapters"].as_array().unwrap();
+        assert_eq!(adapters.len(), 1);
+        let view = &adapters[0];
+        assert_eq!(view["id"], "mock-site");
+        assert_eq!(view["version"], "1.0.0");
+        assert_eq!(view["enabled"], false);
+        assert_eq!(view["domains"], json!(["127.0.0.1"]));
+        assert_eq!(view["network_domains"], json!(["cdn.example.test"]));
+        assert_eq!(view["credential_domains"], json!(["api.example.test"]));
+        assert_eq!(
+            view["operations"],
+            json!(["latest", "search", "profile", "download"])
+        );
+        assert_eq!(view["settings_fields"].as_array().unwrap().len(), 3);
+        assert_eq!(view["settings"], json!({ "category_filter": "4k-remux" }));
+        assert_eq!(view["secret_set_keys"], json!(["passkey"]));
+        assert_eq!(view["has_rollback"], false);
+        assert_eq!(view["previous_version"], "");
+        assert!(view.get("package_json").is_none());
+        assert!(!list_resp.to_string().contains("super-secret-passkey-123"));
+
+        // 5. GET /export returns raw .hexgate-site.json directly parseable with parse_package_json
+        let (st, exp_hdrs, exp_bytes) = call_raw(
+            &app,
+            "GET",
+            "/api/pt/custom-adapters/mock-site/export",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            exp_hdrs.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(
+            exp_hdrs
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"attachment; filename="mock-site.hexgate-site.json""#)
+        );
+        let exp_str = std::str::from_utf8(&exp_bytes).unwrap();
+        assert!(!exp_str.contains("super-secret-passkey-123"));
+        assert!(!exp_str.contains("4k-remux"));
+        let reparsed = parse_package_json(&exp_bytes).expect("export must be directly re-importable");
+        assert_eq!(reparsed.id, "mock-site");
+        assert_eq!(reparsed.version, "1.0.0");
+
+        // 6. POST /rollback returns 400 when no previous version exists, 404 when missing
+        let (st, rb_missing) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/does-not-exist/rollback",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "rb_missing={rb_missing}");
+
+        let (st, rb_none) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/mock-site/rollback",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "rb_none={rb_none}");
+        assert!(rb_none["error"].as_str().unwrap().contains("没有可回滚的历史版本"));
+
+        // Import v2, enable it (verify 404 on missing + SSE broadcast + disk mirror), then rollback to v1
+        let pkg_v2 = make_js_custom_adapter_pkg("mock-site", "2.0.0", "127.0.0.1");
+        let (st, imp2) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters",
+            Some(&tok),
+            Some(json!({ "package": pkg_v2 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(imp2["replaced"], true);
+        assert_eq!(imp2["enabled"], false);
+        assert_eq!(imp2["adapter"]["version"], "2.0.0");
+        assert_eq!(imp2["adapter"]["has_rollback"], true);
+        assert_eq!(imp2["adapter"]["previous_version"], "1.0.0");
+
+        let (st, _) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/missing-id/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let mut sse_rx = state.events.subscribe();
+        let (st, en_resp) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/mock-site/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "en_resp={en_resp}");
+        assert_eq!(en_resp["ok"], true);
+        assert_eq!(en_resp["enabled"], true);
+        assert_eq!(en_resp["adapter"]["enabled"], true);
+        let mirror_pkg = state.custom_adapters_dir().join("mock-site.json");
+        let mirror_settings = state.custom_adapters_dir().join("mock-site.settings.json");
+        assert!(mirror_pkg.exists(), "enabled adapter must mirror to disk");
+        assert!(mirror_settings.exists(), "enabled adapter settings must mirror to disk");
+        let ev = tokio::time::timeout(Duration::from_secs(1), sse_rx.recv())
+            .await
+            .expect("SSE event expected")
+            .unwrap();
+        assert_eq!(ev.topic, "subscriptions");
+        assert_eq!(ev.payload["action"], "custom_pt_adapter_toggled");
+        assert_eq!(ev.payload["id"], "mock-site");
+        assert_eq!(ev.payload["enabled"], true);
+
+        let (st, rb_ok) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/mock-site/rollback",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rb_ok={rb_ok}");
+        assert_eq!(rb_ok["rolled_back"], true);
+        assert_eq!(rb_ok["id"], "mock-site");
+        assert_eq!(rb_ok["adapter"]["version"], "1.0.0");
+        assert_eq!(rb_ok["adapter"]["enabled"], false);
+        assert!(!mirror_pkg.exists(), "rollback disables adapter and removes mirrored json");
+
+        // 7. DELETE: 404 when missing; re-enable then delete cleans up disk mirror files
+        let (st, del_missing) = call_json(
+            &app,
+            "DELETE",
+            "/api/pt/custom-adapters/not-here",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "del_missing={del_missing}");
+
+        let (st, _) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/mock-site/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(mirror_pkg.exists());
+        assert!(mirror_settings.exists());
+
+        let (st, del_ok) = call_json(
+            &app,
+            "DELETE",
+            "/api/pt/custom-adapters/mock-site",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "del_ok={del_ok}");
+        assert_eq!(del_ok["deleted"], 1);
+        assert_eq!(del_ok["id"], "mock-site");
+        assert_eq!(del_ok["message"], "已删除自定义站点适配包");
+        assert!(!mirror_pkg.exists(), "delete must remove <id>.json mirror");
+        assert!(!mirror_settings.exists(), "delete must remove <id>.settings.json mirror");
+    }
+
+    #[tokio::test]
+    async fn custom_pt_adapter_preview_executes_js_flat_fields_fallback_and_errors() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let mock_srv = Router::new()
+            .route(
+                "/api/search",
+                get(|headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let api_key = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let query = q.get("q").cloned().unwrap_or_default();
+                    let cat = q.get("cat").cloned().unwrap_or_default();
+                    let pk = q.get("pk").cloned().unwrap_or_default();
+                    Json(json!({
+                        "items": [{
+                            "torrent_id": "t-101",
+                            "title": format!("{query} [{cat}]"),
+                            "subtitle": format!("cookie={cookie}|key={api_key}|pk={pk}"),
+                            "size_bytes": 1073741824,
+                            "seeders": 42,
+                            "free": true
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/profile",
+                get(|headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let ua = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let rss = q.get("rss").cloned().unwrap_or_default();
+                    Json(json!({
+                        "username": format!("u:{cookie}|{auth}|{ua}|{rss}"),
+                        "user_level": "Power User",
+                        "uploaded_bytes": 5000000,
+                        "downloaded_bytes": 1000000,
+                        "ratio": 5.0,
+                        "bonus": 1234.5,
+                        "unread_messages": 2
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_srv).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        // Import JS adapter + save settings
+        let pkg = make_js_custom_adapter_pkg("js-preview-site", "1.0.0", "127.0.0.1");
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters",
+            Some(&tok),
+            Some(json!({ "package": pkg })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/js-preview-site/settings",
+            Some(&tok),
+            Some(json!({
+                "settings": {
+                    "category_filter": "uhd",
+                    "passkey": "saved-pk-77"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 1. Flat request fields for search preview
+        let (st, search_res) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/js-preview-site/preview",
+            Some(&tok),
+            Some(json!({
+                "operation": "search",
+                "query": "Dune",
+                "base_url": base_url,
+                "cookie": "sid=flat-cookie",
+                "api_key": "flat-key"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "search_res={search_res}");
+        assert_eq!(search_res["ok"], true);
+        assert_eq!(search_res["operation"], "search");
+        assert!(search_res["duration_ms"].is_u64());
+        assert_eq!(search_res["count"], 1);
+        assert_eq!(search_res["truncated"], false);
+        let item = &search_res["items"][0];
+        assert_eq!(item["torrent_id"], "t-101");
+        assert_eq!(item["title"], "Dune [uhd]");
+        assert_eq!(
+            item["subtitle"],
+            "cookie=sid=flat-cookie|key=flat-key|pk=saved-pk-77"
+        );
+
+        // 2. Saved PT instance credential auto-fallback for profile preview (omitting base_url, cookie, api_key)
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "site_id".into(),
+                serde_yaml_ng::Value::String("js-preview-site".into()),
+            );
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String(ptcatalog::DRIVER_CUSTOM_SCRIPT.into()),
+            );
+            extra.insert(
+                "authorization".into(),
+                serde_yaml_ng::Value::String("Bearer inst-auth-9".into()),
+            );
+            extra.insert(
+                "rss_url".into(),
+                serde_yaml_ng::Value::String(format!("{base_url}/rss.xml")),
+            );
+            extra.insert(
+                "user_agent".into(),
+                serde_yaml_ng::Value::String("HexgateTestUA/1.0".into()),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-inst-preview".into(),
+                name: "Saved Custom PT".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: base_url.clone(),
+                token: "uid=inst-cookie-42".into(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let (st, prof_res) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/js-preview-site/preview",
+            Some(&tok),
+            Some(json!({ "operation": "profile" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "prof_res={prof_res}");
+        assert_eq!(prof_res["ok"], true);
+        assert_eq!(prof_res["operation"], "profile");
+        assert!(prof_res["duration_ms"].is_u64());
+        assert_eq!(prof_res["profile"]["user_level"], "Power User");
+        assert_eq!(prof_res["profile"]["ratio"], 5.0);
+        assert_eq!(prof_res["profile"]["unread_messages"], 2);
+        let uname = prof_res["profile"]["username"].as_str().unwrap();
+        assert!(uname.contains("uid=inst-cookie-42"), "uname={uname}");
+        assert!(uname.contains("Bearer inst-auth-9"), "uname={uname}");
+        assert!(uname.contains("HexgateTestUA/1.0"), "uname={uname}");
+        assert!(uname.contains("/rss.xml"), "uname={uname}");
+
+        // 3. Read-only enforcement: download must return 403 { ok: false, error, duration_ms }
+        let (st, dl_res) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/js-preview-site/preview",
+            Some(&tok),
+            Some(json!({
+                "operation": "download",
+                "base_url": base_url
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "dl_res={dl_res}");
+        assert_eq!(dl_res["ok"], false);
+        assert!(dl_res["error"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(dl_res["duration_ms"].is_u64());
+
+        // 4. JS script runtime error must return 400 { ok: false, error, duration_ms }
+        let (st, err_res) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters/js-preview-site/preview",
+            Some(&tok),
+            Some(json!({
+                "operation": "search",
+                "query": "__BOOM__",
+                "base_url": base_url
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "err_res={err_res}");
+        assert_eq!(err_res["ok"], false);
+        assert!(err_res["error"].as_str().unwrap().contains("script boom"));
+        assert!(err_res["duration_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn build_pt_source_from_instance_wires_custom_script_driver_end_to_end() {
+        use hexgate_sources::ResourceSource;
+
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let mock_srv = Router::new().route(
+            "/api/search",
+            get(|headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let query = q.get("q").cloned().unwrap_or_default();
+                let pk = q.get("pk").cloned().unwrap_or_default();
+                Json(json!({
+                    "items": [{
+                        "torrent_id": "cs-77",
+                        "title": format!("CustomJS:{query}|{auth}|{pk}"),
+                        "size_bytes": 2048,
+                        "seeders": 9
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_srv).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        // 1. Import + configure settings + enable stored adapter
+        let pkg = make_js_custom_adapter_pkg("wired-site", "1.0.0", "127.0.0.1");
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            "/api/pt/custom-adapters",
+            Some(&tok),
+            Some(json!({ "package": pkg })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/wired-site/settings",
+            Some(&tok),
+            Some(json!({ "settings": { "passkey": "wired-pk" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call_json(
+            &app,
+            "PUT",
+            "/api/pt/custom-adapters/wired-site/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 2. Build PtSource via `build_pt_source_from_instance` from stored adapter
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "site_id".into(),
+            serde_yaml_ng::Value::String("wired-site".into()),
+        );
+        extra.insert(
+            "driver".into(),
+            serde_yaml_ng::Value::String(ptcatalog::DRIVER_CUSTOM_SCRIPT.into()),
+        );
+        extra.insert(
+            "authorization".into(),
+            serde_yaml_ng::Value::String("Bearer custom-wired-tok".into()),
+        );
+        let inst = PluginInstanceConfig {
+            id: "pt-wired".into(),
+            name: "Wired Custom".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: base_url.clone(),
+            token: "cookie-wired".into(),
+            extra,
+            ..Default::default()
+        };
+        let src = build_pt_source_from_instance(&state, &inst)
+            .expect("custom_script instance must build PtSource");
+        let resp = src
+            .search_rich(&SearchQuery {
+                keyword: "Interstellar".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("custom_script search_rich must succeed");
+        assert_eq!(resp.items.len(), 1);
+        assert_eq!(resp.items[0].external_id, "cs-77");
+        assert_eq!(
+            resp.items[0].title,
+            "CustomJS:Interstellar|Bearer custom-wired-tok|wired-pk"
+        );
     }
 }

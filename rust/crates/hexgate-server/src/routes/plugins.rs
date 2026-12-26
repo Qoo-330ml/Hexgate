@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
 use hexgate_core::config::PluginInstanceConfig;
-use hexgate_core::StorageDriver;
+use hexgate_core::{HexError, HexgateConfig, StorageDriver};
 use hexgate_drivers::guangyapan::{DEFAULT_GUANGYA_ACCOUNT_BASE, GUANGYA_CLIENT_ID};
 use hexgate_drivers::pan123::DEFAULT_PAN123_API;
 use hexgate_drivers::{
@@ -33,11 +33,13 @@ use hexgate_drivers::{
 use hexgate_p115::open_api::{DEFAULT_OPEN_CLIENT_ID, OPEN_PASSPORT_BASE};
 use hexgate_p115::{OpenDeviceCodeSession, Pan115Client};
 use hexgate_sources::downloaders::DownloaderClient;
+use hexgate_sources::ptadapter::parse_package_json;
 use hexgate_sources::ptcatalog;
+use hexgate_sources::tg_index::preset_channel_groups;
+use hexgate_sources::tg_mtproto::{MtprotoManager, TgQrAuthStartParams};
 use hexgate_sources::{
     AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Config, Dian115Source, PanSouConfig,
-    PanSouSource, PtSource, PtSourceConfig, QBittorrentClient, ResourceSource, TgChannelConfig,
-    TgChannelSource, TransmissionClient,
+    PanSouSource, PtSource, PtSourceConfig, QBittorrentClient, ResourceSource, TransmissionClient,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -47,6 +49,10 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::auth::AdminAuth;
+use crate::pluginhost::{
+    ExternalPluginSnapshot, InspectUrlRequest, InstallBytesOptions, InstallError,
+    InstallUrlRequest, MAX_UPLOAD_BYTES,
+};
 use crate::routes::{api_err, api_ok};
 use crate::state::{AppState, PluginOAuthPendingState};
 
@@ -169,26 +175,24 @@ pub fn routes() -> Router<AppState> {
             "/api/plugins/{id}/instances/{instance_id}/diagnose",
             post(diagnose_instance_typed),
         )
-        // Static-embedded packages & Sandbox UI assets / bridge endpoints
+        // Hot-installable UDS Plugin Packages & Sandbox UI assets / bridge endpoints
         .route("/api/plugins/packages", get(list_plugin_packages))
         .route("/api/plugins/packages/inspect-url", post(inspect_package_url))
         .route(
             "/api/plugins/packages/install/upload",
-            post(install_package_unsupported),
+            post(install_package_upload)
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
         )
-        .route(
-            "/api/plugins/packages/install/url",
-            post(install_package_unsupported),
-        )
+        .route("/api/plugins/packages/install/url", post(install_package_url))
         .route(
             "/api/plugins/packages/{id}/check-update",
             post(check_package_update),
         )
         .route(
             "/api/plugins/packages/{id}/upgrade",
-            post(upgrade_package_embedded),
+            post(upgrade_package),
         )
-        .route("/api/plugins/packages/{id}", delete(delete_package_unsupported))
+        .route("/api/plugins/packages/{id}", delete(uninstall_package))
         .route(
             "/api/plugins/ui-bridge",
             get(get_ui_bridge).post(get_ui_bridge),
@@ -269,27 +273,30 @@ fn wrap_plugin_descriptor(mut manifest: Value, aliases: &[&str]) -> Value {
         .unwrap_or("")
         .to_owned();
 
-    // Ensure both `settings_schema` and `config_schema` are populated on every manifest so
-    // both sectioned `PluginSchemaForm` and legacy flat `config_schema` consumers work 1:1.
+    // Ensure both `settings_schema` and `config_schema` are populated on built-ins EXCEPT `tg`
+    // (which relies on `config_schema` native `primary`/`tgAuth`/`advanced` grouping in
+    // `SourceInstanceEditorDrawer.tsx` without double-rendering `PluginSchemaForm`).
     if manifest.get("settings_schema").is_none() {
-        let fields = manifest
-            .pointer("/config_schema/fields")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-        if let Some(obj) = manifest.as_object_mut() {
-            obj.insert(
-                "settings_schema".into(),
-                json!({
-                    "version": 1,
-                    "sections": [
-                        {
-                            "id": "general",
-                            "title": "基础配置",
-                            "fields": fields,
-                        }
-                    ]
-                }),
-            );
+        if id != "tg" {
+            let fields = manifest
+                .pointer("/config_schema/fields")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            if let Some(obj) = manifest.as_object_mut() {
+                obj.insert(
+                    "settings_schema".into(),
+                    json!({
+                        "version": 1,
+                        "sections": [
+                            {
+                                "id": "general",
+                                "title": "基础配置",
+                                "fields": fields,
+                            }
+                        ]
+                    }),
+                );
+            }
         }
     } else if manifest.get("config_schema").is_none() {
         let mut flat = Vec::new();
@@ -316,10 +323,7 @@ fn wrap_plugin_descriptor(mut manifest: Value, aliases: &[&str]) -> Value {
         obj.entry("actions").or_insert_with(|| json!([]));
     }
 
-    let settings_schema = manifest
-        .get("settings_schema")
-        .cloned()
-        .unwrap_or_else(|| json!({ "version": 1, "sections": [] }));
+    let settings_schema_opt = manifest.get("settings_schema").cloned();
     let capabilities = manifest
         .get("capabilities")
         .cloned()
@@ -334,7 +338,7 @@ fn wrap_plugin_descriptor(mut manifest: Value, aliases: &[&str]) -> Value {
         .cloned()
         .unwrap_or_else(|| json!([]));
 
-    json!({
+    let mut descriptor = json!({
         "id": id,
         "aliases": aliases,
         "name": display_name,
@@ -353,12 +357,123 @@ fn wrap_plugin_descriptor(mut manifest: Value, aliases: &[&str]) -> Value {
         "has_builtin_fallback": false,
         "binary_path": "embedded-static",
         "capabilities": capabilities,
-        "settings_schema": settings_schema,
         "fields": flat_fields,
         "auth_flows": auth_flows,
         "actions": actions,
         "manifest": manifest,
-    })
+    });
+    if let Some(settings_schema) = settings_schema_opt
+        && let Some(obj) = descriptor.as_object_mut()
+    {
+        obj.insert("settings_schema".into(), settings_schema);
+    }
+    descriptor
+}
+
+fn wrap_external_plugin_descriptor(
+    ext: &ExternalPluginSnapshot,
+    source_label: &str,
+    aliases: Value,
+) -> Value {
+    let mut manifest = ext.manifest.clone();
+    if !manifest.is_object() {
+        manifest = json!({});
+    }
+    let id = ext.id.clone();
+    let display_name = manifest
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_owned();
+    let category = manifest
+        .get("category")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&ext.category)
+        .to_owned();
+    let version = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let description = manifest
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.entry("id").or_insert_with(|| json!(id));
+        obj.entry("name").or_insert_with(|| json!(display_name));
+        obj.entry("display_name").or_insert_with(|| json!(display_name));
+        obj.entry("category").or_insert_with(|| json!(category));
+        obj.entry("kind").or_insert_with(|| json!(category));
+        obj.entry("api_version").or_insert_with(|| json!("vfs.v1"));
+        obj.entry("auth_flows").or_insert_with(|| json!([]));
+        obj.entry("actions").or_insert_with(|| json!([]));
+    }
+    let settings_schema_opt = manifest.get("settings_schema").cloned();
+    let capabilities = manifest
+        .get("capabilities")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let auth_flows = manifest
+        .get("auth_flows")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let actions = manifest.get("actions").cloned().unwrap_or_else(|| json!([]));
+    let flat_fields = manifest
+        .pointer("/config_schema/fields")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    let mut desc = json!({
+        "id": id,
+        "aliases": aliases,
+        "name": display_name,
+        "display_name": display_name,
+        "category": category,
+        "kind": category,
+        "version": version,
+        "description": description,
+        "running": ext.running,
+        "ready": ext.running,
+        "status": if ext.running { "ready" } else { "stopped" },
+        "builtin": false,
+        "embedded": false,
+        "source": source_label,
+        "removable": ext.removable,
+        "has_builtin_fallback": ext.has_builtin_fallback || source_label == "override",
+        "binary_path": ext.binary_path,
+        "socket_path": ext.socket_path,
+        "capabilities": capabilities,
+        "fields": flat_fields,
+        "auth_flows": auth_flows,
+        "actions": actions,
+        "manifest": manifest,
+    });
+    if let Some(settings_schema) = settings_schema_opt
+        && let Some(obj) = desc.as_object_mut()
+    {
+        obj.insert("settings_schema".into(), settings_schema);
+    }
+    desc
+}
+
+fn merged_plugin_catalog(state: &AppState) -> Vec<Value> {
+    let mut catalog = builtin_plugin_catalog();
+    for ext in state.plugin_host.list_running_plugins() {
+        if let Some(slot) = catalog
+            .iter_mut()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(ext.id.as_str()))
+        {
+            let aliases = slot.get("aliases").cloned().unwrap_or_else(|| json!([]));
+            *slot = wrap_external_plugin_descriptor(&ext, "override", aliases);
+        } else {
+            catalog.push(wrap_external_plugin_descriptor(&ext, "external", json!([])));
+        }
+    }
+    catalog
 }
 
 fn builtin_plugin_catalog() -> Vec<Value> {
@@ -855,42 +970,207 @@ fn builtin_plugin_catalog() -> Vec<Value> {
             &["nullbr"],
         ),
         wrap_plugin_descriptor(
-            json!({
-                "id": "tg",
-                "category": "source",
-                "display_name": "Telegram 频道网盘源（公开 + 登录态 + 实时/历史索引）",
-                "version": ver,
-                "api_version": "vfs.v1",
-                "description": "Telegram 公开频道网页抓取与全文检索（内置资源频道预设与历史增量索引）",
-                "capabilities": ["source_search", "source_feed", "source_diagnose", "source_cloud_share"],
-                "default_policy": { "api_qps": 0.5, "min_interval_sec": 2.0, "jitter_ratio": 0.25, "max_concurrent": 2 },
-                "auth_flows": [
-                    { "id": "qr_login", "title": "Telegram 扫码登录（私密/需登录频道）", "kind": "qrcode" }
-                ],
-                "actions": [
-                    { "id": "sync_latest", "title": "增量同步最新消息", "description": "立即抓取各频道最新消息并写入本地 FTS5 历史索引库" },
-                    { "id": "search_history", "title": "检索本地历史索引", "description": "在本地 FTS5 历史索引库中按关键词/TMDB/IMDb/豆瓣快速检索" },
-                    { "id": "history_status", "title": "查看历史索引状态", "description": "查看本地 SQLite FTS5 历史索引库条目统计与回溯进度" },
-                    { "id": "index_stats", "title": "查看索引统计（兼容别名）", "description": "查看本地 FTS5 历史索引条目与频道统计" },
-                    { "id": "rebuild_fts", "title": "重建 FTS5 全文索引", "description": "重建本地 Telegram 历史消息 SQLite FTS5 全文索引" },
-                    { "id": "clear_history", "title": "清空本地历史索引", "description": "清空本地历史索引记录与回溯游标" },
-                    { "id": "list_channels", "title": "读取已配置频道", "description": "列出当前实例已配置的 Telegram 资源频道" },
-                    { "id": "status", "title": "查看通道状态", "description": "查看 Telegram 频道索引与实时监听状态" },
-                    { "id": "realtime_status", "title": "查看实时监听状态", "description": "查看已登录 MTProto 秒级实时监听状态" },
-                    { "id": "start_backfill", "title": "回溯历史消息建库", "description": "限速翻页抓取所配频道的历史消息写入本地索引库" },
-                    { "id": "stop_backfill", "title": "停止历史回溯", "description": "取消正在运行中的频道历史回溯任务" }
-                ],
-                "config_schema": {
-                    "fields": [
-                        { "key": "channels", "label": "频道列表（支持公开与私密频道）", "type": "textarea", "required": true },
-                        { "key": "fetch_mode", "label": "抓取模式", "type": "select", "default": "auto", "options": ["auto", "web", "mtproto"] },
-                        { "key": "cloud_types", "label": "仅保留网盘类型（可选）", "type": "text" },
-                        { "key": "search_pages", "label": "在线搜索翻页深度", "type": "number", "default": 2 },
-                        { "key": "token", "label": "Telegram 登录会话（Session，可选）", "type": "password", "secret": true },
-                        { "key": "proxy_url", "label": "独立代理地址（可选，留空跟随系统代理）", "type": "text" }
-                    ]
-                }
-            }),
+            {
+                let tg_presets = preset_channel_groups();
+                let tg_115_focus = tg_presets
+                    .get("115_focus")
+                    .map(|v| v.join(","))
+                    .unwrap_or_else(|| {
+                        "Lsp115,guaguale115,vip115hot,Channel_Shares_115,tgsearchers7".into()
+                    });
+                let tg_multi_4k = tg_presets
+                    .get("multi_4k")
+                    .map(|v| v.join(","))
+                    .unwrap_or_else(|| {
+                        "Lsp115,vip115hot,Quark_Movies,Aliyun_4K_Movies,alyp_4K_Movies,PanjClub,tgsearchers7".into()
+                    });
+                let tg_all_rec = tg_presets
+                    .get("all_recommended")
+                    .map(|v| v.join(","))
+                    .unwrap_or_else(|| {
+                        "Lsp115,guaguale115,vip115hot,Channel_Shares_115,Quark_Movies,Aliyun_4K_Movies,alyp_4K_Movies,Q66Share,tgsearchers7,PanjClub,yunpanpan,tianyirigeng".into()
+                    });
+                json!({
+                    "id": "tg",
+                    "category": "source",
+                    "display_name": "Telegram 频道网盘源（公开 + 登录态 + 实时/历史索引）",
+                    "version": ver,
+                    "api_version": "vfs.v1",
+                    "description": "Telegram 公开/私密频道抓取、MTProto 秒级实时监听与 SQLite FTS5 全文历史索引",
+                    "capabilities": ["source_search", "source_feed", "source_diagnose", "source_cloud_share"],
+                    "default_policy": { "api_qps": 0.5, "min_interval_sec": 2.0, "jitter_ratio": 0.25, "max_concurrent": 2 },
+                    "auth_flows": [
+                        { "id": "qr_login", "title": "Telegram 扫码登录（私密/需登录频道）", "kind": "qrcode" }
+                    ],
+                    "actions": [
+                        { "id": "submit_2fa", "title": "提交两步验证密码", "description": "为已扫码等待两步验证的 Telegram 登录会话提交 2FA 云端密码" },
+                        { "id": "list_channels", "title": "读取已加入频道", "description": "使用当前 Telegram 登录会话拉取账号已加入的公开/私密频道与群组" },
+                        { "id": "history_status", "title": "查看历史索引状态", "description": "查看本地 SQLite 历史索引库条目统计、各频道回溯游标与实时回溯进度" },
+                        { "id": "sync_latest", "title": "增量同步最新消息", "description": "立即抓取各频道自上次索引以来新发布的消息并写入本地历史索引库" },
+                        { "id": "start_backfill", "title": "回溯历史消息建库", "description": "后台限速翻页抓取所配频道的历史消息，建立本地历史资源索引库（支持断点续抓）" },
+                        { "id": "stop_backfill", "title": "停止历史回溯", "description": "取消正在运行中的频道历史回溯任务" },
+                        { "id": "clear_history", "title": "清空本地历史索引", "description": "清空本地历史索引记录与回溯游标（下次可重新回溯）" },
+                        { "id": "realtime_status", "title": "查看实时监听状态", "description": "查看已登录 MTProto 秒级实时监听的连接状态、追踪频道数与最近捕获的资源" },
+                        { "id": "search_history", "title": "检索本地历史索引", "description": "在本地 FTS5 历史索引库中按关键词/TMDB/IMDb/豆瓣快速检索" },
+                        { "id": "index_stats", "title": "查看索引统计（兼容别名）", "description": "查看本地 FTS5 历史索引条目与频道统计" },
+                        { "id": "rebuild_fts", "title": "重建 FTS5 全文索引", "description": "重建本地 Telegram 历史消息 SQLite FTS5 全文索引" },
+                        { "id": "status", "title": "查看通道状态", "description": "查看 Telegram 频道索引与实时监听状态" }
+                    ],
+                    "config_schema": {
+                        "fields": [
+                            {
+                                "key": "channels",
+                                "label": "频道列表（支持公开与私密频道）",
+                                "type": "textarea",
+                                "required": true,
+                                "default": tg_115_focus,
+                                "placeholder": "Lsp115, https://t.me/+私密邀请码, -1001234567890, https://t.me/c/1234567890/1",
+                                "presets": [
+                                    {
+                                        "label": "115 主力推荐 (5)",
+                                        "value": tg_115_focus,
+                                        "description": "侧重 115 网盘影视剧集与原盘资源"
+                                    },
+                                    {
+                                        "label": "115+夸克+阿里 4K (7)",
+                                        "value": tg_multi_4k,
+                                        "description": "兼顾 115 / 夸克 / 阿里高画质 4K 片源"
+                                    },
+                                    {
+                                        "label": "全网盘综合推荐 (12)",
+                                        "value": tg_all_rec,
+                                        "description": "覆盖 115 / 夸克 / 阿里 / 天翼等常用公开源"
+                                    }
+                                ],
+                                "help": "逗号或换行分隔。公开频道填用户名或 t.me/s/链接；私密/需登录频道支持邀请链接 (t.me/+xxx)、频道 ID (-100...) 或私有消息链接 (t.me/c/...)，扫码登录后也可点击「读取已加入频道」直接勾选"
+                            },
+                            {
+                                "key": "fetch_mode",
+                                "label": "抓取模式",
+                                "type": "select",
+                                "default": "auto",
+                                "options": ["auto", "web", "mtproto"],
+                                "help": "auto：公开频道优先免登录网页预览，私密频道或网页搜索 0 命中时自动回退 MTProto；web：仅网页预览；mtproto：全部走登录态（历史检索与翻页更全）"
+                            },
+                            {
+                                "key": "cloud_types",
+                                "label": "仅保留网盘类型（可选）",
+                                "type": "text",
+                                "default": "",
+                                "placeholder": "115,quark,123,aliyun,magnet",
+                                "help": "逗号分隔；留空保留全部可识别网盘，仅用 115 时建议填 115"
+                            },
+                            {
+                                "key": "enable_history_index",
+                                "label": "启用本地历史索引库",
+                                "type": "boolean",
+                                "default": true,
+                                "help": "开启后自动将巡检与搜索结果沉淀到本机 SQLite，并支持一键回溯历史消息，搜旧资源毫秒级命中"
+                            },
+                            {
+                                "key": "search_pages",
+                                "label": "在线搜索翻页深度",
+                                "type": "number",
+                                "default": 2,
+                                "placeholder": "2",
+                                "help": "搜旧资源时单频道最多翻页数（范围 1–5，建议 2–3；越大越深但耗时略增）"
+                            },
+                            {
+                                "key": "enable_global_search",
+                                "label": "已登录时启用全账号跨频道搜索",
+                                "type": "boolean",
+                                "default": true,
+                                "help": "扫码登录后自动调用 MTProto 全局搜索（messages.searchGlobal），可搜遍账号已加入的所有频道与群组"
+                            },
+                            {
+                                "key": "enable_realtime_monitor",
+                                "label": "已登录时开启 MTProto 秒级实时监听",
+                                "type": "boolean",
+                                "default": true,
+                                "help": "扫码登录后保持 MTProto 长连接，监听频道新消息与编辑补链，秒级写入本地索引库并优先返回给订阅 Feed"
+                            },
+                            {
+                                "key": "realtime_scope",
+                                "label": "实时监听范围",
+                                "type": "select",
+                                "default": "configured",
+                                "options": ["configured", "all_joined"],
+                                "help": "configured：仅实时捕获当前配置的频道列表；all_joined：实时捕获账号已加入的所有频道与群组"
+                            },
+                            {
+                                "key": "history_backfill_pages",
+                                "label": "单次回溯每频道翻页数",
+                                "type": "number",
+                                "default": 20,
+                                "placeholder": "20",
+                                "help": "点击「历史索引 → 开始回溯」时每个频道向历史翻取的页数（1–200；网页约 20 条/页，MTProto 约 60 条/页）"
+                            },
+                            {
+                                "key": "history_sync_interval_sec",
+                                "label": "自动增量追新间隔（秒）",
+                                "type": "number",
+                                "default": 180,
+                                "placeholder": "180",
+                                "help": "启用本地历史索引后，后台自动增量拉取各频道新消息的周期（30–3600 秒，默认 180 秒；填 0 关闭定时追新）。可兜底未加入频道、静音大频道及重启断档"
+                            },
+                            {
+                                "key": "concurrency",
+                                "label": "并发抓取数",
+                                "type": "number",
+                                "default": 4,
+                                "placeholder": "4",
+                                "help": "同时抓取的频道数量（范围 1–10，建议 4–6，过高可能触发限流）"
+                            },
+                            {
+                                "key": "api_id",
+                                "label": "Telegram API ID（私密频道必填）",
+                                "type": "number",
+                                "default": 0,
+                                "placeholder": "例如 12345678",
+                                "help": "如需抓取私密或关闭网页预览的频道，请在 https://my.telegram.org/apps 申请"
+                            },
+                            {
+                                "key": "api_hash",
+                                "label": "Telegram API Hash（私密频道必填）",
+                                "type": "text",
+                                "default": "",
+                                "placeholder": "32 位十六进制 API Hash"
+                            },
+                            {
+                                "key": "token",
+                                "label": "Telegram 登录会话（Session，可选）",
+                                "type": "password",
+                                "secret": true,
+                                "default": "",
+                                "placeholder": "点击下方「Telegram 扫码登录」自动填入；编辑时留空保留原会话",
+                                "help": "扫码登录后自动生成并保存在本机配置；仅抓取公开频道时可留空"
+                            },
+                            {
+                                "key": "base_url",
+                                "label": "Telegram 预览基址（可选）",
+                                "type": "url",
+                                "default": "https://t.me/s",
+                                "placeholder": "https://t.me/s",
+                                "help": "网页预览模式可填自建反代地址"
+                            },
+                            {
+                                "key": "proxy_url",
+                                "label": "独立代理地址（可选，留空跟随系统代理）",
+                                "type": "text",
+                                "default": "",
+                                "placeholder": "留空自动继承系统全局代理；填 direct 强制直连；或填 http://IP:端口 / socks5://IP:端口",
+                                "help": "留空时自动继承 Hexgate「系统设置 → 代理」；填写完整代理地址可单独覆盖；填 direct 可强制直连。同时作用于网页预览抓取与 MTProto 登录连接"
+                            },
+                            {
+                                "key": "timeout_sec",
+                                "label": "单频道请求超时（秒）",
+                                "type": "number",
+                                "default": 20
+                            }
+                        ]
+                    }
+                })
+            },
             &["telegram"],
         ),
         wrap_plugin_descriptor(
@@ -1057,7 +1337,7 @@ async fn list_plugins(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let catalog: Vec<Value> = builtin_plugin_catalog()
+    let catalog: Vec<Value> = merged_plugin_catalog(&state)
         .into_iter()
         .filter(|p| {
             !use_filter
@@ -1111,11 +1391,12 @@ async fn list_plugins(
 
 async fn get_plugin_catalog(
     _auth: AdminAuth,
+    State(state): State<AppState>,
     Query(q): Query<ListPluginsQuery>,
 ) -> Response {
     let filter_cat = q.category.trim().to_ascii_lowercase();
     let use_filter = !filter_cat.is_empty() && filter_cat != "all";
-    let catalog: Vec<Value> = builtin_plugin_catalog()
+    let catalog: Vec<Value> = merged_plugin_catalog(&state)
         .into_iter()
         .filter(|p| {
             !use_filter
@@ -1508,6 +1789,17 @@ async fn get_plugin_form_options(
     Path(plugin_id): Path<String>,
     Query(q): Query<FormOptionsQuery>,
 ) -> Response {
+    let norm = normalize_plugin_type(&plugin_id);
+    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+        let req = json!({
+            "field_key": q.field,
+            "field": q.field,
+        });
+        return match client.form_options(&req).await {
+            Ok(val) => api_ok(val),
+            Err(e) => map_hex_error_response(e),
+        };
+    }
     build_form_options_response(&state, &plugin_id, &q.field).await
 }
 
@@ -1517,13 +1809,19 @@ async fn post_plugin_form_options(
     Path(plugin_id): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    let field = body
-        .as_ref()
-        .and_then(|b| {
-            b.0.get("field")
-                .or_else(|| b.0.get("source"))
-                .and_then(Value::as_str)
-        })
+    let raw = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let norm = normalize_plugin_type(&plugin_id);
+    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+        return match client.form_options(&raw).await {
+            Ok(val) => api_ok(val),
+            Err(e) => map_hex_error_response(e),
+        };
+    }
+    let field = raw
+        .get("field")
+        .or_else(|| raw.get("field_key"))
+        .or_else(|| raw.get("source"))
+        .and_then(Value::as_str)
         .unwrap_or("");
     build_form_options_response(&state, &plugin_id, field).await
 }
@@ -1733,13 +2031,13 @@ fn extra_u64(inst: &PluginInstanceConfig, key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-#[allow(dead_code)]
 fn extra_i32(inst: &PluginInstanceConfig, key: &str, default: i32) -> i32 {
     inst.extra
         .get(key)
         .and_then(|v| {
             v.as_i64()
                 .and_then(|n| i32::try_from(n).ok())
+                .or_else(|| v.as_u64().and_then(|n| i32::try_from(n).ok()))
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
         })
         .unwrap_or(default)
@@ -1809,34 +2107,6 @@ fn build_dian115_source(
     Dian115Source::from_plugin_instance(inst, proxy_opt, Some(state_dir))
 }
 
-fn build_tg_source(
-    state: &AppState,
-    inst: &PluginInstanceConfig,
-) -> hexgate_core::Result<TgChannelSource> {
-    let cfg = TgChannelConfig {
-        id: if inst.id.trim().is_empty() {
-            "tg".into()
-        } else {
-            inst.id.clone()
-        },
-        channels: extra_vec_str(inst, "channels"),
-        channel_preset: extra_str(inst, "channel_preset"),
-        base_url: inst.base_url.clone(),
-        cloud_types: extra_vec_str(inst, "cloud_types"),
-        search_pages: extra_u64(inst, "search_pages", 2) as usize,
-        concurrency: extra_u64(inst, "concurrency", 4) as usize,
-        proxy_url: effective_proxy(state, inst),
-        insecure_tls: inst.insecure_tls,
-        timeout_sec: extra_u64(inst, "timeout_sec", 20),
-        state_dir: Some(state.data_dir().join("plugins").join("state")),
-    };
-    let mut src = TgChannelSource::from_config(cfg)?;
-    if let Some(ref hist) = state.tg_history {
-        src = src.with_history(hist.clone());
-    }
-    Ok(src)
-}
-
 #[allow(dead_code)]
 fn build_dian115_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Dian115Config {
     let state_dir = state.data_dir().join("plugins").join("state");
@@ -1883,6 +2153,247 @@ fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig
         state_dir: Some(state_dir),
         site_config_yaml: extra_str(inst, "site_config_yaml"),
     }
+}
+
+fn build_pt_source(state: &AppState, inst: &PluginInstanceConfig) -> hexgate_core::Result<PtSource> {
+    let mut cfg = build_pt_cfg(state, inst);
+    let cached_custom = state.load_custom_pt_adapter(&cfg.site_id);
+    if cfg.driver.trim().is_empty() && cached_custom.is_some() {
+        cfg.driver = ptcatalog::DRIVER_CUSTOM_SCRIPT.to_owned();
+    }
+    if cfg.driver.eq_ignore_ascii_case(ptcatalog::DRIVER_CUSTOM_SCRIPT) {
+        let inline_json = extra_str(inst, "custom_adapter_json");
+        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
+            match parse_package_json(inline_json.as_bytes()) {
+                Ok(pkg) => {
+                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
+                    (Some(pkg), cached_settings)
+                }
+                Err(_) => match cached_custom {
+                    Some((pkg, settings)) => (Some(pkg), settings),
+                    None => (None, BTreeMap::new()),
+                },
+            }
+        } else {
+            match cached_custom {
+                Some((pkg, settings)) => (Some(pkg), settings),
+                None => (None, BTreeMap::new()),
+            }
+        };
+        PtSource::from_config_with_custom_adapter(
+            cfg,
+            custom_pkg,
+            custom_settings,
+            extra_str(inst, "authorization"),
+        )
+    } else {
+        PtSource::from_config(cfg)
+    }
+}
+
+fn build_remote_instance_config_json(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+    effective_id: &str,
+    plugin_id: &str,
+) -> Value {
+    let eff_proxy = effective_proxy(state, inst);
+    let mut extra_map = match serde_json::to_value(&inst.extra) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    if !eff_proxy.trim().is_empty()
+        && !extra_map.contains_key("proxy_url")
+        && !extra_map.contains_key("proxy")
+    {
+        extra_map.insert(
+            "proxy_url".to_owned(),
+            Value::String(eff_proxy.trim().to_owned()),
+        );
+    }
+    json!({
+        "id": effective_id,
+        "name": inst.name,
+        "type": plugin_id,
+        "enabled": inst.enabled,
+        "base_url": inst.base_url,
+        "username": inst.username,
+        "password": inst.password,
+        "token": inst.token,
+        "root_path": inst.root_path,
+        "stream_mode": inst.stream_mode,
+        "insecure_tls": inst.insecure_tls,
+        "extra": Value::Object(extra_map),
+    })
+}
+
+fn map_hex_error_response(err: HexError) -> Response {
+    match err {
+        HexError::InvalidInput(msg) => api_err(StatusCode::BAD_REQUEST, msg),
+        HexError::NotFound(msg) => api_err(StatusCode::NOT_FOUND, msg),
+        HexError::Auth(msg) => api_err(StatusCode::UNAUTHORIZED, msg),
+        HexError::RiskBlocked(msg) => api_err(StatusCode::FORBIDDEN, msg),
+        HexError::RateLimited(msg) => api_err(StatusCode::TOO_MANY_REQUESTS, msg),
+        HexError::Unsupported(msg) => api_err(StatusCode::NOT_IMPLEMENTED, msg),
+        other => api_err(StatusCode::BAD_GATEWAY, other.to_string()),
+    }
+}
+
+fn map_install_error_response(err: InstallError) -> Response {
+    match err {
+        InstallError::Conflict {
+            ref plugin_id,
+            ref existing_version,
+            ref incoming_version,
+            ref existing_source,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": err.to_string(),
+                "conflict": true,
+                "plugin_id": plugin_id,
+                "existing_version": existing_version,
+                "incoming_version": incoming_version,
+                "existing_source": existing_source,
+            })),
+        )
+            .into_response(),
+        InstallError::Hex(e) => map_hex_error_response(e),
+    }
+}
+
+fn json_nested_i32(raw: &Value, key: &str) -> i32 {
+    let unwrapped = raw.get("params").filter(|v| v.is_object()).unwrap_or(raw);
+    unwrapped
+        .get(key)
+        .or_else(|| raw.get(key))
+        .and_then(|v| {
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .or_else(|| v.as_u64().and_then(|n| i32::try_from(n).ok()))
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| {
+                            f.is_finite() && *f >= i32::MIN as f64 && *f <= i32::MAX as f64
+                        })
+                        .map(|f| f as i32)
+                })
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// Hydrate Telegram MTProto credentials from auth/action request params, automatically resolving
+/// masked `"********"` secrets (or empty values when `instance_id` is supplied) from saved `"tg"`
+/// instances in `state.config`, and falling back `proxy_url` to global proxy while preserving
+/// explicit `"direct"` / `"none"` / `"off"`.
+fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, String, String) {
+    let mut api_id = json_nested_i32(params, "api_id");
+    let mut api_hash = json_nested_str(params, "api_hash");
+    let mut token = json_nested_str(params, "token");
+    let mut proxy_url = json_nested_str(params, "proxy_url");
+    let instance_id = json_nested_str(params, "instance_id");
+
+    let api_hash_masked = is_secret_mask_sentinel(&api_hash);
+    let token_masked = is_secret_mask_sentinel(&token);
+    let need_api_hash = api_hash_masked || (api_hash.is_empty() && !instance_id.is_empty());
+    let need_token = token_masked || (token.is_empty() && !instance_id.is_empty());
+
+    let cfg = state.config.read();
+    if need_api_hash
+        || need_token
+        || (api_id <= 0 && !instance_id.is_empty())
+        || (proxy_url.is_empty() && !instance_id.is_empty())
+    {
+        let tg_instances: Vec<&PluginInstanceConfig> = cfg
+            .plugins
+            .instances
+            .iter()
+            .filter(|i| normalize_plugin_type(&i.plugin_type) == "tg")
+            .collect();
+
+        let matched = (!instance_id.is_empty())
+            .then(|| {
+                tg_instances
+                    .iter()
+                    .copied()
+                    .find(|i| i.id.eq_ignore_ascii_case(&instance_id))
+            })
+            .flatten()
+            .or_else(|| {
+                (api_id > 0)
+                    .then(|| {
+                        tg_instances
+                            .iter()
+                            .copied()
+                            .find(|i| extra_i32(i, "api_id", 0) == api_id)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                tg_instances.iter().copied().find(|i| {
+                    let h = extra_str(i, "api_hash");
+                    let t = if !i.token.trim().is_empty() {
+                        i.token.trim().to_owned()
+                    } else {
+                        extra_str(i, "token")
+                    };
+                    (need_api_hash && !h.is_empty() && !is_secret_mask_sentinel(&h))
+                        || (need_token && !t.is_empty() && !is_secret_mask_sentinel(&t))
+                })
+            });
+
+        if let Some(inst) = matched {
+            if api_id <= 0 {
+                api_id = extra_i32(inst, "api_id", 0);
+            }
+            if need_api_hash {
+                let real_hash = extra_str(inst, "api_hash");
+                if !real_hash.is_empty() && !is_secret_mask_sentinel(&real_hash) {
+                    api_hash = real_hash;
+                } else if api_hash_masked {
+                    api_hash.clear();
+                }
+            }
+            if need_token {
+                let real_tok = if !inst.token.trim().is_empty() {
+                    inst.token.trim().to_owned()
+                } else {
+                    extra_str(inst, "token")
+                };
+                if !real_tok.is_empty() && !is_secret_mask_sentinel(&real_tok) {
+                    token = real_tok;
+                } else if token_masked {
+                    token.clear();
+                }
+            }
+            if proxy_url.is_empty() {
+                let inst_proxy = extra_str(inst, "proxy_url");
+                if !inst_proxy.is_empty() {
+                    proxy_url = inst_proxy;
+                } else {
+                    let inst_proxy2 = extra_str(inst, "proxy");
+                    if !inst_proxy2.is_empty() {
+                        proxy_url = inst_proxy2;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_secret_mask_sentinel(&api_hash) {
+        api_hash.clear();
+    }
+    if is_secret_mask_sentinel(&token) {
+        token.clear();
+    }
+    if proxy_url.is_empty() {
+        let sys_proxy = cfg.system.proxy.trim();
+        if !sys_proxy.is_empty() {
+            proxy_url = sys_proxy.to_owned();
+        }
+    }
+    (api_id, api_hash, token, proxy_url)
 }
 
 fn is_secret_mask_sentinel(s: &str) -> bool {
@@ -1975,6 +2486,70 @@ async fn run_instance_connectivity_test(
     }
 
     let started = Instant::now();
+
+    // Forward connectivity test to external UDS plugin if running for `kind`
+    if let Some((client, _)) = state.plugin_host.get_client(&kind) {
+        let test_id = format!("__test_{}", Uuid::now_v7().simple());
+        let cfg_json = build_remote_instance_config_json(&state, &inst, &test_id, &kind);
+        let ext_manifest = state
+            .plugin_host
+            .get_running_plugin(&kind)
+            .map(|s| s.manifest)
+            .or_else(|| find_builtin_manifest(&kind));
+        let ext_res: Result<(String, Value, usize), String> = match client
+            .upsert_instance(&test_id, &cfg_json)
+            .await
+        {
+            Ok(()) => {
+                let test_out = match client.test_instance(&test_id).await {
+                    Ok(()) => Ok((
+                        format!("外置插件 {kind} 连通成功"),
+                        json!({ "external": true }),
+                        0usize,
+                    )),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = client.delete_instance(&test_id).await;
+                test_out
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let latency_ms = started.elapsed().as_millis() as i64;
+        return match ext_res {
+            Ok((message, details, root_entries)) => api_ok(json!({
+                "ok": true,
+                "name": inst.name,
+                "type": kind,
+                "plugin_type": kind,
+                "root_entries": root_entries,
+                "latency_ms": latency_ms,
+                "message": message,
+                "details": details,
+                "manifest": ext_manifest,
+                "data": {
+                    "ok": true,
+                    "root_entries": root_entries,
+                    "latency_ms": latency_ms,
+                    "message": message,
+                    "details": details,
+                }
+            })),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "name": inst.name,
+                    "type": kind,
+                    "plugin_type": kind,
+                    "latency_ms": latency_ms,
+                    "error": format!("连接失败: {err}"),
+                    "message": err,
+                })),
+            )
+                .into_response(),
+        };
+    }
+
     // Tuple: (human message, details json, root_entries count)
     let result: Result<(String, Value, usize), String> = match kind.as_str() {
         "115" => {
@@ -2193,20 +2768,24 @@ async fn run_instance_connectivity_test(
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         },
-        "tg" => match build_tg_source(&state, &inst) {
-            Ok(src) => src
-                .diagnose()
-                .await
-                .and_then(|d| {
-                    if d.ok {
-                        Ok((d.message.clone(), json!(d), d.sample_count))
-                    } else {
-                        Err(hexgate_core::HexError::upstream(d.message))
-                    }
-                })
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        },
+        "tg" => {
+            let sys_proxy = state.config.read().system.proxy.clone();
+            let proxy_opt = (!sys_proxy.trim().is_empty()).then_some(sys_proxy.as_str());
+            match state.build_tg_channel_source(&inst, proxy_opt) {
+                Ok(src) => src
+                    .diagnose()
+                    .await
+                    .and_then(|d| {
+                        if d.ok {
+                            Ok((d.message.clone(), json!(d), d.sample_count))
+                        } else {
+                            Err(hexgate_core::HexError::upstream(d.message))
+                        }
+                    })
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
         "anime" => {
             let site_hint = {
                 let s = extra_str(&inst, "site");
@@ -2240,7 +2819,7 @@ async fn run_instance_connectivity_test(
                 Err(e) => Err(e.to_string()),
             }
         }
-        "pt" => match PtSource::from_config(build_pt_cfg(&state, &inst)) {
+        "pt" => match build_pt_source(&state, &inst) {
             Ok(src) => src
                 .diagnose()
                 .await
@@ -2374,6 +2953,8 @@ fn infer_plugin_from_flow(plugin_hint: &str, flow: &str) -> String {
         "alipan".into()
     } else if f.contains("115") || f.contains("cookie_qr") || f.contains("open_qr") {
         "115".into()
+    } else if f == "qr_login" || f.contains("telegram") || f.starts_with("tg_") {
+        "tg".into()
     } else {
         f
     }
@@ -2412,18 +2993,31 @@ async fn start_auth_flow_impl(
     flow: String,
     params: Value,
 ) -> Response {
+    let norm = normalize_plugin_type(&plugin);
+    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+        let inner = params
+            .get("params")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(params);
+        return match client.start_auth_flow(&flow, inner).await {
+            Ok(val) => api_ok(val),
+            Err(e) => map_hex_error_response(e),
+        };
+    }
+
     let flow_low = flow.trim().to_ascii_lowercase();
 
     // Browser OAuth2 PKCE redirect flows (115 `open_oauth`, alipan/123pan/guangyapan `oauth`, etc.)
     if flow_low == "oauth"
         || flow_low == "open_oauth"
         || (flow_low.ends_with("_oauth")
-            && !(plugin == "guangyapan" && flow_low == GUANGYA_AUTH_FLOW_ID))
+            && !(norm == "guangyapan" && flow_low == GUANGYA_AUTH_FLOW_ID))
     {
-        return start_plugin_oauth_impl(state, plugin, params).await;
+        return start_plugin_oauth_impl(state, norm, params).await;
     }
 
-    match plugin.as_str() {
+    match norm.as_str() {
         "115" => {
             if flow_low.contains("open") || flow_low.contains("pkce") {
                 let client_id = params
@@ -2566,6 +3160,30 @@ async fn start_auth_flow_impl(
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
+        "tg" => {
+            if !flow_low.is_empty() && flow_low != "qr_login" && flow_low != "qrcode" {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported tg auth flow: {flow}"),
+                );
+            }
+            let (api_id, api_hash, _token, proxy_url) = hydrate_tg_credentials(&state, &params);
+            let two_factor_password = json_nested_str(&params, "two_factor_password");
+            match state
+                .tg_qr_auth
+                .start_qr_login(TgQrAuthStartParams {
+                    api_id,
+                    api_hash,
+                    proxy_url,
+                    two_factor_password,
+                })
+                .await
+            {
+                Ok(resp) => api_ok(resp),
+                Err(HexError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
         other => api_err(
             StatusCode::BAD_REQUEST,
             format!("unsupported auth flow: plugin={other} flow={flow}"),
@@ -2603,6 +3221,14 @@ async fn poll_auth_flow_impl(
     if sid.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "session_id is required");
     }
+    let norm = normalize_plugin_type(&plugin);
+    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+        return match client.poll_auth_flow(&flow, sid).await {
+            Ok(val) => api_ok(val),
+            Err(e) => map_hex_error_response(e),
+        };
+    }
+
     let flow_low = flow.trim().to_ascii_lowercase();
 
     // Check if an OAuth browser redirect callback completed for this session_id
@@ -2615,7 +3241,7 @@ async fn poll_auth_flow_impl(
         }));
     }
 
-    match plugin.as_str() {
+    match norm.as_str() {
         "115" => {
             if flow_low.contains("open") || flow_low.contains("pkce") {
                 let Some(entry) = OPEN115_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
@@ -2765,6 +3391,19 @@ async fn poll_auth_flow_impl(
                     }
                     api_ok(poll.to_auth_status_json(sid))
                 }
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        "tg" => {
+            if !flow_low.is_empty() && flow_low != "qr_login" && flow_low != "qrcode" {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported tg auth status flow: {flow}"),
+                );
+            }
+            match state.tg_qr_auth.poll_qr_login(sid) {
+                Ok(resp) => api_ok(resp),
+                Err(HexError::NotFound(msg)) => api_err(StatusCode::NOT_FOUND, msg),
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
@@ -4163,7 +4802,18 @@ async fn plugin_action_typed(
 ) -> Response {
     let raw = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     let norm = normalize_plugin_type(&plugin_id);
-    let params = raw.get("params").cloned().unwrap_or_else(|| raw.clone());
+    let params = raw
+        .get("params")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| raw.clone());
+
+    if let Some((client, _)) = state.plugin_host.get_client(&norm) {
+        return match client.execute_plugin_action(&action, params).await {
+            Ok(val) => api_ok(val),
+            Err(e) => map_hex_error_response(e),
+        };
+    }
 
     if norm == "115" {
         if action.eq_ignore_ascii_case("cookie_qrcode_result") {
@@ -4180,6 +4830,127 @@ async fn plugin_action_typed(
 
     if norm == "pt" && action.eq_ignore_ascii_case("list_site_catalog") {
         return list_pt_site_catalog_response(&state).await;
+    }
+
+    if norm == "tg" {
+        let act = action.trim().to_ascii_lowercase();
+        let find_saved_tg = || {
+            let cfg = state.config.read();
+            raw.get("instance_id")
+                .or_else(|| params.get("instance_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|iid| cfg.plugins.instances.iter().find(|i| i.id == iid).cloned())
+                .or_else(|| {
+                    cfg.plugins
+                        .instances
+                        .iter()
+                        .find(|i| normalize_plugin_type(&i.plugin_type) == "tg")
+                        .cloned()
+                })
+        };
+
+        match act.as_str() {
+            "submit_2fa" => {
+                let session_id = first_non_empty(&[
+                    &json_nested_str(&raw, "session_id"),
+                    &json_nested_str(&raw, "uid"),
+                ]);
+                let password = first_non_empty(&[
+                    &json_nested_str(&raw, "password"),
+                    &json_nested_str(&raw, "two_factor_password"),
+                ]);
+                return match state.tg_qr_auth.submit_2fa(&session_id, &password).await {
+                    Ok(msg) => api_ok(json!({ "ok": true, "message": msg })),
+                    Err(HexError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
+                    Err(HexError::NotFound(msg)) => api_err(StatusCode::NOT_FOUND, msg),
+                    Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                };
+            }
+            "list_channels" => {
+                let (api_id, api_hash, token, proxy_url) = hydrate_tg_credentials(&state, &raw);
+                if api_id > 0 && !api_hash.is_empty() && !token.is_empty() {
+                    return match MtprotoManager::list_joined_channels_oneshot(
+                        api_id, &api_hash, &token, &proxy_url,
+                    )
+                    .await
+                    {
+                        Ok(channels) => api_ok(json!({
+                            "ok": true,
+                            "message": format!("共发现 {} 个已加入的频道/群组", channels.len()),
+                            "data": {
+                                "channels": channels,
+                                "count": channels.len(),
+                                "mtproto_available": true,
+                            }
+                        })),
+                        Err(HexError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
+                        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                    };
+                }
+                if let Some(inst) = find_saved_tg() {
+                    return dispatch_instance_action(state, inst, action, params).await;
+                }
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    "请先填写 api_id、api_hash 并完成扫码登录",
+                );
+            }
+            "history_status" | "index_stats" => {
+                if let Some(inst) = find_saved_tg() {
+                    return dispatch_instance_action(state, inst, action, params).await;
+                }
+                return match state.tg_history {
+                    Some(ref hist) => match hist.stats().await {
+                        Ok(stats) => api_ok(json!({
+                            "ok": true,
+                            "message": format!(
+                                "本地历史库共 {} 条资源（{} 个频道）",
+                                stats.total_items, stats.total_channels
+                            ),
+                            "data": {
+                                "enabled": true,
+                                "default_backfill_pages": 20,
+                                "configured_channels": 0,
+                                "stats": stats,
+                            }
+                        })),
+                        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                    },
+                    None => api_ok(json!({
+                        "ok": true,
+                        "message": "本地历史索引库未初始化",
+                        "data": {
+                            "enabled": false,
+                            "default_backfill_pages": 20,
+                            "configured_channels": 0,
+                        }
+                    })),
+                };
+            }
+            "clear_history" => {
+                if let Some(inst) = find_saved_tg() {
+                    return dispatch_instance_action(state, inst, action, params).await;
+                }
+                return match state.tg_history {
+                    Some(ref hist) => match hist.clear().await {
+                        Ok(removed) => api_ok(json!({
+                            "ok": true,
+                            "message": format!("已清空 {removed} 条本地历史索引记录并重置回溯游标"),
+                            "data": { "removed": removed }
+                        })),
+                        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                    },
+                    None => api_ok(json!({
+                        "ok": true,
+                        "message": "本地历史索引库为空",
+                        "data": { "removed": 0 }
+                    })),
+                };
+            }
+            _ => {}
+        }
     }
 
     // Resolve optional `instance_id` from request body or first matching instance in config
@@ -4223,7 +4994,11 @@ async fn instance_action_generic(
     body: Option<Json<Value>>,
 ) -> Response {
     let raw = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-    let params = raw.get("params").cloned().unwrap_or_else(|| raw.clone());
+    let params = raw
+        .get("params")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| raw.clone());
     let found_inst = state
         .config
         .read()
@@ -4254,7 +5029,11 @@ async fn instance_action_typed(
     body: Option<Json<Value>>,
 ) -> Response {
     let raw = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-    let params = raw.get("params").cloned().unwrap_or_else(|| raw.clone());
+    let params = raw
+        .get("params")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| raw.clone());
     let norm = normalize_plugin_type(&plugin_id);
     if norm == "115" {
         return dispatch_p115_action(&state, Some(&instance_id), &action, &params).await;
@@ -4285,6 +5064,21 @@ async fn dispatch_instance_action(
     let kind = normalize_plugin_type(&inst.plugin_type);
     let act = action.trim().to_ascii_lowercase();
 
+    // Forward to external UDS plugin if running for `kind`
+    if let Some((client, _)) = state.plugin_host.get_client(&kind) {
+        let cfg_json = build_remote_instance_config_json(&state, &inst, &inst.id, &kind);
+        if let Err(e) = client.upsert_instance(&inst.id, &cfg_json).await {
+            return map_hex_error_response(e);
+        }
+        return match client
+            .execute_instance_action_long(&inst.id, &action, params)
+            .await
+        {
+            Ok(val) => api_ok(val),
+            Err(e) => map_hex_error_response(e),
+        };
+    }
+
     match kind.as_str() {
         "115" => {
             let hint = if !inst.name.trim().is_empty() {
@@ -4314,21 +5108,20 @@ async fn dispatch_instance_action(
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
-        // All 7+ Go TG actions wired directly to `TgChannelSource::execute_action` backed by FTS5 `state.tg_history`
+        // All Go TG actions wired to the long-lived `Arc<TgChannelSource>` in `state.tg_sources`
         "tg" => {
-            let src = match build_tg_source(&state, &inst) {
+            let src = match state.get_or_build_tg_source(&inst) {
                 Ok(s) => s,
                 Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
             };
-            match src.execute_action(&action, &params).await {
+            match src.execute_action_arc(&action, &params).await {
                 Ok(res) => api_ok(json!({
                     "ok": res.ok,
                     "message": res.message,
                     "data": res.data,
                 })),
-                Err(hexgate_core::HexError::InvalidInput(msg)) => {
-                    api_err(StatusCode::BAD_REQUEST, msg)
-                }
+                Err(HexError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
+                Err(HexError::Unsupported(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
@@ -4336,7 +5129,7 @@ async fn dispatch_instance_action(
             if act == "list_site_catalog" {
                 return list_pt_site_catalog_response(&state).await;
             }
-            let src = match PtSource::from_config(build_pt_cfg(&state, &inst)) {
+            let src = match build_pt_source(&state, &inst) {
                 Ok(s) => s,
                 Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
             };
@@ -4777,7 +5570,7 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
         }));
     }
 
-    // 4. Fallback: disabled instance in config -> run ephemeral connectivity test
+    // 4. Fallback: disabled instance in config -> external UDS diagnose or ephemeral test
     let fallback_inst = state
         .config
         .read()
@@ -4787,6 +5580,30 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
         .find(|i| i.id == instance_id)
         .cloned();
     if let Some(inst) = fallback_inst {
+        let kind = normalize_plugin_type(&inst.plugin_type);
+        if let Some((client, _)) = state.plugin_host.get_client(&kind)
+            && let Some(ext_snap) = state.plugin_host.get_running_plugin(&kind)
+        {
+            let cfg_json = build_remote_instance_config_json(&state, &inst, &inst.id, &kind);
+            if let Err(e) = client.upsert_instance(&inst.id, &cfg_json).await {
+                return map_hex_error_response(e);
+            }
+            if ext_snap.category == "source" {
+                return match client.source_diagnose(&inst.id).await {
+                    Ok(d) => api_ok(json!({
+                        "ok": d.ok,
+                        "instance_id": instance_id,
+                        "kind": kind,
+                        "latency_ms": d.latency_ms,
+                        "message": d.message,
+                        "sample_count": d.sample_count,
+                        "checks": d.checks,
+                        "data": d,
+                    })),
+                    Err(e) => map_hex_error_response(e),
+                };
+            }
+        }
         let hint = inst.plugin_type.clone();
         return run_instance_connectivity_test(state, &hint, inst).await;
     }
@@ -4798,8 +5615,30 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
 }
 
 // =============================================================================
-// Static-Embedded Packages & UI-Bridge Compatibility Endpoints (Zero 404s)
+// External UDS Plugin Host & Hot-Installable Packages + Sandbox UI Bridge
 // =============================================================================
+
+fn parse_loose_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
+}
+
+fn resolve_package_proxy_opts(state: &AppState, use_proxy: Option<bool>) -> (bool, Option<String>) {
+    let sys_proxy = state.config.read().system.proxy.trim().to_owned();
+    match use_proxy {
+        Some(false) => (false, None),
+        Some(true) => (true, (!sys_proxy.is_empty()).then_some(sys_proxy)),
+        None => {
+            if sys_proxy.is_empty() {
+                (false, None)
+            } else {
+                (true, Some(sys_proxy))
+            }
+        }
+    }
+}
 
 async fn list_plugin_packages(
     _auth: AdminAuth,
@@ -4809,116 +5648,661 @@ async fn list_plugin_packages(
     let filter_cat = q.category.trim().to_ascii_lowercase();
     let use_filter = !filter_cat.is_empty() && filter_cat != "all";
     let ver = env!("CARGO_PKG_VERSION");
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
+
+    let host_info = state.plugin_installer.host_info();
+    let mode = if host_info.install_enabled {
+        "hybrid_uds"
+    } else {
+        "builtin_static"
+    };
     let host = json!({
-        "mode": "builtin_static",
-        "kind": "builtin_static",
-        "os": os,
-        "arch": arch,
-        "platform": format!("{os}/{arch}"),
-        "install_enabled": false,
-        "install_root": state.data_dir().join("plugins").to_string_lossy().into_owned(),
+        "mode": mode,
+        "kind": mode,
+        "os": host_info.os,
+        "arch": host_info.arch,
+        "platform": host_info.platform,
+        "install_enabled": host_info.install_enabled,
+        "install_root": host_info.install_root,
     });
-    let packages: Vec<Value> = builtin_plugin_catalog()
+
+    let slots = state.plugin_host.discover_binary_slots();
+    let running_list = state.plugin_host.list_running_plugins();
+    let running_map: BTreeMap<String, ExternalPluginSnapshot> = running_list
         .into_iter()
+        .map(|snap| (snap.id.clone(), snap))
+        .collect();
+    let records = state.plugin_installer.list_installed_records();
+
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let mut pkg_map: BTreeMap<String, Value> = BTreeMap::new();
+    let mut builtin_ids = std::collections::HashSet::new();
+
+    for desc in builtin_plugin_catalog() {
+        let id = desc
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if id.is_empty() {
+            continue;
+        }
+        builtin_ids.insert(id.clone());
+        ordered_ids.push(id.clone());
+
+        let category = desc
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("storage")
+            .to_owned();
+        let display_name = desc
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_owned();
+        let description = desc
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let manifest = desc.get("manifest").cloned().unwrap_or_else(|| json!({}));
+        let api_version = manifest
+            .get("api_version")
+            .and_then(Value::as_str)
+            .unwrap_or("vfs.v1")
+            .to_owned();
+
+        pkg_map.insert(
+            id.clone(),
+            json!({
+                "id": id,
+                "category": category,
+                "display_name": display_name,
+                "name": display_name,
+                "version": ver,
+                "api_version": api_version,
+                "description": description,
+                "source": "builtin",
+                "host": mode,
+                "mode": mode,
+                "running": true,
+                "ready": true,
+                "installed": true,
+                "builtin": true,
+                "embedded": true,
+                "removable": false,
+                "has_builtin_fallback": false,
+                "can_upgrade": false,
+                "install_method": "builtin",
+                "source_url": "",
+                "sha256": "",
+                "installed_at": "",
+                "updated_at": "",
+                "binary_path": "builtin_static",
+                "socket_path": "",
+                "status": "ready",
+                "manifest": manifest,
+            }),
+        );
+    }
+
+    let mut ext_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    ext_ids.extend(slots.keys().cloned());
+    ext_ids.extend(running_map.keys().cloned());
+    ext_ids.extend(records.keys().cloned());
+
+    for id in ext_ids {
+        let has_builtin = builtin_ids.contains(&id) || state.plugin_host.has_builtin(&id);
+        let snap = running_map.get(&id);
+        let slot = slots.get(&id);
+        let rec = records.get(&id);
+        let existing_builtin = pkg_map.get(&id).cloned();
+
+        let source = if let Some(s) = snap {
+            if s.source == "external" && has_builtin {
+                "override".to_owned()
+            } else {
+                s.source.clone()
+            }
+        } else if let Some(sl) = slot {
+            sl.source.clone()
+        } else if rec.is_some() {
+            if has_builtin {
+                "override".to_owned()
+            } else {
+                "external".to_owned()
+            }
+        } else {
+            "builtin".to_owned()
+        };
+
+        let running = snap.map(|s| s.running).unwrap_or(source == "builtin");
+        let ready = running;
+        let removable = snap
+            .map(|s| s.removable)
+            .or_else(|| slot.map(|s| s.removable))
+            .unwrap_or(rec.is_some() && source != "builtin");
+        let has_builtin_fallback = snap
+            .map(|s| s.has_builtin_fallback)
+            .or_else(|| slot.map(|s| s.has_builtin_fallback))
+            .unwrap_or(has_builtin && source != "builtin");
+
+        let category = snap
+            .and_then(|s| s.manifest.get("category").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| snap.map(|s| s.category.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| rec.map(|r| r.category.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| slot.map(|s| s.category.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                existing_builtin
+                    .as_ref()
+                    .and_then(|b| b.get("category").and_then(Value::as_str))
+            })
+            .unwrap_or("storage")
+            .to_owned();
+
+        let display_name = snap
+            .and_then(|s| s.manifest.get("display_name").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                rec.map(|r| r.display_name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                existing_builtin
+                    .as_ref()
+                    .and_then(|b| b.get("display_name").and_then(Value::as_str))
+            })
+            .unwrap_or(&id)
+            .to_owned();
+
+        let version = snap
+            .and_then(|s| s.manifest.get("version").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| rec.map(|r| r.version.as_str()).filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                existing_builtin
+                    .as_ref()
+                    .and_then(|b| b.get("version").and_then(Value::as_str))
+            })
+            .unwrap_or("")
+            .to_owned();
+
+        let api_version = snap
+            .and_then(|s| s.manifest.get("api_version").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                rec.map(|r| r.api_version.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("vfs.v1")
+            .to_owned();
+
+        let description = snap
+            .and_then(|s| s.manifest.get("description").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                existing_builtin
+                    .as_ref()
+                    .and_then(|b| b.get("description").and_then(Value::as_str))
+            })
+            .unwrap_or("")
+            .to_owned();
+
+        let binary_path = snap
+            .map(|s| s.binary_path.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| slot.map(|s| s.active_path.to_string_lossy().into_owned()))
+            .or_else(|| rec.map(|r| r.binary_path.clone()))
+            .unwrap_or_default();
+
+        let socket_path = snap.map(|s| s.socket_path.clone()).unwrap_or_default();
+
+        let manifest = snap
+            .map(|s| s.manifest.clone())
+            .or_else(|| {
+                existing_builtin
+                    .as_ref()
+                    .and_then(|b| b.get("manifest").cloned())
+            })
+            .unwrap_or_else(|| {
+                json!({
+                    "id": id,
+                    "category": category,
+                    "display_name": display_name,
+                    "version": version,
+                    "api_version": api_version,
+                    "description": description,
+                })
+            });
+
+        let install_method = rec
+            .map(|r| r.install_method.clone())
+            .unwrap_or_else(|| source.clone());
+        let source_url = rec.map(|r| r.source_url.clone()).unwrap_or_default();
+        let sha256 = rec.map(|r| r.sha256.clone()).unwrap_or_default();
+        let installed_at = rec.map(|r| r.installed_at.clone()).unwrap_or_default();
+        let updated_at = rec.map(|r| r.updated_at.clone()).unwrap_or_default();
+        let can_upgrade = install_method == "manifest_url" && !source_url.trim().is_empty();
+
+        let mut pkg_val = json!({
+            "id": id,
+            "category": category,
+            "display_name": display_name,
+            "name": display_name,
+            "version": version,
+            "api_version": api_version,
+            "description": description,
+            "source": source,
+            "host": mode,
+            "mode": mode,
+            "running": running,
+            "ready": ready,
+            "installed": true,
+            "builtin": source == "builtin",
+            "embedded": source == "builtin",
+            "removable": removable,
+            "has_builtin_fallback": has_builtin_fallback,
+            "can_upgrade": can_upgrade,
+            "install_method": install_method,
+            "source_url": source_url,
+            "sha256": sha256,
+            "installed_at": installed_at,
+            "updated_at": updated_at,
+            "binary_path": binary_path,
+            "socket_path": socket_path,
+            "status": if running { "ready" } else { "stopped" },
+            "manifest": manifest,
+        });
+        if let Some(record) = rec
+            && let Some(obj) = pkg_val.as_object_mut()
+        {
+            obj.insert("install_meta".into(), json!(record));
+        }
+
+        if !pkg_map.contains_key(&id) {
+            ordered_ids.push(id.clone());
+        }
+        pkg_map.insert(id, pkg_val);
+    }
+
+    let packages: Vec<Value> = ordered_ids
+        .into_iter()
+        .filter_map(|id| pkg_map.remove(&id))
         .filter(|p| {
             !use_filter
                 || p.get("category")
                     .and_then(Value::as_str)
                     .is_some_and(|c| c == filter_cat)
         })
-        .map(|mut p| {
-            if let Some(obj) = p.as_object_mut() {
-                obj.insert("host".into(), json!("builtin_static"));
-                obj.insert("mode".into(), json!("builtin_static"));
-                obj.insert("version".into(), json!(ver));
-                obj.insert("running".into(), json!(true));
-                obj.insert("ready".into(), json!(true));
-                obj.insert("installed".into(), json!(true));
-                obj.insert("builtin".into(), json!(true));
-                obj.insert("embedded".into(), json!(true));
-                obj.insert("source".into(), json!("builtin"));
-                obj.insert("removable".into(), json!(false));
-                obj.insert("has_builtin_fallback".into(), json!(false));
-                obj.insert("can_upgrade".into(), json!(false));
-                obj.insert("binary_path".into(), json!("builtin_static"));
-                obj.insert("status".into(), json!("ready"));
-            }
-            p
-        })
         .collect();
+
     api_ok(json!({
         "host": host,
-        "mode": "builtin_static",
-        "supports_external_install": false,
+        "mode": mode,
+        "supports_external_install": host_info.install_enabled,
         "packages": packages,
         "data": packages,
     }))
 }
 
-async fn inspect_package_url(_auth: AdminAuth, body: Option<Json<Value>>) -> Response {
-    let url = body
-        .as_ref()
-        .and_then(|b| b.0.get("url").and_then(Value::as_str))
-        .unwrap_or("");
+#[derive(Deserialize, Default)]
+struct InspectPackageUrlBody {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    auth_header: Option<String>,
+    #[serde(default)]
+    use_proxy: Option<bool>,
+}
+
+async fn inspect_package_url(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<InspectPackageUrlBody>,
+) -> Response {
+    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, body.use_proxy);
+    match state
+        .plugin_installer
+        .inspect_url(InspectUrlRequest {
+            url: body.url,
+            auth_header: body.auth_header,
+            use_proxy,
+            proxy_url,
+        })
+        .await
+    {
+        Ok(res) => api_ok(res),
+        Err(e) => map_hex_error_response(e),
+    }
+}
+
+async fn install_package_upload(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Response {
+    let mut filename = String::new();
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut allow_overwrite = false;
+    let mut expected_sha256: Option<String> = None;
+    let mut plugin_id: Option<String> = None;
+
+    loop {
+        let next_field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                let status = e.status();
+                let resp_status = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return api_err(resp_status, format!("解析上传表单失败: {e}"));
+            }
+        };
+
+        let field_name = next_field.name().unwrap_or("").trim().to_ascii_lowercase();
+        match field_name.as_str() {
+            "file" => {
+                if let Some(fname) = next_field.file_name() {
+                    filename = fname.trim().to_owned();
+                }
+                let mut buf = Vec::new();
+                let mut field = next_field;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if buf.len() + chunk.len() > MAX_UPLOAD_BYTES {
+                                return api_err(
+                                    StatusCode::PAYLOAD_TOO_LARGE,
+                                    format!(
+                                        "插件文件大小超过上限（最大 {} MiB）",
+                                        MAX_UPLOAD_BYTES >> 20
+                                    ),
+                                );
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            return api_err(
+                                StatusCode::BAD_REQUEST,
+                                format!("读取上传插件文件失败: {e}"),
+                            );
+                        }
+                    }
+                }
+                file_bytes = Some(buf);
+            }
+            "allow_overwrite" => {
+                if let Ok(txt) = next_field.text().await {
+                    allow_overwrite = parse_loose_bool(&txt);
+                }
+            }
+            "sha256" => {
+                if let Ok(txt) = next_field.text().await {
+                    let s = txt.trim().to_owned();
+                    if !s.is_empty() {
+                        expected_sha256 = Some(s);
+                    }
+                }
+            }
+            "plugin_id" => {
+                if let Ok(txt) = next_field.text().await {
+                    let s = txt.trim().to_owned();
+                    if !s.is_empty() {
+                        plugin_id = Some(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(bytes) = file_bytes else {
+        return api_err(StatusCode::BAD_REQUEST, "请选择要上传的插件文件");
+    };
+    if filename.is_empty() {
+        filename = "plugin.bin".into();
+    }
+
+    match state
+        .plugin_installer
+        .install_from_bytes(
+            &filename,
+            &bytes,
+            InstallBytesOptions {
+                plugin_id,
+                expected_sha256,
+                allow_overwrite,
+                source_url: None,
+                install_method: Some("upload".into()),
+            },
+        )
+        .await
+    {
+        Ok(res) => {
+            let _ = state.sync_runtime_from_config();
+            state.emit_topic_event(
+                "plugins",
+                json!({
+                    "scope": "plugin_packages",
+                    "plugin_id": res.package.id,
+                    "action": "installed",
+                }),
+            );
+            api_ok(res)
+        }
+        Err(err) => map_install_error_response(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct InstallPackageUrlBody {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    plugin_id: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    auth_header: Option<String>,
+    #[serde(default)]
+    use_proxy: Option<bool>,
+    #[serde(default)]
+    allow_overwrite: bool,
+}
+
+async fn install_package_url(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<InstallPackageUrlBody>,
+) -> Response {
+    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, body.use_proxy);
+    match state
+        .plugin_installer
+        .install_from_url(InstallUrlRequest {
+            url: body.url,
+            plugin_id: body.plugin_id,
+            sha256: body.sha256,
+            auth_header: body.auth_header,
+            use_proxy,
+            proxy_url,
+            allow_overwrite: body.allow_overwrite,
+        })
+        .await
+    {
+        Ok(res) => {
+            let _ = state.sync_runtime_from_config();
+            state.emit_topic_event(
+                "plugins",
+                json!({
+                    "scope": "plugin_packages",
+                    "plugin_id": res.package.id,
+                    "action": "installed",
+                }),
+            );
+            api_ok(res)
+        }
+        Err(err) => map_install_error_response(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PackageUpdateBody {
+    #[serde(default)]
+    auth_header: Option<String>,
+    #[serde(default)]
+    use_proxy: Option<bool>,
+}
+
+async fn check_package_update(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<PackageUpdateBody>>,
+) -> Response {
+    let plugin_id = normalize_plugin_type(&id);
+    if plugin_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (use_proxy, _) = resolve_package_proxy_opts(&state, req.use_proxy);
+    match state
+        .plugin_installer
+        .check_update(&plugin_id, req.auth_header.as_deref(), use_proxy)
+        .await
+    {
+        Ok(res) => api_ok(res),
+        Err(e) => map_hex_error_response(e),
+    }
+}
+
+async fn upgrade_package(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<PackageUpdateBody>>,
+) -> Response {
+    let plugin_id = normalize_plugin_type(&id);
+    if plugin_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (use_proxy, _) = resolve_package_proxy_opts(&state, req.use_proxy);
+    match state
+        .plugin_installer
+        .upgrade_from_manifest(&plugin_id, req.auth_header.as_deref(), use_proxy)
+        .await
+    {
+        Ok(res) => {
+            let _ = state.sync_runtime_from_config();
+            state.emit_topic_event(
+                "plugins",
+                json!({
+                    "scope": "plugin_packages",
+                    "plugin_id": res.package.id,
+                    "action": "upgraded",
+                }),
+            );
+            api_ok(res)
+        }
+        Err(err) => map_install_error_response(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct UninstallPackageQuery {
+    #[serde(default)]
+    delete_instances: String,
+    #[serde(default)]
+    delete_state: String,
+}
+
+async fn uninstall_package(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<UninstallPackageQuery>,
+) -> Response {
+    let plugin_id = normalize_plugin_type(&id);
+    if plugin_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
+    }
+    let delete_instances = parse_loose_bool(&q.delete_instances);
+    let delete_state = parse_loose_bool(&q.delete_state);
+
+    let res = match state
+        .plugin_installer
+        .uninstall_plugin(&plugin_id, delete_state)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return map_hex_error_response(e),
+    };
+
+    let mut deleted_instance_count = 0usize;
+    if delete_instances {
+        let old_cfg = state.config.read().clone();
+        let mut next = old_cfg.clone();
+        let mut removed_ids: Vec<String> = Vec::new();
+        next.plugins.instances.retain(|inst| {
+            if normalize_plugin_type(&inst.plugin_type) == plugin_id {
+                removed_ids.push(inst.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        deleted_instance_count = removed_ids.len();
+        if deleted_instance_count > 0 {
+            next.subscription
+                .source_order
+                .retain(|sid| !removed_ids.iter().any(|r| r.eq_ignore_ascii_case(sid)));
+            if state.save_config(next.clone()).is_ok() {
+                state.after_config_saved(&old_cfg, &next).await;
+            }
+        }
+    }
+
+    let _ = state.sync_runtime_from_config();
+    state.emit_topic_event(
+        "plugins",
+        json!({
+            "scope": "plugin_packages",
+            "plugin_id": plugin_id,
+            "action": "uninstalled",
+        }),
+    );
+
     api_ok(json!({
-        "mode": "builtin_static",
-        "url": url,
-        "compatible": false,
-        "message": "hexgate-rs 采用单二进制静态内嵌插件模式，已内置全部云盘驱动、资源源与下载器，无需安装外部二进制插件包。",
+        "ok": res.ok,
+        "deleted_id": res.deleted_id,
+        "fallback_builtin": res.fallback_builtin,
+        "removed_state": res.removed_state,
+        "deleted_instance_count": deleted_instance_count,
     }))
 }
 
-async fn install_package_unsupported(_auth: AdminAuth) -> Response {
-    api_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "hexgate-rs runs in static embedded plugin mode; external binary plugin installation is disabled",
-    )
-}
-
-async fn check_package_update(_auth: AdminAuth, Path(id): Path<String>) -> Response {
-    let ver = env!("CARGO_PKG_VERSION");
-    api_ok(json!({
-        "id": id,
-        "mode": "builtin_static",
-        "current_version": ver,
-        "latest_version": ver,
-        "has_update": false,
-        "message": "内置插件随 hexgate-rs 主程序同步更新，当前已是最新版本。",
-    }))
-}
-
-async fn upgrade_package_embedded(_auth: AdminAuth, Path(id): Path<String>) -> Response {
-    let ver = env!("CARGO_PKG_VERSION");
-    api_ok(json!({
-        "id": id,
-        "mode": "builtin_static",
-        "upgraded": false,
-        "version": ver,
-        "message": "内置插件已静态内嵌于当前二进制版本，无需单独升级。",
-    }))
-}
-
-async fn delete_package_unsupported(_auth: AdminAuth, Path(id): Path<String>) -> Response {
-    api_err(
-        StatusCode::BAD_REQUEST,
-        format!("builtin embedded plugin package {id} cannot be uninstalled"),
-    )
-}
-
-async fn get_ui_bridge(_auth: AdminAuth) -> Response {
-    let ids: Vec<Value> = builtin_plugin_catalog()
+async fn get_ui_bridge(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let host_info = state.plugin_installer.host_info();
+    let mode = if host_info.install_enabled {
+        "hybrid_uds"
+    } else {
+        "builtin_static"
+    };
+    let ids: Vec<Value> = merged_plugin_catalog(&state)
         .into_iter()
         .filter_map(|p| p.get("id").cloned())
         .collect();
     let payload = json!({
-        "mode": "builtin_static",
+        "mode": mode,
         "supported": true,
         "embedded_plugins": ids,
         "version": env!("CARGO_PKG_VERSION"),
     });
-    api_ok(json!({ "data": payload, "mode": "builtin_static", "supported": true }))
+    api_ok(json!({ "data": payload, "mode": mode, "supported": true }))
 }
 
 #[derive(Deserialize, Default)]
@@ -4939,6 +6323,7 @@ fn prune_expired_ui_tickets() {
 
 async fn issue_ui_ticket(
     _auth: AdminAuth,
+    State(state): State<AppState>,
     Path(id): Path<String>,
     body: Option<Json<IssueUiTicketReq>>,
 ) -> Response {
@@ -4946,10 +6331,15 @@ async fn issue_ui_ticket(
     if plugin_id.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
-    let Some(manifest) = find_builtin_manifest(&plugin_id) else {
+    let manifest_opt = state
+        .plugin_host
+        .get_running_plugin(&plugin_id)
+        .map(|s| s.manifest)
+        .or_else(|| find_builtin_manifest(&plugin_id));
+    let Some(manifest) = manifest_opt else {
         return api_err(
             StatusCode::NOT_FOUND,
-            format!("未找到内置插件: {plugin_id}"),
+            format!("未找到插件: {plugin_id}"),
         );
     };
     let req = body.map(|b| b.0).unwrap_or_default();
@@ -5001,6 +6391,11 @@ async fn issue_ui_ticket(
         },
     );
 
+    let mode = if state.plugin_installer.host_info().install_enabled {
+        "hybrid_uds"
+    } else {
+        "builtin_static"
+    };
     let entry_url = format!("/api/plugins/{plugin_id}/ui-assets/{entry_path}?ticket={raw_ticket}");
     let mut resp = api_ok(json!({
         "ticket": raw_ticket,
@@ -5012,7 +6407,7 @@ async fn issue_ui_ticket(
         "expires_in": PLUGIN_UI_TICKET_TTL.as_secs(),
         "expires_at": expires_at_dt.to_rfc3339(),
         "ui_entry": ui_entry,
-        "mode": "builtin_static",
+        "mode": mode,
     }));
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
@@ -5365,10 +6760,17 @@ fn render_generic_plugin_sandbox_html(manifest: &Value) -> String {
     )
 }
 
-fn build_sandbox_asset_response(content_type: &'static str, body: String) -> Response {
+fn build_sandbox_bytes_response(content_type: &str, body: Vec<u8>) -> Response {
     let mut resp = (StatusCode::OK, body).into_response();
     let headers = resp.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        headers.insert(CONTENT_TYPE, ct);
+    } else {
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+    }
     headers.insert(
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(PLUGIN_SANDBOX_CSP),
@@ -5380,7 +6782,12 @@ fn build_sandbox_asset_response(content_type: &'static str, body: String) -> Res
     resp
 }
 
-fn serve_builtin_ui_asset_inner(id: &str, raw_filepath: &str, ticket: &str) -> Response {
+async fn serve_plugin_ui_asset_inner(
+    state: &AppState,
+    id: &str,
+    raw_filepath: &str,
+    ticket: &str,
+) -> Response {
     let clean_path = match sanitize_ui_asset_path(raw_filepath) {
         Ok(p) => p,
         Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
@@ -5420,6 +6827,25 @@ fn serve_builtin_ui_asset_inner(id: &str, raw_filepath: &str, ticket: &str) -> R
         }
     }
 
+    // 1. Prefer external UDS plugin UI assets (UDS /v1/ui-assets/* + static_dir fallback)
+    match state
+        .plugin_host
+        .fetch_ui_asset(&plugin_id, &clean_path)
+        .await
+    {
+        Ok(Some((bytes, content_type))) => {
+            let ct = if content_type.trim().is_empty() {
+                mime_for_ui_asset(&clean_path).to_owned()
+            } else {
+                content_type
+            };
+            return build_sandbox_bytes_response(&ct, bytes);
+        }
+        Ok(None) => {}
+        Err(e) => return map_hex_error_response(e),
+    }
+
+    // 2. Fallback to built-in embedded UI assets
     let Some(manifest) = find_builtin_manifest(&plugin_id) else {
         return api_err(
             StatusCode::NOT_FOUND,
@@ -5454,35 +6880,172 @@ fn serve_builtin_ui_asset_inner(id: &str, raw_filepath: &str, ticket: &str) -> R
         }
     };
 
-    build_sandbox_asset_response(mime, body)
+    build_sandbox_bytes_response(mime, body.into_bytes())
 }
 
 async fn serve_ui_asset_root(
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_builtin_ui_asset_inner(&id, "index.html", &q.ticket)
+    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
 }
 
 async fn serve_ui_asset(
+    State(state): State<AppState>,
     Path((id, filepath)): Path<(String, String)>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_builtin_ui_asset_inner(&id, &filepath, &q.ticket)
+    serve_plugin_ui_asset_inner(&state, &id, &filepath, &q.ticket).await
 }
 
 async fn serve_third_party_plugin_asset_root(
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_builtin_ui_asset_inner(&id, "index.html", &q.ticket)
+    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
 }
 
 async fn serve_third_party_plugin_asset(
+    State(state): State<AppState>,
     Path((id, filepath)): Path<(String, String)>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_builtin_ui_asset_inner(&id, &filepath, &q.ticket)
+    serve_plugin_ui_asset_inner(&state, &id, &filepath, &q.ticket).await
+}
+
+fn find_plugin_instance_index(
+    cfg: &HexgateConfig,
+    plugin_id: &str,
+    instance_id: &str,
+) -> Option<usize> {
+    let norm = normalize_plugin_type(plugin_id);
+    let iid = instance_id.trim();
+    if norm.is_empty() || iid.is_empty() {
+        return None;
+    }
+    cfg.plugins
+        .instances
+        .iter()
+        .position(|i| i.id == iid && normalize_plugin_type(&i.plugin_type) == norm)
+        .or_else(|| cfg.plugins.instances.iter().position(|i| i.id == iid))
+        .or_else(|| {
+            cfg.plugins.instances.iter().position(|i| {
+                normalize_plugin_type(&i.plugin_type) == norm && i.name.eq_ignore_ascii_case(iid)
+            })
+        })
+}
+
+fn is_ui_config_secret_key(state: &AppState, key: &str, plugin_id: &str) -> bool {
+    if is_known_plugin_secret_key(key, plugin_id) {
+        return true;
+    }
+    let clean = key
+        .trim()
+        .strip_prefix("extra.")
+        .unwrap_or(key.trim())
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean == "token_obtained_at" || clean == "expires_in" {
+        return false;
+    }
+    if clean.contains("secret")
+        || clean.contains("password")
+        || clean.contains("passwd")
+        || clean.contains("passkey")
+        || clean.contains("token")
+        || clean.contains("sendkey")
+        || clean.contains("send_key")
+        || clean.contains("api_key")
+        || clean.contains("apikey")
+        || clean.contains("api_hash")
+        || clean.contains("private_key")
+        || clean.contains("access_key")
+        || clean.contains("signing_key")
+        || clean == "authorization"
+        || clean == "pwd"
+        || clean == "cookie"
+        || clean == "cookies"
+        || clean.ends_with("_cookie")
+        || clean.ends_with("_cookies")
+    {
+        return true;
+    }
+    if let Some(ext) = state.plugin_host.get_running_plugin(plugin_id)
+        && let Some(fields) = ext
+            .manifest
+            .pointer("/config_schema/fields")
+            .and_then(Value::as_array)
+    {
+        for f in fields {
+            let fkey = f
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_sec = f.get("secret").and_then(Value::as_bool).unwrap_or(false)
+                || f.get("type").and_then(Value::as_str) == Some("password");
+            if is_sec && fkey == clean {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn yaml_value_is_non_empty(v: &serde_yaml_ng::Value) -> bool {
+    match v {
+        serde_yaml_ng::Value::Null => false,
+        serde_yaml_ng::Value::String(s) => !s.trim().is_empty(),
+        serde_yaml_ng::Value::Sequence(seq) => !seq.is_empty(),
+        serde_yaml_ng::Value::Mapping(m) => !m.is_empty(),
+        _ => !yaml_scalar_to_string(v).trim().is_empty(),
+    }
+}
+
+fn mask_plugin_instance_for_ui(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    idx: usize,
+    plugin_id: &str,
+) -> (Value, Vec<String>) {
+    let raw_inst = &cfg.plugins.instances[idx];
+    let mut masked_inst = cfg.masked_for_api().plugins.instances[idx].clone();
+    let mut secret_fields_set = Vec::new();
+
+    if !raw_inst.password.trim().is_empty() {
+        masked_inst.password = "********".into();
+        secret_fields_set.push("password".into());
+    }
+    if !raw_inst.token.trim().is_empty() {
+        masked_inst.token = "********".into();
+        secret_fields_set.push("token".into());
+    }
+    for (k, v) in &raw_inst.extra {
+        if is_ui_config_secret_key(state, k, plugin_id) {
+            if yaml_value_is_non_empty(v) {
+                masked_inst
+                    .extra
+                    .insert(k.clone(), serde_yaml_ng::Value::String("********".into()));
+                secret_fields_set.push(k.clone());
+            } else {
+                masked_inst
+                    .extra
+                    .insert(k.clone(), serde_yaml_ng::Value::String(String::new()));
+            }
+        }
+    }
+
+    let masked_val = serde_json::to_value(&masked_inst).unwrap_or_else(|_| json!({}));
+    (masked_val, secret_fields_set)
+}
+
+fn is_forbidden_ui_bridge_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "enabled" | "host_policy" | "permissions" | "category" | "type" | "plugin_type" | "id"
+    )
 }
 
 async fn get_instance_ui_config(
@@ -5490,16 +7053,29 @@ async fn get_instance_ui_config(
     State(state): State<AppState>,
     Path((plugin_id, instance_id)): Path<(String, String)>,
 ) -> Response {
-    let key = format!("{}:{}", normalize_plugin_type(&plugin_id), instance_id);
-    let data = state
-        .store
-        .get_user_preference("plugin_ui_config", &key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|r| serde_json::from_str::<Value>(&r.value_json).ok())
-        .unwrap_or_else(|| json!({}));
-    api_ok(json!({ "data": data, "config": data }))
+    let norm = normalize_plugin_type(&plugin_id);
+    let iid = instance_id.trim();
+    if norm.is_empty() || iid.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 和实例 ID 不能为空");
+    }
+
+    let cfg = state.config.read().clone();
+    let Some(idx) = find_plugin_instance_index(&cfg, &norm, iid) else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("未找到插件实例: {iid}"),
+        );
+    };
+
+    let (masked, secret_fields_set) = mask_plugin_instance_for_ui(&state, &cfg, idx, &norm);
+    let mut resp = api_ok(json!({
+        "config": masked,
+        "data": masked,
+        "secret_fields_set": secret_fields_set,
+    }));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+    resp
 }
 
 async fn patch_instance_ui_config(
@@ -5508,43 +7084,138 @@ async fn patch_instance_ui_config(
     Path((plugin_id, instance_id)): Path<(String, String)>,
     Json(patch): Json<Value>,
 ) -> Response {
-    if let Some(obj) = patch.as_object() {
-        for k in obj.keys() {
-            let norm = k.trim().to_ascii_lowercase();
-            if matches!(
-                norm.as_str(),
-                "enabled" | "host_policy" | "permissions" | "category" | "type" | "id"
-            ) {
+    let norm = normalize_plugin_type(&plugin_id);
+    let iid = instance_id.trim();
+    if norm.is_empty() || iid.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 和实例 ID 不能为空");
+    }
+
+    let Some(obj) = patch.as_object() else {
+        return api_err(StatusCode::BAD_REQUEST, "请求体必须是 JSON 对象");
+    };
+
+    for k in obj.keys() {
+        if is_forbidden_ui_bridge_key(k) {
+            return api_err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "插件 UI Bridge 禁止修改受保护字段 \"{k}\"（enabled/权限策略/实例标识仅限宿主管理）"
+                ),
+            );
+        }
+    }
+    if let Some(extra_obj) = obj.get("extra").and_then(Value::as_object) {
+        for k in extra_obj.keys() {
+            if is_forbidden_ui_bridge_key(k) {
                 return api_err(
                     StatusCode::FORBIDDEN,
-                    format!("插件 UI Bridge 禁止修改受保护字段 \"{k}\""),
+                    format!("插件 UI Bridge 禁止通过 extra 修改受保护字段 \"{k}\""),
                 );
             }
         }
     }
-    let key = format!("{}:{}", normalize_plugin_type(&plugin_id), instance_id);
-    let mut current: BTreeMap<String, Value> = state
-        .store
-        .get_user_preference("plugin_ui_config", &key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|r| serde_json::from_str(&r.value_json).ok())
-        .unwrap_or_default();
-    if let Some(obj) = patch.as_object() {
-        for (k, v) in obj {
-            current.insert(k.clone(), v.clone());
+
+    let old_cfg = state.config.read().clone();
+    let Some(idx) = find_plugin_instance_index(&old_cfg, &norm, iid) else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("未找到插件实例: {iid}"),
+        );
+    };
+
+    let mut next = old_cfg.clone();
+    {
+        let target = &mut next.plugins.instances[idx];
+        if let Some(v) = obj.get("name").and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                target.name = trimmed.to_owned();
+            }
+        }
+        if let Some(v) = obj.get("base_url").and_then(Value::as_str) {
+            target.base_url = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("root_path").and_then(Value::as_str) {
+            target.root_path = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("username").and_then(Value::as_str) {
+            target.username = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("stream_mode").and_then(Value::as_str) {
+            target.stream_mode = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("insecure_tls").and_then(Value::as_bool) {
+            target.insecure_tls = v;
+        }
+        if let Some(v) = obj.get("password").and_then(Value::as_str) {
+            if v == "__CLEAR__" {
+                target.password.clear();
+            } else if !v.is_empty() && !is_secret_mask_sentinel(v) {
+                target.password = v.to_owned();
+            }
+        }
+        if let Some(v) = obj.get("token").and_then(Value::as_str) {
+            if v == "__CLEAR__" {
+                target.token.clear();
+            } else if !v.is_empty() && !is_secret_mask_sentinel(v) {
+                target.token = v.to_owned();
+            }
+        }
+        if let Some(extra_obj) = obj.get("extra").and_then(Value::as_object) {
+            for (k, v) in extra_obj {
+                if is_ui_config_secret_key(&state, k, &norm) {
+                    if let Some(s) = v.as_str() {
+                        if s == "__CLEAR__" {
+                            target.extra.remove(k);
+                            continue;
+                        }
+                        if s.is_empty() || is_secret_mask_sentinel(s) {
+                            continue;
+                        }
+                    } else if v.is_null() {
+                        continue;
+                    }
+                }
+                if v.is_null() {
+                    target.extra.remove(k);
+                } else if let Ok(yv) = serde_yaml_ng::to_value(v) {
+                    target.extra.insert(k.clone(), yv);
+                }
+            }
         }
     }
-    let val = serde_json::to_value(&current).unwrap_or_else(|_| json!({}));
-    match state
-        .store
-        .put_user_preference("plugin_ui_config", &key, &val.to_string())
-        .await
-    {
-        Ok(()) => api_ok(json!({ "saved": true, "data": val, "config": val })),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+
+    if let Err(e) = state.persist_config(None, next.clone()) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    state.after_config_saved(&old_cfg, &next).await;
+
+    let updated_inst = &next.plugins.instances[idx];
+    if updated_inst.enabled
+        && let Some((client, _)) = state.plugin_host.get_client(&norm)
+    {
+        let cfg_json =
+            build_remote_instance_config_json(&state, updated_inst, &updated_inst.id, &norm);
+        let _ = client.upsert_instance(&updated_inst.id, &cfg_json).await;
+    }
+
+    let (masked, secret_fields_set) = mask_plugin_instance_for_ui(&state, &next, idx, &norm);
+    state.emit_topic_event(
+        "config",
+        json!({
+            "scope": "plugin_ui_config",
+            "plugin_id": norm,
+            "instance_id": updated_inst.id,
+        }),
+    );
+
+    api_ok(json!({
+        "ok": true,
+        "saved": true,
+        "config": masked,
+        "data": masked,
+        "secret_fields_set": secret_fields_set,
+    }))
 }
 
 #[cfg(test)]
@@ -5965,15 +7636,21 @@ mod tests {
     async fn packages_readiness_and_action_parity_for_tg_pt_115_and_dian115() {
         let (_dir, state, app, tok) = test_app_and_token().await;
 
-        // 1. Plugin packages readiness: all built-in plugins ready & running with builtin_static host
+        // 1. Plugin packages readiness: all built-in plugins ready & running with real host mode
         let (st_pkg, _, body_pkg) = send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
         assert_eq!(st_pkg, StatusCode::OK);
         let pkg_json: Value = serde_json::from_str(&body_pkg).unwrap();
-        assert_eq!(pkg_json["host"]["mode"], "builtin_static");
+        let expected_mode = if state.plugin_installer.host_info().install_enabled {
+            "hybrid_uds"
+        } else {
+            "builtin_static"
+        };
+        assert_eq!(pkg_json["host"]["mode"], expected_mode);
         let pkgs = pkg_json["packages"].as_array().unwrap();
         assert!(pkgs.len() >= 14, "expected >= 14 builtin packages, got {}", pkgs.len());
         for p in pkgs {
-            assert_eq!(p["host"], "builtin_static");
+            assert_eq!(p["host"], expected_mode);
+            assert_eq!(p["source"], "builtin");
             assert_eq!(p["running"], true);
             assert_eq!(p["ready"], true);
             assert_eq!(p["installed"], true);
@@ -6227,5 +7904,918 @@ mod tests {
             serde_json::from_str::<Value>(&body_pk).unwrap()["data"]["found"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn tg_manifest_exposes_all_go_fields_presets_and_omits_settings_schema() {
+        let (_dir, _state, app, tok) = test_app_and_token().await;
+
+        let (st, _, body) = send_req(&app, "GET", "/api/plugins", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        let val: Value = serde_json::from_str(&body).unwrap();
+        let plugins = val["plugins"].as_array().unwrap();
+
+        let tg = plugins
+            .iter()
+            .find(|p| p["id"] == "tg")
+            .expect("tg descriptor must be present");
+
+        // Drawer double-render fix: `tg` must NOT have `settings_schema` on descriptor or manifest
+        assert!(
+            tg.get("settings_schema").is_none(),
+            "tg descriptor must omit settings_schema"
+        );
+        assert!(
+            tg["manifest"].get("settings_schema").is_none(),
+            "tg manifest must omit settings_schema"
+        );
+
+        // Other built-ins still retain `settings_schema`
+        let webdav = plugins
+            .iter()
+            .find(|p| p["id"] == "webdav")
+            .expect("webdav descriptor must be present");
+        assert!(webdav["manifest"].get("settings_schema").is_some());
+
+        // Verify all Go TG fields + 3 channel presets
+        let fields = tg["manifest"]["config_schema"]["fields"]
+            .as_array()
+            .expect("tg config_schema.fields");
+        assert!(
+            fields.len() >= 16,
+            "expected at least 16 TG fields, got {}",
+            fields.len()
+        );
+        let expected_keys = [
+            "channels",
+            "fetch_mode",
+            "cloud_types",
+            "enable_history_index",
+            "search_pages",
+            "enable_global_search",
+            "enable_realtime_monitor",
+            "realtime_scope",
+            "history_backfill_pages",
+            "history_sync_interval_sec",
+            "concurrency",
+            "api_id",
+            "api_hash",
+            "token",
+            "base_url",
+            "proxy_url",
+            "timeout_sec",
+        ];
+        for key in expected_keys {
+            assert!(
+                fields.iter().any(|f| f["key"] == key),
+                "tg manifest missing field {key}"
+            );
+        }
+
+        let channels_field = fields.iter().find(|f| f["key"] == "channels").unwrap();
+        let presets = channels_field["presets"].as_array().expect("channels presets");
+        assert_eq!(presets.len(), 3);
+        assert!(channels_field["default"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Lsp115"));
+
+        let api_hash_field = fields.iter().find(|f| f["key"] == "api_hash").unwrap();
+        assert_eq!(api_hash_field["type"], "text");
+
+        let actions = tg["manifest"]["actions"].as_array().unwrap();
+        assert!(actions.iter().any(|a| a["id"] == "submit_2fa"));
+        assert!(actions.iter().any(|a| a["id"] == "list_channels"));
+        assert!(actions.iter().any(|a| a["id"] == "start_backfill"));
+        assert!(actions.iter().any(|a| a["id"] == "stop_backfill"));
+    }
+
+    #[tokio::test]
+    async fn tg_qr_login_validation_masked_secret_hydration_and_submit_2fa() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        // 1. Seed a saved TG instance with real api_id, api_hash, token + global system proxy
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.system.proxy = "http://127.0.0.1:7890".into();
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "channels".into(),
+                serde_yaml_ng::Value::String("Lsp115".into()),
+            );
+            extra.insert(
+                "api_id".into(),
+                serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(246810)),
+            );
+            extra.insert(
+                "api_hash".into(),
+                serde_yaml_ng::Value::String("deadbeef0123456789abcdef01234567".into()),
+            );
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "tg-saved".into(),
+                name: "Saved TG".into(),
+                category: "source".into(),
+                plugin_type: "tg".into(),
+                enabled: false,
+                token: "saved_session_token_b64".into(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // 2. Unit-verify `hydrate_tg_credentials` resolves masked api_hash/token & preserves explicit direct
+        let (hid, hhash, htok, hproxy) = hydrate_tg_credentials(
+            &state,
+            &json!({
+                "params": {
+                    "api_id": 246810,
+                    "api_hash": "********",
+                    "token": "********",
+                    "proxy_url": ""
+                }
+            }),
+        );
+        assert_eq!(hid, 246810);
+        assert_eq!(hhash, "deadbeef0123456789abcdef01234567");
+        assert_eq!(htok, "saved_session_token_b64");
+        assert_eq!(hproxy, "http://127.0.0.1:7890");
+
+        let (_, hhash2, _, hproxy_direct) = hydrate_tg_credentials(
+            &state,
+            &json!({
+                "params": {
+                    "instance_id": "tg-saved",
+                    "api_hash": "",
+                    "proxy_url": "direct"
+                }
+            }),
+        );
+        assert_eq!(hhash2, "deadbeef0123456789abcdef01234567");
+        assert_eq!(hproxy_direct, "direct");
+
+        // 3. HTTP POST /api/plugins/tg/auth/qr_login/start validation: missing api_id/api_hash -> 400
+        let (st_empty, _, body_empty) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/auth/qr_login/start",
+            Some(&tok),
+            Some(json!({ "params": { "api_id": 0, "api_hash": "" } })),
+        )
+        .await;
+        assert_eq!(st_empty, StatusCode::BAD_REQUEST, "body={body_empty}");
+        assert!(body_empty.contains("API ID"));
+
+        // 4. Masked api_hash hydrates from saved TG instance -> advances past api_hash check to proxy validation -> 400 invalid proxy (not missing api_hash!)
+        let (st_masked, _, body_masked) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/auth/qr_login/start",
+            Some(&tok),
+            Some(json!({
+                "params": {
+                    "api_id": 246810,
+                    "api_hash": "********",
+                    "proxy_url": "not-a-valid-proxy-scheme"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_masked, StatusCode::BAD_REQUEST, "body={body_masked}");
+        assert!(
+            !body_masked.contains("API ID"),
+            "masked api_hash should have hydrated before proxy validation: {body_masked}"
+        );
+
+        // 5. Poll unknown qr_login session returns expired status cleanly
+        let (st_poll, _, body_poll) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/tg/auth/qr_login/status?session_id=nonexistent_sid",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "body={body_poll}");
+        let poll_json: Value = serde_json::from_str(&body_poll).unwrap();
+        assert_eq!(poll_json["status"], "expired");
+
+        // 6. POST /api/plugins/tg/actions/submit_2fa handles empty params (400) and unknown session (404)
+        let (st_2fa_bad, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/actions/submit_2fa",
+            Some(&tok),
+            Some(json!({ "params": { "session_id": "", "password": "" } })),
+        )
+        .await;
+        assert_eq!(st_2fa_bad, StatusCode::BAD_REQUEST);
+
+        let (st_2fa_nf, _, body_2fa_nf) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/actions/submit_2fa",
+            Some(&tok),
+            Some(json!({ "params": { "session_id": "unknown-session-id", "password": "secret-2fa" } })),
+        )
+        .await;
+        assert_eq!(st_2fa_nf, StatusCode::NOT_FOUND, "body={body_2fa_nf}");
+
+        // 7. Plugin-level pre-save list_channels with no saved TG instance & no creds returns 400
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.plugins.instances.clear();
+            state.persist_config(None, cfg).unwrap();
+        }
+        let (st_lc, _, body_lc) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/actions/list_channels",
+            Some(&tok),
+            Some(json!({ "params": {} })),
+        )
+        .await;
+        assert_eq!(st_lc, StatusCode::BAD_REQUEST, "body={body_lc}");
+        assert!(body_lc.contains("api_id"));
+    }
+
+    #[tokio::test]
+    async fn tg_instance_actions_reuse_live_source_and_match_frontend_history_schema() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let (tg_mock, _) = spawn_mock_http(|_m, path, _b| {
+            if path.contains("livechan") {
+                let html = r#"<html><body>
+                <div class="tgme_widget_message_wrap">
+                  <div class="tgme_widget_message" data-post="livechan/501">
+                    <div class="tgme_widget_message_text">片名：三体 4K<br/>https://115cdn.com/s/sw77777?password=wxyz</div>
+                    <time datetime="2026-12-22T10:00:00+00:00"></time>
+                  </div>
+                </div>
+                </body></html>"#;
+                (200, "text/html; charset=utf-8", html.to_owned())
+            } else {
+                (404, "text/plain", "not found".into())
+            }
+        })
+        .await;
+
+        {
+            let mut cfg = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "channels".into(),
+                serde_yaml_ng::Value::String("livechan".into()),
+            );
+            extra.insert(
+                "enable_history_index".into(),
+                serde_yaml_ng::Value::Bool(true),
+            );
+            extra.insert(
+                "history_backfill_pages".into(),
+                serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(15)),
+            );
+            extra.insert(
+                "history_sync_interval_sec".into(),
+                serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(0)),
+            );
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "tg-live".into(),
+                name: "TG Live".into(),
+                category: "source".into(),
+                plugin_type: "tg".into(),
+                enabled: true,
+                base_url: tg_mock.clone(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        let live_before = state
+            .get_live_tg_source("tg-live")
+            .expect("live TG source must be registered in state.tg_sources");
+
+        // 1. history_status returns exact frontend HistoryStatusPayload schema
+        let (st_hs, _, body_hs) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/instances/tg-live/actions/history_status",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_hs, StatusCode::OK, "body={body_hs}");
+        let hs: Value = serde_json::from_str(&body_hs).unwrap();
+        assert_eq!(hs["ok"], true);
+        let data = &hs["data"];
+        assert_eq!(data["enabled"], true);
+        assert_eq!(data["default_backfill_pages"], 15);
+        assert_eq!(data["configured_channels"], 1);
+        assert!(data["stats"].is_object());
+        assert!(data["backfill"].is_object());
+        assert!(data["realtime"].is_object());
+        assert!(data["sync"].is_object());
+
+        // 2. start_backfill with flat JSON body runs asynchronously on the live source
+        let (st_bf, _, body_bf) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/instances/tg-live/actions/start_backfill",
+            Some(&tok),
+            Some(json!({ "max_pages": 1, "reset": false })),
+        )
+        .await;
+        assert_eq!(st_bf, StatusCode::OK, "body={body_bf}");
+        let bf: Value = serde_json::from_str(&body_bf).unwrap();
+        assert_eq!(bf["ok"], true);
+        assert_eq!(bf["data"]["started"], true);
+        assert_eq!(bf["data"]["backfill"]["max_pages_per_channel"], 1);
+        assert_eq!(bf["data"]["backfill"]["total_channels"], 1);
+
+        // 3. stop_backfill with flat JSON body succeeds on the exact same live Arc<TgChannelSource>
+        let (st_stop, _, body_stop) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/tg/instances/tg-live/actions/stop_backfill",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_stop, StatusCode::OK, "body={body_stop}");
+        let stop_val: Value = serde_json::from_str(&body_stop).unwrap();
+        assert_eq!(stop_val["ok"], true);
+        assert!(stop_val["data"]["backfill"].is_object());
+
+        let live_after = state
+            .get_live_tg_source("tg-live")
+            .expect("live TG source must remain registered");
+        assert!(
+            Arc::ptr_eq(&live_before, &live_after),
+            "TG instance actions must reuse the long-lived Arc<TgChannelSource> in state.tg_sources"
+        );
+
+        state.shutdown_runtime_plugins().await;
+    }
+
+    #[tokio::test]
+    async fn packages_host_metadata_inspect_url_and_multipart_upload_validation() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        // 1. GET /api/plugins/packages exposes real host metadata & package fields
+        let (st_pkg, _, body_pkg) =
+            send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        assert_eq!(st_pkg, StatusCode::OK, "body={body_pkg}");
+        let pkg_val: Value = serde_json::from_str(&body_pkg).unwrap();
+        let host = &pkg_val["host"];
+        assert_eq!(host["os"], crate::pluginhost::host_os());
+        assert_eq!(host["arch"], crate::pluginhost::host_arch());
+        assert_eq!(host["platform"], crate::pluginhost::host_platform());
+        assert!(host["install_enabled"].is_boolean());
+        assert!(!host["install_root"].as_str().unwrap_or("").is_empty());
+
+        let pkgs = pkg_val["packages"].as_array().unwrap();
+        assert!(pkgs.len() >= 14);
+        let first = &pkgs[0];
+        for key in [
+            "id",
+            "category",
+            "display_name",
+            "name",
+            "version",
+            "api_version",
+            "source",
+            "running",
+            "ready",
+            "removable",
+            "has_builtin_fallback",
+            "binary_path",
+            "manifest",
+        ] {
+            assert!(first.get(key).is_some(), "package view missing key {key}");
+        }
+
+        // 2. POST /api/plugins/packages/inspect-url against local mock hexgate.plugin.v1 manifest
+        let host_plat = crate::pluginhost::host_platform();
+        let manifest_body = json!({
+            "schema": crate::pluginhost::PLUGIN_PACKAGE_SCHEMA_V1,
+            "id": "demo-ext",
+            "category": "source",
+            "display_name": "Demo External Source",
+            "version": "1.4.2",
+            "api_version": "vfs.v1",
+            "description": "Test external manifest",
+            "artifacts": {
+                host_plat.clone(): {
+                    "url": "./hexgate-source-demo-ext.tar.gz",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "size": 1024
+                }
+            }
+        })
+        .to_string();
+        let (mock_base, _) = spawn_mock_http(move |_m, path, _b| {
+            if path == "/manifest.json" {
+                (200, "application/json", manifest_body.clone())
+            } else {
+                (404, "text/plain", "not found".into())
+            }
+        })
+        .await;
+
+        let (st_insp, _, body_insp) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/inspect-url",
+            Some(&tok),
+            Some(json!({
+                "url": format!("{mock_base}/manifest.json"),
+                "use_proxy": false
+            })),
+        )
+        .await;
+        assert_eq!(st_insp, StatusCode::OK, "inspect-url body={body_insp}");
+        let insp_val: Value = serde_json::from_str(&body_insp).unwrap();
+        assert_eq!(insp_val["kind"], "manifest");
+        assert_eq!(insp_val["platform_supported"], true);
+        assert_eq!(insp_val["host_platform"], host_plat);
+        assert_eq!(insp_val["manifest"]["id"], "demo-ext");
+        assert_eq!(insp_val["manifest"]["version"], "1.4.2");
+        assert!(insp_val["matched_artifact"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/hexgate-source-demo-ext.tar.gz"));
+
+        // 3. POST /api/plugins/packages/install/upload rejects non-executable file cleanly with 400 (never 413/501)
+        let boundary = "----HexgateTestBoundary789";
+        let multipart_body = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"not-a-binary.txt\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\
+             plain text definitely not an ELF or Mach-O executable\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"allow_overwrite\"\r\n\r\n\
+             false\r\n\
+             --{boundary}--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/plugins/packages/install/upload")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(multipart_body))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let st_up = resp.status();
+        let up_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let up_text = String::from_utf8_lossy(&up_bytes);
+        if state.plugin_installer.host_info().install_enabled {
+            assert_eq!(
+                st_up,
+                StatusCode::BAD_REQUEST,
+                "invalid binary upload should return 400, got {st_up}: {up_text}"
+            );
+        } else {
+            assert_eq!(st_up, StatusCode::FORBIDDEN);
+        }
+        assert_ne!(st_up, StatusCode::NOT_IMPLEMENTED);
+        assert_ne!(st_up, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn instance_ui_config_reads_updates_masks_secrets_and_rejects_nested_forbidden_keys() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        // 1. Unknown instance returns 404
+        let (st_nf, _, _) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/dian115/instances/does-not-exist/ui-config",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_nf, StatusCode::NOT_FOUND);
+
+        // 2. Seed real plugin instance in state.config with secrets
+        {
+            let mut cfg = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "api_key".into(),
+                serde_yaml_ng::Value::String("super-secret-api-key".into()),
+            );
+            extra.insert(
+                "daily_point_budget".into(),
+                serde_yaml_ng::Value::Number(serde_yaml_ng::Number::from(30)),
+            );
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "d115-ui".into(),
+                name: "Dian115 UI".into(),
+                category: "source".into(),
+                plugin_type: "dian115".into(),
+                enabled: true,
+                base_url: "https://m.dian115.com".into(),
+                username: "user@example.com".into(),
+                password: "real-login-pass".into(),
+                token: "real-portal-token".into(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // 3. GET masks secrets, returns secret_fields_set, and never leaks plaintext
+        let (st_get, hdr_get, body_get) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/dian115/instances/d115-ui/ui-config",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK, "body={body_get}");
+        assert_eq!(hdr_get.get(CACHE_CONTROL).unwrap(), "no-store, private");
+        assert!(!body_get.contains("real-login-pass"));
+        assert!(!body_get.contains("real-portal-token"));
+        assert!(!body_get.contains("super-secret-api-key"));
+        let get_val: Value = serde_json::from_str(&body_get).unwrap();
+        assert_eq!(get_val["config"]["password"], "********");
+        assert_eq!(get_val["config"]["token"], "********");
+        assert_eq!(get_val["config"]["extra"]["api_key"], "********");
+        assert_eq!(get_val["config"]["extra"]["daily_point_budget"], 30);
+        let secret_set: Vec<&str> = get_val["secret_fields_set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(secret_set.contains(&"password"));
+        assert!(secret_set.contains(&"token"));
+        assert!(secret_set.contains(&"api_key"));
+
+        // 4. PATCH rejects top-level AND nested extra forbidden keys with 403
+        for bad_patch in [
+            json!({ "enabled": false }),
+            json!({ "permissions": ["all"] }),
+            json!({ "host_policy": { "max_concurrent": 99 } }),
+            json!({ "extra": { "permissions": ["admin"] } }),
+            json!({ "extra": { "host_policy": { "api_qps": 999 } } }),
+            json!({ "extra": { "enabled": false } }),
+        ] {
+            let (st_f, _, body_f) = send_req(
+                &app,
+                "PATCH",
+                "/api/plugins/dian115/instances/d115-ui/ui-config",
+                Some(&tok),
+                Some(bad_patch.clone()),
+            )
+            .await;
+            assert_eq!(
+                st_f,
+                StatusCode::FORBIDDEN,
+                "expected 403 for {bad_patch}, got {st_f}: {body_f}"
+            );
+        }
+
+        // 5. Valid PATCH updates safe fields in real config.yaml while preserving masked secrets
+        let (st_patch, _, body_patch) = send_req(
+            &app,
+            "PATCH",
+            "/api/plugins/dian115/instances/d115-ui/ui-config",
+            Some(&tok),
+            Some(json!({
+                "name": "Dian115 Updated",
+                "password": "********",
+                "token": "",
+                "extra": {
+                    "api_key": "********",
+                    "daily_point_budget": 50
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK, "body={body_patch}");
+        assert!(!body_patch.contains("real-login-pass"));
+        assert!(!body_patch.contains("super-secret-api-key"));
+        let patch_val: Value = serde_json::from_str(&body_patch).unwrap();
+        assert_eq!(patch_val["saved"], true);
+        assert_eq!(patch_val["config"]["name"], "Dian115 Updated");
+        assert_eq!(patch_val["config"]["extra"]["daily_point_budget"], 50);
+
+        let updated = state
+            .config
+            .read()
+            .plugins
+            .instances
+            .iter()
+            .find(|i| i.id == "d115-ui")
+            .unwrap()
+            .clone();
+        assert_eq!(updated.name, "Dian115 Updated");
+        assert_eq!(updated.password, "real-login-pass");
+        assert_eq!(updated.token, "real-portal-token");
+        assert_eq!(extra_str(&updated, "api_key"), "super-secret-api-key");
+        assert_eq!(extra_u64(&updated, "daily_point_budget", 0), 50);
+    }
+
+    #[tokio::test]
+    async fn pt_custom_script_driver_wired_into_connectivity_test() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let (mock_base, _) = spawn_mock_http(|_m, path, _b| {
+            if path == "/api/latest" {
+                (
+                    200,
+                    "application/json",
+                    json!([
+                        { "id": "t1", "title": "Dune.2021.2160p.WEB-DL", "size": 123456 }
+                    ])
+                    .to_string(),
+                )
+            } else {
+                (404, "text/plain", "not found".into())
+            }
+        })
+        .await;
+
+        let pkg_json = json!({
+            "format_version": 1,
+            "id": "mock_custom_pt",
+            "name": "Mock Custom PT",
+            "version": "1.0.0",
+            "domains": ["127.0.0.1"],
+            "operations": ["latest", "search"],
+            "script": "function latest(ctx) { var r = http_get(ctx.base_url + '/api/latest'); var arr = json_parse(r.body); return arr.map(function(x){ return { torrent_id: x.id, title: x.title, size_bytes: x.size }; }); } function search(ctx) { return latest(ctx); }"
+        })
+        .to_string();
+
+        let (st, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances/test",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-custom-test",
+                "name": "Custom PT Test",
+                "plugin_type": "pt",
+                "enabled": true,
+                "base_url": mock_base,
+                "extra": {
+                    "site_id": "mock_custom_pt",
+                    "driver": ptcatalog::DRIVER_CUSTOM_SCRIPT,
+                    "custom_adapter_json": pkg_json
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "custom_script PT test failed: {body}");
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["ok"], true);
+        let _ = state;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_uds_plugin_merges_catalog_packages_and_forwards_routes() {
+        use tokio::net::UnixListener;
+
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let sock_path = dir.path().join("mock_ext_src.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (ct, body) = if first_line.starts_with("GET /v1/health") {
+                        (
+                            "application/json",
+                            json!({
+                                "status": "ok",
+                                "plugin_id": "mockext",
+                                "api_version": "vfs.v1",
+                                "boot_id": "boot-mockext-1"
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/manifest") {
+                        (
+                            "application/json",
+                            json!({
+                                "id": "mockext",
+                                "category": "source",
+                                "display_name": "Mock External Source",
+                                "version": "2.1.0",
+                                "api_version": "vfs.v1",
+                                "description": "External UDS source",
+                                "ui_entry": {
+                                    "enabled": true,
+                                    "entry_path": "index.html"
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /v1/form-options") {
+                        (
+                            "application/json",
+                            json!({
+                                "ok": true,
+                                "field_key": "region",
+                                "options": [{ "value": "us", "label": "US" }]
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /v1/auth/qr_demo/start") {
+                        (
+                            "application/json",
+                            json!({
+                                "session_id": "ext-sid-1",
+                                "status": "pending",
+                                "qrcode_url": "https://example.com/qr"
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/auth/qr_demo/status") {
+                        (
+                            "application/json",
+                            json!({
+                                "session_id": "ext-sid-1",
+                                "status": "completed"
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("POST /v1/actions/ping") {
+                        (
+                            "application/json",
+                            json!({ "ok": true, "message": "pong-from-uds" }).to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/ui-assets/index.html") {
+                        ("text/html; charset=utf-8", "<h1>MockExt UI</h1>".to_owned())
+                    } else {
+                        ("application/json", json!({ "ok": true }).to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        state
+            .plugin_host
+            .attach_socket("mockext", &sock_path)
+            .await
+            .expect("attach mock UDS socket");
+
+        // 1. GET /api/plugins?category=source includes mockext with source="external"
+        let (st_list, _, body_list) =
+            send_req(&app, "GET", "/api/plugins?category=source", Some(&tok), None).await;
+        assert_eq!(st_list, StatusCode::OK, "body={body_list}");
+        let list_val: Value = serde_json::from_str(&body_list).unwrap();
+        let ext_desc = list_val["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "mockext")
+            .expect("mockext must appear in GET /api/plugins?category=source");
+        assert_eq!(ext_desc["source"], "external");
+        assert_eq!(ext_desc["version"], "2.1.0");
+        assert_eq!(ext_desc["running"], true);
+        assert_eq!(ext_desc["ready"], true);
+
+        // Category filter excludes mockext from storage list
+        let (st_st, _, body_st) =
+            send_req(&app, "GET", "/api/plugins?category=storage", Some(&tok), None).await;
+        assert_eq!(st_st, StatusCode::OK);
+        let st_val: Value = serde_json::from_str(&body_st).unwrap();
+        assert!(
+            !st_val["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == "mockext")
+        );
+
+        // 2. GET /api/plugins/packages includes mockext
+        let (st_pk, _, body_pk) =
+            send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        assert_eq!(st_pk, StatusCode::OK);
+        let pk_val: Value = serde_json::from_str(&body_pk).unwrap();
+        let ext_pkg = pk_val["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "mockext")
+            .expect("mockext must appear in GET /api/plugins/packages");
+        assert_eq!(ext_pkg["source"], "socket");
+        assert_eq!(ext_pkg["running"], true);
+        assert_eq!(ext_pkg["version"], "2.1.0");
+
+        // 3. POST /api/plugins/mockext/form-options forwards over UDS
+        let (st_fo, _, body_fo) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/mockext/form-options",
+            Some(&tok),
+            Some(json!({ "field_key": "region" })),
+        )
+        .await;
+        assert_eq!(st_fo, StatusCode::OK, "body={body_fo}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_fo).unwrap()["options"][0]["value"],
+            "us"
+        );
+
+        // 4. Auth start/poll & plugin action forward over UDS
+        let (st_as, _, body_as) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/mockext/auth/qr_demo/start",
+            Some(&tok),
+            Some(json!({ "params": {} })),
+        )
+        .await;
+        assert_eq!(st_as, StatusCode::OK, "body={body_as}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_as).unwrap()["session_id"],
+            "ext-sid-1"
+        );
+
+        let (st_ap, _, body_ap) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/mockext/auth/qr_demo/status?session_id=ext-sid-1",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_ap, StatusCode::OK, "body={body_ap}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_ap).unwrap()["status"],
+            "completed"
+        );
+
+        let (st_act, _, body_act) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/mockext/actions/ping",
+            Some(&tok),
+            Some(json!({ "params": {} })),
+        )
+        .await;
+        assert_eq!(st_act, StatusCode::OK, "body={body_act}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_act).unwrap()["message"],
+            "pong-from-uds"
+        );
+
+        // 5. Connectivity test forwards over UDS
+        let (st_tst, _, body_tst) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/mockext/instances/test",
+            Some(&tok),
+            Some(json!({ "name": "ExtInst", "plugin_type": "mockext" })),
+        )
+        .await;
+        assert_eq!(st_tst, StatusCode::OK, "body={body_tst}");
+        assert_eq!(serde_json::from_str::<Value>(&body_tst).unwrap()["ok"], true);
+
+        // 6. UI ticket + UDS UI asset serves with strict sandbox CSP
+        let (st_tk, _, body_tk) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/mockext/ui-ticket",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_tk, StatusCode::OK, "body={body_tk}");
+        let entry_url = serde_json::from_str::<Value>(&body_tk).unwrap()["entry_url"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st_ui, hdr_ui, body_ui) = send_req(&app, "GET", &entry_url, None, None).await;
+        assert_eq!(st_ui, StatusCode::OK, "body={body_ui}");
+        assert_eq!(body_ui, "<h1>MockExt UI</h1>");
+        assert!(hdr_ui
+            .get(CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("connect-src 'none'"));
+
+        state.shutdown_runtime_plugins().await;
     }
 }

@@ -22,7 +22,7 @@ rust-version = "1.94"
 [workspace.dependencies]
 # Core async & web stack (aligned with Lux)
 tokio = { version = "1", features = ["full"] }
-axum = { version = "0.8", features = ["ws", "macros"] }
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["cors", "compression-gzip", "trace", "fs"] }
 reqwest = { version = "0.12", default-features = false, features = [
@@ -51,6 +51,17 @@ url = "2"
 urlencoding = "2"
 regex = "1"
 quick-xml = "0.38"
+
+# Wave 14: JS PT adapter sandbox, HTML CSS selector, TG MTProto, plugin package archives
+boa_engine = { version = "0.22", default-features = false }
+scraper = "0.29"
+grammers-client = { version = "0.12", default-features = false, features = ["proxy"] }
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-tl-types = "0.12"
+grammers-crypto = "0.12"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # Crypto & hashing (for 115 m115 / ec115 / OSS HMAC-SHA1 / JWT / password)
 aes = "0.8"

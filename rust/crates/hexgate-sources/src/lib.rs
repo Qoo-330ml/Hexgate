@@ -10,6 +10,7 @@ pub mod ptadapter;
 pub mod ptcatalog;
 pub mod tg;
 pub mod tg_index;
+pub mod tg_mtproto;
 
 use async_trait::async_trait;
 use hexgate_core::{HexError, Result};
@@ -338,8 +339,23 @@ pub use ptadapter::{
     AdapterProfile, AI_GUIDE_MARKDOWN,
 };
 pub use ptcatalog::SitePreset;
-pub use tg::{extract_cloud_and_magnet_links, TgChannelConfig, TgChannelSource};
+pub use tg::{
+    classify_tg_link, extract_cloud_and_magnet_links, extract_proximity_receive_code,
+    extract_tg_html_candidates, parse_tg_channel_html_page, BackfillSnapshot, SyncLatestStatus,
+    TgBackfillSnapshot, TgChannelConfig, TgChannelPage, TgChannelSource, TgMtprotoOptions,
+    TgRealtimeEventSummary, TgRealtimeMonitor, TgRealtimeSnapshot, TgSyncLatestStatus,
+};
 pub use tg_index::{
-    preset_channel_groups, TgChannelCursor, TgCursorUpdate, TgFeedRingBuffer, TgHistoryIndex,
-    TgHistorySearchOptions, TgHistoryStats, TgIndexStore,
+    extract_tg_subtitle_header, is_tg_synopsis_only_match, normalize_channel_key,
+    preset_channel_groups, score_tg_search_item, TgChannelCursor, TgCursorUpdate,
+    TgFeedRingBuffer, TgHistoryIndex, TgHistorySearchOptions, TgHistoryStats, TgIndexStore,
+};
+pub use tg_mtproto::{
+    decode_session_token, encode_session_token, invoke_with_retry, is_mtproto_server_5xx,
+    normalize_tg_proxy_url, parse_channel_target_list, parse_channel_targets,
+    parse_mtproto_message, parse_mtproto_messages, parse_single_channel_target,
+    retry_delay_for_invocation_error, HexgateMtprotoRetryPolicy, JoinedTgChannel, MtprotoManager,
+    NormalizedTgProxy, PrimedChannelsReport, ResolvedTgPeer, SerializableMemorySession,
+    TgChannelKind, TgChannelTarget, TgGlobalSearchHit, TgMtprotoPageResult, TgQrAuthManager,
+    TgQrAuthResponse, TgQrAuthResult, TgQrAuthStartParams,
 };

@@ -68,9 +68,9 @@ use hexgate_services::{
     SegmentItemMeta,
 };
 use hexgate_sources::{
-    dian115_scheduled_actions, fetch_pt_rss_feed, AddTorrentOptions, Dian115Source,
-    DownloaderClient, PtSource, PtSourceConfig, ResourceSource, SearchQuery, SourceActionResponse,
-    SourceItem,
+    dian115_scheduled_actions, fetch_pt_rss_feed, ptadapter::parse_package_json,
+    ptcatalog::DRIVER_CUSTOM_SCRIPT, AddTorrentOptions, Dian115Source, DownloaderClient, PtSource,
+    PtSourceConfig, ResourceSource, SearchQuery, SourceActionResponse, SourceItem,
 };
 use hexgate_strm::{
     load_baseline_snapshot_with_meta, resolve_account_key, resolve_strm_output_path,
@@ -2357,6 +2357,7 @@ fn plugin_extra_i64(inst: &PluginInstanceConfig, key: &str, default: i64) -> i64
 }
 
 fn build_pt_source_from_instance(
+    state: &AppState,
     inst: &PluginInstanceConfig,
     state_dir: &Path,
     global_proxy: Option<&str>,
@@ -2405,7 +2406,7 @@ fn build_pt_source_from_instance(
             extra_str("auto_rss_url")
         }
     };
-    let cfg = PtSourceConfig {
+    let mut cfg = PtSourceConfig {
         id: id.to_owned(),
         site_id: {
             let s = extra_str("site_id");
@@ -2425,7 +2426,39 @@ fn build_pt_source_from_instance(
         state_dir: Some(state_dir.to_path_buf()),
         site_config_yaml: extra_str("site_config_yaml"),
     };
-    PtSource::from_config(cfg).ok()
+    let cached_custom = state.load_custom_pt_adapter(&cfg.site_id);
+    if cfg.driver.trim().is_empty() && cached_custom.is_some() {
+        cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
+    }
+    if cfg.driver.eq_ignore_ascii_case(DRIVER_CUSTOM_SCRIPT) {
+        let inline_json = extra_str("custom_adapter_json");
+        let (custom_pkg, custom_settings) = if !inline_json.is_empty() {
+            match parse_package_json(inline_json.as_bytes()) {
+                Ok(pkg) => {
+                    let cached_settings = cached_custom.map(|(_, s)| s).unwrap_or_default();
+                    (Some(pkg), cached_settings)
+                }
+                Err(_) => match cached_custom {
+                    Some((pkg, settings)) => (Some(pkg), settings),
+                    None => (None, BTreeMap::new()),
+                },
+            }
+        } else {
+            match cached_custom {
+                Some((pkg, settings)) => (Some(pkg), settings),
+                None => (None, BTreeMap::new()),
+            }
+        };
+        PtSource::from_config_with_custom_adapter(
+            cfg,
+            custom_pkg,
+            custom_settings,
+            extra_str("authorization"),
+        )
+        .ok()
+    } else {
+        PtSource::from_config(cfg).ok()
+    }
 }
 
 // =============================================================================
@@ -2762,7 +2795,7 @@ async fn execute_plugin_scheduled_action_live(
             src.execute_action(action_id, params).await
         }
         "pt" | "torznab" => {
-            let pt = build_pt_source_from_instance(inst, &state_dir, proxy.as_deref())
+            let pt = build_pt_source_from_instance(state, inst, &state_dir, proxy.as_deref())
                 .ok_or_else(|| HexError::NotFound(format!("PT source unavailable: {}", inst.id)))?;
             pt.execute_action(action_id, params).await
         }
@@ -3205,7 +3238,7 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
             || !plugin_extra_string(inst, "api_key").is_empty();
 
         let pt_src_opt = if inst.enabled {
-            build_pt_source_from_instance(inst, &state_dir, proxy.as_deref())
+            build_pt_source_from_instance(state, inst, &state_dir, proxy.as_deref())
         } else {
             None
         };
@@ -3572,7 +3605,7 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
         if effective_rss.is_empty()
             && has_cred
             && let Some(pt_src) =
-                build_pt_source_from_instance(inst, &state_dir, global_proxy.as_deref())
+                build_pt_source_from_instance(state, inst, &state_dir, global_proxy.as_deref())
         {
             let disc = pt_src.discover_rss(false).await;
             if disc.supported && (!disc.passkey.is_empty() || !disc.auto_rss_url.is_empty()) {

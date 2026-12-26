@@ -1,0 +1,1378 @@
+//! External `vfs.v1` plugin discovery, process lifecycle supervision, isolated probing,
+//! socket registry persistence (`plugin_sockets.json`), and sandboxed UI asset resolution.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use hexgate_core::{HexError, Result};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::AsyncReadExt as _;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use super::client::{
+    sanitize_ui_asset_path, PluginHealth, UdsPluginClient, MAX_UI_ASSET_BYTES, PLUGIN_MAGIC_ENV,
+    PLUGIN_MAGIC_VALUE, VFS_API_VERSION,
+};
+
+pub const BINARY_PREFIX_DRIVER: &str = "hexgate-driver-";
+pub const BINARY_PREFIX_SOURCE: &str = "hexgate-source-";
+pub const BINARY_PREFIX_DOWNLOADER: &str = "hexgate-downloader-";
+
+pub const PLUGIN_BINARY_PREFIXES: [&str; 3] = [
+    BINARY_PREFIX_DRIVER,
+    BINARY_PREFIX_SOURCE,
+    BINARY_PREFIX_DOWNLOADER,
+];
+
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(40);
+const HEALTH_READY_DEADLINE: Duration = Duration::from_secs(8);
+const STOP_GRACE_PERIOD: Duration = Duration::from_secs(3);
+const PROBE_STOP_GRACE_PERIOD: Duration = Duration::from_millis(1500);
+
+/// Canonicalizes a plugin identifier (trimmed ASCII lowercase).
+pub fn normalize_plugin_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+/// Validates that `id` matches `^[a-z0-9][a-z0-9_-]{0,31}$`.
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes.iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+    })
+}
+
+/// Normalizes a plugin category string (`"storage"`, `"source"`, `"downloader"`).
+/// Empty values default to `"storage"` (matching Go `vfsplugin.NormalizeCategory`).
+/// Returns `Err` for unrecognized non-empty categories.
+pub fn validate_category(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "storage" => Ok("storage"),
+        "source" => Ok("source"),
+        "downloader" => Ok("downloader"),
+        other => Err(HexError::InvalidInput(format!(
+            "非法的插件类别: {other:?}（仅允许 storage / source / downloader）"
+        ))),
+    }
+}
+
+/// Maps a canonical plugin category to `(subdir, binary_prefix)`.
+pub fn category_subdir_and_prefix(category: &str) -> (&'static str, &'static str) {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "source" => ("sources", BINARY_PREFIX_SOURCE),
+        "downloader" => ("downloaders", BINARY_PREFIX_DOWNLOADER),
+        _ => ("drivers", BINARY_PREFIX_DRIVER),
+    }
+}
+
+/// Configuration for [`PluginHostManager`].
+#[derive(Debug, Clone)]
+pub struct PluginHostConfig {
+    pub data_dir: PathBuf,
+    pub install_root: PathBuf,
+    pub run_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub extra_plugin_dirs: Vec<PathBuf>,
+    pub builtin_ids: HashSet<String>,
+}
+
+impl PluginHostConfig {
+    /// Constructs default paths rooted inside `data_dir`, respecting `HEXGATE_PLUGIN_INSTALL_DIR`,
+    /// `HEXGATE_PLUGIN_DIR`, `HEXGATE_PLUGIN_RUN_DIR`, and `HEXGATE_PLUGIN_STATE_DIR`.
+    pub fn from_data_dir(data_dir: impl Into<PathBuf>, builtin_ids: HashSet<String>) -> Self {
+        let data_dir = data_dir.into();
+        let install_root = env_path("HEXGATE_PLUGIN_INSTALL_DIR")
+            .unwrap_or_else(|| data_dir.join("plugins"));
+        let run_dir = env_path("HEXGATE_PLUGIN_RUN_DIR")
+            .unwrap_or_else(|| data_dir.join("run"));
+        let state_dir = env_path("HEXGATE_PLUGIN_STATE_DIR")
+            .unwrap_or_else(|| data_dir.join("plugin-state"));
+        let tmp_dir = data_dir.join(".tmp");
+
+        let mut extra_plugin_dirs = Vec::new();
+        if let Some(raw) = std::env::var_os("HEXGATE_PLUGIN_DIR") {
+            for p in std::env::split_paths(&raw) {
+                if !p.as_os_str().is_empty() {
+                    extra_plugin_dirs.push(p);
+                }
+            }
+        }
+
+        let normalized_builtins = builtin_ids
+            .into_iter()
+            .map(|id| normalize_plugin_id(&id))
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        Self {
+            data_dir,
+            install_root,
+            run_dir,
+            state_dir,
+            tmp_dir,
+            extra_plugin_dirs,
+            builtin_ids: normalized_builtins,
+        }
+    }
+}
+
+/// Discovered plugin binary slot on disk and its precedence classification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BinarySlot {
+    pub id: String,
+    pub category: String,
+    pub active_path: PathBuf,
+    pub external_path: Option<PathBuf>,
+    pub builtin_path: Option<PathBuf>,
+    /// `"external"` | `"override"` | `"builtin"` | `"socket"`
+    pub source: String,
+    pub removable: bool,
+    pub has_builtin_fallback: bool,
+}
+
+/// Result returned by [`PluginHostManager::probe_binary`] after validating a candidate binary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbedPluginInfo {
+    pub id: String,
+    pub category: String,
+    pub display_name: String,
+    pub version: String,
+    pub api_version: String,
+    pub manifest: Value,
+}
+
+/// Read-only snapshot of an active running external plugin process or attached UDS socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalPluginSnapshot {
+    pub id: String,
+    pub category: String,
+    pub binary_path: String,
+    pub socket_path: String,
+    pub boot_id: String,
+    /// `"external"` | `"override"` | `"builtin"` | `"socket"`
+    pub source: String,
+    pub removable: bool,
+    pub has_builtin_fallback: bool,
+    pub running: bool,
+    pub manifest: Value,
+}
+
+struct ManagedChild {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+struct RunningPlugin {
+    id: String,
+    category: String,
+    binary_path: PathBuf,
+    socket_path: PathBuf,
+    boot_id: String,
+    source: String,
+    removable: bool,
+    has_builtin_fallback: bool,
+    manifest: Value,
+    client: Arc<UdsPluginClient>,
+    owned_socket: bool,
+    process: Arc<AsyncMutex<Option<ManagedChild>>>,
+}
+
+impl RunningPlugin {
+    fn snapshot(&self) -> ExternalPluginSnapshot {
+        ExternalPluginSnapshot {
+            id: self.id.clone(),
+            category: self.category.clone(),
+            binary_path: self.binary_path.to_string_lossy().into_owned(),
+            socket_path: self.socket_path.to_string_lossy().into_owned(),
+            boot_id: self.boot_id.clone(),
+            source: self.source.clone(),
+            removable: self.removable,
+            has_builtin_fallback: self.has_builtin_fallback,
+            running: true,
+            manifest: self.manifest.clone(),
+        }
+    }
+}
+
+/// Manages discovery, spawning, health probing, reloading, shutdown, and UI asset serving for
+/// external `vfs.v1` UDS plugin binaries.
+pub struct PluginHostManager {
+    config: PluginHostConfig,
+    running: RwLock<HashMap<String, RunningPlugin>>,
+    start_locks: DashMap<String, Arc<AsyncMutex<()>>>,
+}
+
+impl std::fmt::Debug for PluginHostManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginHostManager")
+            .field("install_root", &self.config.install_root)
+            .field("run_dir", &self.config.run_dir)
+            .field("state_dir", &self.config.state_dir)
+            .field("running_count", &self.running.read().len())
+            .finish()
+    }
+}
+
+impl PluginHostManager {
+    pub fn new(config: PluginHostConfig) -> Self {
+        Self {
+            config,
+            running: RwLock::new(HashMap::new()),
+            start_locks: DashMap::new(),
+        }
+    }
+
+    pub fn from_data_dir(data_dir: impl Into<PathBuf>, builtin_ids: HashSet<String>) -> Self {
+        Self::new(PluginHostConfig::from_data_dir(data_dir, builtin_ids))
+    }
+
+    pub fn install_root(&self) -> &Path {
+        &self.config.install_root
+    }
+
+    pub fn run_dir(&self) -> &Path {
+        &self.config.run_dir
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.config.state_dir
+    }
+
+    pub fn tmp_dir(&self) -> &Path {
+        &self.config.tmp_dir
+    }
+
+    pub fn sockets_file_path(&self) -> PathBuf {
+        self.config.run_dir.join("plugin_sockets.json")
+    }
+
+    pub fn has_builtin(&self, plugin_id: &str) -> bool {
+        let id = normalize_plugin_id(plugin_id);
+        self.config.builtin_ids.contains(&id)
+    }
+
+    pub fn builtin_ids(&self) -> &HashSet<String> {
+        &self.config.builtin_ids
+    }
+
+    fn start_lock_for(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        self.start_locks
+            .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .value()
+            .clone()
+    }
+
+    fn search_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![
+            self.config.install_root.join("drivers"),
+            self.config.install_root.join("sources"),
+            self.config.install_root.join("downloaders"),
+        ];
+        for d in &self.config.extra_plugin_dirs {
+            if !dirs.iter().any(|existing| existing == d) {
+                dirs.push(d.clone());
+            }
+        }
+        dirs
+    }
+
+    fn is_under_install_root(&self, path: &Path) -> bool {
+        let root = std::fs::canonicalize(&self.config.install_root)
+            .unwrap_or_else(|_| self.config.install_root.clone());
+        let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        candidate.starts_with(&root)
+    }
+
+    /// Scans `<install_root>/{drivers,sources,downloaders}` and optional `HEXGATE_PLUGIN_DIR`
+    /// directories, classifying each discovered binary as `"external"`, `"override"`, or `"builtin"`.
+    pub fn discover_binary_slots(&self) -> BTreeMap<String, BinarySlot> {
+        let mut slots: BTreeMap<String, BinarySlot> = BTreeMap::new();
+
+        for dir in self.search_dirs() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut sorted_entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            sorted_entries.sort_by_key(|e| e.file_name());
+
+            for entry in sorted_entries {
+                let path = entry.path();
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() || !is_executable_file(&meta) {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some((id, category)) = parse_binary_filename(file_name) else {
+                    continue;
+                };
+                if !is_valid_plugin_id(&id) {
+                    continue;
+                }
+                let is_ext = self.is_under_install_root(&path);
+                let slot = slots.entry(id.clone()).or_insert_with(|| BinarySlot {
+                    id: id.clone(),
+                    category: category.to_owned(),
+                    active_path: path.clone(),
+                    external_path: None,
+                    builtin_path: None,
+                    source: String::new(),
+                    removable: false,
+                    has_builtin_fallback: false,
+                });
+                if is_ext {
+                    if slot.external_path.is_none() {
+                        slot.external_path = Some(path.clone());
+                    }
+                } else if slot.builtin_path.is_none() {
+                    slot.builtin_path = Some(path.clone());
+                }
+            }
+        }
+
+        for (id, slot) in &mut slots {
+            let has_compiled_builtin = self.config.builtin_ids.contains(id);
+            let active_is_external = slot
+                .external_path
+                .as_ref()
+                .is_some_and(|p| p == &slot.active_path);
+
+            if active_is_external {
+                if has_compiled_builtin || slot.builtin_path.is_some() {
+                    slot.source = "override".to_owned();
+                    slot.removable = true;
+                    slot.has_builtin_fallback = true;
+                } else {
+                    slot.source = "external".to_owned();
+                    slot.removable = true;
+                    slot.has_builtin_fallback = false;
+                }
+            } else {
+                slot.source = "builtin".to_owned();
+                slot.removable = false;
+                slot.has_builtin_fallback = false;
+            }
+        }
+
+        slots
+    }
+
+    /// Attaches an already-running external UDS socket to this manager (useful for tests or
+    /// sidecar plugin development). Probes `/v1/health` and `/v1/manifest` before registering.
+    pub async fn attach_socket(
+        &self,
+        plugin_id: &str,
+        socket_path: impl Into<PathBuf>,
+    ) -> Result<ExternalPluginSnapshot> {
+        let id = normalize_plugin_id(plugin_id);
+        if !is_valid_plugin_id(&id) {
+            return Err(HexError::InvalidInput(format!("非法插件 ID: {plugin_id:?}")));
+        }
+        let socket_path = socket_path.into();
+        let client = Arc::new(UdsPluginClient::new(&socket_path)?);
+        let health = client.health().await?;
+        let manifest = client.manifest().await?;
+        let category = validate_category(
+            manifest
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?
+        .to_owned();
+        let boot_id = if !health.boot_id.trim().is_empty() {
+            health.boot_id
+        } else {
+            Uuid::new_v4().to_string()
+        };
+        let has_builtin = self.has_builtin(&id);
+        let entry = RunningPlugin {
+            id: id.clone(),
+            category,
+            binary_path: PathBuf::new(),
+            socket_path,
+            boot_id,
+            source: "socket".to_owned(),
+            removable: false,
+            has_builtin_fallback: has_builtin,
+            manifest,
+            client,
+            owned_socket: false,
+            process: Arc::new(AsyncMutex::new(None)),
+        };
+        let snap = entry.snapshot();
+        {
+            let mut map = self.running.write();
+            map.insert(id, entry);
+            let _ = self.write_sockets_file_locked(&map);
+        }
+        Ok(snap)
+    }
+
+    /// Updates the `boot_id` on an attached socket or running plugin (used in tests to simulate
+    /// plugin restart detection).
+    #[cfg(test)]
+    pub(crate) fn set_boot_id_for_test(&self, plugin_id: &str, new_boot_id: &str) {
+        let id = normalize_plugin_id(plugin_id);
+        if let Some(entry) = self.running.write().get_mut(&id) {
+            entry.boot_id = new_boot_id.to_owned();
+        }
+    }
+
+    /// Starts a single discovered external plugin binary by ID.
+    pub async fn start_plugin(&self, id: &str) -> Result<ExternalPluginSnapshot> {
+        let id = normalize_plugin_id(id);
+        if !is_valid_plugin_id(&id) {
+            return Err(HexError::InvalidInput(format!("非法插件 ID: {id:?}")));
+        }
+
+        let lock = self.start_lock_for(&id);
+        let _guard = lock.lock().await;
+
+        // Return existing live plugin if already running.
+        let existing_proc = {
+            let map = self.running.read();
+            map.get(&id).map(|p| (p.process.clone(), p.snapshot()))
+        };
+        if let Some((proc_mutex, snap)) = existing_proc {
+            let mut proc_guard = proc_mutex.lock().await;
+            let alive = match proc_guard.as_mut() {
+                Some(managed) => matches!(managed.child.try_wait(), Ok(None)),
+                None => true, // externally attached socket
+            };
+            if alive {
+                return Ok(snap);
+            }
+            drop(proc_guard);
+            let mut map = self.running.write();
+            map.remove(&id);
+            let _ = self.write_sockets_file_locked(&map);
+        }
+
+        let slots = self.discover_binary_slots();
+        let slot = slots.get(&id).ok_or_else(|| {
+            HexError::NotFound(format!(
+                "未找到插件二进制: hexgate-{{driver,source,downloader}}-{id}"
+            ))
+        })?;
+
+        std::fs::create_dir_all(&self.config.run_dir)?;
+        let run_dir_canon =
+            std::fs::canonicalize(&self.config.run_dir).unwrap_or_else(|_| self.config.run_dir.clone());
+        let plugin_state_dir = self.config.state_dir.join(&id);
+        std::fs::create_dir_all(&plugin_state_dir)?;
+
+        let socket_path = run_dir_canon.join(format!("{id}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+
+        let log_path = plugin_state_dir.join("plugin.log");
+        let stdout_cfg = open_log_stdio(&log_path);
+        let stderr_cfg = open_log_stdio(&log_path);
+
+        let mut cmd = Command::new(&slot.active_path);
+        cmd.arg("-socket")
+            .arg(&socket_path)
+            .arg("-state-dir")
+            .arg(&plugin_state_dir)
+            .arg("-watch-stdin")
+            .env(PLUGIN_MAGIC_ENV, PLUGIN_MAGIC_VALUE)
+            .stdin(Stdio::piped())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            HexError::Other(format!(
+                "启动插件 {} 失败: {e}",
+                slot.active_path.display()
+            ))
+        })?;
+        let stdin = child.stdin.take();
+
+        let client = Arc::new(UdsPluginClient::new(&socket_path)?);
+        let health = match wait_plugin_ready(&client, &mut child, HEALTH_READY_DEADLINE).await {
+            Ok(h) => h,
+            Err(e) => {
+                terminate_child(ManagedChild { child, stdin }, STOP_GRACE_PERIOD).await;
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(HexError::Network(format!("插件 {id} 就绪检查失败: {e}")));
+            }
+        };
+
+        if !health.api_version.trim().is_empty() && health.api_version.trim() != VFS_API_VERSION {
+            terminate_child(ManagedChild { child, stdin }, STOP_GRACE_PERIOD).await;
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(HexError::InvalidInput(format!(
+                "插件 {id} 协议版本不兼容: 期望 {VFS_API_VERSION}，实际 {}",
+                health.api_version
+            )));
+        }
+
+        let manifest = match client.manifest().await {
+            Ok(m) => m,
+            Err(e) => {
+                terminate_child(ManagedChild { child, stdin }, STOP_GRACE_PERIOD).await;
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(HexError::Network(format!(
+                    "读取插件 {id} Manifest 失败: {e}"
+                )));
+            }
+        };
+
+        let category = validate_category(
+            manifest
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or(&slot.category),
+        )
+        .unwrap_or("storage")
+        .to_owned();
+
+        let boot_id = Uuid::new_v4().to_string();
+        let running_entry = RunningPlugin {
+            id: id.clone(),
+            category,
+            binary_path: slot.active_path.clone(),
+            socket_path: socket_path.clone(),
+            boot_id,
+            source: slot.source.clone(),
+            removable: slot.removable,
+            has_builtin_fallback: slot.has_builtin_fallback,
+            manifest,
+            client,
+            owned_socket: true,
+            process: Arc::new(AsyncMutex::new(Some(ManagedChild { child, stdin }))),
+        };
+        let snapshot = running_entry.snapshot();
+
+        {
+            let mut map = self.running.write();
+            map.insert(id.clone(), running_entry);
+            if let Err(e) = self.write_sockets_file_locked(&map) {
+                warn!(plugin_id = %id, error = %e, "failed to persist plugin_sockets.json");
+            }
+        }
+
+        info!(
+            plugin_id = %id,
+            socket = %socket_path.display(),
+            boot_id = %snapshot.boot_id,
+            "external vfs.v1 plugin started"
+        );
+        Ok(snapshot)
+    }
+
+    /// Starts all discovered external plugin binaries. Fault-tolerant: logs a warning and
+    /// continues if an individual plugin fails to start.
+    pub async fn start_all(&self) -> Vec<ExternalPluginSnapshot> {
+        let slots = self.discover_binary_slots();
+        let mut started = Vec::new();
+        for id in slots.keys() {
+            match self.start_plugin(id).await {
+                Ok(snap) => started.push(snap),
+                Err(e) => {
+                    warn!(plugin_id = %id, error = %e, "failed to start external plugin");
+                }
+            }
+        }
+        started
+    }
+
+    /// Gracefully stops a running external plugin (closes stdin pipe, sends `SIGTERM` on Unix,
+    /// waits up to 3s, force-kills if still alive, and cleans up its stale socket file).
+    pub async fn stop_plugin(&self, id: &str) -> Result<()> {
+        let id = normalize_plugin_id(id);
+        if id.is_empty() {
+            return Ok(());
+        }
+        let lock = self.start_lock_for(&id);
+        let _guard = lock.lock().await;
+
+        let removed = {
+            let mut map = self.running.write();
+            let entry = map.remove(&id);
+            let _ = self.write_sockets_file_locked(&map);
+            entry
+        };
+
+        if let Some(entry) = removed {
+            let managed = entry.process.lock().await.take();
+            if let Some(child) = managed {
+                terminate_child(child, STOP_GRACE_PERIOD).await;
+            }
+            if entry.owned_socket && !entry.socket_path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&entry.socket_path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops all currently running external plugins cleanly.
+    pub async fn stop_all(&self) {
+        let ids: Vec<String> = self.running.read().keys().cloned().collect();
+        for id in ids {
+            let _ = self.stop_plugin(&id).await;
+        }
+    }
+
+    /// Stops a plugin if currently running, re-discovers its binary slot, and starts it fresh.
+    pub async fn reload_plugin(&self, id: &str) -> Result<ExternalPluginSnapshot> {
+        let id = normalize_plugin_id(id);
+        self.stop_plugin(&id).await?;
+        self.start_plugin(&id).await
+    }
+
+    /// Spawns a candidate plugin binary in an isolated temporary directory inside `self.tmp_dir`
+    /// (never `/tmp`), verifies `/v1/health` and `/v1/manifest` (`api_version == "vfs.v1"`,
+    /// valid `id`, valid `category`), and tears the process & temp dir down before returning.
+    pub async fn probe_binary(&self, binary_path: &Path) -> Result<ProbedPluginInfo> {
+        if binary_path.as_os_str().is_empty() {
+            return Err(HexError::InvalidInput("插件二进制路径不能为空".into()));
+        }
+        let meta = std::fs::metadata(binary_path).map_err(|e| {
+            HexError::InvalidInput(format!(
+                "插件二进制不可访问 {}: {e}",
+                binary_path.display()
+            ))
+        })?;
+        if meta.is_dir() {
+            return Err(HexError::InvalidInput(format!(
+                "插件二进制路径是目录: {}",
+                binary_path.display()
+            )));
+        }
+        ensure_executable(binary_path)?;
+
+        std::fs::create_dir_all(&self.config.tmp_dir)?;
+        let tmp_base =
+            std::fs::canonicalize(&self.config.tmp_dir).unwrap_or_else(|_| self.config.tmp_dir.clone());
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let probe_dir = tmp_base.join(format!("p-{short_id}"));
+        std::fs::create_dir_all(&probe_dir)?;
+        let _cleanup_dir = DirCleanupGuard::new(probe_dir.clone());
+
+        let state_dir = probe_dir.join("st");
+        std::fs::create_dir_all(&state_dir)?;
+        let sock_path = probe_dir.join("s.sock");
+
+        let mut cmd = Command::new(binary_path);
+        cmd.arg("-socket")
+            .arg(&sock_path)
+            .arg("-state-dir")
+            .arg(&state_dir)
+            .arg("-watch-stdin")
+            .env(PLUGIN_MAGIC_ENV, PLUGIN_MAGIC_VALUE)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| HexError::InvalidInput(format!("探针启动插件失败: {e}")))?;
+        let stdin = child.stdin.take();
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = 8192usize.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_owned()
+            })
+        });
+
+        let client = UdsPluginClient::new(&sock_path)?;
+        let probe_res = async {
+            let health = wait_plugin_ready(&client, &mut child, HEALTH_READY_DEADLINE).await?;
+            if !health.api_version.trim().is_empty()
+                && health.api_version.trim() != VFS_API_VERSION
+            {
+                return Err(HexError::InvalidInput(format!(
+                    "插件协议版本不兼容: 期望 {VFS_API_VERSION}，实际 {}",
+                    health.api_version
+                )));
+            }
+
+            let manifest = client
+                .manifest()
+                .await
+                .map_err(|e| HexError::InvalidInput(format!("读取插件 Manifest 失败: {e}")))?;
+
+            let api_version = manifest
+                .get("api_version")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if api_version != VFS_API_VERSION {
+                return Err(HexError::InvalidInput(format!(
+                    "插件 Manifest 协议版本不兼容: 期望 {VFS_API_VERSION}，实际 {api_version:?}"
+                )));
+            }
+
+            let raw_id = manifest
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let id = normalize_plugin_id(raw_id);
+            if !is_valid_plugin_id(&id) {
+                return Err(HexError::InvalidInput(format!(
+                    "插件 Manifest 返回的 ID 非法: {raw_id:?}（仅允许小写字母、数字、-、_，长度 1-32）"
+                )));
+            }
+
+            let raw_cat = manifest
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let category = validate_category(raw_cat)?.to_owned();
+
+            let display_name = manifest
+                .get("display_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&id)
+                .to_owned();
+            let version = manifest
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+
+            Ok(ProbedPluginInfo {
+                id,
+                category,
+                display_name,
+                version,
+                api_version,
+                manifest,
+            })
+        }
+        .await;
+
+        terminate_child(ManagedChild { child, stdin }, PROBE_STOP_GRACE_PERIOD).await;
+        let stderr_tail = match stderr_handle {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        probe_res.map_err(|err| {
+            if stderr_tail.is_empty() {
+                err
+            } else {
+                let tail = if stderr_tail.len() > 400 {
+                    &stderr_tail[stderr_tail.len() - 400..]
+                } else {
+                    &stderr_tail
+                };
+                HexError::InvalidInput(format!("{err}（stderr: {tail}）"))
+            }
+        })
+    }
+
+    /// Returns snapshots of all currently running external plugins sorted by ID.
+    pub fn list_running_plugins(&self) -> Vec<ExternalPluginSnapshot> {
+        let map = self.running.read();
+        let mut out: Vec<ExternalPluginSnapshot> = map.values().map(RunningPlugin::snapshot).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Returns the running snapshot for `plugin_id`, if active.
+    pub fn get_running_plugin(&self, plugin_id: &str) -> Option<ExternalPluginSnapshot> {
+        let id = normalize_plugin_id(plugin_id);
+        self.running.read().get(&id).map(RunningPlugin::snapshot)
+    }
+
+    /// Returns `(client, boot_id)` for a currently running external plugin.
+    pub fn get_client(&self, plugin_id: &str) -> Option<(Arc<UdsPluginClient>, String)> {
+        let id = normalize_plugin_id(plugin_id);
+        self.running
+            .read()
+            .get(&id)
+            .map(|p| (p.client.clone(), p.boot_id.clone()))
+    }
+
+    /// Reports whether an external plugin process or socket is currently active for `plugin_id`.
+    pub fn is_external_running(&self, plugin_id: &str) -> bool {
+        let id = normalize_plugin_id(plugin_id);
+        self.running.read().contains_key(&id)
+    }
+
+    /// Resolves a sandboxed UI asset for `plugin_id`:
+    /// 1. Tries UDS `GET /v1/ui-assets/<clean_path>` if the external plugin is running.
+    /// 2. Falls back to `<binary_dir>/<static_dir>/<clean_path>` or
+    ///    `<state_dir>/<plugin_id>/<static_dir>/<clean_path>` when the manifest declares
+    ///    `ui_entry.static_dir`, with `canonicalize` symlink-escape protection and a 10 MiB cap.
+    ///
+    /// Returns `Ok(None)` when no external plugin is running for `plugin_id`.
+    pub async fn fetch_ui_asset(
+        &self,
+        plugin_id: &str,
+        clean_path: &str,
+    ) -> Result<Option<(Vec<u8>, String)>> {
+        let id = normalize_plugin_id(plugin_id);
+        let running_info = {
+            let map = self.running.read();
+            map.get(&id).map(|p| {
+                (
+                    p.client.clone(),
+                    p.binary_path.clone(),
+                    p.manifest.clone(),
+                )
+            })
+        };
+
+        let Some((client, binary_path, manifest)) = running_info else {
+            return Ok(None);
+        };
+
+        let ui_entry = manifest.get("ui_entry").and_then(Value::as_object);
+        let default_entry = ui_entry
+            .and_then(|e| e.get("entry_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("index.html");
+        let sanitized = sanitize_ui_asset_path(clean_path, default_entry)?;
+
+        // 1. Prefer UDS UIAssetProvider.
+        match client.ui_asset(&sanitized).await {
+            Ok((data, mut ct)) => {
+                if ct.trim().is_empty() {
+                    ct = detect_ui_asset_content_type(&sanitized, &data);
+                }
+                Ok(Some((data, ct)))
+            }
+            Err(HexError::InvalidInput(msg)) => Err(HexError::InvalidInput(msg)),
+            Err(uds_err) => {
+                // Fall back to static_dir only when declared in manifest.ui_entry.static_dir.
+                let static_dir = ui_entry
+                    .and_then(|e| e.get("static_dir"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(declared_static_dir) = static_dir else {
+                    return Err(uds_err);
+                };
+                let asset = self.read_static_ui_asset_from_disk(
+                    &id,
+                    &binary_path,
+                    declared_static_dir,
+                    &sanitized,
+                )?;
+                Ok(Some(asset))
+            }
+        }
+    }
+
+    fn read_static_ui_asset_from_disk(
+        &self,
+        plugin_id: &str,
+        binary_path: &Path,
+        declared_static_dir: &str,
+        clean_asset_path: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        let clean_static_dir = sanitize_ui_asset_path(declared_static_dir, "")?;
+        let mut candidate_roots = Vec::new();
+        if let Some(bin_dir) = binary_path.parent()
+            && !bin_dir.as_os_str().is_empty()
+        {
+            candidate_roots.push(bin_dir.join(&clean_static_dir));
+        }
+        candidate_roots.push(
+            self.config
+                .state_dir
+                .join(plugin_id)
+                .join(&clean_static_dir),
+        );
+
+        for root in candidate_roots {
+            let Ok(real_root) = std::fs::canonicalize(&root) else {
+                continue;
+            };
+            if !real_root.is_dir() {
+                continue;
+            }
+            let target = real_root.join(clean_asset_path);
+            let Ok(real_target) = std::fs::canonicalize(&target) else {
+                continue;
+            };
+            if !real_target.starts_with(&real_root) || real_target == real_root {
+                return Err(HexError::RiskBlocked(
+                    "拒绝越界访问插件静态资源".into(),
+                ));
+            }
+            let meta = std::fs::metadata(&real_target)?;
+            if meta.is_dir() {
+                continue;
+            }
+            if meta.len() > MAX_UI_ASSET_BYTES as u64 {
+                return Err(HexError::InvalidInput(format!(
+                    "插件静态资源超过大小限制 ({MAX_UI_ASSET_BYTES} bytes)"
+                )));
+            }
+            let data = std::fs::read(&real_target)?;
+            let ct = detect_ui_asset_content_type(clean_asset_path, &data);
+            return Ok((data, ct));
+        }
+
+        Err(HexError::NotFound(format!(
+            "未找到插件静态资源: {clean_asset_path}"
+        )))
+    }
+
+    fn write_sockets_file_locked(&self, map: &HashMap<String, RunningPlugin>) -> Result<()> {
+        let sockets_file = self.sockets_file_path();
+        if map.is_empty() {
+            let _ = std::fs::remove_file(&sockets_file);
+            return Ok(());
+        }
+        if let Some(parent) = sockets_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut snapshot: BTreeMap<String, String> = BTreeMap::new();
+        for (id, proc_entry) in map {
+            if !proc_entry.socket_path.as_os_str().is_empty() {
+                snapshot.insert(
+                    id.clone(),
+                    proc_entry.socket_path.to_string_lossy().into_owned(),
+                );
+            }
+        }
+        let raw = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| HexError::Serialization(format!("serialize plugin_sockets.json: {e}")))?;
+        let tmp = sockets_file.with_extension("json.tmp");
+        std::fs::write(&tmp, raw)?;
+        std::fs::rename(&tmp, &sockets_file)?;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Process & Filesystem Utilities
+// ============================================================================
+
+async fn wait_plugin_ready(
+    client: &UdsPluginClient,
+    child: &mut Child,
+    deadline_dur: Duration,
+) -> Result<PluginHealth> {
+    let deadline = Instant::now() + deadline_dur;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(HexError::Network(format!(
+                    "插件进程已提前退出 (status={status})"
+                )));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(HexError::Network(format!("检查插件进程状态失败: {e}")));
+            }
+        }
+
+        let last_err = match tokio::time::timeout(Duration::from_millis(500), client.health()).await
+        {
+            Ok(Ok(health)) => return Ok(health),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "health check request timed out".to_owned(),
+        };
+
+        if Instant::now() >= deadline {
+            return Err(HexError::Network(format!(
+                "超时未响应 /v1/health: {last_err}"
+            )));
+        }
+        tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
+    }
+}
+
+async fn terminate_child(mut managed: ManagedChild, grace: Duration) {
+    // 1. Close stdin pipe so `-watch-stdin` plugins initiate clean self-shutdown.
+    drop(managed.stdin.take());
+
+    // 2. Send SIGTERM on Unix.
+    #[cfg(unix)]
+    if let Some(pid) = managed.child.id() {
+        send_sigterm(pid);
+    }
+
+    // 3. Wait up to grace period, then SIGKILL if still running.
+    if tokio::time::timeout(grace, managed.child.wait())
+        .await
+        .is_err()
+    {
+        let _ = managed.child.kill().await;
+        let _ = managed.child.wait().await;
+    }
+}
+
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    const SIGTERM: std::ffi::c_int = 15;
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    if let Ok(pid_i32) = std::ffi::c_int::try_from(pid) {
+        // SAFETY: `pid` is a live child process owned by this manager (not yet waited/reaped),
+        // and SIGTERM (15) is a standard POSIX termination signal.
+        unsafe {
+            let _ = kill(pid_i32, SIGTERM);
+        }
+    }
+}
+
+fn open_log_stdio(log_path: &Path) -> Stdio {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null())
+}
+
+fn parse_binary_filename(name: &str) -> Option<(String, &'static str)> {
+    let trimmed = name.strip_suffix(".exe").unwrap_or(name);
+    if let Some(id) = trimmed.strip_prefix(BINARY_PREFIX_DRIVER) {
+        return Some((normalize_plugin_id(id), "storage"));
+    }
+    if let Some(id) = trimmed.strip_prefix(BINARY_PREFIX_SOURCE) {
+        return Some((normalize_plugin_id(id), "source"));
+    }
+    if let Some(id) = trimmed.strip_prefix(BINARY_PREFIX_DOWNLOADER) {
+        return Some((normalize_plugin_id(id), "downloader"));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(meta: &std::fs::Metadata) -> bool {
+    meta.is_file()
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let meta = std::fs::metadata(path)?;
+    if meta.permissions().mode() & 0o111 == 0 {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ensure_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    let raw = std::env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+pub(crate) fn detect_ui_asset_content_type(asset_path: &str, data: &[u8]) -> String {
+    let ext = Path::new(asset_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8".into(),
+        "js" | "mjs" => "application/javascript; charset=utf-8".into(),
+        "css" => "text/css; charset=utf-8".into(),
+        "json" => "application/json; charset=utf-8".into(),
+        "svg" => "image/svg+xml".into(),
+        "png" => "image/png".into(),
+        "jpg" | "jpeg" => "image/jpeg".into(),
+        "webp" => "image/webp".into(),
+        "gif" => "image/gif".into(),
+        "ico" => "image/x-icon".into(),
+        "woff2" => "font/woff2".into(),
+        "woff" => "font/woff".into(),
+        "ttf" => "font/ttf".into(),
+        "txt" | "md" => "text/plain; charset=utf-8".into(),
+        _ => {
+            if std::str::from_utf8(data).is_ok() {
+                "text/plain; charset=utf-8".into()
+            } else {
+                "application/octet-stream".into()
+            }
+        }
+    }
+}
+
+/// RAII temporary directory cleanup guard.
+pub(crate) struct DirCleanupGuard {
+    path: PathBuf,
+}
+
+impl DirCleanupGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn external_test_root() -> tempfile::TempDir {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base).expect("create external .tmp");
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        tempfile::tempdir_in(base).expect("create tempdir in external .tmp")
+    }
+
+    fn write_mock_vfs_plugin_script(path: &Path, plugin_id: &str, category: &str, version: &str) {
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import http.server, json, os, signal, socketserver, sys, threading
+
+if os.environ.get("HEXGATE_PLUGIN_MAGIC") != "hexgate.vfs.v1":
+    sys.stderr.write("missing HEXGATE_PLUGIN_MAGIC\n")
+    sys.exit(2)
+
+sock = None
+watch_stdin = False
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "-socket":
+        sock = args[i + 1]; i += 2
+    elif args[i] == "-state-dir":
+        i += 2
+    elif args[i] == "-watch-stdin":
+        watch_stdin = True; i += 1
+    else:
+        i += 1
+
+if not sock:
+    sys.stderr.write("-socket required\n")
+    sys.exit(2)
+if os.path.exists(sock):
+    os.unlink(sock)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        if self.path == "/v1/health":
+            body = json.dumps({{
+                "status": "ok",
+                "plugin_id": "{plugin_id}",
+                "api_version": "vfs.v1",
+                "boot_id": "py-boot-1",
+                "instances": 0,
+            }}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/v1/manifest":
+            body = json.dumps({{
+                "id": "{plugin_id}",
+                "category": "{category}",
+                "display_name": "Mock {plugin_id}",
+                "version": "{version}",
+                "api_version": "vfs.v1",
+                "capabilities": ["vfs_read"],
+                "ui_entry": {{
+                    "enabled": True,
+                    "entry_path": "index.html",
+                    "static_dir": "ui-static"
+                }}
+            }}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/v1/ui-assets/embedded.js":
+            body = b"console.log('embedded');"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = json.dumps({{"error": {{"code": "not_found", "message": "not found"}}}}).encode()
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+srv = UnixServer(sock, Handler)
+
+def stop_srv(*_a):
+    threading.Thread(target=srv.shutdown, daemon=True).start()
+
+signal.signal(signal.SIGTERM, stop_srv)
+signal.signal(signal.SIGINT, stop_srv)
+
+if watch_stdin:
+    def monitor_stdin():
+        try:
+            sys.stdin.buffer.read()
+        finally:
+            stop_srv()
+    threading.Thread(target=monitor_stdin, daemon=True).start()
+
+srv.serve_forever()
+"#
+        );
+        std::fs::write(path, script).expect("write mock plugin script");
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod mock plugin");
+    }
+
+    #[test]
+    fn plugin_id_and_category_validation() {
+        assert!(is_valid_plugin_id("demo"));
+        assert!(is_valid_plugin_id("my-plugin_01"));
+        assert!(!is_valid_plugin_id(""));
+        assert!(!is_valid_plugin_id("-bad"));
+        assert!(!is_valid_plugin_id("UPPER"));
+        assert!(!is_valid_plugin_id("a".repeat(33).as_str()));
+
+        assert_eq!(validate_category("").unwrap(), "storage");
+        assert_eq!(validate_category("storage").unwrap(), "storage");
+        assert_eq!(validate_category("source").unwrap(), "source");
+        assert_eq!(validate_category("downloader").unwrap(), "downloader");
+        assert!(validate_category("invalid").is_err());
+    }
+
+    #[tokio::test]
+    async fn real_probe_start_reload_stop_and_ui_assets_with_symlink_guard() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let drivers_dir = data_dir.join("plugins/drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let bin_path = drivers_dir.join("hexgate-driver-demoext");
+        write_mock_vfs_plugin_script(&bin_path, "demoext", "storage", "1.2.3");
+
+        let mut builtins = HashSet::new();
+        builtins.insert("115".to_owned());
+        let cfg = PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugin-state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: builtins,
+        };
+        let mgr = PluginHostManager::new(cfg);
+
+        // 1. Probe binary in isolated tmp_dir
+        let probed = mgr.probe_binary(&bin_path).await.expect("probe binary");
+        assert_eq!(probed.id, "demoext");
+        assert_eq!(probed.category, "storage");
+        assert_eq!(probed.version, "1.2.3");
+        assert_eq!(probed.api_version, "vfs.v1");
+
+        // 2. Discover & start
+        let slots = mgr.discover_binary_slots();
+        let slot = slots.get("demoext").expect("slot discovered");
+        assert_eq!(slot.source, "external");
+        assert!(slot.removable);
+        assert!(!slot.has_builtin_fallback);
+
+        let snap1 = mgr.start_plugin("demoext").await.expect("start plugin");
+        assert!(snap1.running);
+        assert!(mgr.is_external_running("demoext"));
+        assert!(mgr.sockets_file_path().exists());
+
+        // 3. UI asset: UDS hit
+        let (uds_bytes, uds_ct) = mgr
+            .fetch_ui_asset("demoext", "embedded.js")
+            .await
+            .expect("uds ui asset")
+            .expect("some asset");
+        assert_eq!(uds_bytes, b"console.log('embedded');");
+        assert!(uds_ct.contains("javascript"));
+
+        // 4. UI asset: static_dir disk fallback + symlink escape rejection
+        let static_dir = drivers_dir.join("ui-static");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("index.html"), b"<h1>hello</h1>").unwrap();
+        let secret_outside = dir.path().join("secret.txt");
+        std::fs::write(&secret_outside, b"TOP_SECRET").unwrap();
+        std::os::unix::fs::symlink(&secret_outside, static_dir.join("escape.txt")).unwrap();
+
+        let (disk_bytes, disk_ct) = mgr
+            .fetch_ui_asset("demoext", "index.html")
+            .await
+            .expect("disk fallback")
+            .expect("some disk asset");
+        assert_eq!(disk_bytes, b"<h1>hello</h1>");
+        assert!(disk_ct.contains("text/html"));
+
+        let escape_err = mgr
+            .fetch_ui_asset("demoext", "escape.txt")
+            .await
+            .unwrap_err();
+        assert!(matches!(escape_err, HexError::RiskBlocked(_)));
+
+        // 5. Reload produces new boot_id
+        let snap2 = mgr.reload_plugin("demoext").await.expect("reload plugin");
+        assert_ne!(snap1.boot_id, snap2.boot_id);
+
+        // 6. Stop cleans up process & socket file
+        mgr.stop_all().await;
+        assert!(!mgr.is_external_running("demoext"));
+        assert!(!PathBuf::from(&snap2.socket_path).exists());
+    }
+}

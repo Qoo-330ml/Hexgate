@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod emby_proxy;
+pub mod pluginhost;
 pub mod redirect302;
 pub mod routes;
 pub mod scheduler;
@@ -310,6 +311,8 @@ where
         }
     })
     .await;
+
+    state.shutdown_runtime_plugins().await;
 
     state.logs.flush().await;
     state.db.pool().close().await;
