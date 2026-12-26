@@ -835,31 +835,80 @@ impl Store {
         Ok(row.map(|(p,)| p))
     }
 
-    pub async fn set_emby_path_cache(&self, item_id: &str, path_115: &str) -> Result<()> {
-        let now = now_iso();
-        sqlx::query(
-            r#"INSERT INTO emby_path_cache (item_id, path_115, updated_at)
-               VALUES (?, ?, ?)
-               ON CONFLICT(item_id) DO UPDATE SET
-                 path_115 = excluded.path_115,
-                 updated_at = excluded.updated_at"#,
-        )
-        .bind(item_id.trim())
-        .bind(path_115)
-        .bind(&now)
-        .execute(self.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(())
+    pub async fn get_emby_path_cache_row(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<EmbyPathCacheRow>> {
+        sqlx::query_as("SELECT * FROM emby_path_cache WHERE item_id = ? LIMIT 1")
+            .bind(item_id.trim())
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
     }
 
-    pub async fn delete_emby_path_cache(&self, item_id: &str) -> Result<u64> {
-        let res = sqlx::query("DELETE FROM emby_path_cache WHERE item_id = ?")
-            .bind(item_id.trim())
+    pub async fn set_emby_path_cache(&self, item_id: &str, path_115: &str) -> Result<()> {
+        let item_id = item_id.trim();
+        if item_id.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        with_busy_retry(|| async {
+            sqlx::query(
+                r#"INSERT INTO emby_path_cache (item_id, path_115, updated_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(item_id) DO UPDATE SET
+                     path_115 = excluded.path_115,
+                     updated_at = excluded.updated_at"#,
+            )
+            .bind(item_id)
+            .bind(path_115)
+            .bind(&now)
             .execute(self.pool())
             .await
             .map_err(db_err)?;
-        Ok(res.rows_affected())
+            Ok(())
+        })
+        .await
+    }
+
+    /// Upsert an Emby item -> 115 path / source mapping in `emby_path_cache`.
+    pub async fn upsert_emby_path_cache(&self, item_id: &str, path_or_source: &str) -> Result<()> {
+        self.set_emby_path_cache(item_id, path_or_source).await
+    }
+
+    pub async fn delete_emby_path_cache(&self, item_id: &str) -> Result<u64> {
+        let item_id = item_id.trim();
+        if item_id.is_empty() {
+            return Ok(0);
+        }
+        with_busy_retry(|| async {
+            let res = sqlx::query("DELETE FROM emby_path_cache WHERE item_id = ?")
+                .bind(item_id)
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    pub async fn clear_emby_path_cache(&self) -> Result<u64> {
+        with_busy_retry(|| async {
+            let res = sqlx::query("DELETE FROM emby_path_cache")
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    pub async fn count_emby_path_cache(&self) -> Result<i64> {
+        let (cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM emby_path_cache")
+            .fetch_one(self.pool())
+            .await
+            .map_err(db_err)?;
+        Ok(cnt)
     }
 
     // -------------------------------------------------------------------------
@@ -925,20 +974,26 @@ impl Store {
         .await
     }
 
-    pub async fn list_media_segments_by_item_ids(
+    /// Batch-fetch media segments for a slice of Emby `item_id`s using chunked `IN (...)`
+    /// queries (safely chunked at 500 unique items to stay well below SQLite's bind-parameter limit
+    /// and eliminate N+1 SQL in Emby proxy responses).
+    pub async fn list_media_segments_for_items(
         &self,
         item_ids: &[String],
     ) -> Result<HashMap<String, Vec<MediaSegmentRow>>> {
         let mut out: HashMap<String, Vec<MediaSegmentRow>> = HashMap::new();
-        let clean: Vec<&str> = item_ids
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if clean.is_empty() {
+        let mut seen = BTreeSet::new();
+        let mut unique: Vec<&str> = Vec::with_capacity(item_ids.len());
+        for raw in item_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        if unique.is_empty() {
             return Ok(out);
         }
-        for chunk in clean.chunks(400) {
+        for chunk in unique.chunks(500) {
             let mut qb =
                 QueryBuilder::<Sqlite>::new("SELECT * FROM media_segments WHERE item_id IN (");
             let mut sep = qb.separated(", ");
@@ -956,6 +1011,13 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub async fn list_media_segments_by_item_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, Vec<MediaSegmentRow>>> {
+        self.list_media_segments_for_items(item_ids).await
     }
 
     pub async fn query_media_segments(
@@ -1221,6 +1283,182 @@ impl Store {
             ..Default::default()
         })
         .await
+    }
+
+    /// Atomically read and mutate a `segment_source_circuit_state` row inside a `BEGIN IMMEDIATE`
+    /// transaction with busy retry (Go `MediaSegmentStore.UpdateCircuitStateAtomic` parity).
+    pub async fn update_segment_circuit_state_atomic<F>(
+        &self,
+        source_name: &str,
+        mutate: F,
+    ) -> Result<Option<SegmentSourceCircuitStateRow>>
+    where
+        F: Fn(Option<&SegmentSourceCircuitStateRow>) -> Option<SegmentSourceCircuitStateRow>
+            + Send
+            + Sync,
+    {
+        let source = source_name.trim().to_ascii_lowercase();
+        if source.is_empty() {
+            return Err(HexError::InvalidInput("source is required".into()));
+        }
+        let mutate = &mutate;
+        with_busy_retry(|| {
+            let source = source.clone();
+            async move {
+                let mut tx = self.begin_immediate().await?;
+                let prev: Option<SegmentSourceCircuitStateRow> = sqlx::query_as(
+                    "SELECT * FROM segment_source_circuit_state WHERE source = ? LIMIT 1",
+                )
+                .bind(&source)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                let Some(mut next) = mutate(prev.as_ref()) else {
+                    tx.commit().await.map_err(db_err)?;
+                    return Ok(prev);
+                };
+                next.source = source.clone();
+                if next.updated_at.trim().is_empty() {
+                    next.updated_at = now_iso();
+                }
+
+                sqlx::query(
+                    r#"INSERT INTO segment_source_circuit_state
+                       (source, category, consecutive_failures, open_until, last_error,
+                        last_status_code, last_failure_at, last_success_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(source) DO UPDATE SET
+                         category = excluded.category,
+                         consecutive_failures = excluded.consecutive_failures,
+                         open_until = excluded.open_until,
+                         last_error = excluded.last_error,
+                         last_status_code = excluded.last_status_code,
+                         last_failure_at = excluded.last_failure_at,
+                         last_success_at = excluded.last_success_at,
+                         updated_at = excluded.updated_at"#,
+                )
+                .bind(&next.source)
+                .bind(&next.category)
+                .bind(next.consecutive_failures)
+                .bind(&next.open_until)
+                .bind(&next.last_error)
+                .bind(next.last_status_code)
+                .bind(&next.last_failure_at)
+                .bind(&next.last_success_at)
+                .bind(&next.updated_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                tx.commit().await.map_err(db_err)?;
+                Ok(Some(next))
+            }
+        })
+        .await
+    }
+
+    /// Atomically record a segment-source success or failure outcome in `segment_source_circuit_state`.
+    /// - On `success = true`: resets `consecutive_failures = 0`, clears `open_until` & `last_error`,
+    ///   and stamps `last_success_at`.
+    /// - On `success = false`: atomically increments `consecutive_failures`, opens the circuit for
+    ///   `cooldown_secs` once `consecutive_failures >= max_failures`, and never shortens an existing
+    ///   longer `open_until` window.
+    pub async fn record_segment_source_circuit_outcome(
+        &self,
+        source_name: &str,
+        success: bool,
+        cooldown_secs: i64,
+        max_failures: i64,
+    ) -> Result<SegmentSourceCircuitStateRow> {
+        self.record_segment_source_circuit_outcome_with_meta(
+            source_name,
+            success,
+            cooldown_secs,
+            max_failures,
+            "",
+            if success { 200 } else { 0 },
+            "",
+        )
+        .await
+    }
+
+    /// Extended atomic circuit outcome recorder with optional `category`, `status_code`, and `last_error`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_segment_source_circuit_outcome_with_meta(
+        &self,
+        source_name: &str,
+        success: bool,
+        cooldown_secs: i64,
+        max_failures: i64,
+        category: &str,
+        status_code: i64,
+        last_error: &str,
+    ) -> Result<SegmentSourceCircuitStateRow> {
+        let source = source_name.trim().to_ascii_lowercase();
+        if source.is_empty() {
+            return Err(HexError::InvalidInput("source is required".into()));
+        }
+        let threshold = max_failures.max(1);
+        let cooldown = cooldown_secs.max(1);
+        let cat_owned = category.trim().to_ascii_lowercase();
+        let err_owned: String = last_error.trim().chars().take(500).collect();
+
+        let source_for_cb = source.clone();
+        let saved = self
+            .update_segment_circuit_state_atomic(&source, move |prev| {
+                let now = Utc::now();
+                let now_str = now.to_rfc3339();
+                if success {
+                    Some(SegmentSourceCircuitStateRow {
+                        source: source_for_cb.clone(),
+                        category: String::new(),
+                        consecutive_failures: 0,
+                        open_until: None,
+                        last_error: String::new(),
+                        last_status_code: if status_code > 0 { status_code } else { 200 },
+                        last_failure_at: prev.and_then(|p| p.last_failure_at.clone()),
+                        last_success_at: Some(now_str.clone()),
+                        updated_at: now_str,
+                    })
+                } else {
+                    let failures = prev.map_or(1, |p| p.consecutive_failures.max(0) + 1);
+                    let mut open_until_dt = if failures >= threshold {
+                        Some(now + ChronoDuration::seconds(cooldown))
+                    } else {
+                        None
+                    };
+                    let mut eff_cat = cat_owned.clone();
+                    // Never shorten an already-active longer cooldown window.
+                    if let Some(p) = prev
+                        && let Some(ref prev_open) = p.open_until
+                        && let Some(prev_dt) = parse_compat_timestamp(prev_open)
+                        && prev_dt > now
+                        && open_until_dt.is_none_or(|cand| prev_dt > cand)
+                    {
+                        open_until_dt = Some(prev_dt);
+                        if eff_cat.is_empty() && !p.category.is_empty() {
+                            eff_cat = p.category.clone();
+                        }
+                    }
+                    Some(SegmentSourceCircuitStateRow {
+                        source: source_for_cb.clone(),
+                        category: eff_cat,
+                        consecutive_failures: failures,
+                        open_until: open_until_dt.map(|d| d.to_rfc3339()),
+                        last_error: err_owned.clone(),
+                        last_status_code: status_code,
+                        last_failure_at: Some(now_str.clone()),
+                        last_success_at: prev.and_then(|p| p.last_success_at.clone()),
+                        updated_at: now_str,
+                    })
+                }
+            })
+            .await?;
+
+        saved.ok_or_else(|| {
+            HexError::Other("segment_source_circuit_state atomic update returned empty row".into())
+        })
     }
 
     // --- Segment Backfill Queue ---

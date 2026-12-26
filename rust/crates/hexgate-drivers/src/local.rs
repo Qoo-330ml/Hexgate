@@ -104,6 +104,144 @@ impl LocalFsDriver {
         }
         Ok(lp)
     }
+
+    /// Public helper returning real filesystem space stats for the configured root directory.
+    pub async fn storage_info(&self) -> Result<SpaceInfo> {
+        <Self as StorageDriver>::space_info(self).await
+    }
+
+    fn verify_not_ancestor(&self, src: &Path, dst: &Path) -> Result<()> {
+        let canon_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        let dst_parent = dst
+            .parent()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .unwrap_or_else(|| dst.parent().map(Path::to_path_buf).unwrap_or_default());
+        let canon_dst = match dst.file_name() {
+            Some(name) => dst_parent.join(name),
+            None => dst_parent,
+        };
+        if canon_dst == canon_src || canon_dst.starts_with(&canon_src) {
+            return Err(HexError::InvalidInput(
+                "cannot copy or move a directory into itself".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn copy_path_recursive(&self, src: &Path, dst: &Path) -> Result<()> {
+        let canon_root = self.canonical_root();
+        self.verify_within_root(src)?;
+        self.verify_within_root(dst)?;
+        self.verify_not_ancestor(src, dst)?;
+
+        let mut queue = VecDeque::from([(src.to_path_buf(), dst.to_path_buf())]);
+        while let Some((cur_src, cur_dst)) = queue.pop_front() {
+            // Verify symlink safety before traversing or copying.
+            let sym_meta = fs::symlink_metadata(&cur_src)
+                .await
+                .map_err(|_| HexError::NotFound(format!("local source not found: {}", cur_src.display())))?;
+            if sym_meta.file_type().is_symlink() {
+                let target_canon = std::fs::canonicalize(&cur_src).map_err(|e| {
+                    HexError::InvalidInput(format!("cannot resolve symlink source: {e}"))
+                })?;
+                if !target_canon.starts_with(&canon_root) {
+                    return Err(HexError::InvalidInput(
+                        "symlink target escapes configured root directory".into(),
+                    ));
+                }
+            }
+            self.verify_within_root(&cur_src)?;
+            self.verify_within_root(&cur_dst)?;
+
+            let meta = fs::metadata(&cur_src).await?;
+            if meta.is_dir() {
+                fs::create_dir_all(&cur_dst).await?;
+                let mut rd = fs::read_dir(&cur_src).await?;
+                while let Some(entry) = rd.next_entry().await? {
+                    let child_name = entry.file_name();
+                    let child_src = entry.path();
+                    let child_dst = cur_dst.join(&child_name);
+                    queue.push_back((child_src, child_dst));
+                }
+            } else {
+                if let Some(parent) = cur_dst.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+                fs::copy(&cur_src, &cur_dst).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn move_single_with_fallback<F, Fut>(
+        &self,
+        src: &Path,
+        dst: &Path,
+        rename_fn: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(PathBuf, PathBuf) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<()>>,
+    {
+        self.verify_within_root(src)?;
+        self.verify_within_root(dst)?;
+        self.verify_not_ancestor(src, dst)?;
+
+        match rename_fn(src.to_path_buf(), dst.to_path_buf()).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_cross_device_error(&err) => {
+                // Cross-filesystem EXDEV fallback: copy recursively first, remove source only after full copy succeeds.
+                self.copy_path_recursive(src, dst).await?;
+                let meta = fs::symlink_metadata(src).await?;
+                if meta.is_dir() {
+                    fs::remove_dir_all(src).await?;
+                } else {
+                    fs::remove_file(src).await?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(18) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
+}
+
+/// Parse POSIX `df -k <path>` output (macOS, Linux GNU coreutils, Alpine BusyBox, including wrapped lines).
+pub(crate) fn parse_df_k_output(stdout: &str) -> Option<SpaceInfo> {
+    let mut lines = stdout.lines();
+    let _header = lines.next()?;
+    let tokens: Vec<&str> = lines.flat_map(|line| line.split_whitespace()).collect();
+    // Locate 3 consecutive u64 columns (1K-blocks, Used, Available) followed by a `%` capacity token.
+    for win in tokens.windows(4) {
+        if win[3].ends_with('%')
+            && let (Ok(total_k), Ok(used_k), Ok(avail_k)) = (
+                win[0].parse::<u64>(),
+                win[1].parse::<u64>(),
+                win[2].parse::<u64>(),
+            )
+        {
+            return Some(SpaceInfo {
+                total_bytes: total_k.saturating_mul(1024),
+                used_bytes: used_k.saturating_mul(1024),
+                free_bytes: avail_k.saturating_mul(1024),
+            });
+        }
+    }
+    None
 }
 
 #[async_trait]
@@ -222,7 +360,24 @@ impl StorageDriver for LocalFsDriver {
             if let Some(name) = src.file_name() {
                 let dst = dst_dir.join(name);
                 self.verify_within_root(&dst)?;
-                fs::rename(&src, dst).await?;
+                self.move_single_with_fallback(&src, &dst, |s, d| async move {
+                    fs::rename(&s, &d).await
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn copy_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
+        let dst_dir = self.resolve_local(dst_dir_id)?;
+        fs::create_dir_all(&dst_dir).await?;
+        for id in file_ids {
+            let src = self.resolve_non_root(id)?;
+            if let Some(name) = src.file_name() {
+                let dst = dst_dir.join(name);
+                self.verify_within_root(&dst)?;
+                self.copy_path_recursive(&src, &dst).await?;
             }
         }
         Ok(())
@@ -281,7 +436,30 @@ impl StorageDriver for LocalFsDriver {
     }
 
     async fn space_info(&self) -> Result<SpaceInfo> {
-        Ok(SpaceInfo::default())
+        let mut probe = self.root.clone();
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) if p != probe => probe = p.to_path_buf(),
+                _ => break,
+            }
+        }
+        let info = tokio::task::spawn_blocking(move || {
+            let output = std::process::Command::new("df")
+                .arg("-k")
+                .arg(&probe)
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_df_k_output(&stdout)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        Ok(info)
     }
 }
 
@@ -320,5 +498,119 @@ mod tests {
         assert!(sample.exists());
 
         let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn copy_files_supports_files_and_nested_dirs_and_blocks_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("drive");
+        fs::create_dir_all(root.join("src_dir/nested")).await.unwrap();
+        fs::write(root.join("single.mkv"), b"hello-video").await.unwrap();
+        fs::write(root.join("src_dir/a.txt"), b"alpha").await.unwrap();
+        fs::write(root.join("src_dir/nested/b.txt"), b"beta").await.unwrap();
+
+        let drv = LocalFsDriver::new("local", &root);
+
+        // Copy single file + recursive directory tree
+        drv.copy_files("/backup", &["/single.mkv".into(), "/src_dir".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(root.join("backup/single.mkv")).await.unwrap(),
+            b"hello-video"
+        );
+        assert_eq!(
+            fs::read(root.join("backup/src_dir/a.txt")).await.unwrap(),
+            b"alpha"
+        );
+        assert_eq!(
+            fs::read(root.join("backup/src_dir/nested/b.txt")).await.unwrap(),
+            b"beta"
+        );
+        // Originals remain intact
+        assert!(root.join("single.mkv").exists());
+        assert!(root.join("src_dir/nested/b.txt").exists());
+
+        // Traversal, root copy, and copying directory into itself are rejected
+        assert!(drv.copy_files("/../escape", &["/single.mkv".into()]).await.is_err());
+        assert!(drv.copy_files("/backup", &["/".into()]).await.is_err());
+        assert!(drv.copy_files("/src_dir/nested", &["/src_dir".into()]).await.is_err());
+
+        // Symlink escaping root is rejected during copy
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside_secret.txt");
+            fs::write(&outside, b"top-secret").await.unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("src_dir/leak_link")).unwrap();
+            assert!(drv.copy_files("/leak_dst", &["/src_dir".into()]).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn move_files_handles_exdev_cross_device_fallback_for_files_and_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("drive");
+        fs::create_dir_all(root.join("folder/sub")).await.unwrap();
+        fs::create_dir_all(root.join("dst")).await.unwrap();
+        fs::write(root.join("film.mkv"), b"film-bytes").await.unwrap();
+        fs::write(root.join("folder/sub/ep.mkv"), b"ep-bytes").await.unwrap();
+
+        let drv = LocalFsDriver::new("local", &root);
+
+        // Simulate EXDEV (raw_os_error 18) for regular file
+        drv.move_single_with_fallback(
+            &root.join("film.mkv"),
+            &root.join("dst/film.mkv"),
+            |_s, _d| async { Err(std::io::Error::from_raw_os_error(18)) },
+        )
+        .await
+        .unwrap();
+        assert!(!root.join("film.mkv").exists());
+        assert_eq!(
+            fs::read(root.join("dst/film.mkv")).await.unwrap(),
+            b"film-bytes"
+        );
+
+        // Simulate EXDEV for nested directory tree
+        drv.move_single_with_fallback(
+            &root.join("folder"),
+            &root.join("dst/folder"),
+            |_s, _d| async { Err(std::io::Error::from_raw_os_error(18)) },
+        )
+        .await
+        .unwrap();
+        assert!(!root.join("folder").exists());
+        assert_eq!(
+            fs::read(root.join("dst/folder/sub/ep.mkv")).await.unwrap(),
+            b"ep-bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn space_info_returns_real_disk_stats_and_parses_posix_df_variants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drv = LocalFsDriver::new("local", tmp.path());
+        let info = drv.storage_info().await.unwrap();
+        assert!(info.total_bytes > 0);
+        assert!(info.free_bytes <= info.total_bytes);
+
+        // macOS df -k format
+        let mac_df = "\
+Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n\
+/dev/disk4s1  1953514584 500000000 1453514584    26%   100   900   10%   /Volumes/Toshiba\n";
+        let parsed_mac = parse_df_k_output(mac_df).unwrap();
+        assert_eq!(parsed_mac.total_bytes, 1953514584 * 1024);
+        assert_eq!(parsed_mac.used_bytes, 500000000 * 1024);
+        assert_eq!(parsed_mac.free_bytes, 1453514584 * 1024);
+
+        // Linux wrapped 2-line df -k format
+        let linux_wrapped = "\
+Filesystem           1K-blocks      Used Available Use% Mounted on\n\
+/dev/mapper/vg-root\n\
+                      104857600  20971520  78643200  22% /data\n";
+        let parsed_linux = parse_df_k_output(linux_wrapped).unwrap();
+        assert_eq!(parsed_linux.total_bytes, 104857600 * 1024);
+        assert_eq!(parsed_linux.used_bytes, 20971520 * 1024);
+        assert_eq!(parsed_linux.free_bytes, 78643200 * 1024);
     }
 }

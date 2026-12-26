@@ -14,15 +14,15 @@ pub use generator::{
     check_strm_ready, check_strm_task, collect_excluded_nested_roots, effective_redirect_host,
     effective_redirect_host_with_fallback, render_strm_content,
     render_strm_content_with_system_host, resolve_sidecar_output_path, resolve_strm_output_path,
-    write_bytes_atomic, StrmGenerateOptions, StrmGenerator, StrmMissingEntry, StrmReadyCheckResult,
-    StrmRunOptions, StrmRunReport, StrmTaskCheckReport,
+    write_bytes_atomic, StrmGenerateOptions, StrmGeneratedEntry, StrmGenerator, StrmMissingEntry,
+    StrmReadyCheckResult, StrmRunOptions, StrmRunReport, StrmTaskCheckReport,
 };
 pub use incremental::{
     is_strm_relevant_event_type, resolve_account_key, scoped_baseline_task_key, AccountSyncTarget,
-    IncrementalReport, IncrementalSyncer,
+    IncrementalReport, IncrementalStrmReport, IncrementalSyncer,
 };
 pub use notifier::{
-    map_and_group_emby_paths, map_emby_path_to_hexgate, map_hexgate_path_to_emby, map_strm_path,
-    EmbyStrmChangeBatch, EmbyStrmWatcher, EmbyStrmWatcherConfig, EmbyUpdateType,
-    MediaServerNotifier,
+    emby_path_matches_library, map_and_group_emby_paths, map_emby_path_to_hexgate,
+    map_hexgate_path_to_emby, map_strm_path, EmbyStrmChangeBatch, EmbyStrmWatcher,
+    EmbyStrmWatcherConfig, EmbyUpdateType, MediaServerNotifier, EMBY_MEDIA_FOLDERS_CACHE_TTL,
 };

@@ -22,11 +22,11 @@ use crate::bencode::extract_magnet_info_hash;
 use crate::tg_index::{
     build_query_variants, extract_msg_id_from_detail_url, normalize_search_text,
     preset_channel_groups, TgCursorUpdate, TgFeedRingBuffer, TgHistoryIndex,
-    TgHistorySearchOptions,
+    TgHistorySearchOptions, TgHistoryStats,
 };
 use crate::{
     configure_http_client, make_fingerprint, DiagnoseCheck, ResourceSource, SearchQuery,
-    SourceDiagnoseResult, SourceItem, SourceItemsResponse,
+    SourceActionResponse, SourceDiagnoseResult, SourceItem, SourceItemsResponse,
 };
 
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -587,7 +587,7 @@ pub struct TgChannelSource {
     search_pages: usize,
     concurrency: usize,
     http: reqwest::Client,
-    history: Option<TgHistoryIndex>,
+    history: Option<Arc<TgHistoryIndex>>,
     feed_ring: Arc<TgFeedRingBuffer>,
 }
 
@@ -684,14 +684,19 @@ impl TgChannelSource {
         })
     }
 
-    /// Attach a local SQLite WAL + FTS5 `TgHistoryIndex`.
-    pub fn with_history(mut self, history: TgHistoryIndex) -> Self {
-        self.history = Some(history);
+    /// Attach a local SQLite WAL + FTS5 `TgHistoryIndex` / `Arc<TgIndexStore>`.
+    /// Accepts both owned `TgHistoryIndex` and `Arc<TgHistoryIndex>` (`Arc<TgIndexStore>`).
+    pub fn with_history(mut self, history: impl Into<Arc<TgHistoryIndex>>) -> Self {
+        self.history = Some(history.into());
         self
     }
 
     pub fn history(&self) -> Option<&TgHistoryIndex> {
-        self.history.as_ref()
+        self.history.as_deref()
+    }
+
+    pub fn history_arc(&self) -> Option<Arc<TgHistoryIndex>> {
+        self.history.clone()
     }
 
     pub fn feed_ring(&self) -> &TgFeedRingBuffer {
@@ -986,6 +991,329 @@ impl TgChannelSource {
         .await?;
         Ok(inserted)
     }
+
+    // ---- 7 Go TG Plugin Actions Helpers ----
+
+    /// Action 1 (`sync_latest`): Incrementally sync all configured public channels into FTS5.
+    pub async fn sync_public_channels(&self, max_pages_per_channel: usize) -> Result<SourceActionResponse> {
+        let Some(ref hist) = self.history else {
+            return Err(HexError::Unsupported(
+                "当前实例未启用本地历史索引库，无法同步公开频道".into(),
+            ));
+        };
+        let pages = if max_pages_per_channel == 0 {
+            2
+        } else {
+            max_pages_per_channel.clamp(1, 10)
+        };
+        let inserted = self.sync_latest(pages).await?;
+        let stats = hist.stats().await?;
+        Ok(SourceActionResponse {
+            ok: true,
+            message: format!(
+                "增量同步完成：检查 {} 个公开频道，新增 {} 条资源（历史库总计 {} 条）",
+                self.channels.len(),
+                inserted,
+                stats.total_items
+            ),
+            data: serde_json::json!({
+                "channels_checked": self.channels.len(),
+                "new_items": inserted,
+                "max_pages": pages,
+                "mtproto_available": false,
+                "stats": stats,
+            }),
+        })
+    }
+
+    /// Action 2 (`search_history`): Query local SQLite FTS5 history index directly.
+    pub async fn search_history(&self, query: &str, limit: usize) -> Result<Vec<SourceItem>> {
+        self.search_history_with_options(&TgHistorySearchOptions {
+            query: query.to_owned(),
+            providers: self.cloud_types.clone(),
+            channel_keys: self.channels.clone(),
+            include_all_channels: false,
+            limit: if limit == 0 { 40 } else { limit },
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Query local SQLite FTS5 history index with full filter options.
+    pub async fn search_history_with_options(
+        &self,
+        opts: &TgHistorySearchOptions,
+    ) -> Result<Vec<SourceItem>> {
+        let Some(ref hist) = self.history else {
+            return Err(HexError::Unsupported("当前实例未启用本地历史索引库".into()));
+        };
+        hist.search(opts).await
+    }
+
+    /// Action 3 (`history_status` / `index_stats`): Return SQLite FTS5 index statistics.
+    pub async fn index_stats(&self) -> Result<TgHistoryStats> {
+        let Some(ref hist) = self.history else {
+            return Err(HexError::Unsupported("当前实例未启用本地历史索引库".into()));
+        };
+        hist.stats().await
+    }
+
+    /// Action 4 (`rebuild_fts`): Rebuild SQLite FTS5 trigram index inside `BEGIN IMMEDIATE`.
+    pub async fn rebuild_fts(&self) -> Result<usize> {
+        let Some(ref hist) = self.history else {
+            return Err(HexError::Unsupported("当前实例未启用本地历史索引库".into()));
+        };
+        hist.rebuild_fts().await
+    }
+
+    /// Action 5 (`clear_history`): Clear history records for configured channels (or all when `clear_all=true`).
+    pub async fn clear_history(&self, clear_all: bool) -> Result<u64> {
+        let Some(ref hist) = self.history else {
+            return Ok(0);
+        };
+        if clear_all {
+            hist.clear().await
+        } else {
+            hist.clear_channels(&self.channels).await
+        }
+    }
+
+    /// Action 6 (`list_channels`): List configured public channels and clearly report that
+    /// MTProto private-channel discovery is unavailable in public web-preview mode.
+    pub fn list_configured_channels(&self) -> SourceActionResponse {
+        let channels: Vec<serde_json::Value> = self
+            .channels
+            .iter()
+            .map(|ch| {
+                serde_json::json!({
+                    "username": ch,
+                    "label": format!("@{ch}"),
+                    "url": format!("{}/{}", self.base_url, ch),
+                    "mode": "public_web",
+                })
+            })
+            .collect();
+        SourceActionResponse {
+            ok: true,
+            message: format!(
+                "已配置 {} 个公开频道（MTProto 私有频道拉取当前不可用，仅支持公开频道网页预览抓取）",
+                channels.len()
+            ),
+            data: serde_json::json!({
+                "channels": channels,
+                "count": channels.len(),
+                "mtproto_available": false,
+                "mtproto_reason": "当前 Rust TG 源仅支持公开频道网页预览与本地 FTS5 索引，未启用 MTProto 私有频道会话",
+            }),
+        }
+    }
+
+    /// Action 7 (`status` / `realtime_status`): Return full TG source, FTS5 index, and
+    /// MTProto availability status snapshot.
+    pub async fn status_snapshot(&self) -> Result<SourceActionResponse> {
+        let stats = match self.history {
+            Some(ref hist) => Some(hist.stats().await?),
+            None => None,
+        };
+        let history_enabled = stats.is_some();
+        let total_items = stats.as_ref().map(|s| s.total_items).unwrap_or(0);
+        let msg = if history_enabled {
+            format!(
+                "公开频道源就绪（{} 个频道 · 本地 FTS5 索引 {} 条 · 环形缓存 {} 条）；MTProto 实时监听/私有频道不可用",
+                self.channels.len(),
+                total_items,
+                self.feed_ring.len()
+            )
+        } else {
+            format!(
+                "公开频道源就绪（{} 个频道 · 未启用本地 FTS5 索引 · 环形缓存 {} 条）；MTProto 实时监听/私有频道不可用",
+                self.channels.len(),
+                self.feed_ring.len()
+            )
+        };
+        Ok(SourceActionResponse {
+            ok: true,
+            message: msg,
+            data: serde_json::json!({
+                "mode": "public_web",
+                "configured_channels": self.channels.len(),
+                "channels": self.channels,
+                "history_enabled": history_enabled,
+                "fts_enabled": self.history.as_ref().is_some_and(|h| h.fts_enabled()),
+                "feed_ring_count": self.feed_ring.len(),
+                "mtproto_available": false,
+                "realtime": {
+                    "enabled": false,
+                    "state": "unavailable",
+                    "reason": "MTProto 私有频道与秒级实时监听当前不可用（需 MTProto 登录会话）",
+                },
+                "stats": stats,
+            }),
+        })
+    }
+
+    /// Unified dispatcher for all Go TG plugin actions (`sync_latest`, `search_history`,
+    /// `history_status`/`index_stats`, `rebuild_fts`, `clear_history`, `list_channels`,
+    /// `status`/`realtime_status`, `start_backfill`/`backfill_history`, `stop_backfill`).
+    pub async fn execute_action(
+        &self,
+        action_id: &str,
+        params: &serde_json::Value,
+    ) -> Result<SourceActionResponse> {
+        let act = action_id.trim().to_ascii_lowercase();
+        match act.as_str() {
+            "sync_latest" => {
+                let max_pages = params
+                    .get("max_pages")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(2) as usize;
+                self.sync_public_channels(max_pages).await
+            }
+            "search_history" => {
+                let query = params
+                    .get("query")
+                    .or_else(|| params.get("keyword"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let limit = params
+                    .get("limit")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(40) as usize;
+                let include_all = params
+                    .get("all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let items = self
+                    .search_history_with_options(&TgHistorySearchOptions {
+                        query: query.to_owned(),
+                        tmdb_id: params
+                            .get("tmdb_id")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
+                        imdb_id: params
+                            .get("imdb_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        douban_id: params
+                            .get("douban_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        providers: self.cloud_types.clone(),
+                        channel_keys: self.channels.clone(),
+                        include_all_channels: include_all,
+                        limit,
+                    })
+                    .await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("本地历史库命中 {} 条资源", items.len()),
+                    data: serde_json::json!({ "count": items.len(), "items": items }),
+                })
+            }
+            "history_status" | "index_stats" => {
+                if let Some(ref hist) = self.history {
+                    let stats = hist.stats().await?;
+                    Ok(SourceActionResponse {
+                        ok: true,
+                        message: format!(
+                            "本地历史库共 {} 条资源（{} 个频道，FTS5={}）",
+                            stats.total_items, stats.total_channels, stats.fts_enabled
+                        ),
+                        data: serde_json::json!({
+                            "enabled": true,
+                            "configured_channels": self.channels.len(),
+                            "mtproto_available": false,
+                            "stats": stats,
+                        }),
+                    })
+                } else {
+                    Ok(SourceActionResponse {
+                        ok: true,
+                        message: "当前实例未启用本地历史索引库".into(),
+                        data: serde_json::json!({
+                            "enabled": false,
+                            "configured_channels": self.channels.len(),
+                            "mtproto_available": false,
+                        }),
+                    })
+                }
+            }
+            "rebuild_fts" => {
+                let total = self.rebuild_fts().await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("已重建 FTS5 索引（共 {total} 条记录）"),
+                    data: serde_json::json!({ "rebuilt_items": total }),
+                })
+            }
+            "clear_history" => {
+                let all = params
+                    .get("all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let removed = self.clear_history(all).await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("已清空 {removed} 条本地历史索引记录并重置游标"),
+                    data: serde_json::json!({ "removed": removed, "all": all }),
+                })
+            }
+            "list_channels" => Ok(self.list_configured_channels()),
+            "status" | "realtime_status" => self.status_snapshot().await,
+            "start_backfill" | "backfill_history" => {
+                if self.history.is_none() {
+                    return Err(HexError::Unsupported("当前实例未启用本地历史索引库".into()));
+                }
+                let max_pages = params
+                    .get("max_pages")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(5) as usize;
+                let reset = params
+                    .get("reset")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if reset
+                    && let Some(ref hist) = self.history
+                {
+                    hist.reset_cursors().await?;
+                }
+                let mut total_inserted = 0usize;
+                let mut warnings = Vec::new();
+                for ch in &self.channels {
+                    match self.backfill_channel(ch, max_pages).await {
+                        Ok(n) => total_inserted += n,
+                        Err(e) => warnings.push(format!("@{ch}: {e}")),
+                    }
+                }
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!(
+                        "公开频道历史回溯完成：扫描 {} 个频道（每频道最多 {} 页），新增 {} 条",
+                        self.channels.len(),
+                        max_pages,
+                        total_inserted
+                    ),
+                    data: serde_json::json!({
+                        "channels": self.channels.len(),
+                        "max_pages": max_pages,
+                        "inserted": total_inserted,
+                        "warnings": warnings,
+                        "mtproto_available": false,
+                    }),
+                })
+            }
+            "stop_backfill" => Ok(SourceActionResponse {
+                ok: true,
+                message: "当前没有正在运行的后台回溯任务".into(),
+                data: serde_json::json!({ "stopped": false, "mtproto_available": false }),
+            }),
+            other => Err(HexError::InvalidInput(format!(
+                "unsupported TG action: {other}"
+            ))),
+        }
+    }
 }
 
 fn dedupe_channels(raw: Vec<String>) -> Vec<String> {
@@ -1098,9 +1426,21 @@ impl ResourceSource for TgChannelSource {
             b.1.cmp(&a.1)
                 .then_with(|| b.0.published_at.cmp(&a.0.published_at))
         });
-        ranked.truncate(limit);
+        // Secondary deduplication by normalized download_url so live + historical hits pointing
+        // to the same share URL never appear twice even if external_ids differ.
+        let mut seen_urls = HashSet::new();
+        let mut deduped = Vec::with_capacity(ranked.len().min(limit));
+        for (it, _) in ranked {
+            let url_key = it.download_url.trim().to_ascii_lowercase();
+            if url_key.is_empty() || seen_urls.insert(url_key) {
+                deduped.push(it);
+                if deduped.len() >= limit {
+                    break;
+                }
+            }
+        }
         Ok(SourceItemsResponse {
-            items: ranked.into_iter().map(|(it, _)| it).collect(),
+            items: deduped,
             warnings,
         })
     }
@@ -1306,5 +1646,163 @@ mod tests {
         assert_eq!(res.items.len(), 1);
         assert_eq!(res.items[0].provider, "115");
         assert!(!res.warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_arc_history_indexes_merges_dedups_and_supports_all_seven_actions() {
+        use crate::tg_index::TgIndexStore;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"
+                <div class="tgme_widget_message_wrap">
+                  <div data-post="pan115/200">
+                    <div class="tgme_widget_message_text">
+                      沙丘2 4K REMUX 直播新资源<br/>
+                      https://115cdn.com/s/sw3live?password=aaaa
+                    </div>
+                    <time datetime="2025-03-01T10:00:00+00:00"></time>
+                  </div>
+                </div>
+                <div class="tgme_widget_message_wrap">
+                  <div data-post="pan115/199">
+                    <div class="tgme_widget_message_text">
+                      沙丘2 4K 同链去重测试<br/>
+                      https://115cdn.com/s/sw3dup?password=bbbb
+                    </div>
+                    <time datetime="2025-02-28T10:00:00+00:00"></time>
+                  </div>
+                </div>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let store = Arc::new(TgIndexStore::open_in_memory().await.unwrap());
+        // Pre-seed two historical items: one unique historical hit, one sharing URL with live post!
+        store
+            .upsert_items(
+                "pan115",
+                "@pan115",
+                &[
+                    SourceItem {
+                        external_id: "hist-old-only".into(),
+                        source_kind: "cloud_share".into(),
+                        provider: "115".into(),
+                        title: "沙丘2 历史索引旧资源 4K".into(),
+                        download_url: "https://115cdn.com/s/sw3histonly".into(),
+                        published_at: 1_730_000_000,
+                        ..Default::default()
+                    },
+                    SourceItem {
+                        external_id: "hist-dup-different-ext-id".into(),
+                        source_kind: "cloud_share".into(),
+                        provider: "115".into(),
+                        title: "沙丘2 历史同链".into(),
+                        download_url: "https://115cdn.com/s/sw3dup?password=bbbb".into(),
+                        published_at: 1_730_000_100,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let src = TgChannelSource::from_config(TgChannelConfig {
+            id: "tg-hist".into(),
+            base_url: format!("http://{addr}"),
+            channels: vec!["pan115".into()],
+            search_pages: 1,
+            concurrency: 2,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_history(store.clone());
+
+        // Search merges live + historical AND deduplicates shared URL (`sw3dup`) AND indexes live!
+        let hits = src
+            .search(&SearchQuery {
+                keyword: "沙丘2".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3); // sw3live + sw3dup (deduped!) + sw3histonly
+        let urls: Vec<&str> = hits.iter().map(|c| c.download_url.as_str()).collect();
+        assert!(urls.contains(&"https://115cdn.com/s/sw3live?password=aaaa"));
+        assert!(urls.contains(&"https://115cdn.com/s/sw3dup?password=bbbb"));
+        assert!(urls.contains(&"https://115cdn.com/s/sw3histonly"));
+
+        // Verify all 7 Go TG plugin actions work cleanly & report mtproto_available=false:
+        // 1. sync_latest
+        let sync_res = src
+            .execute_action("sync_latest", &serde_json::json!({ "max_pages": 1 }))
+            .await
+            .unwrap();
+        assert!(sync_res.ok);
+
+        // 2. search_history
+        let sh_res = src
+            .execute_action("search_history", &serde_json::json!({ "query": "沙丘2", "limit": 10 }))
+            .await
+            .unwrap();
+        assert!(sh_res.ok);
+        assert!(sh_res.data["count"].as_u64().unwrap_or(0) >= 3);
+
+        // 3. history_status / index_stats
+        let st_res = src
+            .execute_action("history_status", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(st_res.ok);
+        assert_eq!(st_res.data["enabled"], true);
+        assert_eq!(st_res.data["mtproto_available"], false);
+
+        // 4. rebuild_fts
+        let rb_res = src
+            .execute_action("rebuild_fts", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(rb_res.ok);
+        assert!(rb_res.data["rebuilt_items"].as_u64().unwrap_or(0) >= 3);
+
+        // 5. list_channels
+        let lc_res = src
+            .execute_action("list_channels", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(lc_res.ok);
+        assert_eq!(lc_res.data["count"], 1);
+        assert_eq!(lc_res.data["mtproto_available"], false);
+
+        // 6. status / realtime_status
+        let rt_res = src
+            .execute_action("realtime_status", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(rt_res.ok);
+        assert_eq!(rt_res.data["mtproto_available"], false);
+        assert_eq!(rt_res.data["realtime"]["state"], "unavailable");
+
+        // 7. clear_history
+        let clr_res = src
+            .execute_action("clear_history", &serde_json::json!({ "all": false }))
+            .await
+            .unwrap();
+        assert!(clr_res.ok);
+        assert!(clr_res.data["removed"].as_u64().unwrap_or(0) >= 3);
+        assert_eq!(src.index_stats().await.unwrap().total_items, 0);
     }
 }

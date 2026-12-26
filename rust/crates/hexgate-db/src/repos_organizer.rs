@@ -305,6 +305,426 @@ impl Store {
     }
 
     // -------------------------------------------------------------------------
+    // Remote Dir Cache, Remote Folder Cache & Remote File Dir Cache
+    // -------------------------------------------------------------------------
+
+    pub async fn get_remote_dir_cache(
+        &self,
+        driver_name: &str,
+        path: &str,
+    ) -> Result<Option<RemoteDirCacheRow>> {
+        let driver = driver_name.trim();
+        if driver.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_as(
+            "SELECT * FROM remote_dir_cache WHERE driver_name = ? AND path = ? LIMIT 1",
+        )
+        .bind(driver)
+        .bind(path)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn get_remote_dir_cache_by_folder_id(
+        &self,
+        driver_name: &str,
+        folder_id: &str,
+    ) -> Result<Option<RemoteDirCacheRow>> {
+        let driver = driver_name.trim();
+        let fid = folder_id.trim();
+        if driver.is_empty() || fid.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_as(
+            "SELECT * FROM remote_dir_cache WHERE driver_name = ? AND folder_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+        )
+        .bind(driver)
+        .bind(fid)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn upsert_remote_dir_cache(
+        &self,
+        driver_name: &str,
+        driver_type: &str,
+        path: &str,
+        folder_id: &str,
+    ) -> Result<()> {
+        let driver = driver_name.trim();
+        if driver.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        with_busy_retry(|| async {
+            sqlx::query(
+                r#"INSERT INTO remote_dir_cache (driver_name, driver_type, path, folder_id, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(driver_name, path) DO UPDATE SET
+                     driver_type = excluded.driver_type,
+                     folder_id = excluded.folder_id,
+                     updated_at = excluded.updated_at"#,
+            )
+            .bind(driver)
+            .bind(driver_type.trim())
+            .bind(path)
+            .bind(folder_id.trim())
+            .bind(&now)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_remote_dir_cache(&self, driver_name: &str, path: &str) -> Result<u64> {
+        let driver = driver_name.trim();
+        if driver.is_empty() {
+            return Ok(0);
+        }
+        with_busy_retry(|| async {
+            let res =
+                sqlx::query("DELETE FROM remote_dir_cache WHERE driver_name = ? AND path = ?")
+                    .bind(driver)
+                    .bind(path)
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    pub async fn clear_remote_dir_cache_for_driver(&self, driver_name: &str) -> Result<u64> {
+        let driver = driver_name.trim();
+        with_busy_retry(|| async {
+            let res = if driver.is_empty() {
+                sqlx::query("DELETE FROM remote_dir_cache")
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?
+            } else {
+                sqlx::query("DELETE FROM remote_dir_cache WHERE driver_name = ?")
+                    .bind(driver)
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?
+            };
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    pub async fn upsert_remote_folder_cache(&self, row: &RemoteFolderCacheRow) -> Result<()> {
+        let driver = row.driver_name.trim();
+        if driver.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        with_busy_retry(|| async {
+            sqlx::query(
+                r#"INSERT INTO remote_folder_cache
+                   (driver_name, driver_type, parent_path, path, folder_id, name, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(driver_name, path) DO UPDATE SET
+                     driver_type = excluded.driver_type,
+                     parent_path = excluded.parent_path,
+                     folder_id = excluded.folder_id,
+                     name = excluded.name,
+                     updated_at = excluded.updated_at"#,
+            )
+            .bind(driver)
+            .bind(row.driver_type.trim())
+            .bind(&row.parent_path)
+            .bind(&row.path)
+            .bind(row.folder_id.trim())
+            .bind(&row.name)
+            .bind(&now)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_remote_folder_cache_by_path(
+        &self,
+        driver_name: &str,
+        path: &str,
+    ) -> Result<Option<RemoteFolderCacheRow>> {
+        let driver = driver_name.trim();
+        if driver.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_as(
+            "SELECT * FROM remote_folder_cache WHERE driver_name = ? AND path = ? LIMIT 1",
+        )
+        .bind(driver)
+        .bind(path)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn list_remote_folder_cache(
+        &self,
+        driver_name: &str,
+        parent_path: &str,
+    ) -> Result<Vec<RemoteFolderCacheRow>> {
+        let driver = driver_name.trim();
+        if driver.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as(
+            "SELECT * FROM remote_folder_cache WHERE driver_name = ? AND parent_path = ? ORDER BY LOWER(name) ASC, id ASC",
+        )
+        .bind(driver)
+        .bind(parent_path)
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    /// Atomically replace cached folder children for `(dir.driver_name, dir.path)` while updating
+    /// both `remote_dir_cache` (parent + child projections) and `remote_folder_cache`
+    /// (Go `RemoteFolderCacheStore.ReplaceChildren` parity).
+    pub async fn replace_remote_folder_children(
+        &self,
+        dir: &RemoteDirCacheRow,
+        folders: &[RemoteFolderCacheRow],
+    ) -> Result<usize> {
+        let driver = dir.driver_name.trim();
+        if driver.is_empty() {
+            return Ok(0);
+        }
+        // Deduplicate by (driver_name, path) outside the write lock with last-wins semantics.
+        let mut deduped: Vec<RemoteFolderCacheRow> = Vec::with_capacity(folders.len());
+        let mut idx_map: HashMap<String, usize> = HashMap::with_capacity(folders.len());
+        for f in folders {
+            let mut row = f.clone();
+            if row.driver_name.trim().is_empty() {
+                row.driver_name = driver.to_owned();
+            } else {
+                row.driver_name = row.driver_name.trim().to_owned();
+            }
+            if row.driver_type.trim().is_empty() {
+                row.driver_type = dir.driver_type.trim().to_owned();
+            }
+            if let Some(&pos) = idx_map.get(&row.path) {
+                deduped[pos] = row;
+            } else {
+                idx_map.insert(row.path.clone(), deduped.len());
+                deduped.push(row);
+            }
+        }
+
+        let now = now_iso();
+        with_busy_retry_policy(BusyRetryPolicy::interactive(), || {
+            let deduped = deduped.clone();
+            let now = now.clone();
+            async move {
+                let mut tx = self.begin_immediate().await?;
+                sqlx::query(
+                    r#"INSERT INTO remote_dir_cache (driver_name, driver_type, path, folder_id, updated_at)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(driver_name, path) DO UPDATE SET
+                         driver_type = excluded.driver_type,
+                         folder_id = excluded.folder_id,
+                         updated_at = excluded.updated_at"#,
+                )
+                .bind(driver)
+                .bind(dir.driver_type.trim())
+                .bind(&dir.path)
+                .bind(dir.folder_id.trim())
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                sqlx::query(
+                    "DELETE FROM remote_folder_cache WHERE driver_name = ? AND parent_path = ?",
+                )
+                .bind(driver)
+                .bind(&dir.path)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                for f in &deduped {
+                    sqlx::query(
+                        r#"INSERT INTO remote_folder_cache
+                           (driver_name, driver_type, parent_path, path, folder_id, name, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(driver_name, path) DO UPDATE SET
+                             driver_type = excluded.driver_type,
+                             parent_path = excluded.parent_path,
+                             folder_id = excluded.folder_id,
+                             name = excluded.name,
+                             updated_at = excluded.updated_at"#,
+                    )
+                    .bind(&f.driver_name)
+                    .bind(f.driver_type.trim())
+                    .bind(&f.parent_path)
+                    .bind(&f.path)
+                    .bind(f.folder_id.trim())
+                    .bind(&f.name)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+
+                    sqlx::query(
+                        r#"INSERT INTO remote_dir_cache (driver_name, driver_type, path, folder_id, updated_at)
+                           VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(driver_name, path) DO UPDATE SET
+                             driver_type = excluded.driver_type,
+                             folder_id = excluded.folder_id,
+                             updated_at = excluded.updated_at"#,
+                    )
+                    .bind(&f.driver_name)
+                    .bind(f.driver_type.trim())
+                    .bind(&f.path)
+                    .bind(f.folder_id.trim())
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
+
+                tx.commit().await.map_err(db_err)?;
+                Ok(deduped.len())
+            }
+        })
+        .await
+    }
+
+    pub async fn clear_remote_folder_cache_for_driver(&self, driver_name: &str) -> Result<u64> {
+        let driver = driver_name.trim();
+        with_busy_retry(|| async {
+            let res = if driver.is_empty() {
+                sqlx::query("DELETE FROM remote_folder_cache")
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?
+            } else {
+                sqlx::query("DELETE FROM remote_folder_cache WHERE driver_name = ?")
+                    .bind(driver)
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?
+            };
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    pub async fn upsert_remote_file_dir_cache(
+        &self,
+        driver_name: &str,
+        path: &str,
+        folder_id: &str,
+    ) -> Result<()> {
+        let driver = driver_name.trim();
+        if driver.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        with_busy_retry(|| async {
+            sqlx::query(
+                r#"INSERT INTO remote_file_dir_cache (driver_name, path, folder_id, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(driver_name, path) DO UPDATE SET
+                     folder_id = excluded.folder_id,
+                     updated_at = excluded.updated_at"#,
+            )
+            .bind(driver)
+            .bind(path)
+            .bind(folder_id.trim())
+            .bind(&now)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_remote_file_dir_cache(
+        &self,
+        driver_name: &str,
+        path: &str,
+    ) -> Result<Option<RemoteFileDirCacheRow>> {
+        self.get_remote_file_dir(driver_name.trim(), path).await
+    }
+
+    pub async fn get_remote_file_dir_cache_by_folder_id(
+        &self,
+        driver_name: &str,
+        folder_id: &str,
+    ) -> Result<Option<RemoteFileDirCacheRow>> {
+        let driver = driver_name.trim();
+        let fid = folder_id.trim();
+        if driver.is_empty() || fid.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_as(
+            "SELECT * FROM remote_file_dir_cache WHERE driver_name = ? AND folder_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+        )
+        .bind(driver)
+        .bind(fid)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn delete_remote_file_dir_cache(
+        &self,
+        driver_name: &str,
+        path: &str,
+    ) -> Result<u64> {
+        let driver = driver_name.trim();
+        if driver.is_empty() {
+            return Ok(0);
+        }
+        with_busy_retry(|| async {
+            let res =
+                sqlx::query("DELETE FROM remote_file_dir_cache WHERE driver_name = ? AND path = ?")
+                    .bind(driver)
+                    .bind(path)
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    pub async fn clear_remote_file_dir_cache_for_driver(&self, driver_name: &str) -> Result<u64> {
+        let driver = driver_name.trim();
+        with_busy_retry(|| async {
+            let res = if driver.is_empty() {
+                sqlx::query("DELETE FROM remote_file_dir_cache")
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?
+            } else {
+                sqlx::query("DELETE FROM remote_file_dir_cache WHERE driver_name = ?")
+                    .bind(driver)
+                    .execute(self.pool())
+                    .await
+                    .map_err(db_err)?
+            };
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    // -------------------------------------------------------------------------
     // Remote File Cache & Files Table
     // -------------------------------------------------------------------------
 
@@ -866,20 +1286,66 @@ impl Store {
 
     pub async fn insert_transfer_log(&self, row: &TransferLogRow) -> Result<i64> {
         let now = now_iso();
-        let res = sqlx::query(
-            "INSERT INTO transfer_logs (path, src, dst, status, size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&row.path)
-        .bind(&row.src)
-        .bind(&row.dst)
-        .bind(&row.status)
-        .bind(row.size)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.pool())
+        with_busy_retry(|| async {
+            let res = sqlx::query(
+                "INSERT INTO transfer_logs (path, src, dst, status, size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&row.path)
+            .bind(&row.src)
+            .bind(&row.dst)
+            .bind(&row.status)
+            .bind(row.size)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+            Ok(res.last_insert_rowid())
+        })
         .await
-        .map_err(db_err)?;
-        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn insert_transfer_logs_batch(&self, rows: &[TransferLogRow]) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso();
+        with_busy_retry(|| async {
+            let mut tx = self.begin_immediate().await?;
+            for row in rows {
+                sqlx::query(
+                    "INSERT INTO transfer_logs (path, src, dst, status, size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&row.path)
+                .bind(&row.src)
+                .bind(&row.dst)
+                .bind(&row.status)
+                .bind(row.size)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+            tx.commit().await.map_err(db_err)?;
+            Ok(rows.len())
+        })
+        .await
+    }
+
+    pub async fn list_transfer_logs(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<TransferLogRow>> {
+        sqlx::query_as(
+            "SELECT * FROM transfer_logs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(limit.clamp(1, 500))
+        .bind(offset.max(0))
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)
     }
 
     pub async fn query_transfer_logs(
@@ -1639,6 +2105,100 @@ impl Store {
             }
         })
         .await
+    }
+
+    pub async fn upsert_share_transfer_original_name(
+        &self,
+        row: &ShareTransferOriginalNameRow,
+    ) -> Result<i64> {
+        let norm = if !row.normalized_name.trim().is_empty() {
+            normalize_share_original_name(&row.normalized_name)
+        } else {
+            normalize_share_original_name(&row.original_name)
+        };
+        if norm.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso();
+        with_busy_retry(|| {
+            let norm = norm.clone();
+            let now = now.clone();
+            async move {
+                let mut tx = self.begin_immediate().await?;
+                let (id,): (i64,) = sqlx::query_as(
+                    r#"INSERT INTO share_transfer_original_names
+                       (original_name, normalized_name, original_path, share_code, save_path, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(normalized_name) DO UPDATE SET
+                         original_name = CASE WHEN excluded.original_name <> '' THEN excluded.original_name ELSE share_transfer_original_names.original_name END,
+                         original_path = CASE WHEN excluded.original_path <> '' THEN excluded.original_path ELSE share_transfer_original_names.original_path END,
+                         share_code = CASE WHEN excluded.share_code <> '' THEN excluded.share_code ELSE share_transfer_original_names.share_code END,
+                         save_path = CASE WHEN excluded.save_path <> '' THEN excluded.save_path ELSE share_transfer_original_names.save_path END,
+                         updated_at = excluded.updated_at
+                       RETURNING id"#,
+                )
+                .bind(&row.original_name)
+                .bind(&norm)
+                .bind(&row.original_path)
+                .bind(&row.share_code)
+                .bind(&row.save_path)
+                .bind(&now)
+                .bind(&now)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
+                Ok(id)
+            }
+        })
+        .await
+    }
+
+    pub async fn find_share_transfer_original_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<ShareTransferOriginalNameRow>> {
+        let norm = normalize_share_original_name(name);
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_as(
+            "SELECT * FROM share_transfer_original_names WHERE normalized_name = ? LIMIT 1",
+        )
+        .bind(&norm)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    pub async fn list_share_transfer_original_names(
+        &self,
+        share_code: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ShareTransferOriginalNameRow>> {
+        let limit = limit.clamp(1, 500);
+        let offset = offset.max(0);
+        if let Some(code) = share_code.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query_as(
+                "SELECT * FROM share_transfer_original_names WHERE share_code = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            )
+            .bind(code)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+        } else {
+            sqlx::query_as(
+                "SELECT * FROM share_transfer_original_names ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+        }
     }
 
     // -------------------------------------------------------------------------

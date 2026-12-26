@@ -214,6 +214,25 @@ pub struct TgHistoryIndex {
     fts_enabled: bool,
 }
 
+/// Canonical alias for `TgHistoryIndex` used by downstream crates (e.g. `Arc<TgIndexStore>`).
+pub type TgIndexStore = TgHistoryIndex;
+
+fn is_sqlx_busy_error(err: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(db_err) = err {
+        if let Some(code) = db_err.code()
+            && matches!(code.as_ref(), "5" | "6" | "261" | "517" | "773" | "SQLITE_BUSY" | "SQLITE_LOCKED")
+        {
+            return true;
+        }
+        let msg = db_err.message().to_ascii_lowercase();
+        return msg.contains("database is locked")
+            || msg.contains("database is busy")
+            || msg.contains("sqlite_busy")
+            || msg.contains("sqlite_locked");
+    }
+    false
+}
+
 impl TgHistoryIndex {
     /// Open or create `<state_dir>/history_index.db` in SQLite WAL mode with FTS5 trigram index.
     pub async fn open(state_dir: &Path) -> Result<Self> {
@@ -260,6 +279,37 @@ impl TgHistoryIndex {
 
     pub fn fts_enabled(&self) -> bool {
         self.fts_enabled
+    }
+
+    pub fn db_path(&self) -> &str {
+        &self.db_path
+    }
+
+    /// Acquire a `BEGIN IMMEDIATE` SQLite write transaction with bounded retry on busy/locked errors.
+    /// Prevents concurrent DEFERRED transactions from deadlocking with `SQLITE_BUSY` on read->write upgrades.
+    async fn begin_immediate(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        const MAX_ATTEMPTS: u32 = 8;
+        let mut last_err = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.pool.begin_with("BEGIN IMMEDIATE").await {
+                Ok(tx) => return Ok(tx),
+                Err(e) => {
+                    let retryable = is_sqlx_busy_error(&e);
+                    last_err = Some(e);
+                    if !retryable || attempt == MAX_ATTEMPTS {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)))
+                        .await;
+                }
+            }
+        }
+        Err(HexError::Database(format!(
+            "begin immediate tg history tx: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown sqlite error".into())
+        )))
     }
 
     async fn init_schema(&mut self) -> Result<()> {
@@ -357,11 +407,7 @@ impl TgHistoryIndex {
             channel_label.trim()
         };
         let now = Utc::now().timestamp();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| HexError::Database(e.to_string()))?;
+        let mut tx = self.begin_immediate().await?;
         let mut inserted = 0usize;
 
         for it in items {
@@ -650,17 +696,27 @@ impl TgHistoryIndex {
         if key.is_empty() {
             return Ok(());
         }
-        let existing = self.get_cursor(key).await?;
+        let mut tx = self.begin_immediate().await?;
+        let existing_row = sqlx::query(
+            "SELECT channel_label, oldest_msg_id, newest_msg_id,
+                    scanned_messages, exhausted, last_backfill_at, last_error
+             FROM tg_channel_cursors WHERE channel_key = ?",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Database(e.to_string()))?;
+
         let (old_label, old_min, old_max, old_scanned, old_exhausted, old_last_at, old_err) =
-            match existing {
-                Some(c) => (
-                    c.channel_label,
-                    c.oldest_msg_id,
-                    c.newest_msg_id,
-                    c.scanned_messages,
-                    c.exhausted,
-                    c.last_backfill_at,
-                    c.last_error,
+            match existing_row {
+                Some(r) => (
+                    r.get::<String, _>(0),
+                    r.get::<i64, _>(1),
+                    r.get::<i64, _>(2),
+                    r.get::<i64, _>(3),
+                    r.get::<i64, _>(4) != 0,
+                    r.get::<i64, _>(5),
+                    r.get::<String, _>(6),
                 ),
                 None => (String::new(), 0, 0, 0, false, 0, String::new()),
             };
@@ -683,7 +739,11 @@ impl TgHistoryIndex {
             old_max
         };
         let new_scanned = old_scanned + upd.scanned_delta.max(0);
-        let new_exhausted = if old_exhausted || upd.exhausted { 1_i64 } else { 0_i64 };
+        let new_exhausted = if old_exhausted || upd.exhausted {
+            1_i64
+        } else {
+            0_i64
+        };
         let new_last_at = if upd.mark_backfill_run {
             if upd.last_backfill_at > 0 {
                 upd.last_backfill_at
@@ -721,19 +781,27 @@ impl TgHistoryIndex {
         .bind(new_exhausted)
         .bind(new_last_at)
         .bind(new_err)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Database(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn reset_cursors(&self) -> Result<()> {
+        let mut tx = self.begin_immediate().await?;
         sqlx::query(
             "UPDATE tg_channel_cursors SET oldest_msg_id = 0, exhausted = 0, last_error = ''",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -827,14 +895,68 @@ impl TgHistoryIndex {
     }
 
     pub async fn clear(&self) -> Result<u64> {
-        let res = sqlx::query("DELETE FROM tg_history_items")
-            .execute(&self.pool)
+        self.clear_channels(&[]).await
+    }
+
+    /// Clear indexed items and cursors for the given `channel_keys` (or ALL channels when empty)
+    /// atomically inside a `BEGIN IMMEDIATE` transaction.
+    pub async fn clear_channels(&self, channel_keys: &[String]) -> Result<u64> {
+        let mut tx = self.begin_immediate().await?;
+        let removed = if channel_keys.is_empty() {
+            let res = sqlx::query("DELETE FROM tg_history_items")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Database(e.to_string()))?;
+            sqlx::query("DELETE FROM tg_channel_cursors")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Database(e.to_string()))?;
+            res.rows_affected()
+        } else {
+            let mut total = 0u64;
+            for ck in channel_keys {
+                let k = ck.trim();
+                if k.is_empty() {
+                    continue;
+                }
+                let res = sqlx::query("DELETE FROM tg_history_items WHERE channel_key = ?")
+                    .bind(k)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Database(e.to_string()))?;
+                total += res.rows_affected();
+                sqlx::query("DELETE FROM tg_channel_cursors WHERE channel_key = ?")
+                    .bind(k)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Database(e.to_string()))?;
+            }
+            total
+        };
+        tx.commit()
             .await
             .map_err(|e| HexError::Database(e.to_string()))?;
-        let _ = sqlx::query("DELETE FROM tg_channel_cursors")
-            .execute(&self.pool)
-            .await;
-        Ok(res.rows_affected())
+        Ok(removed)
+    }
+
+    /// Rebuild the SQLite FTS5 trigram index inside a `BEGIN IMMEDIATE` transaction and return
+    /// the total number of indexed history items.
+    pub async fn rebuild_fts(&self) -> Result<usize> {
+        let mut tx = self.begin_immediate().await?;
+        if self.fts_enabled {
+            sqlx::query("INSERT INTO tg_history_fts(tg_history_fts) VALUES('rebuild')")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Database(format!("rebuild tg FTS5 index: {e}")))?;
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tg_history_items")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Database(e.to_string()))?;
+        Ok(count.max(0) as usize)
     }
 }
 
@@ -1018,5 +1140,71 @@ mod tests {
         assert_eq!(cur.oldest_msg_id, 900);
         assert_eq!(cur.newest_msg_id, 1001);
         assert_eq!(cur.scanned_messages, 20);
+
+        // Rebuild FTS5 inside BEGIN IMMEDIATE
+        let rebuilt = idx.rebuild_fts().await.unwrap();
+        assert_eq!(rebuilt, 2);
+
+        // Scoped channel clear only removes the specified channel
+        let removed = idx.clear_channels(&["Quark_Movies".into()]).await.unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(idx.stats().await.unwrap().total_items, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_and_writes_succeed_without_sqlite_busy_using_begin_immediate() {
+        let dir = std::env::temp_dir().join(format!(
+            "hexgate_tg_idx_imm_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = std::sync::Arc::new(TgIndexStore::open(&dir).await.unwrap());
+
+        let mut handles = Vec::new();
+        for worker in 0..6 {
+            let st = store.clone();
+            handles.push(tokio::spawn(async move {
+                for i in 0..10 {
+                    let item = SourceItem {
+                        external_id: format!("w{worker}-i{i}"),
+                        source_kind: "cloud_share".into(),
+                        provider: "115".into(),
+                        title: format!("并发测试电影 Worker{worker} Ep{i} 4K"),
+                        download_url: format!("https://115cdn.com/s/sw3w{worker}i{i}"),
+                        published_at: 1_740_000_000 + (worker * 100 + i) as i64,
+                        ..Default::default()
+                    };
+                    st.upsert_items(&format!("ch{worker}"), &format!("@ch{worker}"), &[item])
+                        .await
+                        .unwrap();
+                    st.update_cursor(&TgCursorUpdate {
+                        channel_key: format!("ch{worker}"),
+                        channel_label: format!("@ch{worker}"),
+                        newest_msg_id: (i + 1) as i64,
+                        scanned_delta: 1,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                    let _ = st
+                        .search(&TgHistorySearchOptions {
+                            query: "并发测试".into(),
+                            include_all_channels: true,
+                            limit: 10,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let stats = store.stats().await.unwrap();
+        assert_eq!(stats.total_items, 60);
+        assert_eq!(stats.total_channels, 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

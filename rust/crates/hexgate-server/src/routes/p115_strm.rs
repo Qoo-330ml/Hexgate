@@ -16,15 +16,23 @@ use chrono::Utc;
 use dashmap::DashMap;
 use hexgate_core::config::{
     extract_cookie_field, normalize_rapid_cooldown_minutes, parse_user_id_from_uid,
+    DEFAULT_TRANSFER_INBOX_DIR,
 };
 use hexgate_core::{normalize_cloud_path, HexError, StorageDriver, VfsKind};
-use hexgate_db::{binding_scope_for_strm_task, UploadRecordQuery};
+use hexgate_db::{
+    binding_scope_for_account, binding_scope_for_strm_task, UploadRecordQuery,
+};
 use hexgate_organizer::{
     LocalOrganizer, LocalOrganizerOptions, OrganizeRunOptions, OrganizerEngine, TmdbClient,
 };
-use hexgate_p115::{AccountInfo, Driver115, Open115Client, Pan115Client, QRCodeSession};
-use hexgate_services::normalize_storage_id;
-use hexgate_strm::{check_strm_ready, StrmRunOptions};
+use hexgate_p115::{
+    AccountInfo, Driver115, Open115Client, Pan115Client, QRCodeSession,
+};
+use hexgate_services::{normalize_storage_id, HexPoolStmCandidate};
+use hexgate_sources::extract_magnet_info_hash;
+use hexgate_strm::{
+    check_strm_ready, AccountSyncTarget, StrmRunOptions, StrmRunReport,
+};
 use hexgate_upload::{TaskKind, TaskStatus, UploadRunOptions};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,7 +41,7 @@ use uuid::Uuid;
 use crate::auth::AdminAuth;
 use crate::redirect302;
 use crate::routes::api_err;
-use crate::state::AppState;
+use crate::state::{AppState, ManualOfflineTrackEntry};
 
 /// Short-lived OAuth state cache for `/api/115/open/authorize_url` -> `/api/115/open/callback`.
 #[derive(Clone)]
@@ -829,8 +837,6 @@ async fn p115_signin(
     .into_response()
 }
 
-const FOLDER_CACHE_TTL_SECS: i64 = 600;
-
 #[derive(Deserialize, Default)]
 struct FolderQuery {
     #[serde(default)]
@@ -867,250 +873,149 @@ fn driver_kind_label(kind: VfsKind) -> &'static str {
     }
 }
 
-fn resolve_non_115_folder_driver(
+/// Resolve the canonical `(storage_key, driver_label, driver_type)` for `/api/115/folders`,
+/// supporting BOTH 115 accounts and all configured non-115 managed storage drivers so every
+/// request routes cleanly through `state.services.filemanager.list_with_cache`.
+fn resolve_folder_browser_storage(
     state: &AppState,
     requested: &str,
-) -> Option<(Arc<dyn StorageDriver>, String, String)> {
+) -> Result<(String, String, String), Response> {
     let norm = normalize_storage_id(requested).trim();
     let cfg = state.config.read();
 
     if !norm.is_empty() {
         let low = norm.to_ascii_lowercase();
         if low == "115" || low == "p115" || low == "dual115" {
-            return None;
-        }
-        if state.pool115.driver_by_name(norm).is_some() {
-            return None;
+            if let Some(d115) = state.pool115.primary_driver() {
+                return Ok((
+                    "115".to_owned(),
+                    d115.account_name().to_owned(),
+                    "115".to_owned(),
+                ));
+            }
+            if let Some(drv) = state.drivers.get("115").or_else(|| state.drivers.default_115()) {
+                return Ok((
+                    "115".to_owned(),
+                    drv.account_name().to_owned(),
+                    driver_kind_label(drv.kind()).to_owned(),
+                ));
+            }
+            return Err(api_err(
+                StatusCode::NOT_FOUND,
+                "no enabled 115 account configured",
+            ));
         }
 
-        // 1. Check configured non-115 storage plugin instances by id or name
+        // Exact 115 pool account match
+        if let Some(d115) = state.pool115.driver_by_name(norm) {
+            let label = d115.account_name().to_owned();
+            return Ok((label.clone(), label, "115".to_owned()));
+        }
+
+        // Configured non-115 storage plugin instance by id or name
         for inst in &cfg.plugins.instances {
             let ptype = inst.plugin_type.trim().to_ascii_lowercase();
             if ptype == "115" || ptype == "p115" {
                 continue;
             }
-            if (inst.id.eq_ignore_ascii_case(norm) || inst.name.eq_ignore_ascii_case(norm))
-                && let Some(drv) = state
-                    .drivers
-                    .get(&inst.id)
-                    .or_else(|| state.drivers.get(&inst.name))
-            {
-                let display = if !inst.name.trim().is_empty() {
+            if inst.id.eq_ignore_ascii_case(norm) || inst.name.eq_ignore_ascii_case(norm) {
+                let lookup_key = if !inst.id.trim().is_empty() && state.drivers.get(&inst.id).is_some() {
+                    inst.id.trim().to_owned()
+                } else if state.drivers.get(&inst.name).is_some() {
                     inst.name.trim().to_owned()
                 } else {
-                    inst.id.trim().to_owned()
+                    continue;
                 };
-                let dtype = if !ptype.is_empty() {
-                    ptype
-                } else {
-                    driver_kind_label(drv.kind()).to_owned()
-                };
-                return Some((drv, display, dtype));
+                if let Some(drv) = state.drivers.get(&lookup_key) {
+                    let display = if !inst.name.trim().is_empty() {
+                        inst.name.trim().to_owned()
+                    } else {
+                        lookup_key.clone()
+                    };
+                    let dtype = if !ptype.is_empty() {
+                        ptype
+                    } else {
+                        driver_kind_label(drv.kind()).to_owned()
+                    };
+                    return Ok((lookup_key, display, dtype));
+                }
             }
         }
 
-        // 2. Direct lookup in DriverRegistry for any non-115 driver (e.g. "local" or runtime-registered)
-        if let Some(drv) = state.drivers.get(norm)
-            && !matches!(drv.kind(), VfsKind::P115 | VfsKind::P115Open)
-        {
+        // Direct DriverRegistry lookup (e.g. "local" or runtime-registered driver)
+        if let Some(drv) = state.drivers.get(norm) {
             let dtype = driver_kind_label(drv.kind()).to_owned();
-            return Some((drv, norm.to_owned(), dtype));
+            return Ok((norm.to_owned(), norm.to_owned(), dtype));
         }
-        return None;
+
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            format!("storage driver not found: {norm}"),
+        ));
     }
 
-    // Fallback when no 115 account is configured and caller left driver_name empty
-    if state.pool115.primary_driver().is_none() {
-        for inst in &cfg.plugins.instances {
-            if !inst.enabled {
-                continue;
-            }
-            let ptype = inst.plugin_type.trim().to_ascii_lowercase();
-            if !matches!(
-                ptype.as_str(),
-                "webdav" | "openlist" | "alist" | "alipan" | "aliyun" | "123pan" | "pan123"
-                    | "cloud189" | "189" | "guangyapan" | "guangya" | "local" | "localfs"
-            ) {
-                continue;
-            }
-            if let Some(drv) = state
-                .drivers
-                .get(&inst.id)
-                .or_else(|| state.drivers.get(&inst.name))
-            {
-                let display = if !inst.name.trim().is_empty() {
-                    inst.name.trim().to_owned()
-                } else {
-                    inst.id.trim().to_owned()
-                };
-                let dtype = driver_kind_label(drv.kind()).to_owned();
-                return Some((drv, display, dtype));
-            }
-        }
+    // Empty request: prefer 115 primary / default_115, then fall back to first enabled non-115 storage plugin
+    if let Some(d115) = state.pool115.primary_driver() {
+        return Ok((
+            "115".to_owned(),
+            d115.account_name().to_owned(),
+            "115".to_owned(),
+        ));
     }
-    None
-}
-
-async fn load_folder_browser_cache(
-    state: &AppState,
-    cache_keys: &[String],
-    parent_path: &str,
-) -> Option<(String, String, Vec<Value>)> {
-    let now = Utc::now();
-    for key in cache_keys {
-        if key.trim().is_empty() {
+    if let Some(drv) = state.drivers.get("115").or_else(|| state.drivers.default_115()) {
+        return Ok((
+            "115".to_owned(),
+            drv.account_name().to_owned(),
+            driver_kind_label(drv.kind()).to_owned(),
+        ));
+    }
+    for inst in &cfg.plugins.instances {
+        if !inst.enabled {
             continue;
         }
-        let dir_row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT folder_id, driver_type, updated_at FROM remote_dir_cache WHERE driver_name = ? AND path = ? LIMIT 1",
-        )
-        .bind(key)
-        .bind(parent_path)
-        .fetch_optional(state.store.pool())
-        .await
-        .ok()
-        .flatten();
-
-        let Some((folder_id, driver_type, updated_at)) = dir_row else {
+        let ptype = inst.plugin_type.trim().to_ascii_lowercase();
+        if !matches!(
+            ptype.as_str(),
+            "webdav"
+                | "openlist"
+                | "alist"
+                | "alipan"
+                | "aliyun"
+                | "123pan"
+                | "pan123"
+                | "cloud189"
+                | "189"
+                | "guangyapan"
+                | "guangya"
+                | "local"
+                | "localfs"
+        ) {
+            continue;
+        }
+        let key = if !inst.id.trim().is_empty() && state.drivers.get(&inst.id).is_some() {
+            inst.id.trim().to_owned()
+        } else if state.drivers.get(&inst.name).is_some() {
+            inst.name.trim().to_owned()
+        } else {
             continue;
         };
-        if let Some(ts) = hexgate_db::parse_compat_timestamp(&updated_at)
-            && (now - ts).num_seconds() > FOLDER_CACHE_TTL_SECS
-        {
-            continue;
-        }
-
-        let children: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT folder_id, name, path FROM remote_folder_cache WHERE driver_name = ? AND parent_path = ? ORDER BY LOWER(name) ASC",
-        )
-        .bind(key)
-        .bind(parent_path)
-        .fetch_all(state.store.pool())
-        .await
-        .unwrap_or_default();
-
-        let folders: Vec<Value> = children
-            .into_iter()
-            .map(|(fid, name, path)| {
-                json!({
-                    "id": fid,
-                    "name": name,
-                    "path": path,
-                    "is_dir": true,
-                    "parent_id": folder_id,
-                })
-            })
-            .collect();
-        return Some((folder_id, driver_type, folders));
-    }
-    None
-}
-
-async fn lookup_cached_folder_id(
-    state: &AppState,
-    cache_keys: &[String],
-    path: &str,
-) -> Option<String> {
-    if path.is_empty() {
-        return None;
-    }
-    let now = Utc::now();
-    for key in cache_keys {
-        if key.trim().is_empty() {
-            continue;
-        }
-        if let Ok(Some((fid, updated_at))) = sqlx::query_as::<_, (String, String)>(
-            "SELECT folder_id, updated_at FROM remote_dir_cache WHERE driver_name = ? AND path = ? LIMIT 1",
-        )
-        .bind(key)
-        .bind(path)
-        .fetch_optional(state.store.pool())
-        .await
-            && !fid.trim().is_empty()
-            && hexgate_db::parse_compat_timestamp(&updated_at)
-                .is_none_or(|ts| (now - ts).num_seconds() <= FOLDER_CACHE_TTL_SECS)
-        {
-            return Some(fid);
-        }
-        if let Ok(Some((fid, updated_at))) = sqlx::query_as::<_, (String, String)>(
-            "SELECT folder_id, updated_at FROM remote_folder_cache WHERE driver_name = ? AND path = ? LIMIT 1",
-        )
-        .bind(key)
-        .bind(path)
-        .fetch_optional(state.store.pool())
-        .await
-            && !fid.trim().is_empty()
-            && hexgate_db::parse_compat_timestamp(&updated_at)
-                .is_none_or(|ts| (now - ts).num_seconds() <= FOLDER_CACHE_TTL_SECS)
-        {
-            return Some(fid);
+        if let Some(drv) = state.drivers.get(&key) {
+            let display = if !inst.name.trim().is_empty() {
+                inst.name.trim().to_owned()
+            } else {
+                key.clone()
+            };
+            let dtype = driver_kind_label(drv.kind()).to_owned();
+            return Ok((key, display, dtype));
         }
     }
-    None
-}
-
-async fn save_folder_browser_cache(
-    state: &AppState,
-    cache_key: &str,
-    driver_type: &str,
-    parent_path: &str,
-    folder_id: &str,
-    children: &[(String, String, String)], // (id, name, path)
-) {
-    if cache_key.trim().is_empty() {
-        return;
+    if let Some(drv) = state.drivers.get("local") {
+        return Ok(("local".to_owned(), "local".to_owned(), driver_kind_label(drv.kind()).to_owned()));
     }
-    let now = Utc::now().to_rfc3339();
-    let Ok(mut tx) = state.store.pool().begin().await else {
-        return;
-    };
-    let _ = sqlx::query(
-        r#"INSERT INTO remote_dir_cache (driver_name, driver_type, path, folder_id, updated_at)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(driver_name, path) DO UPDATE SET
-             driver_type = excluded.driver_type,
-             folder_id = excluded.folder_id,
-             updated_at = excluded.updated_at"#,
-    )
-    .bind(cache_key)
-    .bind(driver_type)
-    .bind(parent_path)
-    .bind(folder_id)
-    .bind(&now)
-    .execute(&mut *tx)
-    .await;
-
-    let _ = sqlx::query(
-        "DELETE FROM remote_folder_cache WHERE driver_name = ? AND parent_path = ?",
-    )
-    .bind(cache_key)
-    .bind(parent_path)
-    .execute(&mut *tx)
-    .await;
-
-    for (fid, name, child_path) in children {
-        let _ = sqlx::query(
-            r#"INSERT INTO remote_folder_cache
-               (driver_name, driver_type, parent_path, path, folder_id, name, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(driver_name, path) DO UPDATE SET
-                 driver_type = excluded.driver_type,
-                 parent_path = excluded.parent_path,
-                 folder_id = excluded.folder_id,
-                 name = excluded.name,
-                 updated_at = excluded.updated_at"#,
-        )
-        .bind(cache_key)
-        .bind(driver_type)
-        .bind(parent_path)
-        .bind(child_path)
-        .bind(fid)
-        .bind(name)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await;
-    }
-    let _ = tx.commit().await;
+    Err(api_err(
+        StatusCode::NOT_FOUND,
+        "no enabled storage driver configured",
+    ))
 }
 
 async fn p115_folders(
@@ -1126,174 +1031,35 @@ async fn p115_folders(
     } else {
         q.account_name.trim()
     };
-    let normalized_req = normalize_storage_id(raw_requested).trim().to_owned();
+    let (storage_key, driver_label, driver_type) =
+        match resolve_folder_browser_storage(&state, raw_requested) {
+            Ok(resolved) => resolved,
+            Err(resp) => return resp,
+        };
+
     let trimmed_path = q.path.trim().trim_matches('/').to_owned();
-    let norm_cloud_path = if trimmed_path.is_empty() {
+    let list_target = if !q.cid.trim().is_empty() {
+        q.cid.trim().to_owned()
+    } else if trimmed_path.is_empty() {
         "/".to_owned()
     } else {
         normalize_cloud_path(&trimmed_path)
     };
 
-    // 1. Non-115 managed storage driver path (WebDAV / OpenList / AliPan / 123Pan / Cloud189 / GuangyaPan / Local)
-    if let Some((driver, driver_label, driver_type)) =
-        resolve_non_115_folder_driver(&state, &normalized_req)
+    match state
+        .services
+        .filemanager
+        .list_with_cache(&storage_key, &list_target, refresh)
+        .await
     {
-        let cache_key = format!("{driver_type}:{driver_label}");
-        let cache_keys = vec![cache_key.clone(), driver_label.clone()];
-        if !refresh
-            && q.cid.trim().is_empty()
-            && let Some((cached_id, cached_dtype, folders)) =
-                load_folder_browser_cache(&state, &cache_keys, &trimmed_path).await
-        {
-            let total = folders.len();
-            return Json(json!({
-                "path": trimmed_path,
-                "id": cached_id,
-                "driver_name": driver_label,
-                "driver_type": if cached_dtype.is_empty() { driver_type } else { cached_dtype },
-                "folders": folders,
-                "items": folders,
-                "total": total,
-                "cached": true,
-            }))
-            .into_response();
-        }
-
-        let (target_id, list_ref) = if !q.cid.trim().is_empty() {
-            let cid = q.cid.trim().to_owned();
-            (cid.clone(), cid)
-        } else if trimmed_path.is_empty() {
-            ("/".to_owned(), "/".to_owned())
-        } else {
-            match driver.get_dir_by_path(&norm_cloud_path).await {
-                Ok(dir) => {
-                    let id = if dir.id.trim().is_empty() {
-                        norm_cloud_path.clone()
-                    } else {
-                        dir.id
-                    };
-                    (id.clone(), id)
-                }
-                Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("目录不存在: {e}")),
-            }
-        };
-
-        return match driver.list_dir(&list_ref).await {
-            Ok(items) => {
-                let total = items.len();
-                let mut dir_items: Vec<_> = items.iter().filter(|it| it.is_dir).collect();
-                dir_items.sort_by(|a, b| {
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase())
-                });
-                let mut cache_rows = Vec::with_capacity(dir_items.len());
-                let folders: Vec<Value> = dir_items
-                    .into_iter()
-                    .map(|it| {
-                        let child_path = if trimmed_path.is_empty() {
-                            it.name.clone()
-                        } else {
-                            format!("{trimmed_path}/{}", it.name)
-                        };
-                        cache_rows.push((it.id.clone(), it.name.clone(), child_path.clone()));
-                        json!({
-                            "id": it.id,
-                            "name": it.name,
-                            "path": child_path,
-                            "is_dir": true,
-                            "parent_id": it.parent_id,
-                            "pick_code": it.pick_code,
-                        })
-                    })
-                    .collect();
-
-                save_folder_browser_cache(
-                    &state,
-                    &cache_key,
-                    &driver_type,
-                    &trimmed_path,
-                    &target_id,
-                    &cache_rows,
-                )
-                .await;
-
-                Json(json!({
-                    "path": trimmed_path,
-                    "id": target_id,
-                    "driver_name": driver_label,
-                    "driver_type": driver_type,
-                    "folders": folders,
-                    "items": items,
-                    "total": total,
-                    "cached": false,
-                }))
-                .into_response()
-            }
-            Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("读取目录失败: {e}")),
-        };
-    }
-
-    // 2. 115 Cookie / Pool driver with SQLite directory cache (obeys minimal-request discipline)
-    let driver = match resolve_115_driver(&state, &normalized_req) {
-        Ok(d) => d,
-        Err(resp) => return resp,
-    };
-
-    let primary_cache_key = if !driver.quota_key().trim().is_empty() {
-        driver.quota_key().trim().to_owned()
-    } else {
-        driver.account_name().to_owned()
-    };
-    let mut cache_keys = vec![primary_cache_key.clone()];
-    if driver.account_name() != primary_cache_key {
-        cache_keys.push(driver.account_name().to_owned());
-    }
-
-    if !refresh
-        && q.cid.trim().is_empty()
-        && let Some((cached_id, _cached_dtype, folders)) =
-            load_folder_browser_cache(&state, &cache_keys, &trimmed_path).await
-    {
-        let total = folders.len();
-        return Json(json!({
-            "path": trimmed_path,
-            "id": if cached_id.is_empty() && trimmed_path.is_empty() { "0".to_owned() } else { cached_id },
-            "driver_name": driver.account_name(),
-            "driver_type": "115",
-            "folders": folders,
-            "items": folders,
-            "total": total,
-            "cached": true,
-        }))
-        .into_response();
-    }
-
-    let target_cid = if !q.cid.trim().is_empty() {
-        q.cid.trim().to_owned()
-    } else if trimmed_path.is_empty() {
-        "0".to_owned()
-    } else if !refresh
-        && let Some(cached_fid) =
-            lookup_cached_folder_id(&state, &cache_keys, &trimmed_path).await
-    {
-        cached_fid
-    } else {
-        match driver.get_dir_by_path(&norm_cloud_path).await {
-            Ok(dir) => dir.id,
-            Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-        }
-    };
-
-    match driver.list_dir_page(&target_cid, 0, 1150).await {
-        Ok((items, total)) => {
-            let mut dir_items: Vec<_> = items.iter().filter(|it| it.is_dir).collect();
+        Ok(listing) => {
+            let total = listing.entries.len();
+            let mut dir_items: Vec<_> = listing.entries.iter().filter(|it| it.is_dir).collect();
             dir_items.sort_by(|a, b| {
                 a.name
                     .to_ascii_lowercase()
                     .cmp(&b.name.to_ascii_lowercase())
             });
-            let mut cache_rows = Vec::with_capacity(dir_items.len());
             let folders: Vec<Value> = dir_items
                 .into_iter()
                 .map(|it| {
@@ -1302,7 +1068,6 @@ async fn p115_folders(
                     } else {
                         format!("{trimmed_path}/{}", it.name)
                     };
-                    cache_rows.push((it.id.clone(), it.name.clone(), child_path.clone()));
                     json!({
                         "id": it.id,
                         "name": it.name,
@@ -1314,31 +1079,28 @@ async fn p115_folders(
                 })
                 .collect();
 
-            if q.cid.trim().is_empty() {
-                save_folder_browser_cache(
-                    &state,
-                    &primary_cache_key,
-                    "115",
-                    &trimmed_path,
-                    &target_cid,
-                    &cache_rows,
-                )
-                .await;
-            }
+            let dir_id = if listing.dir_id.trim().is_empty() && trimmed_path.is_empty() && driver_type == "115" {
+                "0".to_owned()
+            } else {
+                listing.dir_id
+            };
 
             Json(json!({
                 "path": trimmed_path,
-                "id": target_cid,
-                "driver_name": driver.account_name(),
-                "driver_type": "115",
+                "id": dir_id,
+                "driver_name": driver_label,
+                "driver_type": driver_type,
                 "folders": folders,
-                "items": items,
+                "items": listing.entries,
                 "total": total,
-                "cached": false,
+                "cached": listing.cached,
+                "cache_source": listing.cache_source,
+                "updated_at": listing.updated_at,
             }))
             .into_response()
         }
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(HexError::NotFound(msg)) => api_err(StatusCode::NOT_FOUND, msg),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("读取目录失败: {e}")),
     }
 }
 
@@ -1563,6 +1325,71 @@ struct OfflineAddReq {
     save_path: String,
     #[serde(default, alias = "driver_name")]
     account_name: String,
+    #[serde(default)]
+    auto_organize: Option<bool>,
+    #[serde(default)]
+    strm_task_index: Option<i64>,
+    #[serde(default)]
+    hint_json: String,
+    #[serde(default)]
+    media_hint: Option<Value>,
+}
+
+/// Split multiline `url` and `urls` payloads by `\r\n` / `\n`, trimming whitespace,
+/// dropping blank lines, and deduplicating while preserving submission order.
+fn split_multiline_offline_urls(url: &str, urls: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_chunk = |chunk: &str| {
+        for raw_line in chunk.split(['\n', '\r']) {
+            let line = raw_line.trim();
+            if !line.is_empty() && seen.insert(line.to_owned()) {
+                out.push(line.to_owned());
+            }
+        }
+    };
+    for u in urls {
+        push_chunk(u);
+    }
+    push_chunk(url);
+    out
+}
+
+async fn ensure_storage_dir_path(
+    driver: &dyn StorageDriver,
+    raw_path: &str,
+) -> Result<String, HexError> {
+    let norm = normalize_cloud_path(raw_path);
+    if norm == "/" {
+        return Ok(driver
+            .get_dir_by_path("/")
+            .await
+            .map(|d| d.id)
+            .unwrap_or_else(|_| "0".to_owned()));
+    }
+    if let Ok(dir) = driver.get_dir_by_path(&norm).await
+        && !dir.id.trim().is_empty()
+    {
+        return Ok(dir.id);
+    }
+    let mut cur_id = driver
+        .get_dir_by_path("/")
+        .await
+        .map(|d| d.id)
+        .unwrap_or_else(|_| "0".to_owned());
+    let mut built = String::new();
+    for seg in norm.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
+        built.push('/');
+        built.push_str(seg);
+        if let Ok(existing) = driver.get_dir_by_path(&built).await
+            && !existing.id.trim().is_empty()
+        {
+            cur_id = existing.id;
+        } else {
+            cur_id = driver.mkdir(&cur_id, seg).await?;
+        }
+    }
+    Ok(cur_id)
 }
 
 async fn p115_offline_add(
@@ -1570,85 +1397,209 @@ async fn p115_offline_add(
     State(state): State<AppState>,
     Json(req): Json<OfflineAddReq>,
 ) -> Response {
-    let mut urls: Vec<String> = req
-        .urls
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !req.url.trim().is_empty() {
-        urls.push(req.url.trim().to_owned());
-    }
+    let urls = split_multiline_offline_urls(&req.url, &req.urls);
     if urls.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "url or urls is required");
     }
 
-    let driver = match resolve_115_driver(&state, &req.account_name) {
-        Ok(d) => d,
-        Err(resp) => return resp,
+    let cfg = state.config.read().clone();
+    let configured_inbox = {
+        let p = cfg.organizer.share_transfer.save_path.trim();
+        if p.is_empty() {
+            DEFAULT_TRANSFER_INBOX_DIR.to_owned()
+        } else {
+            normalize_cloud_path(p)
+        }
     };
+
+    let explicit_save_path = req.save_path.trim();
+    let effective_save_path = if !explicit_save_path.is_empty() {
+        normalize_cloud_path(explicit_save_path)
+    } else if req.auto_organize == Some(true) && req.save_dir_id.trim().is_empty() {
+        configured_inbox.clone()
+    } else {
+        String::new()
+    };
+
+    let matches_configured_inbox_or_org = !effective_save_path.is_empty()
+        && (path_is_under_root(&effective_save_path, &configured_inbox)
+            || cfg.organizer.tasks.iter().any(|t| {
+                t.enabled
+                    && !t.task_type.trim().eq_ignore_ascii_case("local")
+                    && !t.source_path.trim().is_empty()
+                    && path_is_under_root(&effective_save_path, &t.source_path)
+            }));
+
+    let effective_auto_organize = match req.auto_organize {
+        Some(v) => v,
+        None => matches_configured_inbox_or_org,
+    };
+
+    let effective_strm_task_index = req.strm_task_index.unwrap_or_else(|| {
+        if !effective_save_path.is_empty() {
+            cfg.organizer
+                .tasks
+                .iter()
+                .find(|t| {
+                    t.enabled
+                        && !t.task_type.trim().eq_ignore_ascii_case("local")
+                        && !t.source_path.trim().is_empty()
+                        && path_is_under_root(&effective_save_path, &t.source_path)
+                })
+                .map(|t| t.strm_task_index)
+                .unwrap_or(-1)
+        } else {
+            -1
+        }
+    });
+
+    let effective_hint_json = if !req.hint_json.trim().is_empty() {
+        req.hint_json.trim().to_owned()
+    } else if let Some(ref mh) = req.media_hint {
+        serde_json::to_string(mh).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // Resolve pooled Driver115 first; fall back to registered StorageDriver (e.g. DualDriver115 / test mock)
+    let driver_115 = resolve_115_driver(&state, &req.account_name).ok();
+    let storage_driver: Arc<dyn StorageDriver> = if let Some(ref d) = driver_115 {
+        d.clone() as Arc<dyn StorageDriver>
+    } else if let Some(d) = resolve_storage_driver(&state, &req.account_name) {
+        d
+    } else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            if req.account_name.trim().is_empty() {
+                "no enabled 115 account configured".to_owned()
+            } else {
+                format!("115 account not found: {}", req.account_name.trim())
+            },
+        );
+    };
+    let account_label = storage_driver.account_name().to_owned();
 
     let target_dir_id = if !req.save_dir_id.trim().is_empty() {
         req.save_dir_id.trim().to_owned()
-    } else if !req.save_path.trim().is_empty() {
-        match driver.ensure_dir_path(&req.save_path).await {
-            Ok(id) => id,
-            Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    } else if !effective_save_path.is_empty() {
+        if let Some(ref d115) = driver_115 {
+            match d115.ensure_dir_path(&effective_save_path).await {
+                Ok(id) => id,
+                Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        } else {
+            match ensure_storage_dir_path(storage_driver.as_ref(), &effective_save_path).await {
+                Ok(id) => id,
+                Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
         }
     } else {
         "0".to_owned()
     };
 
-    if urls.len() == 1 {
-        match driver.add_offline_download(&urls[0], &target_dir_id).await {
-            Ok(hash) => {
+    let hashes_res = if urls.len() == 1 {
+        storage_driver
+            .add_offline_download(&urls[0], &target_dir_id)
+            .await
+            .map(|h| vec![h])
+    } else {
+        storage_driver
+            .add_offline_downloads(&urls, &target_dir_id)
+            .await
+    };
+
+    match hashes_res {
+        Ok(hashes) => {
+            let mut tracked_count = 0usize;
+            if effective_auto_organize {
+                let now_ts = Utc::now().timestamp();
+                let count = hashes.len().max(urls.len());
+                for idx in 0..count {
+                    let raw_hash = hashes.get(idx).map(String::as_str).unwrap_or("").trim();
+                    let track_key = if !raw_hash.is_empty() {
+                        raw_hash.to_owned()
+                    } else if let Some(u) = urls.get(idx)
+                        && let Some(ih) = extract_magnet_info_hash(u)
+                    {
+                        ih
+                    } else {
+                        format!("offline:{now_ts}:{idx}")
+                    };
+                    state.manual_offline_tracker.insert(
+                        track_key.clone(),
+                        ManualOfflineTrackEntry {
+                            info_hash: track_key,
+                            account_name: account_label.clone(),
+                            save_dir_id: target_dir_id.clone(),
+                            save_path: if effective_save_path.is_empty() {
+                                configured_inbox.clone()
+                            } else {
+                                effective_save_path.clone()
+                            },
+                            hint_json: effective_hint_json.clone(),
+                            added_at: now_ts,
+                            auto_organize: true,
+                            strm_task_index: effective_strm_task_index,
+                        },
+                    );
+                    tracked_count += 1;
+                }
+            }
+
+            if urls.len() == 1 {
+                let hash = hashes.first().cloned().unwrap_or_default();
                 state.emit_system_log(
                     "info",
                     "115",
-                    format!("已添加 115 离线下载任务（{}）", driver.account_name()),
+                    format!("已添加 115 离线下载任务（{account_label}）"),
                     Some(json!({
                         "action": "p115.offline.add",
-                        "account": driver.account_name(),
+                        "account": account_label,
                         "info_hash": hash,
+                        "tracked": tracked_count,
                     })),
                 );
                 Json(json!({
                     "ok": true,
                     "info_hash": hash,
-                    "hashes": [hash],
-                    "account_name": driver.account_name(),
+                    "count": hashes.len(),
+                    "hashes": hashes,
+                    "tracked": tracked_count,
+                    "auto_organize": effective_auto_organize,
+                    "save_dir_id": target_dir_id,
+                    "save_path": effective_save_path,
+                    "account_name": account_label,
                 }))
                 .into_response()
-            }
-            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-        }
-    } else {
-        match driver.add_offline_downloads(&urls, &target_dir_id).await {
-            Ok(hashes) => {
+            } else {
                 state.emit_system_log(
                     "info",
                     "115",
                     format!(
-                        "已批量添加 {} 条 115 离线下载任务（{}）",
-                        hashes.len(),
-                        driver.account_name()
+                        "已批量添加 {} 条 115 离线下载任务（{account_label}）",
+                        hashes.len()
                     ),
                     Some(json!({
                         "action": "p115.offline.add_batch",
-                        "account": driver.account_name(),
+                        "account": account_label,
                         "count": hashes.len(),
+                        "tracked": tracked_count,
                     })),
                 );
                 Json(json!({
                     "ok": true,
                     "count": hashes.len(),
                     "hashes": hashes,
-                    "account_name": driver.account_name(),
+                    "tracked": tracked_count,
+                    "auto_organize": effective_auto_organize,
+                    "save_dir_id": target_dir_id,
+                    "save_path": effective_save_path,
+                    "account_name": account_label,
                 }))
                 .into_response()
             }
-            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
         }
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
@@ -1732,8 +1683,73 @@ async fn p115_offline_clear(
 }
 
 // =============================================================================
-// 115 Open Platform OAuth & QR
+// 115 Open Platform OAuth & QR (Go account115open.go contract + strict CSRF + token persistence)
 // =============================================================================
+
+/// Build an `Open115Client` with `client_id`, optional custom endpoint overrides (from
+/// `open_platform.extra` for testing/proxy gateways), and the mandatory
+/// `state.make_open115_token_refresh_hook(...)` so every rotated token persists to `config.yaml`.
+fn build_open115_client_with_hook(
+    state: &AppState,
+    access_token: &str,
+    refresh_token: &str,
+    account_name: Option<String>,
+    client_id_override: Option<&str>,
+) -> Result<Open115Client, HexError> {
+    let (cfg_cid, api_base, auth_base, qr_base) = {
+        let cfg = state.config.read();
+        let extra_str = |k: &str| -> String {
+            cfg.open_platform
+                .extra
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
+        };
+        (
+            cfg.open_platform.client_id.trim().to_owned(),
+            extra_str("api_base"),
+            extra_str("auth_base"),
+            extra_str("qrcode_base"),
+        )
+    };
+    let effective_cid = client_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| (!cfg_cid.is_empty()).then_some(cfg_cid))
+        .unwrap_or_else(|| hexgate_p115::open_api::DEFAULT_OPEN_CLIENT_ID.to_owned());
+
+    let hook = state.make_open115_token_refresh_hook(account_name.clone());
+    let mut client = Open115Client::new(access_token, refresh_token)?
+        .with_client_id(effective_cid)
+        .with_token_refresh_hook(hook);
+    if let Some(ref name) = account_name
+        && !name.trim().is_empty()
+    {
+        client = client.with_account_name(name);
+    }
+    if !api_base.is_empty() || !auth_base.is_empty() || !qr_base.is_empty() {
+        let eff_api = if api_base.is_empty() {
+            hexgate_p115::open_api::OPEN_API_BASE.to_owned()
+        } else {
+            api_base
+        };
+        let eff_auth = if auth_base.is_empty() {
+            hexgate_p115::open_api::OPEN_PASSPORT_BASE.to_owned()
+        } else {
+            auth_base
+        };
+        let eff_qr = if qr_base.is_empty() {
+            hexgate_p115::open_api::OPEN_QRCODE_BASE.to_owned()
+        } else {
+            qr_base
+        };
+        client = client.with_base_urls(eff_api, eff_auth, eff_qr);
+    }
+    Ok(client)
+}
 
 #[derive(Deserialize, Default)]
 struct OpenQrQuery {
@@ -1746,23 +1762,34 @@ async fn open115_qr_token(
     State(state): State<AppState>,
     Query(q): Query<OpenQrQuery>,
 ) -> Response {
-    let client_id = if q.client_id.trim().is_empty() {
-        state.config.read().open_platform.client_id.clone()
-    } else {
-        q.client_id.trim().to_owned()
+    let client = match build_open115_client_with_hook(
+        &state,
+        "",
+        "",
+        None,
+        (!q.client_id.trim().is_empty()).then_some(q.client_id.as_str()),
+    ) {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let client = state.open_anon_client().with_client_id(&client_id);
     match client.auth_device_code().await {
         Ok(dev) => Json(json!({ "state": true, "device": dev, "data": dev })).into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct OpenQrStatusReq {
+    #[serde(default)]
     uid: String,
+    #[serde(default)]
     time: i64,
+    #[serde(default)]
     sign: String,
+    #[serde(default)]
+    code_verifier: String,
+    #[serde(default)]
+    client_id: String,
 }
 
 async fn open115_qr_status(
@@ -1770,17 +1797,67 @@ async fn open115_qr_status(
     State(state): State<AppState>,
     Json(req): Json<OpenQrStatusReq>,
 ) -> Response {
-    let client = state.open_anon_client();
-    match client.qrcode_status(&req.uid, req.time, &req.sign).await {
-        Ok(st) => Json(st).into_response(),
+    let uid = req.uid.trim();
+    if uid.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少参数 uid");
+    }
+    let client = match build_open115_client_with_hook(
+        &state,
+        "",
+        "",
+        None,
+        (!req.client_id.trim().is_empty()).then_some(req.client_id.as_str()),
+    ) {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    // Go `account115open.go` contract: when `code_verifier` is provided, poll device-code token exchange
+    if !req.code_verifier.trim().is_empty() {
+        return match client.qrcode_result(uid, req.code_verifier.trim()).await {
+            Ok(res) if res.status == "success" && !res.access_token.is_empty() => Json(json!({
+                "state": true,
+                "status": "success",
+                "data": {
+                    "access_token": res.access_token,
+                    "refresh_token": res.refresh_token,
+                    "expires_in": res.expires_in,
+                    "expires_at": res.expires_at,
+                    "open_id": res.open_id,
+                },
+            }))
+            .into_response(),
+            Ok(res) => Json(json!({
+                "state": true,
+                "status": res.status,
+                "message": res.message,
+            }))
+            .into_response(),
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        };
+    }
+
+    match client.poll_qrcode_status(uid, req.time, req.sign.trim()).await {
+        Ok(st) => Json(json!({
+            "state": true,
+            "status": st.status,
+            "status_code": st.status_code,
+            "message": st.message,
+            "data": st.raw,
+        }))
+        .into_response(),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct OpenQrResultReq {
+    #[serde(default)]
     uid: String,
+    #[serde(default)]
     code_verifier: String,
+    #[serde(default)]
+    client_id: String,
 }
 
 async fn open115_qr_result(
@@ -1788,34 +1865,212 @@ async fn open115_qr_result(
     State(state): State<AppState>,
     Json(req): Json<OpenQrResultReq>,
 ) -> Response {
-    let client = state.open_anon_client();
-    match client
-        .device_code_to_token(&req.uid, &req.code_verifier)
-        .await
-    {
-        Ok(tok) => Json(tok).into_response(),
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    let uid = req.uid.trim();
+    if uid.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少 uid");
+    }
+    let client = match build_open115_client_with_hook(
+        &state,
+        "",
+        "",
+        None,
+        (!req.client_id.trim().is_empty()).then_some(req.client_id.as_str()),
+    ) {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    match client.qrcode_result(uid, req.code_verifier.trim()).await {
+        Ok(res) if res.status == "success" && !res.access_token.is_empty() => {
+            state.emit_system_log(
+                "success",
+                "115",
+                if !res.open_id.is_empty() {
+                    format!("115 开放平台扫码登录成功（OpenID：{}）", res.open_id)
+                } else {
+                    "115 开放平台扫码登录成功".to_owned()
+                },
+                Some(json!({
+                    "action": "115open.qr_login_ok",
+                    "open_id": res.open_id,
+                    "expires_in": res.expires_in,
+                })),
+            );
+            Json(json!({
+                "state": true,
+                "status": "success",
+                "access_token": res.access_token,
+                "refresh_token": res.refresh_token,
+                "expires_in": res.expires_in,
+                "expires_at": res.expires_at,
+                "open_id": res.open_id,
+                "data": {
+                    "access_token": res.access_token,
+                    "refresh_token": res.refresh_token,
+                    "expires_in": res.expires_in,
+                    "expires_at": res.expires_at,
+                    "open_id": res.open_id,
+                },
+            }))
+            .into_response()
+        }
+        Ok(res) => {
+            let err_msg = if !res.message.trim().is_empty() {
+                res.message
+            } else {
+                "尚未扫码或扫码未确认".to_owned()
+            };
+            Json(json!({
+                "state": false,
+                "status": res.status,
+                "error": err_msg,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            state.emit_system_log(
+                "error",
+                "115",
+                format!("115 开放平台扫码登录失败: {e}"),
+                Some(json!({ "action": "115open.qr_login_failed" })),
+            );
+            api_err(StatusCode::BAD_GATEWAY, e.to_string())
+        }
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct OpenAccountInfoReq {
+    #[serde(default)]
+    account_name: String,
+    #[serde(default)]
     access_token: String,
     #[serde(default)]
     refresh_token: String,
+    #[serde(default)]
+    expires_in: i64,
+    #[serde(default)]
+    token_obtained_at: i64,
 }
 
 async fn open115_account_info(
     _auth: AdminAuth,
+    State(state): State<AppState>,
     Json(req): Json<OpenAccountInfoReq>,
 ) -> Response {
-    let client = match Open115Client::new(&req.access_token, &req.refresh_token) {
-        Ok(c) => c,
+    let acct_name = req.account_name.trim().to_owned();
+    let mut access_token = req.access_token.trim().to_owned();
+    let mut refresh_token = req.refresh_token.trim().to_owned();
+    let mut expires_in = req.expires_in;
+    let mut token_obtained_at = req.token_obtained_at;
+
+    // Resolve stored tokens when caller passed account_name with masked/empty token fields
+    if access_token.is_empty()
+        || access_token.contains("***")
+        || refresh_token.is_empty()
+        || refresh_token.contains("***")
+    {
+        let cfg = state.config.read();
+        let matched = if !acct_name.is_empty() {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .find(|a| a.name.trim().eq_ignore_ascii_case(&acct_name))
+        } else {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .find(|a| a.enabled)
+                .or_else(|| cfg.open_platform.accounts.first())
+        };
+        if let Some(acc) = matched {
+            if access_token.is_empty() || access_token.contains("***") {
+                access_token = acc.access_token.clone();
+            }
+            if refresh_token.is_empty() || refresh_token.contains("***") {
+                refresh_token = acc.refresh_token.clone();
+            }
+            if expires_in <= 0 {
+                expires_in = acc.expires_in;
+            }
+            if token_obtained_at <= 0 {
+                token_obtained_at = acc.token_obtained_at;
+            }
+        }
+    }
+
+    if access_token.is_empty() && refresh_token.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少 access_token 或 refresh_token");
+    }
+
+    let acct_opt = (!acct_name.is_empty()).then_some(acct_name.clone());
+    let client = match build_open115_client_with_hook(
+        &state,
+        &access_token,
+        &refresh_token,
+        acct_opt,
+        None,
+    ) {
+        Ok(c) => c.with_expiry(expires_in, token_obtained_at),
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    match client.user_info().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+
+    match client.get_user_info().await {
+        Ok(info) => {
+            let label = if acct_name.is_empty() {
+                "默认".to_owned()
+            } else {
+                acct_name.clone()
+            };
+            state.emit_system_log(
+                "success",
+                "115",
+                format!(
+                    "已验证 115 开放平台账号「{label}」（网盘昵称：{}）",
+                    info.user_name
+                ),
+                Some(json!({
+                    "action": "115open.account_info_ok",
+                    "account_name": label,
+                    "user_name": info.user_name,
+                    "token_refreshed": info.token_refreshed,
+                })),
+            );
+            Json(json!({
+                "account_name": acct_name,
+                "user_id": info.user_id,
+                "user_name": info.user_name,
+                "face": info.face,
+                "level_name": info.level_name,
+                "expire": info.expire,
+                "total_size": info.total_size,
+                "used_size": info.used_size,
+                "free_size": info.free_size,
+                "token_refreshed": info.token_refreshed,
+                "access_token": info.access_token,
+                "refresh_token": info.refresh_token,
+                "expires_in": info.expires_in,
+                "token_obtained_at": info.token_obtained_at,
+                "expires_at": info.expires_at,
+                "space": {
+                    "total_bytes": info.total_size,
+                    "used_bytes": info.used_size,
+                    "free_bytes": info.free_size,
+                },
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            state.emit_system_log(
+                "warn",
+                "115",
+                format!("查询 115 开放平台账号信息失败: {e}"),
+                Some(json!({
+                    "action": "115open.account_info_failed",
+                    "account_name": acct_name,
+                })),
+            );
+            api_err(StatusCode::BAD_GATEWAY, e.to_string())
+        }
     }
 }
 
@@ -1872,7 +2127,7 @@ async fn open115_authorize_url(
         q.state.trim().to_owned()
     };
 
-    // Prune expired OAuth state tokens and store the new state for 10 minutes.
+    // Prune expired OAuth state tokens and store the new CSRF state for 15 minutes (one-time use).
     let now = Instant::now();
     let map = oauth_states();
     map.retain(|_, v| now < v.expires_at);
@@ -1882,11 +2137,20 @@ async fn open115_authorize_url(
             client_id: client_id.clone(),
             client_secret,
             redirect_uri: redirect_uri.clone(),
-            expires_at: now + Duration::from_secs(600),
+            expires_at: now + Duration::from_secs(900),
         },
     );
 
-    let client = app_state.open_anon_client().with_client_id(&client_id);
+    let client = match build_open115_client_with_hook(
+        &app_state,
+        "",
+        "",
+        None,
+        Some(&client_id),
+    ) {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let url = client.authorize_url(&redirect_uri, &oauth_state);
     Json(json!({
         "state": true,
@@ -1894,6 +2158,7 @@ async fn open115_authorize_url(
         "authorize_url": url,
         "redirect_uri": redirect_uri,
         "oauth_state": oauth_state,
+        "state_param": oauth_state,
     }))
     .into_response()
 }
@@ -1906,6 +2171,8 @@ struct OpenCallbackQuery {
     state: String,
     #[serde(default)]
     error: String,
+    #[serde(default)]
+    error_description: String,
 }
 
 fn escape_html(raw: &str) -> String {
@@ -1920,8 +2187,33 @@ async fn open115_oauth_callback(
     State(app_state): State<AppState>,
     Query(q): Query<OpenCallbackQuery>,
 ) -> Response {
+    // Strict CSRF state verification (Audit 3.10): NEVER accept missing, unknown, expired, or replayed state!
+    let presented_state = q.state.trim();
+    let pending = if !presented_state.is_empty() {
+        oauth_states()
+            .remove(presented_state)
+            .map(|(_, v)| v)
+            .filter(|v| Instant::now() < v.expires_at)
+    } else {
+        None
+    };
+
+    let Some(pending) = pending else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(
+                "<!doctype html><html><meta charset='utf-8'><body><h3>115 开放平台授权失败</h3><p>无效或已过期的 state 参数，请重新发起授权</p></body></html>",
+            ),
+        )
+            .into_response();
+    };
+
     if !q.error.trim().is_empty() {
-        let msg = escape_html(q.error.trim());
+        let msg = escape_html(if q.error_description.trim().is_empty() {
+            q.error.trim()
+        } else {
+            q.error_description.trim()
+        });
         return (
             StatusCode::BAD_REQUEST,
             Html(format!(
@@ -1939,29 +2231,13 @@ async fn open115_oauth_callback(
             .into_response();
     }
 
-    let pending = if !q.state.trim().is_empty() {
-        oauth_states()
-            .remove(q.state.trim())
-            .map(|(_, v)| v)
-            .filter(|v| Instant::now() < v.expires_at)
+    let client_id = pending.client_id;
+    let client_secret = if !pending.client_secret.trim().is_empty() {
+        pending.client_secret
     } else {
-        None
+        app_state.config.read().open_platform.client_secret.clone()
     };
-
-    let (client_id, client_secret, redirect_uri, proxy) = {
-        let cfg = app_state.config.read();
-        let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
-        if let Some(p) = pending {
-            (p.client_id, p.client_secret, p.redirect_uri, proxy)
-        } else {
-            (
-                cfg.open_platform.client_id.clone(),
-                cfg.open_platform.client_secret.clone(),
-                cfg.open_platform.redirect_uri.clone(),
-                proxy,
-            )
-        }
-    };
+    let redirect_uri = pending.redirect_uri;
 
     if client_id.trim().is_empty() || client_secret.trim().is_empty() {
         return (
@@ -1971,97 +2247,72 @@ async fn open115_oauth_callback(
             .into_response();
     }
 
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
-    if let Some(ref p) = proxy
-        && let Ok(px) = reqwest::Proxy::all(p)
-    {
-        builder = builder.proxy(px);
-    }
-    let http = builder.build().unwrap_or_default();
-
-    let mut form = HashMap::new();
-    form.insert("client_id", client_id.as_str());
-    form.insert("client_secret", client_secret.as_str());
-    form.insert("code", code);
-    form.insert("grant_type", "authorization_code");
-    if !redirect_uri.trim().is_empty() {
-        form.insert("redirect_uri", redirect_uri.as_str());
-    }
-
-    let resp = match http
-        .post("https://passportapi.115.com/open/authCodeToToken")
-        .form(&form)
-        .send()
-        .await
-    {
-        Ok(r) => r,
+    let client = match build_open115_client_with_hook(
+        &app_state,
+        "",
+        "",
+        None,
+        Some(&client_id),
+    ) {
+        Ok(c) => c,
         Err(e) => {
             let msg = escape_html(&e.to_string());
             return (
-                StatusCode::BAD_GATEWAY,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Html(format!(
-                    "<!doctype html><html><meta charset='utf-8'><body><h3>115 Token 换取失败</h3><p>{msg}</p></body></html>"
+                    "<!doctype html><html><meta charset='utf-8'><body><h3>初始化 115 客户端失败</h3><p>{msg}</p></body></html>"
                 )),
             )
                 .into_response();
         }
     };
-    let val: Value = resp.json().await.unwrap_or(Value::Null);
-    let access_token = val
-        .pointer("/data/access_token")
-        .or_else(|| val.get("access_token"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let refresh_token = val
-        .pointer("/data/refresh_token")
-        .or_else(|| val.get("refresh_token"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let expires_in = val
-        .pointer("/data/expires_in")
-        .or_else(|| val.get("expires_in"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
 
-    if access_token.is_empty() {
-        let err_msg = escape_html(
-            val.get("error_description")
-                .or_else(|| val.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("115 开放平台未返回 access_token"),
-        );
-        return (
-            StatusCode::BAD_GATEWAY,
-            Html(format!(
-                "<!doctype html><html><meta charset='utf-8'><body><h3>115 授权换取令牌失败</h3><p>{err_msg}</p></body></html>"
-            )),
-        )
-            .into_response();
-    }
+    let bundle = match client
+        .exchange_oauth_code(&client_secret, code, &redirect_uri)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = escape_html(&e.to_string());
+            app_state.emit_system_log(
+                "error",
+                "115",
+                format!("115 开放平台 OAuth 换取访问令牌失败: {e}"),
+                Some(json!({ "action": "115open.oauth_failed" })),
+            );
+            return (
+                StatusCode::BAD_GATEWAY,
+                Html(format!(
+                    "<!doctype html><html><meta charset='utf-8'><body><h3>115 授权换取令牌失败</h3><p>{msg}</p></body></html>"
+                )),
+            )
+                .into_response();
+        }
+    };
 
     app_state.emit_system_log(
-        "info",
+        "success",
         "115",
         "115 开放平台 OAuth 授权回调成功",
-        Some(json!({ "action": "p115.open.callback", "expires_in": expires_in })),
+        Some(json!({ "action": "115open.oauth_ok", "expires_in": bundle.expires_in })),
     );
 
     let payload_json = serde_json::to_string(&json!({
         "type": "hexgate_115_open_oauth",
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "expires_in": expires_in,
+        "access_token": bundle.access_token,
+        "refresh_token": bundle.refresh_token,
+        "expires_in": bundle.expires_in,
     }))
     .unwrap_or_else(|_| "{}".into());
 
+    let escaped_at = escape_html(&bundle.access_token);
+    let escaped_rt = escape_html(&bundle.refresh_token);
     let html = format!(
         "<!doctype html><html><meta charset='utf-8'><title>115 授权成功</title><body style='font-family:system-ui;padding:24px'>\
          <h3>115 开放平台授权成功</h3>\
          <p>令牌已回传至管理界面，此窗口可关闭。</p>\
+         <div><strong>Refresh Token:</strong><pre style='word-break:break-all'>{escaped_rt}</pre></div>\
+         <div><strong>Access Token:</strong><pre style='word-break:break-all'>{escaped_at}</pre></div>\
          <script>try{{if(window.opener){{window.opener.postMessage({payload_json}, window.location.origin);}}}}catch(e){{}}</script>\
          </body></html>"
     );
@@ -3194,6 +3445,10 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                             let _ = bg_state.notifier.notify_emby_paths(&emby_cfg, &paths).await;
                         }
                     }
+                    spawn_strm_hexpool_ingest_if_enabled(
+                        &bg_state,
+                        std::slice::from_ref(&report),
+                    );
                     let summary = format!(
                         "STRM 任务「{bg_task_name}」完成：新增 {}，未变 {}，清理孤儿 {}",
                         report.strm_written, report.strm_unchanged, report.orphans_deleted
@@ -3586,6 +3841,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                 org_cfg.clone(),
             )
             .with_policies(movie_policy.clone(), tv_policy.clone())
+            .with_shared_inbox_cache(bg_state.organizer_inbox_cache.clone())
             .with_tmdb_client(tmdb)
             .with_douban_client(douban);
             let opts = OrganizeRunOptions {
@@ -3671,6 +3927,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                                 &strm_reports,
                             )
                             .await;
+                            spawn_strm_hexpool_ingest_if_enabled(&bg_state, &strm_reports);
                             bg_state.emit_topic_event(
                                 "strm",
                                 json!({ "origin": "organizer_auto_strm", "task_index": index }),
@@ -3765,44 +4022,274 @@ async fn list_strm_records(_auth: AdminAuth, State(state): State<AppState>) -> R
     }
 }
 
-async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let driver = match state.primary_115_or_err() {
-        Ok(d) => d,
-        Err(e) => return api_err(StatusCode::NOT_FOUND, e.to_string()),
-    };
-    let (strm_cfg, tasks) = {
+/// Non-blocking post-STRM HexPool incremental ingest hook (Audit 7.4):
+/// whenever STRM runs or life-events add/remove files and HexPool auto-sync is enabled,
+/// enqueue `state.services.hexpool.ingest_strm_changes(...)` asynchronously without blocking callers.
+fn spawn_strm_hexpool_ingest_entries(
+    state: &AppState,
+    entries: &[hexgate_strm::StrmGeneratedEntry],
+    removed_paths: &[String],
+) {
+    let hexpool_auto_sync = {
         let cfg = state.config.read();
-        (cfg.strm.clone(), cfg.strm.tasks.clone())
+        cfg.hexpool.enabled && cfg.hexpool.publish_enabled && cfg.hexpool.auto_sync
     };
-    let binding_gen = state
+    if !hexpool_auto_sync {
+        return;
+    }
+
+    let candidates: Vec<HexPoolStmCandidate> = entries
+        .iter()
+        .map(|entry| HexPoolStmCandidate {
+            driver_name: entry.driver_name.clone(),
+            file_path: entry.remote_path.clone(),
+            file_name: entry.file_name.clone(),
+            file_size: entry.file_size,
+            pick_code: entry.pick_code.clone(),
+            sha1: entry.sha1.clone(),
+            media_type: entry.media_type.clone(),
+            publish_origin: "strm".to_owned(),
+            ..Default::default()
+        })
+        .collect();
+    let removed: Vec<String> = removed_paths.to_vec();
+    if candidates.is_empty() && removed.is_empty() {
+        return;
+    }
+
+    let st = state.clone();
+    tokio::spawn(async move {
+        match st
+            .services
+            .hexpool
+            .ingest_strm_changes(&candidates, &removed)
+            .await
+        {
+            Ok(hp_rep) => {
+                if hp_rep.upserted > 0 || hp_rep.stale_pruned > 0 {
+                    st.emit_system_log(
+                        "info",
+                        "hexpool",
+                        format!(
+                            "STRM 联动 HexPool 增量同步完成：新增/更新 {}，清理失效 {}",
+                            hp_rep.upserted, hp_rep.stale_pruned
+                        ),
+                        Some(json!({
+                            "action": "hexpool.strm_ingest",
+                            "upserted": hp_rep.upserted,
+                            "stale_pruned": hp_rep.stale_pruned,
+                        })),
+                    );
+                }
+            }
+            Err(e) => {
+                st.emit_system_log(
+                    "warn",
+                    "hexpool",
+                    format!("STRM 联动 HexPool 增量同步失败: {e}"),
+                    Some(json!({ "action": "hexpool.strm_ingest_failed" })),
+                );
+            }
+        }
+    });
+}
+
+fn spawn_strm_hexpool_ingest_if_enabled(state: &AppState, reports: &[StrmRunReport]) {
+    let mut entries = Vec::new();
+    let mut removed = Vec::new();
+    for rep in reports {
+        entries.extend(rep.added_entries.iter().cloned());
+        removed.extend(rep.removed_paths.iter().cloned());
+    }
+    spawn_strm_hexpool_ingest_entries(state, &entries, &removed);
+}
+
+async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncTarget> {
+    let cookies_cfg = state.config.read().cookies.clone();
+    let high_water = state
         .store
         .get_binding_generation_high_water()
         .await
         .unwrap_or(1);
-    let account_key = if driver.quota_key().trim().is_empty() {
-        "primary".to_owned()
-    } else {
-        driver.quota_key().to_owned()
-    };
-    match state
-        .incremental
-        .poll_and_sync(&account_key, binding_gen, driver, &strm_cfg, &tasks)
-        .await
-    {
-        Ok(rep) => {
-            crate::scheduler::notify_media_servers_if_changed(&state, &rep.strm_reports).await;
-            state.emit_topic_event("strm", json!({ "life_events_polled": true }));
-            Json(json!({
-                "message": "已完成 115 变动检查",
-                "report": rep,
-                "polled_events": rep.polled_events,
-                "new_events": rep.new_events,
-                "strm_reports": rep.strm_reports,
-            }))
-            .into_response()
+    let mut targets: Vec<AccountSyncTarget> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for (idx, acct) in cookies_cfg.main_cookies.iter().enumerate() {
+        if !acct.enabled || acct.cookie.trim().is_empty() {
+            continue;
         }
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        let account_key = acct.quota_key();
+        if !seen_keys.insert(account_key.clone()) {
+            continue;
+        }
+        let drv = (!acct.name.trim().is_empty())
+            .then(|| state.pool115.driver_by_name(acct.name.trim()))
+            .flatten()
+            .or_else(|| (idx == 0).then(|| state.pool115.primary_driver()).flatten());
+        if let Some(driver) = drv {
+            let account_name = if acct.name.trim().is_empty() {
+                driver.account_name().to_owned()
+            } else {
+                acct.name.trim().to_owned()
+            };
+            let bg_gen = state
+                .store
+                .get_binding_generation(&binding_scope_for_account(&account_name))
+                .await
+                .ok()
+                .filter(|&g| g > 0)
+                .unwrap_or(high_water);
+            targets.push(AccountSyncTarget {
+                account_key,
+                account_name,
+                driver: driver as Arc<dyn StorageDriver>,
+                binding_generation: bg_gen,
+                is_default: targets.is_empty(),
+            });
+        }
     }
+
+    if targets.is_empty() {
+        if let Some(primary) = state.pool115.primary_driver() {
+            let account_name = primary.account_name().to_owned();
+            let account_key = if primary.quota_key().trim().is_empty() {
+                "primary".to_owned()
+            } else {
+                primary.quota_key().to_owned()
+            };
+            let bg_gen = state
+                .store
+                .get_binding_generation(&binding_scope_for_account(&account_name))
+                .await
+                .ok()
+                .filter(|&g| g > 0)
+                .unwrap_or(high_water);
+            targets.push(AccountSyncTarget {
+                account_key,
+                account_name,
+                driver: primary as Arc<dyn StorageDriver>,
+                binding_generation: bg_gen,
+                is_default: true,
+            });
+        } else if let Some(drv) = state.drivers.default_115() {
+            let account_name = drv.account_name().to_owned();
+            let account_key = if account_name.trim().is_empty() {
+                "primary".to_owned()
+            } else {
+                account_name.clone()
+            };
+            targets.push(AccountSyncTarget {
+                account_key,
+                account_name,
+                driver: drv,
+                binding_generation: high_water,
+                is_default: true,
+            });
+        }
+    }
+
+    targets
+}
+
+async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let targets = collect_eligible_115_sync_targets(&state).await;
+    if targets.is_empty() {
+        return api_err(StatusCode::NOT_FOUND, "no enabled 115 account configured");
+    }
+    let (strm_cfg, tasks) = {
+        let cfg = state.config.read();
+        (cfg.strm.clone(), cfg.strm.tasks.clone())
+    };
+
+    let mut results: Vec<Value> = Vec::with_capacity(targets.len());
+    let mut all_strm_reports: Vec<StrmRunReport> = Vec::new();
+    let mut all_added_entries: Vec<hexgate_strm::StrmGeneratedEntry> = Vec::new();
+    let mut all_removed_paths: Vec<String> = Vec::new();
+    let mut total_polled_events = 0usize;
+    let mut total_new_events = 0usize;
+    let mut failed_accounts = 0usize;
+    let mut first_report: Option<Value> = None;
+
+    for target in &targets {
+        match state
+            .incremental
+            .poll_and_sync_account(target, &strm_cfg, &tasks)
+            .await
+        {
+            Ok(rep) => {
+                total_polled_events += rep.polled_events;
+                total_new_events += rep.new_events;
+                all_added_entries.extend(rep.added_entries.iter().cloned());
+                all_removed_paths.extend(rep.removed_paths.iter().cloned());
+                for sr in &rep.strm_reports {
+                    all_added_entries.extend(sr.added_entries.iter().cloned());
+                    all_removed_paths.extend(sr.removed_paths.iter().cloned());
+                }
+                all_strm_reports.extend(rep.strm_reports.iter().cloned());
+                let cursor = state
+                    .store
+                    .get_life_event_state(&rep.account_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.cursor)
+                    .unwrap_or_default();
+                if first_report.is_none() {
+                    first_report = serde_json::to_value(&rep).ok();
+                }
+                results.push(json!({
+                    "account_key": rep.account_key,
+                    "account_name": target.account_name,
+                    "binding_generation": target.binding_generation,
+                    "cursor": cursor,
+                    "polled_events": rep.polled_events,
+                    "new_events": rep.new_events,
+                    "incremental_applied": rep.incremental_applied,
+                    "triggered_full_fallback": rep.triggered_full_fallback,
+                    "strm_reports": rep.strm_reports,
+                }));
+            }
+            Err(e) => {
+                failed_accounts += 1;
+                results.push(json!({
+                    "account_key": target.account_key,
+                    "account_name": target.account_name,
+                    "binding_generation": target.binding_generation,
+                    "polled_events": 0,
+                    "new_events": 0,
+                    "error": e.to_string(),
+                }));
+            }
+        }
+    }
+
+    if !all_strm_reports.is_empty() {
+        crate::scheduler::notify_media_servers_if_changed(&state, &all_strm_reports).await;
+    }
+    if !all_added_entries.is_empty() || !all_removed_paths.is_empty() {
+        spawn_strm_hexpool_ingest_entries(&state, &all_added_entries, &all_removed_paths);
+    }
+
+    state.emit_topic_event(
+        "strm",
+        json!({
+            "life_events_polled": true,
+            "accounts_polled": targets.len(),
+            "new_events": total_new_events,
+        }),
+    );
+
+    Json(json!({
+        "message": "已完成 115 变动检查",
+        "accounts_polled": targets.len(),
+        "accounts_failed": failed_accounts,
+        "polled_events": total_polled_events,
+        "new_events": total_new_events,
+        "strm_reports": all_strm_reports,
+        "results": results,
+        "report": first_report,
+    }))
+    .into_response()
 }
 
 async fn life_events_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
@@ -3855,6 +4342,10 @@ async fn life_events_status(_auth: AdminAuth, State(state): State<AppState>) -> 
 struct LifeEventsResetReq {
     #[serde(default)]
     account_key: String,
+    #[serde(default)]
+    task_key: String,
+    #[serde(default)]
+    task_name: String,
 }
 
 async fn life_events_reset(
@@ -3869,9 +4360,46 @@ async fn life_events_reset(
     };
 
     let target_key = req.account_key.trim();
-    if !target_key.is_empty() {
+    let target_task = if !req.task_key.trim().is_empty() {
+        req.task_key.trim()
+    } else {
+        req.task_name.trim()
+    };
+
+    let baselines_before = state.store.list_strm_baselines().await.unwrap_or_default();
+    let before_count = baselines_before.len() as u64;
+
+    if !target_task.is_empty() {
+        let suffix = format!("::{target_task}");
+        for row in &baselines_before {
+            let matches_task = row.task_key.eq_ignore_ascii_case(target_task)
+                || row.task_key.ends_with(&suffix);
+            let matches_acct = target_key.is_empty()
+                || row.account_key.eq_ignore_ascii_case(target_key)
+                || row
+                    .task_key
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}::", target_key.to_ascii_lowercase()));
+            if matches_task && matches_acct {
+                let _ = state.store.delete_strm_baseline(&row.task_key).await;
+            }
+        }
+        if !target_key.is_empty()
+            && let Err(e) = state.store.reset_life_event_state(target_key).await
+        {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    } else if !target_key.is_empty() {
         if let Err(e) = state.store.reset_life_event_state(target_key).await {
             return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        let prefix = format!("{}::", target_key.to_ascii_lowercase());
+        for row in &baselines_before {
+            if row.account_key.eq_ignore_ascii_case(target_key)
+                || row.task_key.to_ascii_lowercase().starts_with(&prefix)
+            {
+                let _ = state.store.delete_strm_baseline(&row.task_key).await;
+            }
         }
     } else {
         let keys: Vec<String> = state
@@ -3888,12 +4416,30 @@ async fn life_events_reset(
             }
         }
         let _ = state.store.reset_life_event_state("primary").await;
+        for row in &baselines_before {
+            let _ = state.store.delete_strm_baseline(&row.task_key).await;
+        }
     }
 
-    state.emit_topic_event("strm", json!({ "life_events_reset": true }));
+    let after_count = state
+        .store
+        .list_strm_baselines()
+        .await
+        .map(|v| v.len() as u64)
+        .unwrap_or(0);
+    let baselines_cleared = before_count.saturating_sub(after_count);
+
+    state.emit_topic_event(
+        "strm",
+        json!({
+            "life_events_reset": true,
+            "baselines_cleared": baselines_cleared,
+        }),
+    );
     Json(json!({
         "reset": true,
-        "message": "已重置 115 变动监听起点",
+        "baselines_cleared": baselines_cleared,
+        "message": "已重置 115 变动监听起点并清理对应增量基线",
     }))
     .into_response()
 }
@@ -4047,4 +4593,481 @@ async fn run_upload_task(
     Path(index): Path<usize>,
 ) -> Response {
     spawn_upload_task_inner(state, index).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use hexgate_core::{
+        BehaviorEvent, DownloadInfo, HexgateConfig, Result as HexResult, SpaceInfo, UploadOutcome,
+        VfsFile, VfsKind,
+    };
+    use hexgate_db::{Database, StrmIncrementalBaselineRow};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    struct Mock115StorageDriver {
+        name: String,
+        list_calls: AtomicUsize,
+        offline_calls: StdMutex<Vec<(String, String)>>,
+    }
+
+    impl Mock115StorageDriver {
+        fn new(name: &str) -> Self {
+            Self {
+                name: name.to_owned(),
+                list_calls: AtomicUsize::new(0),
+                offline_calls: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageDriver for Mock115StorageDriver {
+        fn kind(&self) -> VfsKind {
+            VfsKind::P115
+        }
+        fn account_name(&self) -> &str {
+            &self.name
+        }
+        async fn list_dir(&self, _dir_id: &str) -> HexResult<Vec<VfsFile>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                VfsFile {
+                    id: "cid_movies".into(),
+                    parent_id: "0".into(),
+                    name: "Movies".into(),
+                    path: "/Movies".into(),
+                    is_dir: true,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "cid_tv".into(),
+                    parent_id: "0".into(),
+                    name: "TV".into(),
+                    path: "/TV".into(),
+                    is_dir: true,
+                    ..Default::default()
+                },
+            ])
+        }
+        async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+            let norm = normalize_cloud_path(path);
+            let id = if norm == "/" {
+                "0".to_owned()
+            } else {
+                format!("cid_{}", norm.trim_matches('/').replace('/', "_"))
+            };
+            Ok(VfsFile {
+                id,
+                name: norm.rsplit('/').next().unwrap_or("").to_owned(),
+                path: norm,
+                is_dir: true,
+                ..Default::default()
+            })
+        }
+        async fn mkdir(&self, _parent_id: &str, name: &str) -> HexResult<String> {
+            Ok(format!("cid_{name}"))
+        }
+        async fn list_flat_tree(
+            &self,
+            _dir_id: &str,
+            _root_path: &str,
+            _max_depth: Option<u8>,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(Vec::new())
+        }
+        async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> HexResult<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn batch_rename(&self, _renames: &HashMap<String, String>) -> HexResult<()> {
+            Ok(())
+        }
+        async fn move_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn copy_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+            Ok(Vec::new())
+        }
+        async fn upload_file(
+            &self,
+            _local_path: &std::path::Path,
+            _remote_dir_id: &str,
+            _remote_name: &str,
+        ) -> HexResult<UploadOutcome> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn space_info(&self) -> HexResult<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+        async fn add_offline_download(&self, url: &str, target_dir_id: &str) -> HexResult<String> {
+            let mut guard = self.offline_calls.lock().unwrap();
+            let idx = guard.len() + 1;
+            guard.push((url.to_owned(), target_dir_id.to_owned()));
+            Ok(extract_magnet_info_hash(url).unwrap_or_else(|| format!("hash_{idx}")))
+        }
+    }
+
+    async fn setup() -> (tempfile::TempDir, AppState, Router, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = crate::routes::build_router(state.clone());
+        let tok = crate::auth::issue_admin_token(&state.jwt_secret(), "admin").unwrap();
+        (dir, state, app, tok)
+    }
+
+    async fn call_api_raw(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, String) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let req_body = if let Some(b) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(b.to_string())
+        } else {
+            Body::empty()
+        };
+        let resp = app.clone().oneshot(req.body(req_body).unwrap()).await.unwrap();
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn spawn_mock_open115_server() -> String {
+        let mock = Router::new()
+            .route(
+                "/open/user/info",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer expired-token" {
+                        Json(json!({ "state": false, "code": 40140125, "message": "token expired" }))
+                    } else {
+                        Json(json!({
+                            "state": true,
+                            "code": 0,
+                            "data": {
+                                "user_id": "115007",
+                                "user_name": "Open115Tester",
+                                "user_face_l": "https://img.example/avatar.png",
+                                "vip_info": { "level_name": "年费VIP", "expire": 1893456000 },
+                                "rt_space_info": {
+                                    "all_total": { "size": 1000000 },
+                                    "all_use": { "size": 250000 },
+                                    "all_remain": { "size": 750000 }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/open/refreshToken",
+                post(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "access_token": "rotated-access-token",
+                            "refresh_token": "rotated-refresh-token",
+                            "expires_in": 7200
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open/authCodeToToken",
+                post(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "access_token": "oauth-code-access",
+                            "refresh_token": "oauth-code-refresh",
+                            "expires_in": 7200
+                        }
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn open115_csrf_state_strictly_rejected_and_token_refresh_persists_to_config() {
+        let (dir, state, app, tok) = setup().await;
+        let mock_base = spawn_mock_open115_server().await;
+
+        {
+            let mut cfg = state.config.write();
+            cfg.open_platform.client_id = "test-cid".into();
+            cfg.open_platform.client_secret = "test-secret".into();
+            cfg.open_platform.redirect_uri = "http://localhost:2084/api/115/open/callback".into();
+            cfg.open_platform.extra.insert(
+                "api_base".into(),
+                serde_yaml_ng::Value::String(mock_base.clone()),
+            );
+            cfg.open_platform.extra.insert(
+                "auth_base".into(),
+                serde_yaml_ng::Value::String(mock_base.clone()),
+            );
+            cfg.open_platform.extra.insert(
+                "qrcode_base".into(),
+                serde_yaml_ng::Value::String(mock_base.clone()),
+            );
+            cfg.open_platform.accounts = vec![hexgate_core::config::OpenPlatformAccount {
+                name: "open-main".into(),
+                enabled: true,
+                access_token: "expired-token".into(),
+                refresh_token: "initial-refresh".into(),
+                ..Default::default()
+            }];
+        }
+
+        // 1. Callback without `state` MUST be rejected with 400 (never fall back to config)
+        let (st_missing, body_missing) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/open/callback?code=abc123",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_missing, StatusCode::BAD_REQUEST, "body={body_missing}");
+        assert!(body_missing.contains("state"));
+
+        // 2. Callback with unknown/forged `state` MUST be rejected with 400
+        let (st_forged, _) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/open/callback?code=abc123&state=forged-csrf-token",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_forged, StatusCode::BAD_REQUEST);
+
+        // 3. Issue legitimate state via /api/115/open/authorize_url -> callback succeeds once, replay fails
+        let (st_auth, auth_raw) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/open/authorize_url",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_auth, StatusCode::OK, "auth_raw={auth_raw}");
+        let auth_json: Value = serde_json::from_str(&auth_raw).unwrap();
+        let oauth_state = auth_json["oauth_state"].as_str().unwrap().to_owned();
+        assert!(!oauth_state.is_empty());
+
+        let cb_uri = format!("/api/115/open/callback?code=goodcode&state={oauth_state}");
+        let (st_cb, cb_body) = call_api_raw(&app, "GET", &cb_uri, None, None).await;
+        assert_eq!(st_cb, StatusCode::OK, "cb_body={cb_body}");
+        assert!(cb_body.contains("oauth-code-access"));
+        assert!(cb_body.contains("oauth-code-refresh"));
+
+        // Replaying the same state token MUST fail (one-time use)
+        let (st_replay, _) = call_api_raw(&app, "GET", &cb_uri, None, None).await;
+        assert_eq!(st_replay, StatusCode::BAD_REQUEST);
+
+        // 4. POST /api/115/open/account/info triggers token refresh -> hook persists to config.yaml!
+        let (st_info, info_raw) = call_api_raw(
+            &app,
+            "POST",
+            "/api/115/open/account/info",
+            Some(&tok),
+            Some(json!({
+                "account_name": "open-main",
+                "access_token": "expired-token",
+                "refresh_token": "initial-refresh"
+            })),
+        )
+        .await;
+        assert_eq!(st_info, StatusCode::OK, "info_raw={info_raw}");
+        let info_json: Value = serde_json::from_str(&info_raw).unwrap();
+        assert_eq!(info_json["user_name"], "Open115Tester");
+        assert_eq!(info_json["token_refreshed"], true);
+        assert_eq!(info_json["access_token"], "rotated-access-token");
+
+        let persisted = HexgateConfig::load_or_default(dir.path().join("config.yaml")).unwrap();
+        assert_eq!(
+            persisted.open_platform.accounts[0].access_token,
+            "rotated-access-token"
+        );
+        assert_eq!(
+            persisted.open_platform.accounts[0].refresh_token,
+            "rotated-refresh-token"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_add_splits_multiline_urls_and_registers_manual_offline_tracker() {
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(Mock115StorageDriver::new("115"));
+        state.drivers.register("115", drv.clone());
+
+        let hash_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hash_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let multiline = format!(
+            "magnet:?xt=urn:btih:{hash_a}\r\n\n   magnet:?xt=urn:btih:{hash_b}  \nmagnet:?xt=urn:btih:{hash_a}\n"
+        );
+
+        let (st, raw) = call_api_raw(
+            &app,
+            "POST",
+            "/api/115/offline/add",
+            Some(&tok),
+            Some(json!({
+                "url": multiline,
+                "save_path": DEFAULT_TRANSFER_INBOX_DIR,
+                "auto_organize": true,
+                "strm_task_index": 2,
+                "media_hint": { "tmdb_id": 693134, "title": "Dune" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "raw={raw}");
+        let resp: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["count"], 2);
+        assert_eq!(resp["tracked"], 2);
+        assert_eq!(resp["auto_organize"], true);
+
+        let recorded = drv.offline_calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "duplicate & blank lines must be removed");
+
+        assert!(state.manual_offline_tracker.contains_key(hash_a));
+        assert!(state.manual_offline_tracker.contains_key(hash_b));
+        let entry = state.manual_offline_tracker.get(hash_a).unwrap();
+        assert!(entry.auto_organize);
+        assert_eq!(entry.strm_task_index, 2);
+        assert_eq!(entry.save_path, DEFAULT_TRANSFER_INBOX_DIR);
+        assert!(entry.hint_json.contains("693134"));
+    }
+
+    #[tokio::test]
+    async fn folders_endpoint_uses_persistent_cache_on_second_call_and_respects_refresh() {
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(Mock115StorageDriver::new("115"));
+        state.drivers.register("115", drv.clone());
+
+        // 1st call -> live fetch, populates cache
+        let (st1, raw1) =
+            call_api_raw(&app, "GET", "/api/115/folders?path=/", Some(&tok), None).await;
+        assert_eq!(st1, StatusCode::OK, "raw1={raw1}");
+        let j1: Value = serde_json::from_str(&raw1).unwrap();
+        assert_eq!(j1["cached"], false);
+        assert_eq!(j1["folders"].as_array().unwrap().len(), 2);
+        assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
+
+        // 2nd call -> hits FileManagerService::list_with_cache with ZERO extra driver calls!
+        let (st2, raw2) =
+            call_api_raw(&app, "GET", "/api/115/folders?path=/", Some(&tok), None).await;
+        assert_eq!(st2, StatusCode::OK, "raw2={raw2}");
+        let j2: Value = serde_json::from_str(&raw2).unwrap();
+        assert_eq!(j2["cached"], true);
+        assert_eq!(j2["folders"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            drv.list_calls.load(Ordering::SeqCst),
+            1,
+            "second call must NOT hit live 115 driver"
+        );
+
+        // Explicit refresh=1 bypasses cache
+        let (st3, raw3) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/folders?path=/&refresh=1",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "raw3={raw3}");
+        let j3: Value = serde_json::from_str(&raw3).unwrap();
+        assert_eq!(j3["cached"], false);
+        assert_eq!(drv.list_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn strm_life_events_poll_returns_results_and_reset_clears_baselines() {
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(Mock115StorageDriver::new("115"));
+        state.drivers.register("115", drv);
+
+        state
+            .store
+            .save_strm_baseline(&StrmIncrementalBaselineRow {
+                task_key: "primary::Movies".into(),
+                account_key: "primary".into(),
+                root_path: "/Movies".into(),
+                output_dir: "/tmp/strm".into(),
+                binding_generation: 1,
+                cursor: "100".into(),
+                root_cid: "0".into(),
+                last_full_sync_at: Utc::now().to_rfc3339(),
+                snapshot_gzip: Some(Vec::new()),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.store.list_strm_baselines().await.unwrap().len(), 1);
+
+        let (st_poll, poll_raw) = call_api_raw(
+            &app,
+            "POST",
+            "/api/strm/life-events/poll",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "poll_raw={poll_raw}");
+        let poll_json: Value = serde_json::from_str(&poll_raw).unwrap();
+        assert!(poll_json["results"].is_array());
+        assert_eq!(poll_json["results"].as_array().unwrap().len(), 1);
+        assert_eq!(poll_json["accounts_polled"], 1);
+
+        let (st_reset, reset_raw) = call_api_raw(
+            &app,
+            "POST",
+            "/api/strm/life-events/reset",
+            Some(&tok),
+            Some(json!({ "account_key": "primary" })),
+        )
+        .await;
+        assert_eq!(st_reset, StatusCode::OK, "reset_raw={reset_raw}");
+        let reset_json: Value = serde_json::from_str(&reset_raw).unwrap();
+        assert_eq!(reset_json["reset"], true);
+        assert_eq!(reset_json["baselines_cleared"], 1);
+        assert!(state.store.list_strm_baselines().await.unwrap().is_empty());
+    }
 }

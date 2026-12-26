@@ -17,8 +17,8 @@ use hexgate_core::hexlog::{
     parse_hexlog_payload, HexLogEvent, HexLogFact, HEXLOG_SCHEMA_VERSION,
 };
 use hexgate_core::{
-    normalize_cloud_path, EventBus, HexError, HexgateConfig, Result, StorageDriver, UploadOutcome,
-    VfsKind,
+    normalize_cloud_path, EventBus, HexError, HexgateConfig, Result, StorageDriver,
+    StreamResolution, UploadOutcome, VfsKind,
 };
 use hexgate_db::{
     binding_scope_for_account, binding_scope_for_strm_task, build_log_anomaly_fingerprint,
@@ -29,20 +29,24 @@ use hexgate_drivers::{
     GuangyaConfig, GuangyaDriver, LocalFsDriver, OpenListConfig, OpenListDriver, Pan123Config,
     Pan123Driver, WebDavConfig, WebDavDriver,
 };
-use hexgate_organizer::{DoubanClient, OrganizeRunOptions, OrganizerEngine, TmdbClient};
+use hexgate_organizer::{
+    new_shared_inbox_cache, DoubanClient, InboxScanCache, OrganizeRunOptions, OrganizerEngine,
+    TmdbClient,
+};
 use hexgate_p115::{
     account_binding_fingerprint, cookie_binding_fingerprint, open115_binding_fingerprint,
-    Open115Client, Pan115Client, Pool115, QRCodeSession,
+    set_debug_115_enabled, GuestFileLedger, Open115Client, Open115TokenRefreshHook,
+    Open115TokenSnapshot, Pan115Client, Pool115, QRCodeSession,
 };
 use hexgate_services::{
-    canonical_notification_event, is_notification_event_enabled, GraceWorker, NotificationChannel,
-    NotificationMessage, NotificationService, PaymentReconciler, RichNotificationMessage,
-    ServicesHub,
+    canonical_notification_event, is_notification_event_enabled, GraceRunReport, GraceWorker,
+    NotificationChannel, NotificationMessage, NotificationService, PaymentReconciler,
+    ReconcileReport, RichNotificationMessage, RichNotificationPayload, ServicesHub,
 };
 use hexgate_sources::{
-    AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Config, Dian115Source, DownloaderClient,
-    PanSouConfig, PanSouSource, PtKeepaliveEngine, PtSource, PtSourceConfig, PtTorznabSource,
-    QBittorrentClient, ResourceSource, TgChannelConfig, TgChannelSource, TransmissionClient,
+    AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Source, DownloaderClient, PanSouConfig,
+    PanSouSource, PtKeepaliveEngine, PtSource, PtSourceConfig, PtTorznabSource, QBittorrentClient,
+    ResourceSource, TgChannelConfig, TgChannelSource, TgIndexStore, TransmissionClient,
 };
 use hexgate_strm::{
     resolve_strm_output_path, IncrementalSyncer, MediaServerNotifier, StrmGenerator, StrmRunOptions,
@@ -51,11 +55,12 @@ use hexgate_subscription::SubscriptionEngine;
 use hexgate_upload::{
     PostUploadEvent, PostUploadHook, RapidUploadProber, TaskRuntimeRegistry, UploadQueue,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 
 use crate::auth::{EmbyTokenCacheEntry, PublicRateLimiter};
@@ -64,6 +69,440 @@ use crate::redirect302::{CdnOutboundGuard, DeviceReadSlotGuard};
 const PT_PAYLOAD_TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
 const PT_PAYLOAD_TOKEN_MAX_ENTRIES: usize = 4096;
 const PT_PAYLOAD_TOKEN_PREFIX: &str = "hexgate-payload://";
+const WECOM_MSG_DEDUPE_TTL: Duration = Duration::from_secs(10 * 60);
+const WECOM_MSG_DEDUPE_MAX_ENTRIES: usize = 4096;
+const DEBOUNCED_EVENT_WINDOW: Duration = Duration::from_millis(120);
+const DEFAULT_TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Cached non-115 multi-cloud direct URL resolution stored on `AppState::non115_url_cache`.
+#[derive(Debug, Clone)]
+pub struct CachedNon115Url {
+    pub resolution: StreamResolution,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+}
+
+/// Runtime tracking entry for manually submitted 115 offline downloads awaiting completion & organize.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManualOfflineTrackEntry {
+    pub info_hash: String,
+    pub account_name: String,
+    pub save_dir_id: String,
+    pub save_path: String,
+    pub hint_json: String,
+    pub added_at: i64,
+    pub auto_organize: bool,
+    pub strm_task_index: i64,
+}
+
+/// Pending OAuth2 PKCE state for third-party cloud storage plugin authorization flows.
+#[derive(Debug, Clone)]
+pub struct PluginOAuthPendingState {
+    pub plugin_id: String,
+    pub instance_id: String,
+    pub redirect_uri: String,
+    pub code_verifier: String,
+    pub created_at: Instant,
+}
+
+/// Point-in-time host/process telemetry snapshot for Dashboard CPU%, memory, and network RX/TX B/s.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemTelemetrySnapshot {
+    pub cpu_percent: f64,
+    pub memory_used_mb: u64,
+    pub memory_total_mb: u64,
+    pub net_rx_bytes_per_sec: f64,
+    pub net_tx_bytes_per_sec: f64,
+    pub goroutines_or_tasks: usize,
+    pub uptime_secs: u64,
+}
+
+#[derive(Default)]
+struct TelemetrySamplerInner {
+    last_sample_at: Option<Instant>,
+    last_snapshot: Option<SystemTelemetrySnapshot>,
+    #[cfg(target_os = "linux")]
+    prev_cpu: Option<(u64, u64)>,
+    prev_net: Option<(u64, u64, Instant)>,
+}
+
+/// Lightweight, bounded-overhead host telemetry sampler with >=2s caching so Dashboard polling
+/// never spikes CPU or spawns repeated subprocesses.
+pub struct SystemTelemetrySampler {
+    started_at: Instant,
+    cache_ttl: Duration,
+    inner: Mutex<TelemetrySamplerInner>,
+}
+
+impl Default for SystemTelemetrySampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemTelemetrySampler {
+    pub fn new() -> Self {
+        Self::with_cache_ttl(DEFAULT_TELEMETRY_CACHE_TTL)
+    }
+
+    pub fn with_cache_ttl(cache_ttl: Duration) -> Self {
+        Self {
+            started_at: Instant::now(),
+            cache_ttl,
+            inner: Mutex::new(TelemetrySamplerInner::default()),
+        }
+    }
+
+    pub fn sample(&self) -> SystemTelemetrySnapshot {
+        let now = Instant::now();
+        let uptime_secs = self.started_at.elapsed().as_secs();
+        let mut guard = self.inner.lock();
+        if let (Some(last_at), Some(last_snap)) = (guard.last_sample_at, &guard.last_snapshot)
+            && now.saturating_duration_since(last_at) < self.cache_ttl
+        {
+            let mut cached = last_snap.clone();
+            cached.uptime_secs = uptime_secs;
+            return cached;
+        }
+
+        let snap = self.collect_fresh(&mut guard, now, uptime_secs);
+        guard.last_sample_at = Some(now);
+        guard.last_snapshot = Some(snap.clone());
+        snap
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_fresh(
+        &self,
+        state: &mut TelemetrySamplerInner,
+        now: Instant,
+        uptime_secs: u64,
+    ) -> SystemTelemetrySnapshot {
+        let cpu_percent = Self::read_linux_cpu_ticks()
+            .map(|(active, total)| {
+                let pct = if let Some((prev_active, prev_total)) = state.prev_cpu {
+                    let d_total = total.saturating_sub(prev_total);
+                    let d_active = active.saturating_sub(prev_active);
+                    if d_total > 0 {
+                        ((d_active as f64) / (d_total as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                state.prev_cpu = Some((active, total));
+                pct
+            })
+            .unwrap_or(0.0);
+
+        let (memory_used_mb, memory_total_mb) = Self::read_linux_mem_mb().unwrap_or((0, 0));
+
+        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec) = Self::read_linux_net_bytes()
+            .map(|(rx, tx)| {
+                let rates = if let Some((prev_rx, prev_tx, prev_at)) = state.prev_net {
+                    let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                    if dt > 0.001 {
+                        (
+                            rx.saturating_sub(prev_rx) as f64 / dt,
+                            tx.saturating_sub(prev_tx) as f64 / dt,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
+                state.prev_net = Some((rx, tx, now));
+                rates
+            })
+            .unwrap_or((0.0, 0.0));
+
+        let goroutines_or_tasks = Self::read_linux_threads()
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+
+        SystemTelemetrySnapshot {
+            cpu_percent: (cpu_percent * 100.0).round() / 100.0,
+            memory_used_mb,
+            memory_total_mb,
+            net_rx_bytes_per_sec: (net_rx_bytes_per_sec * 100.0).round() / 100.0,
+            net_tx_bytes_per_sec: (net_tx_bytes_per_sec * 100.0).round() / 100.0,
+            goroutines_or_tasks,
+            uptime_secs,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_cpu_ticks() -> Option<(u64, u64)> {
+        let content = std::fs::read_to_string("/proc/stat").ok()?;
+        let line = content.lines().find(|l| l.starts_with("cpu "))?;
+        let vals: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|v| v.parse::<u64>().ok())
+            .collect();
+        if vals.len() < 4 {
+            return None;
+        }
+        let idle = vals[3].saturating_add(*vals.get(4).unwrap_or(&0));
+        let total: u64 = vals.iter().copied().sum();
+        let active = total.saturating_sub(idle);
+        Some((active, total))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_mem_mb() -> Option<(u64, u64)> {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        let mut free_kb = 0u64;
+        let mut buffers_kb = 0u64;
+        let mut cached_kb = 0u64;
+        for line in content.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else {
+                continue;
+            };
+            let val = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            match key {
+                "MemTotal:" => total_kb = val,
+                "MemAvailable:" => avail_kb = val,
+                "MemFree:" => free_kb = val,
+                "Buffers:" => buffers_kb = val,
+                "Cached:" => cached_kb = val,
+                _ => {}
+            }
+        }
+        if total_kb == 0 {
+            return None;
+        }
+        let effective_avail = if avail_kb > 0 {
+            avail_kb
+        } else {
+            free_kb.saturating_add(buffers_kb).saturating_add(cached_kb)
+        };
+        let used_kb = total_kb.saturating_sub(effective_avail);
+        Some((used_kb / 1024, total_kb / 1024))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_net_bytes() -> Option<(u64, u64)> {
+        let content = std::fs::read_to_string("/proc/net/dev").ok()?;
+        let mut rx_total = 0u64;
+        let mut tx_total = 0u64;
+        for line in content.lines().skip(2) {
+            let Some((iface, rest)) = line.split_once(':') else {
+                continue;
+            };
+            if iface.trim() == "lo" {
+                continue;
+            }
+            let cols: Vec<&str> = rest.split_whitespace().collect();
+            if cols.len() >= 9 {
+                rx_total = rx_total.saturating_add(cols[0].parse::<u64>().unwrap_or(0));
+                tx_total = tx_total.saturating_add(cols[8].parse::<u64>().unwrap_or(0));
+            }
+        }
+        Some((rx_total, tx_total))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_threads() -> Option<usize> {
+        let content = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("Threads:")
+                && let Ok(n) = rest.trim().parse::<usize>()
+            {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn collect_fresh(
+        &self,
+        state: &mut TelemetrySamplerInner,
+        now: Instant,
+        uptime_secs: u64,
+    ) -> SystemTelemetrySnapshot {
+        let memory_total_mb = Self::read_macos_total_mem_mb();
+        let memory_used_mb = Self::read_macos_used_mem_mb().unwrap_or(0);
+        let (cpu_percent, goroutines_or_tasks) = Self::read_macos_cpu_and_tasks();
+
+        let (net_rx_bytes_per_sec, net_tx_bytes_per_sec) = Self::read_macos_net_bytes()
+            .map(|(rx, tx)| {
+                let rates = if let Some((prev_rx, prev_tx, prev_at)) = state.prev_net {
+                    let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                    if dt > 0.001 {
+                        (
+                            rx.saturating_sub(prev_rx) as f64 / dt,
+                            tx.saturating_sub(prev_tx) as f64 / dt,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
+                state.prev_net = Some((rx, tx, now));
+                rates
+            })
+            .unwrap_or((0.0, 0.0));
+
+        SystemTelemetrySnapshot {
+            cpu_percent: (cpu_percent * 100.0).round() / 100.0,
+            memory_used_mb,
+            memory_total_mb,
+            net_rx_bytes_per_sec: (net_rx_bytes_per_sec * 100.0).round() / 100.0,
+            net_tx_bytes_per_sec: (net_tx_bytes_per_sec * 100.0).round() / 100.0,
+            goroutines_or_tasks,
+            uptime_secs,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_macos_total_mem_mb() -> u64 {
+        static TOTAL_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *TOTAL_MB.get_or_init(|| {
+            std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|bytes| bytes / (1024 * 1024))
+                .unwrap_or(0)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_macos_used_mem_mb() -> Option<u64> {
+        let out = std::process::Command::new("/usr/bin/vm_stat")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut page_size: u64 = 4096;
+        let mut active: u64 = 0;
+        let mut wired: u64 = 0;
+        let mut compressed: u64 = 0;
+        for (idx, line) in text.lines().enumerate() {
+            if idx == 0 {
+                if let Some(pos) = line.find("page size of ") {
+                    let rest = &line[pos + "page size of ".len()..];
+                    if let Some(num_str) = rest.split_whitespace().next()
+                        && let Ok(sz) = num_str.parse::<u64>()
+                        && sz > 0
+                    {
+                        page_size = sz;
+                    }
+                }
+                continue;
+            }
+            let parse_val = |l: &str| -> u64 {
+                l.split(':')
+                    .nth(1)
+                    .map(|s| s.trim().trim_end_matches('.'))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            if line.starts_with("Pages active:") {
+                active = parse_val(line);
+            } else if line.starts_with("Pages wired down:") {
+                wired = parse_val(line);
+            } else if line.starts_with("Pages occupied by compressor:") {
+                compressed = parse_val(line);
+            }
+        }
+        let used_bytes = active
+            .saturating_add(wired)
+            .saturating_add(compressed)
+            .saturating_mul(page_size);
+        Some(used_bytes / (1024 * 1024))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_macos_cpu_and_tasks() -> (f64, usize) {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        let cpu_pct = std::process::Command::new("/bin/ps")
+            .args(["-A", "-o", "%cpu="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let total_pct: f64 = text
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<f64>().ok())
+                    .sum();
+                (total_pct / (cpus as f64)).clamp(0.0, 100.0)
+            })
+            .unwrap_or(0.0);
+        let pid = std::process::id().to_string();
+        let threads = std::process::Command::new("/bin/ps")
+            .args(["-M", "-p", &pid])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let lines = String::from_utf8_lossy(&o.stdout).lines().count();
+                lines.saturating_sub(1).max(1)
+            })
+            .unwrap_or(cpus);
+        (cpu_pct, threads)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_macos_net_bytes() -> Option<(u64, u64)> {
+        let out = std::process::Command::new("/usr/sbin/netstat")
+            .args(["-ibn"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut rx_total = 0u64;
+        let mut tx_total = 0u64;
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            if cols[0].starts_with("lo") || !cols[2].starts_with("<Link#") {
+                continue;
+            }
+            let ibytes = cols[cols.len() - 5].parse::<u64>().unwrap_or(0);
+            let obytes = cols[cols.len() - 2].parse::<u64>().unwrap_or(0);
+            rx_total = rx_total.saturating_add(ibytes);
+            tx_total = tx_total.saturating_add(obytes);
+        }
+        Some((rx_total, tx_total))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn collect_fresh(
+        &self,
+        _state: &mut TelemetrySamplerInner,
+        _now: Instant,
+        uptime_secs: u64,
+    ) -> SystemTelemetrySnapshot {
+        SystemTelemetrySnapshot {
+            cpu_percent: 0.0,
+            memory_used_mb: 0,
+            memory_total_mb: 0,
+            net_rx_bytes_per_sec: 0.0,
+            net_tx_bytes_per_sec: 0.0,
+            goroutines_or_tasks: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            uptime_secs,
+        }
+    }
+}
 
 /// Bridge trait registered by `scheduler.rs` so REST routes (`/api/tasks/scheduler`,
 /// `/api/tasks/scheduler/{id}/run`) can inspect and trigger live scheduled jobs without circular coupling.
@@ -107,6 +546,17 @@ pub struct AppState {
     pub organizer_cancels: Arc<DashMap<usize, Arc<AtomicBool>>>,
     pub pt_payload_tokens: Arc<DashMap<String, (String, Instant)>>,
     pub scheduler_bridge: Arc<RwLock<Option<Arc<dyn SchedulerBridge>>>>,
+    // Wave 13 Stage 2 shared infrastructure
+    pub tg_history: Option<Arc<TgIndexStore>>,
+    pub non115_url_cache: Arc<DashMap<String, CachedNon115Url>>,
+    pub non115_inflight: Arc<DashMap<String, Arc<Notify>>>,
+    pub organizer_inbox_cache: Arc<InboxScanCache>,
+    pub telemetry: Arc<SystemTelemetrySampler>,
+    pub manual_offline_tracker: Arc<DashMap<String, ManualOfflineTrackEntry>>,
+    pub wecom_msg_dedupe: Arc<DashMap<String, Instant>>,
+    pub pt_keepalive_lock: Arc<tokio::sync::Mutex<()>>,
+    pub pt_rss_lock: Arc<tokio::sync::Mutex<()>>,
+    pub plugin_oauth_states: Arc<DashMap<String, PluginOAuthPendingState>>,
     // Internal runtime caches & shared HTTP clients
     pub(crate) emby_token_cache: Arc<DashMap<String, EmbyTokenCacheEntry>>,
     pub(crate) emby_source_cache: Arc<DashMap<String, (String, Instant)>>,
@@ -119,6 +569,8 @@ pub struct AppState {
     tmdb_client: Arc<RwLock<Option<Arc<TmdbClient>>>>,
     douban_client: Arc<RwLock<Option<Arc<DoubanClient>>>>,
     reconcile_binding_lock: Arc<tokio::sync::Mutex<()>>,
+    config_save_lock: Arc<Mutex<()>>,
+    debounced_events: Arc<DashMap<String, Value>>,
     qr_pan_client: Arc<RwLock<(String, Option<Pan115Client>)>>,
     open_anon_client: Open115Client,
     jwt_secret: Arc<RwLock<String>>,
@@ -837,6 +1289,55 @@ fn related_topics_for_log_category(category: &str) -> &'static [&'static str] {
     }
 }
 
+fn parse_debug_115_flag(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(b) = val.as_bool() {
+            return Some(b);
+        }
+        if let Some(b) = val.get("enabled").and_then(Value::as_bool) {
+            return Some(b);
+        }
+        if let Some(s) = val.as_str() {
+            let low = s.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
+                return Some(true);
+            }
+            if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+                return Some(false);
+            }
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
+        Some(true)
+    } else if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn effective_emby_detail_preheat_debounce_ms(cfg: &HexgateConfig) -> u64 {
+    for key in ["detail_preheat_debounce_ms", "detail_preheat_delay_ms"] {
+        if let Some(val) = cfg.emby.extra.get(key) {
+            let parsed = val
+                .as_u64()
+                .or_else(|| val.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            if let Some(ms) = parsed
+                && ms > 0
+            {
+                return ms.clamp(100, 30_000);
+            }
+        }
+    }
+    cfg.emby.effective_detail_preheat_debounce_ms()
+}
+
 impl AppState {
     pub async fn initialize(config_path: PathBuf, db: Database) -> Result<Self> {
         let cfg = HexgateConfig::load_or_default(&config_path)?;
@@ -853,6 +1354,12 @@ impl AppState {
             ".strm_sign_secret",
         )?;
 
+        let data_dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("./data"));
+
         let config_arc = Arc::new(RwLock::new(cfg.clone()));
         let store = db.store();
         let events = EventBus::new(1024);
@@ -860,7 +1367,61 @@ impl AppState {
         let pool115 = Pool115::new(budgets.clone());
         let drivers = DriverRegistry::new();
 
+        // Wave 13: Mount GuestFileLedger on pool115 (<config_dir>/guest_files.json, fallback in-memory)
+        let guest_ledger_path = data_dir.join("guest_files.json");
+        let guest_ledger = match GuestFileLedger::load(&guest_ledger_path) {
+            Ok(ledger) => ledger,
+            Err(e) => {
+                warn!(
+                    path = %guest_ledger_path.display(),
+                    error = %e,
+                    "failed to load guest_files.json; falling back to in-memory ledger"
+                );
+                GuestFileLedger::in_memory()
+            }
+        };
+        pool115.set_guest_ledger(Some(guest_ledger));
+
+        // Wave 13: Restore DEBUG_115 runtime flag from SQLite internal state on startup
+        if let Ok(Some(raw_debug)) = store.get_internal_state_json("debug_115_enabled").await
+            && let Some(enabled) = parse_debug_115_flag(&raw_debug)
+        {
+            set_debug_115_enabled(enabled);
+        }
+
+        // Wave 13: Mount TgIndexStore (FTS5 history DB; in-memory when primary DB is in-memory)
+        let db_is_memory = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+            .fetch_all(db.pool())
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|(_, name, _)| name == "main"))
+            .is_some_and(|(_, _, file)| file.trim().is_empty());
+        let tg_history = if db_is_memory {
+            match TgIndexStore::open_in_memory().await {
+                Ok(idx) => Some(Arc::new(idx)),
+                Err(e) => {
+                    warn!(error = %e, "failed to open in-memory TgIndexStore");
+                    None
+                }
+            }
+        } else {
+            let tg_dir = data_dir.join("tg_history");
+            match TgIndexStore::open(&tg_dir).await {
+                Ok(idx) => Some(Arc::new(idx)),
+                Err(e) => {
+                    warn!(
+                        dir = %tg_dir.display(),
+                        error = %e,
+                        "failed to open disk TgIndexStore; falling back to in-memory"
+                    );
+                    TgIndexStore::open_in_memory().await.ok().map(Arc::new)
+                }
+            }
+        };
+
         let mut services = ServicesHub::new(store.clone(), pool115.clone(), drivers.clone());
+        // Wave 13: Wire FileManagerService SQLite store for persistent remote_dir_cache / transfer_logs
+        services.filemanager.set_store(store.clone());
         if !cfg.emby.url.trim().is_empty() {
             services.segments = services.segments.with_emby_config(cfg.emby.clone());
         }
@@ -937,6 +1498,145 @@ impl AppState {
         ));
         let payment_reconciler = Arc::new(PaymentReconciler::new(services.payment.clone()));
 
+        // Wave 13: Wire GraceWorker Day-25 warning & Day-30 auto-ban admin notification hook
+        {
+            let hook_notify = services.notifications.clone();
+            let hook_logs = logs.clone();
+            let hook_events = events.clone();
+            grace_worker.set_alert_hook(move |report: &GraceRunReport| {
+                if report.day25_warnings.is_empty() && report.day30_banned.is_empty() {
+                    return;
+                }
+                let mut lines = Vec::new();
+                if !report.day25_warnings.is_empty() {
+                    let names: Vec<String> = report
+                        .day25_warnings
+                        .iter()
+                        .map(|u| {
+                            format!(
+                                "{} (宽限 {}/{} 天, 余额 {} 粒)",
+                                if u.emby_user_name.is_empty() {
+                                    u.emby_user_id.as_str()
+                                } else {
+                                    u.emby_user_name.as_str()
+                                },
+                                u.grace_days,
+                                u.max_grace_days,
+                                u.remaining_granules
+                            )
+                        })
+                        .collect();
+                    lines.push(format!(
+                        "宽限期临期预警 ({}人): {}",
+                        report.day25_warnings.len(),
+                        names.join("、")
+                    ));
+                }
+                if !report.day30_banned.is_empty() {
+                    let names: Vec<String> = report
+                        .day30_banned
+                        .iter()
+                        .map(|u| {
+                            if u.emby_user_name.is_empty() {
+                                u.emby_user_id.clone()
+                            } else {
+                                u.emby_user_name.clone()
+                            }
+                        })
+                        .collect();
+                    lines.push(format!(
+                        "宽限期满已自动封禁 ({}人): {}",
+                        report.day30_banned.len(),
+                        names.join("、")
+                    ));
+                }
+                let content = lines.join("\n");
+                let title = "⚠️ [Hexgate · 宽限期巡检告警]".to_owned();
+                hook_logs.push_system_log(SystemLogEntry {
+                    level: "warn".into(),
+                    category: "emby".into(),
+                    message: content.clone(),
+                    metadata: json!({
+                        "action": "economy.grace_alert",
+                        "day25_warnings": report.day25_warnings.len(),
+                        "day30_banned": report.day30_banned.len(),
+                    })
+                    .to_string(),
+                });
+                hook_events.publish(
+                    "emby",
+                    json!({
+                        "grace_alert": true,
+                        "day25_warnings": report.day25_warnings.len(),
+                        "day30_banned": report.day30_banned.len(),
+                    }),
+                );
+                let payload = RichNotificationPayload::new(title, content)
+                    .with_event_type("emby_risk");
+                let notify_clone = hook_notify.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = notify_clone.send_rich_notification(&payload).await;
+                    });
+                }
+            });
+        }
+
+        // Wave 13: Wire PaymentReconciler anomaly alert hook -> admin notification
+        {
+            let hook_notify = services.notifications.clone();
+            let hook_logs = logs.clone();
+            let hook_events = events.clone();
+            payment_reconciler.set_anomaly_hook(move |report: &ReconcileReport| {
+                if report.anomalies_count == 0 && report.detected_anomalies.is_empty() {
+                    return;
+                }
+                let details: Vec<String> = report
+                    .detected_anomalies
+                    .iter()
+                    .take(10)
+                    .map(|a| format!("[{}] {}: {}", a.kind, a.order_id, a.detail))
+                    .collect();
+                let count = report.anomalies_count.max(report.detected_anomalies.len());
+                let content = if details.is_empty() {
+                    format!(
+                        "支付对账发现 {} 条异常（金额错误 {} / 发放耗尽 {}）",
+                        count, report.fee_errors, report.grants_exhausted
+                    )
+                } else {
+                    format!("支付对账发现 {} 条异常：\n{}", count, details.join("\n"))
+                };
+                let title = "🚨 [Hexgate · 支付对账异常告警]".to_owned();
+                hook_logs.push_system_log(SystemLogEntry {
+                    level: "error".into(),
+                    category: "payment".into(),
+                    message: content.clone(),
+                    metadata: json!({
+                        "action": "payment.reconcile_anomaly",
+                        "anomalies_count": count,
+                        "fee_errors": report.fee_errors,
+                        "grants_exhausted": report.grants_exhausted,
+                    })
+                    .to_string(),
+                });
+                hook_events.publish(
+                    "dashboard",
+                    json!({
+                        "payment_anomaly": true,
+                        "anomalies_count": count,
+                    }),
+                );
+                let payload = RichNotificationPayload::new(title, content)
+                    .with_event_type("payment_anomaly");
+                let notify_clone = hook_notify.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = notify_clone.send_rich_notification(&payload).await;
+                    });
+                }
+            });
+        }
+
         // Wire 115 cookie failure hook -> structured hexlog.v1 + SSE + anomaly notification
         {
             let hook_logs = logs.clone();
@@ -1004,6 +1704,16 @@ impl AppState {
             organizer_cancels: Arc::new(DashMap::new()),
             pt_payload_tokens: Arc::new(DashMap::new()),
             scheduler_bridge: Arc::new(RwLock::new(None)),
+            tg_history,
+            non115_url_cache: Arc::new(DashMap::new()),
+            non115_inflight: Arc::new(DashMap::new()),
+            organizer_inbox_cache: new_shared_inbox_cache(),
+            telemetry: Arc::new(SystemTelemetrySampler::new()),
+            manual_offline_tracker: Arc::new(DashMap::new()),
+            wecom_msg_dedupe: Arc::new(DashMap::new()),
+            pt_keepalive_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pt_rss_lock: Arc::new(tokio::sync::Mutex::new(())),
+            plugin_oauth_states: Arc::new(DashMap::new()),
             emby_token_cache: Arc::new(DashMap::new()),
             emby_source_cache: Arc::new(DashMap::new()),
             emby_item_user_cache: Arc::new(DashMap::new()),
@@ -1015,6 +1725,8 @@ impl AppState {
             tmdb_client: tmdb_client_cache,
             douban_client: douban_client_cache,
             reconcile_binding_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_save_lock: Arc::new(Mutex::new(())),
+            debounced_events: Arc::new(DashMap::new()),
             qr_pan_client: Arc::new(RwLock::new((String::new(), None))),
             open_anon_client,
             jwt_secret: Arc::new(RwLock::new(jwt_secret)),
@@ -1169,6 +1881,226 @@ impl AppState {
         self.events.publish(norm, payload);
     }
 
+    /// Alias for [`Self::emit_topic_event`] matching Stage 3 route ergonomics.
+    pub fn emit_event(&self, event_type: &str, payload: Value) {
+        self.emit_topic_event(event_type, payload);
+    }
+
+    /// Coalesced SSE domain event broadcast (120ms debounce window per `event_type`, Audit 1.8).
+    /// High-frequency bursts within 120ms merge into a single event carrying the latest payload.
+    pub fn emit_debounced_event(&self, event_type: &str, payload: Value) {
+        let norm = event_type.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.events.publish(norm, payload);
+            return;
+        };
+        let should_spawn = match self.debounced_events.entry(norm.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                occ.insert(payload);
+                false
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(payload);
+                true
+            }
+        };
+        if should_spawn {
+            let pending = self.debounced_events.clone();
+            let events = self.events.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(DEBOUNCED_EVENT_WINDOW).await;
+                if let Some((topic, latest)) = pending.remove(&norm) {
+                    events.publish(topic, latest);
+                }
+            });
+        }
+    }
+
+    /// Evict cached non-115 direct URLs for a specific storage prefix (or all entries if `None`/empty).
+    pub fn evict_non115_url_cache(&self, storage_prefix: Option<&str>) -> usize {
+        let Some(prefix) = storage_prefix.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.clear_non115_url_cache();
+        };
+        let keys: Vec<String> = self
+            .non115_url_cache
+            .iter()
+            .filter(|e| {
+                e.key()
+                    .split_once('|')
+                    .map(|(st, _)| st.eq_ignore_ascii_case(prefix))
+                    .unwrap_or_else(|| e.key().eq_ignore_ascii_case(prefix))
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        let mut removed = 0usize;
+        for k in keys {
+            if self.non115_url_cache.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Clear all cached non-115 multi-cloud direct URLs and return how many entries were cleared.
+    pub fn clear_non115_url_cache(&self) -> usize {
+        let count = self.non115_url_cache.len();
+        self.non115_url_cache.clear();
+        count
+    }
+
+    /// Check whether `msg_id` was already handled within the 10-minute WeCom dedupe window.
+    /// Returns `true` for duplicate messages; otherwise records `msg_id` and returns `false`.
+    pub fn check_and_mark_wecom_msg_dedupe(&self, msg_id: &str) -> bool {
+        let key = msg_id.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(entry) = self.wecom_msg_dedupe.get(key)
+            && now.saturating_duration_since(*entry.value()) < WECOM_MSG_DEDUPE_TTL
+        {
+            return true;
+        }
+        if self.wecom_msg_dedupe.len() >= WECOM_MSG_DEDUPE_MAX_ENTRIES {
+            self.wecom_msg_dedupe
+                .retain(|_, ts| now.saturating_duration_since(*ts) < WECOM_MSG_DEDUPE_TTL);
+            if self.wecom_msg_dedupe.len() >= WECOM_MSG_DEDUPE_MAX_ENTRIES {
+                let to_drop: Vec<String> = self
+                    .wecom_msg_dedupe
+                    .iter()
+                    .take((WECOM_MSG_DEDUPE_MAX_ENTRIES / 4).max(1))
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.wecom_msg_dedupe.remove(&k);
+                }
+            }
+        }
+        self.wecom_msg_dedupe.insert(key.to_owned(), now);
+        false
+    }
+
+    /// Atomically persist `next_cfg` under `config_save_lock` + file `flock`, updating in-memory
+    /// config without rebuilding drivers (safe to invoke from token-refresh callbacks).
+    pub fn save_config_locked(&self, mut next_cfg: HexgateConfig) -> Result<String> {
+        let _guard = self.config_save_lock.lock();
+        next_cfg.normalize_legacy_fields();
+        let new_rev = next_cfg.save_to_file_if_match(&self.config_path, None)?;
+        if !next_cfg.server.jwt_secret.trim().is_empty() {
+            *self.jwt_secret.write() = next_cfg.server.jwt_secret.trim().to_owned();
+        }
+        *self.config.write() = next_cfg;
+        Ok(new_rev)
+    }
+
+    /// Build an `Open115TokenRefreshHook` that atomically persists rotated Open115 OAuth2 tokens
+    /// back into `config.yaml` (matching `open_platform.accounts` slot + legacy `open_115` map).
+    pub fn make_open115_token_refresh_hook(
+        &self,
+        account_name: Option<String>,
+    ) -> Open115TokenRefreshHook {
+        let config_path = self.config_path.clone();
+        let config_arc = self.config.clone();
+        let save_lock = self.config_save_lock.clone();
+        let jwt_secret = self.jwt_secret.clone();
+        let events = self.events.clone();
+
+        Arc::new(move |snap: &Open115TokenSnapshot| {
+            let _guard = save_lock.lock();
+            let mut next_cfg = config_arc.read().clone();
+            let mut updated = false;
+            let now_ts = chrono::Utc::now().timestamp();
+
+            let target_idx = account_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|name| {
+                    next_cfg
+                        .open_platform
+                        .accounts
+                        .iter()
+                        .position(|a| a.name.trim().eq_ignore_ascii_case(name))
+                })
+                .or_else(|| {
+                    next_cfg
+                        .open_platform
+                        .accounts
+                        .iter()
+                        .position(|a| a.enabled)
+                })
+                .or_else(|| (!next_cfg.open_platform.accounts.is_empty()).then_some(0));
+
+            if let Some(idx) = target_idx
+                && let Some(acc) = next_cfg.open_platform.accounts.get_mut(idx)
+            {
+                if !snap.access_token.trim().is_empty() && acc.access_token != snap.access_token {
+                    acc.access_token = snap.access_token.clone();
+                    updated = true;
+                }
+                if !snap.refresh_token.trim().is_empty() && acc.refresh_token != snap.refresh_token
+                {
+                    acc.refresh_token = snap.refresh_token.clone();
+                    updated = true;
+                }
+                if snap.expires_at > 0 {
+                    acc.token_obtained_at = now_ts;
+                    acc.expires_in = (snap.expires_at - now_ts).max(0);
+                    acc.extra.insert(
+                        "expires_at".into(),
+                        serde_yaml_ng::Value::Number(snap.expires_at.into()),
+                    );
+                    updated = true;
+                }
+            }
+
+            // Also keep legacy top-level `open_115` YAML mapping synchronized if present
+            if let Some(serde_yaml_ng::Value::Mapping(map)) = next_cfg.extra.get_mut("open_115") {
+                if !snap.access_token.trim().is_empty() {
+                    map.insert(
+                        serde_yaml_ng::Value::String("access_token".into()),
+                        serde_yaml_ng::Value::String(snap.access_token.clone()),
+                    );
+                    updated = true;
+                }
+                if !snap.refresh_token.trim().is_empty() {
+                    map.insert(
+                        serde_yaml_ng::Value::String("refresh_token".into()),
+                        serde_yaml_ng::Value::String(snap.refresh_token.clone()),
+                    );
+                    updated = true;
+                }
+                if snap.expires_at > 0 {
+                    map.insert(
+                        serde_yaml_ng::Value::String("expires_at".into()),
+                        serde_yaml_ng::Value::Number(snap.expires_at.into()),
+                    );
+                    updated = true;
+                }
+            }
+
+            if !updated {
+                return;
+            }
+            next_cfg.normalize_legacy_fields();
+            match next_cfg.save_to_file_if_match(&config_path, None) {
+                Ok(rev) => {
+                    if !next_cfg.server.jwt_secret.trim().is_empty() {
+                        *jwt_secret.write() = next_cfg.server.jwt_secret.trim().to_owned();
+                    }
+                    *config_arc.write() = next_cfg;
+                    events.publish("config", json!({ "open115_token_refreshed": true, "revision": rev }));
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to persist refreshed Open115 tokens to config.yaml");
+                }
+            }
+        })
+    }
+
     /// Clone the current in-memory configuration snapshot without holding the `RwLock` read guard.
     pub fn config_snapshot(&self) -> HexgateConfig {
         self.config.read().clone()
@@ -1189,14 +2121,18 @@ impl AppState {
         expected_rev: Option<&str>,
         mut new_cfg: HexgateConfig,
     ) -> Result<String> {
-        new_cfg.normalize_legacy_fields();
-        let new_rev = new_cfg.save_to_file_if_match(&self.config_path, expected_rev)?;
-        if !new_cfg.server.jwt_secret.trim().is_empty() {
-            *self.jwt_secret.write() = new_cfg.server.jwt_secret.trim().to_owned();
-        }
-        let old_cfg = self.config.read().clone();
-        *self.config.write() = new_cfg.clone();
+        let new_rev = {
+            let _guard = self.config_save_lock.lock();
+            new_cfg.normalize_legacy_fields();
+            let rev = new_cfg.save_to_file_if_match(&self.config_path, expected_rev)?;
+            if !new_cfg.server.jwt_secret.trim().is_empty() {
+                *self.jwt_secret.write() = new_cfg.server.jwt_secret.trim().to_owned();
+            }
+            *self.config.write() = new_cfg.clone();
+            rev
+        };
         self.sync_runtime_from_config()?;
+        self.clear_non115_url_cache();
         self.emit_topic_event("config", json!({ "revision": new_rev }));
         // Trigger async post-save reconciliation in background when running under Tokio
         // (callers that need completion before returning may also await `after_config_saved`).
@@ -1206,7 +2142,6 @@ impl AppState {
                 let _ = st
                     .reconcile_all_115_binding_generations(&new_cfg, "config_saved")
                     .await;
-                let _ = old_cfg;
             });
         }
         Ok(new_rev)
@@ -1702,9 +2637,131 @@ impl AppState {
         disabled_events.len()
     }
 
-    /// Complete post-config-save runtime synchronization (P0 #15, #17, #21):
+    /// Normalize Emby user bindings across 115 cookies and plugin host policies against local
+    /// `emby_user_accounts` (canonicalizing case/dashes and filling missing UIDs by username).
+    async fn normalize_emby_user_bindings_from_db(&self) -> bool {
+        let rows: Vec<(String, String)> = match sqlx::query_as(
+            "SELECT emby_user_id, emby_user_name FROM emby_user_accounts",
+        )
+        .fetch_all(self.store.pool())
+        .await
+        {
+            Ok(r) if !r.is_empty() => r,
+            _ => return false,
+        };
+
+        let mut by_id_ci: HashMap<String, (String, String)> = HashMap::new();
+        let mut by_id_nodash: HashMap<String, (String, String)> = HashMap::new();
+        let mut by_name_ci: HashMap<String, (String, String)> = HashMap::new();
+        for (uid, uname) in rows {
+            let cid = uid.trim().to_owned();
+            let cname = uname.trim().to_owned();
+            if cid.is_empty() {
+                continue;
+            }
+            by_id_ci.insert(cid.to_ascii_lowercase(), (cid.clone(), cname.clone()));
+            by_id_nodash.insert(
+                cid.replace('-', "").to_ascii_lowercase(),
+                (cid.clone(), cname.clone()),
+            );
+            if !cname.is_empty() {
+                by_name_ci.insert(cname.to_ascii_lowercase(), (cid, cname));
+            }
+        }
+
+        let normalize_binding = |u: &mut hexgate_core::config::BoundEmbyUser| -> bool {
+            let raw_id = u.id.trim().to_owned();
+            let raw_name = u.name.trim().to_owned();
+            let matched = if !raw_id.is_empty() {
+                by_id_ci
+                    .get(&raw_id.to_ascii_lowercase())
+                    .or_else(|| by_id_nodash.get(&raw_id.replace('-', "").to_ascii_lowercase()))
+                    .or_else(|| by_name_ci.get(&raw_id.to_ascii_lowercase()))
+            } else if !raw_name.is_empty() {
+                by_name_ci.get(&raw_name.to_ascii_lowercase())
+            } else {
+                None
+            };
+            if let Some((canon_id, canon_name)) = matched {
+                let mut mutated = false;
+                if u.id != *canon_id {
+                    u.id = canon_id.clone();
+                    mutated = true;
+                }
+                if !canon_name.is_empty() && u.name.trim().is_empty() {
+                    u.name = canon_name.clone();
+                    mutated = true;
+                }
+                mutated
+            } else {
+                false
+            }
+        };
+
+        let mut next_cfg = self.config.read().clone();
+        let mut changed = false;
+
+        for u in &mut next_cfg.cookies.direct_main_emby_users {
+            changed |= normalize_binding(u);
+        }
+        for acc in &mut next_cfg.cookies.main_cookies {
+            for u in &mut acc.bound_emby_users {
+                changed |= normalize_binding(u);
+            }
+        }
+        for acc in &mut next_cfg.cookies.guest_cookies {
+            for u in &mut acc.bound_emby_users {
+                changed |= normalize_binding(u);
+            }
+            let owner_id = acc.owner_emby_user_id.trim().to_owned();
+            let owner_name = acc.owner_emby_user_name.trim().to_owned();
+            let owner_match = if !owner_id.is_empty() {
+                by_id_ci
+                    .get(&owner_id.to_ascii_lowercase())
+                    .or_else(|| by_id_nodash.get(&owner_id.replace('-', "").to_ascii_lowercase()))
+            } else if !owner_name.is_empty() {
+                by_name_ci.get(&owner_name.to_ascii_lowercase())
+            } else {
+                None
+            };
+            if let Some((canon_id, canon_name)) = owner_match {
+                if acc.owner_emby_user_id != *canon_id {
+                    acc.owner_emby_user_id = canon_id.clone();
+                    changed = true;
+                }
+                if !canon_name.is_empty() && acc.owner_emby_user_name.trim().is_empty() {
+                    acc.owner_emby_user_name = canon_name.clone();
+                    changed = true;
+                }
+            }
+        }
+        for inst in &mut next_cfg.plugins.instances {
+            for u in &mut inst.host_policy.bound_emby_users {
+                changed |= normalize_binding(u);
+            }
+        }
+
+        if changed {
+            if self.config_path.exists() {
+                let _ = self.save_config_locked(next_cfg);
+            } else {
+                *self.config.write() = next_cfg;
+            }
+            let _ = self.sync_runtime_from_config();
+        }
+        changed
+    }
+
+    /// Synchronize all live runtime subsystems immediately after `self.config` was saved.
+    pub async fn sync_after_config_saved(&self) {
+        let cfg = self.config.read().clone();
+        self.after_config_saved(&cfg, &cfg).await;
+    }
+
+    /// Complete post-config-save runtime synchronization (P0 #15, #17, #21, Wave 13):
     /// updates STRM system host, Emby/MediaSegments config (clearing when URL is blank),
-    /// 115 pool + daily_budget + DriverRegistry (via Stage 2B `from_plugin_instance` + TLS flags),
+    /// NotificationService Go config + channels, 115 pool + daily_budget + DriverRegistry,
+    /// HostPolicyRegistry, Emby user binding normalization, non-115 URL cache eviction,
     /// binding generations, cached TMDB/Douban clients, HexPool, Payment, Economy & Emby watchers.
     pub async fn after_config_saved(&self, old_cfg: &HexgateConfig, new_cfg: &HexgateConfig) {
         self.strm.set_system_host(new_cfg.system.host.clone());
@@ -1714,9 +2771,15 @@ impl AppState {
             self.services.segments.update_emby_config(new_cfg.emby.clone());
         }
 
+        // Wave 13: Clear stale non-115 URL cache entries on config changes
+        self.clear_non115_url_cache();
+
         if let Err(e) = self.sync_runtime_from_config() {
             warn!(error = %e, "sync_runtime_from_config failed during after_config_saved");
         }
+
+        // Wave 13: Normalize Emby user binding UIDs if configured
+        let _ = self.normalize_emby_user_bindings_from_db().await;
 
         self.services
             .hexpool
@@ -1760,14 +2823,38 @@ impl AppState {
             .pool115
             .sync_cookies_config(&cfg.cookies, proxy.as_deref())?;
 
+        // Explicitly synchronize configured 115 daily_budget onto the shared budget registry
+        for acc in cfg
+            .cookies
+            .main_cookies
+            .iter()
+            .chain(cfg.cookies.guest_cookies.iter())
+            .filter(|a| a.enabled && !a.cookie.trim().is_empty())
+        {
+            let eff_budget = if acc.daily_budget > 0 {
+                acc.daily_budget
+            } else {
+                cfg.cookies.daily_budget
+            };
+            if eff_budget > 0 {
+                self.budgets.set_daily_budget(&acc.quota_key(), eff_budget);
+            }
+        }
+
         // Keep STRM generator system host & playback guards / metadata clients synchronized
         self.strm.set_system_host(cfg.system.host.clone());
         self.read_slot_guard.set_max_slots(cfg.cookies.max_read_slots);
         self.services.playbackstate.configure_detail_preheat(
             cfg.emby.detail_preheat_enabled,
-            cfg.emby.effective_detail_preheat_debounce_ms(),
+            effective_emby_detail_preheat_debounce_ms(&cfg),
         );
         self.refresh_metadata_clients();
+
+        // Wave 13: Sync HostPolicyRegistry from configured plugin instances
+        self.services
+            .filemanager
+            .host_policies()
+            .sync_from_plugins(&cfg.plugins.instances);
 
         self.drivers.clear();
         self.sources.clear();
@@ -1785,9 +2872,17 @@ impl AppState {
                         && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
                 })
                 .and_then(|acc| {
+                    let hook = self.make_open115_token_refresh_hook(
+                        (!acc.name.trim().is_empty()).then(|| acc.name.clone()),
+                    );
                     Open115Client::new(&acc.access_token, &acc.refresh_token)
                         .ok()
-                        .map(|c| Arc::new(c.with_client_id(&cfg.open_platform.client_id)))
+                        .map(|c| {
+                            Arc::new(
+                                c.with_client_id(&cfg.open_platform.client_id)
+                                    .with_token_refresh_hook(hook),
+                            )
+                        })
                 });
             if let Some(open_client) = open_client_opt {
                 let dual = DualDriver115::new(primary, Some(open_client));
@@ -1816,6 +2911,19 @@ impl AppState {
     }
 
     fn sync_services_from_config(&self, cfg: &HexgateConfig, proxy: Option<&str>) {
+        // Wave 13: Sync Go notification config & Rust notification channels on NotificationService
+        self.services
+            .notifications
+            .set_go_config(cfg.notification.clone());
+        let rust_channels: Vec<NotificationChannel> = cfg
+            .notifications
+            .channels
+            .iter()
+            .filter(|c| c.enabled)
+            .filter_map(Self::build_notification_channel)
+            .collect();
+        self.services.notifications.set_channels(rust_channels);
+
         // Payment
         let master_secret = std::env::var("HEXGATE_ENCRYPT_KEY")
             .ok()
@@ -1928,16 +3036,6 @@ impl AppState {
                 .and_then(|v| {
                     v.as_u64()
                         .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-                })
-                .unwrap_or(default)
-        };
-        let extra_i32 = |key: &str, default: i32| -> i32 {
-            inst.extra
-                .get(key)
-                .and_then(|v| {
-                    v.as_i64()
-                        .and_then(|n| i32::try_from(n).ok())
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
                 })
                 .unwrap_or(default)
@@ -2082,55 +3180,18 @@ impl AppState {
                 }
             }
             "dian115" | "nullbr" => {
-                let token = if !inst.token.trim().is_empty() {
-                    inst.token.clone()
-                } else {
-                    extra_str("api_key")
-                };
-                let mut cfg = Dian115Config {
-                    id: id.to_owned(),
-                    email: if !inst.username.trim().is_empty() {
-                        inst.username.clone()
-                    } else {
-                        extra_str("email")
-                    },
-                    password: if !inst.password.trim().is_empty() {
-                        inst.password.clone()
-                    } else {
-                        extra_str("password")
-                    },
-                    token,
-                    accounts_text: extra_str("accounts_text"),
-                    turnstile_solver_url: extra_str("turnstile_solver_url"),
-                    turnstile_solver_key: extra_str("turnstile_solver_key"),
-                    turnstile_timeout_sec: extra_u64("turnstile_timeout_sec", 45),
-                    proxy_url: effective_proxy.clone(),
-                    insecure_tls: inst.insecure_tls,
-                    auto_unlock_paid: extra_bool("auto_unlock_paid", false),
-                    max_unlock_cost_per_item: extra_i32("max_unlock_cost_per_item", 10),
-                    daily_point_budget: extra_i32("daily_point_budget", 30),
-                    min_points_reserve: extra_i32("min_points_reserve", 10),
-                    daily_unlock_reserve: extra_i32("daily_unlock_reserve", 0),
-                    include_offline: extra_bool("include_offline", true),
-                    signin_mode: {
-                        let m = extra_str("signin_mode");
-                        if m.is_empty() {
-                            "auto".to_owned()
-                        } else {
-                            m
-                        }
-                    },
-                    max_unlocks_per_min: extra_u64("max_unlocks_per_min", 6) as usize,
-                    state_dir: Some(state_dir.to_path_buf()),
-                    ..Default::default()
-                };
-                if !inst.base_url.trim().is_empty() {
-                    cfg.base_url = inst.base_url.clone();
-                }
-                match Dian115Source::from_config(cfg) {
+                match Dian115Source::from_plugin_instance(
+                    inst,
+                    global_proxy,
+                    Some(state_dir.to_path_buf()),
+                ) {
                     Ok(src) => Some(Arc::new(src)),
                     Err(e) => {
-                        warn!(id, error = %e, "failed to initialize Dian115Source from_config");
+                        warn!(
+                            id,
+                            error = %e,
+                            "failed to initialize Dian115Source from_plugin_instance"
+                        );
                         None
                     }
                 }
@@ -2150,7 +3211,12 @@ impl AppState {
                     state_dir: Some(state_dir.to_path_buf()),
                 };
                 match TgChannelSource::from_config(cfg) {
-                    Ok(src) => Some(Arc::new(src)),
+                    Ok(mut src) => {
+                        if let Some(ref hist) = self.tg_history {
+                            src = src.with_history(hist.clone());
+                        }
+                        Some(Arc::new(src))
+                    }
                     Err(e) => {
                         warn!(id, error = %e, "failed to initialize TgChannelSource from_config");
                         None
@@ -2503,5 +3569,197 @@ mod tests {
         state.config.write().organizer.tmdb_api_key = "key-2".into();
         let t3 = state.shared_tmdb_client().unwrap();
         assert!(!Arc::ptr_eq(&t1, &t3));
+    }
+
+    #[tokio::test]
+    async fn wave13_state_mounts_tg_history_dian115_accounts_guest_ledger_and_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+
+        // Pre-seed guest_files.json & debug_115_enabled internal state before AppState::initialize
+        let ledger_path = dir.path().join("guest_files.json");
+        let seed_ledger = GuestFileLedger::load(&ledger_path).unwrap();
+        seed_ledger
+            .record_and_save(hexgate_p115::GuestFileRecord {
+                driver_name: "guest1".into(),
+                parent_path: "/HexGate".into(),
+                path: "/HexGate/demo.mkv".into(),
+                file_id: "fid-1".into(),
+                name: "demo.mkv".into(),
+                size: 1024,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        db.store()
+            .set_internal_state_json("debug_115_enabled", "true")
+            .await
+            .unwrap();
+
+        let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
+
+        // 1. DEBUG_115 restored from internal state (reset right after checking to avoid polluting other tests)
+        assert!(hexgate_p115::is_debug_115_enabled());
+        hexgate_p115::set_debug_115_enabled(false);
+
+        // 2. TgIndexStore mounted & GuestFileLedger loaded on pool115
+        assert!(state.tg_history.is_some(), "TgIndexStore should be mounted");
+        let mounted_ledger = state
+            .pool115
+            .guest_ledger()
+            .expect("GuestFileLedger should be mounted on pool115");
+        assert_eq!(mounted_ledger.len(), 1);
+
+        // 3. Shared InboxScanCache & Wave 13 runtime maps initialized
+        state.manual_offline_tracker.insert(
+            "abc123".into(),
+            ManualOfflineTrackEntry {
+                info_hash: "abc123".into(),
+                account_name: "main1".into(),
+                save_dir_id: "0".into(),
+                save_path: "/Downloads".into(),
+                hint_json: "{}".into(),
+                added_at: 1_700_000_000,
+                auto_organize: true,
+                strm_task_index: 0,
+            },
+        );
+        assert!(state.manual_offline_tracker.contains_key("abc123"));
+        assert!(!state.check_and_mark_wecom_msg_dedupe("msg-1"));
+        assert!(state.check_and_mark_wecom_msg_dedupe("msg-1"));
+
+        // 4. Dian115Source::from_plugin_instance with extra["accounts"] + TgChannelSource with history
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "d115_multi".into(),
+                    plugin_type: "dian115".into(),
+                    name: "Dian115Pool".into(),
+                    enabled: true,
+                    extra: [(
+                        "accounts".into(),
+                        serde_yaml_ng::Value::Sequence(vec![
+                            serde_yaml_ng::Value::String("a@example.com|pass1".into()),
+                            serde_yaml_ng::Value::String("b@example.com|pass2".into()),
+                        ]),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "tg_hist".into(),
+                    plugin_type: "tg".into(),
+                    name: "TgHist".into(),
+                    enabled: true,
+                    extra: [(
+                        "channel_preset".into(),
+                        serde_yaml_ng::Value::String("115_focus".into()),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+            ];
+            cfg.open_platform.accounts = vec![hexgate_core::config::OpenPlatformAccount {
+                name: "open-main".into(),
+                enabled: true,
+                access_token: "old-access".into(),
+                refresh_token: "old-refresh".into(),
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+        assert!(
+            state.sources.contains_key("d115_multi"),
+            "Dian115 multi-account plugin via extra[accounts] should register"
+        );
+        assert!(
+            state.sources.contains_key("tg_hist"),
+            "TG plugin with attached TgIndexStore history should register"
+        );
+
+        // 5. Open115TokenRefreshHook persists rotated tokens back into config.yaml atomically
+        let hook = state.make_open115_token_refresh_hook(Some("open-main".into()));
+        hook(&Open115TokenSnapshot {
+            access_token: "rotated-access".into(),
+            refresh_token: "rotated-refresh".into(),
+            expires_at: chrono::Utc::now().timestamp() + 7200,
+        });
+        {
+            let cfg = state.config.read();
+            assert_eq!(cfg.open_platform.accounts[0].access_token, "rotated-access");
+            assert_eq!(cfg.open_platform.accounts[0].refresh_token, "rotated-refresh");
+        }
+        let reloaded = HexgateConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(
+            reloaded.open_platform.accounts[0].access_token,
+            "rotated-access"
+        );
+
+        // 6. Debounced event coalescing (120ms window merges burst into 1 event with latest payload)
+        let mut rx = state.events.subscribe();
+        for i in 1..=5 {
+            state.emit_debounced_event("dashboard", json!({ "seq": i }));
+        }
+        let ev = tokio::time::timeout(Duration::from_millis(600), rx.recv())
+            .await
+            .expect("debounced event should flush")
+            .unwrap();
+        assert_eq!(ev.topic, "dashboard");
+        assert_eq!(ev.payload["seq"], 5);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(160), rx.recv())
+                .await
+                .is_err(),
+            "burst should coalesce into a single event"
+        );
+
+        // 7. SystemTelemetrySampler returns quickly and caches subsequent samples
+        let t0 = Instant::now();
+        let snap1 = state.telemetry.sample();
+        let first_elapsed = t0.elapsed();
+        assert!(
+            first_elapsed < Duration::from_secs(2),
+            "initial telemetry sample took unexpectedly long: {first_elapsed:?}"
+        );
+        assert!(snap1.goroutines_or_tasks >= 1);
+        let t1 = Instant::now();
+        let snap2 = state.telemetry.sample();
+        assert!(
+            t1.elapsed() < Duration::from_millis(20),
+            "cached telemetry sample should be near-instant"
+        );
+        assert_eq!(snap1.memory_total_mb, snap2.memory_total_mb);
+
+        // 8. Non-115 URL cache eviction & sync_after_config_saved clearing
+        state.non115_url_cache.insert(
+            "alist1|/a.mkv|UA".into(),
+            CachedNon115Url {
+                resolution: StreamResolution {
+                    url: "https://cdn.example/a.mkv".into(),
+                    ..Default::default()
+                },
+                created_at: Instant::now(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        state.non115_url_cache.insert(
+            "dav1|/b.mkv|UA".into(),
+            CachedNon115Url {
+                resolution: StreamResolution {
+                    url: "https://cdn.example/b.mkv".into(),
+                    ..Default::default()
+                },
+                created_at: Instant::now(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        assert_eq!(state.evict_non115_url_cache(Some("alist1")), 1);
+        assert_eq!(state.non115_url_cache.len(), 1);
+        state.sync_after_config_saved().await;
+        assert!(state.non115_url_cache.is_empty());
     }
 }

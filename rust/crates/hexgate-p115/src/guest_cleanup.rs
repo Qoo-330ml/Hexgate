@@ -8,14 +8,17 @@
 //! - Deletes oldest files first in batches (`delete_batch_size`, default 100) until usage
 //!   reaches `low_watermark_pct`, with optional recycle-bin emptying and `dry_run` preview mode.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use hexgate_core::config::{CookieAccount, CookiesConfig};
 use hexgate_core::path_utils::normalize_cloud_path;
 use hexgate_core::vfs::{SpaceInfo, StorageDriver, VfsFile};
 use hexgate_core::{HexError, Result};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -27,6 +30,255 @@ use crate::pool::Pool115;
 pub const DEFAULT_GUEST_CLEANUP_LOW_PCT: u32 = 70;
 pub const DEFAULT_GUEST_CLEANUP_HIGH_PCT: u32 = 85;
 pub const DEFAULT_GUEST_CLEANUP_BATCH_SIZE: usize = 100;
+const MAX_GUEST_LEDGER_ENTRIES: usize = 100_000;
+
+/// Single transferred guest file entry persisted in `guest_files.json`
+/// (wire-compatible with Go `drivers/115/state_store.go`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileRecord {
+    pub driver_name: String,
+    #[serde(default)]
+    pub parent_path: String,
+    pub path: String,
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub modified_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pick_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha1: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+fn ledger_record_key(driver_name: &str, cloud_path: &str) -> String {
+    format!("{}|{}", driver_name.trim(), normalize_cloud_path(cloud_path))
+}
+
+/// Atomic local `guest_files.json` ledger tracking files rapid-transferred onto guest accounts.
+/// Enables zero-listing minimal-request guest space cleanup before falling back to directory scans.
+#[derive(Clone, Default)]
+pub struct GuestFileLedger {
+    path: Option<PathBuf>,
+    records: Arc<RwLock<HashMap<String, GuestFileRecord>>>,
+}
+
+impl GuestFileLedger {
+    /// Create an in-memory ledger without disk persistence (useful for tests).
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            records: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Load an existing `guest_files.json` ledger (or start empty if the file does not yet exist).
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let mut records = HashMap::new();
+        if path.exists() {
+            let raw = std::fs::read(&path)?;
+            if !raw.is_empty() {
+                let parsed: HashMap<String, GuestFileRecord> = serde_json::from_slice(&raw)
+                    .map_err(|e| HexError::Serialization(format!("parse guest_files.json: {e}")))?;
+                for (k, mut rec) in parsed {
+                    if k.trim().is_empty() || rec.file_id.trim().is_empty() {
+                        continue;
+                    }
+                    rec.parent_path = normalize_cloud_path(&rec.parent_path);
+                    rec.path = normalize_cloud_path(&rec.path);
+                    rec.sha1 = rec.sha1.trim().to_ascii_uppercase();
+                    records.insert(k, rec);
+                }
+            }
+        }
+        Ok(Self {
+            path: Some(path),
+            records: Arc::new(RwLock::new(records)),
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.read().is_empty()
+    }
+
+    /// Upsert a transferred guest file record in memory (pruning oldest entries if over capacity).
+    pub fn record(&self, mut rec: GuestFileRecord) {
+        if rec.driver_name.trim().is_empty()
+            || rec.path.trim().is_empty()
+            || rec.file_id.trim().is_empty()
+        {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        rec.driver_name = rec.driver_name.trim().to_owned();
+        rec.parent_path = normalize_cloud_path(&rec.parent_path);
+        rec.path = normalize_cloud_path(&rec.path);
+        rec.sha1 = rec.sha1.trim().to_ascii_uppercase();
+        if rec.updated_at <= 0 {
+            rec.updated_at = now;
+        }
+        if rec.modified_at <= 0 {
+            rec.modified_at = rec.updated_at;
+        }
+        let key = ledger_record_key(&rec.driver_name, &rec.path);
+        let mut guard = self.records.write();
+        guard.insert(key, rec);
+        if guard.len() > MAX_GUEST_LEDGER_ENTRIES {
+            let target = MAX_GUEST_LEDGER_ENTRIES * 3 / 4;
+            let mut by_age: Vec<(String, i64)> = guard
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_at))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            let remove_n = guard.len().saturating_sub(target);
+            for (k, _) in by_age.into_iter().take(remove_n) {
+                guard.remove(&k);
+            }
+        }
+    }
+
+    /// Upsert a guest file record and persist atomically if a file path is configured.
+    pub fn record_and_save(&self, rec: GuestFileRecord) -> Result<()> {
+        self.record(rec);
+        self.save()
+    }
+
+    /// Look up a single recorded guest file by `(driver_name, cloud_path)`.
+    pub fn get(&self, driver_name: &str, cloud_path: &str) -> Option<GuestFileRecord> {
+        let key = ledger_record_key(driver_name, cloud_path);
+        self.records.read().get(&key).cloned()
+    }
+
+    /// List recorded non-directory files for any of `account_keys` residing under `dir_filters`.
+    pub fn list_for_account(
+        &self,
+        account_keys: &[&str],
+        dir_filters: &[String],
+    ) -> Vec<GuestFileRecord> {
+        let key_set: HashSet<String> = account_keys
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if key_set.is_empty() {
+            return Vec::new();
+        }
+        let norm_dirs: Vec<(String, String)> = dir_filters
+            .iter()
+            .filter(|d| is_safe_cleanup_dir_path(d))
+            .map(|d| {
+                let norm = normalize_cloud_path(d);
+                let prefix = format!("{norm}/");
+                (norm, prefix)
+            })
+            .collect();
+
+        let guard = self.records.read();
+        let mut seen_ids = HashSet::new();
+        let mut out = Vec::new();
+        for rec in guard.values() {
+            if rec.is_dir || rec.file_id.trim().is_empty() {
+                continue;
+            }
+            if !key_set.contains(&rec.driver_name.to_ascii_lowercase()) {
+                continue;
+            }
+            let dir_ok = norm_dirs.is_empty()
+                || norm_dirs
+                    .iter()
+                    .any(|(norm, pfx)| rec.parent_path == *norm || rec.path.starts_with(pfx));
+            if !dir_ok {
+                continue;
+            }
+            if seen_ids.insert(rec.file_id.clone()) {
+                out.push(rec.clone());
+            }
+        }
+        out
+    }
+
+    /// Remove records matching `file_ids` for any of `account_keys`; returns removed count.
+    pub fn remove_by_ids(&self, account_keys: &[&str], file_ids: &[String]) -> usize {
+        if file_ids.is_empty() {
+            return 0;
+        }
+        let key_set: HashSet<String> = account_keys
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if key_set.is_empty() {
+            return 0;
+        }
+        let id_set: HashSet<&str> = file_ids.iter().map(String::as_str).collect();
+        let mut guard = self.records.write();
+        let before = guard.len();
+        guard.retain(|_, rec| {
+            !(key_set.contains(&rec.driver_name.to_ascii_lowercase())
+                && id_set.contains(rec.file_id.as_str()))
+        });
+        before.saturating_sub(guard.len())
+    }
+
+    /// Remove matching records and persist atomically if a file path is configured.
+    pub fn remove_by_ids_and_save(
+        &self,
+        account_keys: &[&str],
+        file_ids: &[String],
+    ) -> Result<usize> {
+        let removed = self.remove_by_ids(account_keys, file_ids);
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    /// Atomically persist the ledger JSON to `self.path` via sibling temp file + rename.
+    /// No-op (`Ok(())`) for in-memory ledgers.
+    pub fn save(&self) -> Result<()> {
+        let Some(ref target) = self.path else {
+            return Ok(());
+        };
+        let snap = self.records.read().clone();
+        let raw = serde_json::to_vec(&snap)
+            .map_err(|e| HexError::Serialization(format!("serialize guest_files.json: {e}")))?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("guest_files.json");
+        let tmp = target.with_file_name(format!("{file_name}.{}.{nanos}.tmp", std::process::id()));
+        std::fs::write(&tmp, &raw)?;
+        if let Err(err) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
 
 /// Configuration for guest account space cleanup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,14 +351,36 @@ impl GuestCleanupConfig {
             dirs = Self::default().cleanup_dirs;
         }
 
+        let empty_recycle_bin = account
+            .extra
+            .get("empty_recycle_bin")
+            .or_else(|| account.extra.get("clean_recycle_bin"))
+            .or_else(|| cookies_cfg.extra.get("guest_cleanup_empty_recycle_bin"))
+            .or_else(|| cookies_cfg.extra.get("empty_recycle_bin"))
+            .and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str()
+                        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+                })
+            })
+            .unwrap_or(false);
+        let recycle_password = account
+            .extra
+            .get("recycle_password")
+            .or_else(|| cookies_cfg.extra.get("guest_cleanup_recycle_password"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+
         Self {
             enabled,
             high_watermark_pct: high,
             low_watermark_pct: low,
             cleanup_dirs: dirs,
             delete_batch_size: DEFAULT_GUEST_CLEANUP_BATCH_SIZE,
-            empty_recycle_bin: false,
-            recycle_password: String::new(),
+            empty_recycle_bin,
+            recycle_password,
             dry_run: false,
         }
     }
@@ -257,6 +531,7 @@ pub fn select_oldest_files_to_delete(
 #[derive(Clone, Default)]
 pub struct GuestCleanupService {
     run_lock: Arc<AsyncMutex<()>>,
+    ledger: Arc<RwLock<Option<GuestFileLedger>>>,
 }
 
 impl GuestCleanupService {
@@ -264,12 +539,45 @@ impl GuestCleanupService {
         Self::default()
     }
 
+    /// Attach a local `guest_files.json` ledger (builder form) so cleanup deletes known transferred
+    /// files first with zero directory listings before falling back to folder scans.
+    pub fn with_ledger(self, ledger: GuestFileLedger) -> Self {
+        *self.ledger.write() = Some(ledger);
+        self
+    }
+
+    pub fn set_ledger(&self, ledger: Option<GuestFileLedger>) {
+        *self.ledger.write() = ledger;
+    }
+
+    pub fn ledger(&self) -> Option<GuestFileLedger> {
+        self.ledger.read().clone()
+    }
+
     /// Inspect a single guest account and clean its transfer/coplay directories down to the low
     /// watermark if current space usage meets or exceeds the high watermark.
+    ///
+    /// When a [`GuestFileLedger`] is attached, cleans from the local ledger FIRST (0 folder-listing
+    /// API calls!) and only falls back to folder listing if the ledger did not cover enough bytes
+    /// to reach `low_watermark_pct`.
     pub async fn cleanup_account<O: GuestCleanupOperator + ?Sized>(
         &self,
         op: &O,
         cfg: &GuestCleanupConfig,
+    ) -> Result<GuestCleanupAccountReport> {
+        let attached = self.ledger();
+        self.cleanup_account_with_ledger(op, cfg, attached.as_ref(), true)
+            .await
+    }
+
+    /// Clean a single guest account using an explicit optional [`GuestFileLedger`] and controllable
+    /// folder-listing fallback.
+    pub async fn cleanup_account_with_ledger<O: GuestCleanupOperator + ?Sized>(
+        &self,
+        op: &O,
+        cfg: &GuestCleanupConfig,
+        ledger: Option<&GuestFileLedger>,
+        fallback_to_listing: bool,
     ) -> Result<GuestCleanupAccountReport> {
         let mut report = GuestCleanupAccountReport {
             account_name: op.account_name().to_owned(),
@@ -321,71 +629,149 @@ impl GuestCleanupService {
 
         report.triggered = true;
 
-        // Collect files strictly from validated non-root transfer/coplay directories.
-        let mut seen_dir_ids = HashSet::new();
-        let mut seen_file_ids = HashSet::new();
-        let mut candidates = Vec::new();
+        // Validate cleanup directories upfront (strictly rejecting root & path traversal).
+        let mut safe_dirs = Vec::new();
         let mut seen_paths = HashSet::new();
-
         for raw_dir in &cfg.cleanup_dirs {
             if !is_safe_cleanup_dir_path(raw_dir) {
                 report.skipped_unsafe_dirs.push(raw_dir.clone());
                 continue;
             }
             let norm = normalize_cloud_path(raw_dir);
-            if !seen_paths.insert(norm.clone()) {
-                continue;
+            if seen_paths.insert(norm.clone()) {
+                safe_dirs.push(norm);
             }
-            let dir = match op.get_dir_by_path(&norm).await {
-                Ok(d) => d,
-                Err(HexError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
-            };
-            let dir_id = dir.id.trim();
-            if dir_id.is_empty() || dir_id == "0" {
-                report.skipped_unsafe_dirs.push(norm);
-                continue;
-            }
-            if !seen_dir_ids.insert(dir_id.to_owned()) {
-                continue;
-            }
-            let listed = op.list_dir_files(dir_id).await?;
-            for f in listed {
-                if !f.is_dir && !f.id.trim().is_empty() && seen_file_ids.insert(f.id.clone()) {
-                    candidates.push(f);
+        }
+
+        let batch_size = cfg.delete_batch_size.max(1);
+        let acct_keys = [op.account_key(), op.account_name()];
+        let mut already_deleted_ids = HashSet::new();
+
+        // Phase 1: Zero-listing local ledger cleanup first!
+        if let Some(led) = ledger {
+            let ledger_records = led.list_for_account(&acct_keys, &safe_dirs);
+            let ledger_vfs: Vec<VfsFile> = ledger_records
+                .into_iter()
+                .map(|r| {
+                    let ts = if r.modified_at > 0 {
+                        r.modified_at
+                    } else {
+                        r.updated_at
+                    };
+                    VfsFile {
+                        id: r.file_id,
+                        parent_id: r.parent_id,
+                        name: r.name,
+                        path: r.path,
+                        size: r.size,
+                        is_dir: false,
+                        pick_code: r.pick_code,
+                        sha1: r.sha1,
+                        modified_at: DateTime::<Utc>::from_timestamp(ts, 0),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            report.scanned_files += ledger_vfs.len();
+
+            let ledger_selected = select_oldest_files_to_delete(
+                &ledger_vfs,
+                report.used_bytes_after_est,
+                target_used,
+            );
+            if !ledger_selected.is_empty() {
+                if cfg.dry_run {
+                    let bytes: u64 = ledger_selected.iter().map(|f| f.size.max(0) as u64).sum();
+                    report.deleted_files += ledger_selected.len();
+                    report.deleted_bytes += bytes;
+                    for f in ledger_selected {
+                        already_deleted_ids.insert(f.id.clone());
+                        report.deleted_file_ids.push(f.id);
+                    }
+                    report.used_bytes_after_est =
+                        report.used_bytes_after_est.saturating_sub(bytes);
+                } else {
+                    for chunk in ledger_selected.chunks(batch_size) {
+                        let ids: Vec<String> = chunk.iter().map(|f| f.id.clone()).collect();
+                        let chunk_bytes: u64 = chunk.iter().map(|f| f.size.max(0) as u64).sum();
+                        op.delete_files(&ids).await?;
+                        let _ = led.remove_by_ids_and_save(&acct_keys, &ids);
+                        report.batches_executed += 1;
+                        report.deleted_files += ids.len();
+                        report.deleted_bytes += chunk_bytes;
+                        for id in ids {
+                            already_deleted_ids.insert(id.clone());
+                            report.deleted_file_ids.push(id);
+                        }
+                        report.used_bytes_after_est =
+                            report.used_bytes_after_est.saturating_sub(chunk_bytes);
+                    }
                 }
             }
         }
 
-        report.scanned_files = candidates.len();
-        let to_delete = select_oldest_files_to_delete(&candidates, space.used_bytes, target_used);
-        if to_delete.is_empty() {
-            return Ok(report);
+        // Phase 2: Optional folder-listing fallback ONLY if ledger did not reach target low watermark.
+        if fallback_to_listing && report.used_bytes_after_est > target_used {
+            let mut seen_dir_ids = HashSet::new();
+            let mut seen_file_ids = already_deleted_ids.clone();
+            let mut candidates = Vec::new();
+
+            for norm in &safe_dirs {
+                let dir = match op.get_dir_by_path(norm).await {
+                    Ok(d) => d,
+                    Err(HexError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                let dir_id = dir.id.trim();
+                if dir_id.is_empty() || dir_id == "0" {
+                    report.skipped_unsafe_dirs.push(norm.clone());
+                    continue;
+                }
+                if !seen_dir_ids.insert(dir_id.to_owned()) {
+                    continue;
+                }
+                let listed = op.list_dir_files(dir_id).await?;
+                for f in listed {
+                    if !f.is_dir && !f.id.trim().is_empty() && seen_file_ids.insert(f.id.clone()) {
+                        candidates.push(f);
+                    }
+                }
+            }
+
+            report.scanned_files += candidates.len();
+            let to_delete = select_oldest_files_to_delete(
+                &candidates,
+                report.used_bytes_after_est,
+                target_used,
+            );
+            if !to_delete.is_empty() {
+                if cfg.dry_run {
+                    let bytes: u64 = to_delete.iter().map(|f| f.size.max(0) as u64).sum();
+                    report.deleted_files += to_delete.len();
+                    report.deleted_bytes += bytes;
+                    report.deleted_file_ids.extend(to_delete.into_iter().map(|f| f.id));
+                    report.used_bytes_after_est =
+                        report.used_bytes_after_est.saturating_sub(bytes);
+                } else {
+                    for chunk in to_delete.chunks(batch_size) {
+                        let ids: Vec<String> = chunk.iter().map(|f| f.id.clone()).collect();
+                        let chunk_bytes: u64 = chunk.iter().map(|f| f.size.max(0) as u64).sum();
+                        op.delete_files(&ids).await?;
+                        if let Some(led) = ledger {
+                            let _ = led.remove_by_ids_and_save(&acct_keys, &ids);
+                        }
+                        report.batches_executed += 1;
+                        report.deleted_files += ids.len();
+                        report.deleted_bytes += chunk_bytes;
+                        report.deleted_file_ids.extend(ids);
+                        report.used_bytes_after_est =
+                            report.used_bytes_after_est.saturating_sub(chunk_bytes);
+                    }
+                }
+            }
         }
 
-        let batch_size = cfg.delete_batch_size.max(1);
-        if cfg.dry_run {
-            let bytes: u64 = to_delete.iter().map(|f| f.size.max(0) as u64).sum();
-            report.deleted_files = to_delete.len();
-            report.deleted_bytes = bytes;
-            report.deleted_file_ids = to_delete.into_iter().map(|f| f.id).collect();
-            report.used_bytes_after_est = space.used_bytes.saturating_sub(bytes);
-            return Ok(report);
-        }
-
-        for chunk in to_delete.chunks(batch_size) {
-            let ids: Vec<String> = chunk.iter().map(|f| f.id.clone()).collect();
-            let chunk_bytes: u64 = chunk.iter().map(|f| f.size.max(0) as u64).sum();
-            op.delete_files(&ids).await?;
-            report.batches_executed += 1;
-            report.deleted_files += ids.len();
-            report.deleted_bytes += chunk_bytes;
-            report.deleted_file_ids.extend(ids);
-            report.used_bytes_after_est =
-                report.used_bytes_after_est.saturating_sub(chunk_bytes);
-        }
-
-        if cfg.empty_recycle_bin && report.deleted_files > 0 {
+        if cfg.empty_recycle_bin && !cfg.dry_run && report.deleted_files > 0 {
             op.clean_recycle_bin(&cfg.recycle_password).await?;
             report.recycle_bin_cleaned = true;
         }
@@ -421,6 +807,7 @@ impl GuestCleanupService {
             }
         }
 
+        let effective_ledger = self.ledger().or_else(|| pool.guest_ledger());
         let targets = pool.collect_guest_cleanup_targets();
         let mut summary = GuestCleanupReport {
             dry_run: base_cfg.dry_run,
@@ -445,7 +832,15 @@ impl GuestCleanupService {
             }
 
             summary.accounts_checked += 1;
-            match self.cleanup_account(target.driver.as_ref(), &acct_cfg).await {
+            match self
+                .cleanup_account_with_ledger(
+                    target.driver.as_ref(),
+                    &acct_cfg,
+                    effective_ledger.as_ref(),
+                    true,
+                )
+                .await
+            {
                 Ok(acct_report) => {
                     if acct_report.triggered {
                         summary.accounts_triggered += 1;
@@ -716,5 +1111,95 @@ mod tests {
         assert_eq!(targets[0].slot_names.len(), 2);
         assert_eq!(targets[0].high_watermark_pct, 80);
         assert_eq!(targets[0].low_watermark_pct, 60);
+    }
+
+    #[tokio::test]
+    async fn ledger_first_cleanup_deletes_without_folder_listing_and_persists_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join("guest_files.json");
+        let ledger = GuestFileLedger::load(&ledger_path).unwrap();
+
+        ledger
+            .record_and_save(GuestFileRecord {
+                driver_name: "uid:2001".into(),
+                parent_path: "/Hexgate秒传缓存".into(),
+                path: "/Hexgate秒传缓存/old.mkv".into(),
+                file_id: "led_old".into(),
+                name: "old.mkv".into(),
+                size: 150,
+                modified_at: 1700000100,
+                updated_at: 1700000100,
+                ..Default::default()
+            })
+            .unwrap();
+        ledger
+            .record_and_save(GuestFileRecord {
+                driver_name: "uid:2001".into(),
+                parent_path: "/Hexgate秒传缓存".into(),
+                path: "/Hexgate秒传缓存/mid.mkv".into(),
+                file_id: "led_mid".into(),
+                name: "mid.mkv".into(),
+                size: 100,
+                modified_at: 1700000200,
+                updated_at: 1700000200,
+                ..Default::default()
+            })
+            .unwrap();
+        ledger
+            .record_and_save(GuestFileRecord {
+                driver_name: "uid:2001".into(),
+                parent_path: "/Hexgate秒传缓存".into(),
+                path: "/Hexgate秒传缓存/new.mkv".into(),
+                file_id: "led_new".into(),
+                name: "new.mkv".into(),
+                size: 100,
+                modified_at: 1700000300,
+                updated_at: 1700000300,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Reload from disk to verify Go-compatible guest_files.json roundtrip!
+        let reloaded = GuestFileLedger::load(&ledger_path).unwrap();
+        assert_eq!(reloaded.len(), 3);
+
+        let op = MockGuestOp {
+            name: "guest-1".into(),
+            space: SpaceInfo {
+                total_bytes: 1000,
+                used_bytes: 900, // high 85% = 850, target low 70% = 700 -> need 200 bytes
+                free_bytes: 100,
+            },
+            dirs: HashMap::new(),
+            files_by_dir: HashMap::new(),
+            list_calls: AtomicUsize::new(0),
+            deleted_batches: Mutex::new(Vec::new()),
+            recycle_clean_calls: AtomicUsize::new(0),
+        };
+
+        let svc = GuestCleanupService::new().with_ledger(reloaded.clone());
+        let cfg = GuestCleanupConfig {
+            enabled: true,
+            high_watermark_pct: 85,
+            low_watermark_pct: 70,
+            cleanup_dirs: vec!["/Hexgate秒传缓存".into()],
+            delete_batch_size: 100,
+            empty_recycle_bin: true,
+            recycle_password: String::new(),
+            dry_run: false,
+        };
+        let report = svc.cleanup_account(&op, &cfg).await.unwrap();
+        assert!(report.triggered);
+        // Zero folder listing calls because ledger covered all 250 bytes (>= 200 needed)!
+        assert_eq!(op.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(report.deleted_file_ids, vec!["led_old", "led_mid"]);
+        assert_eq!(report.deleted_bytes, 250);
+        assert!(report.recycle_bin_cleaned);
+        assert_eq!(op.recycle_clean_calls.load(Ordering::SeqCst), 1);
+
+        // Verify deleted records were removed and persisted to guest_files.json
+        let after = GuestFileLedger::load(&ledger_path).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(after.get("uid:2001", "/Hexgate秒传缓存/new.mkv").is_some());
     }
 }

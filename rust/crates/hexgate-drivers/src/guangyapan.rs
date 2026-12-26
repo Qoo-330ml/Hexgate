@@ -20,9 +20,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::util::{
     TtlMap, build_http_client, extra_map_json, format_http_date, guess_mime_type,
-    hash_file_md5_hex, hash_file_range_md5, json_param_bool, json_param_str, load_json_state,
-    random_hex_8, random_hex_16, resolve_plugin_access_token, resolve_plugin_root_path,
-    save_json_state, state_key_hash, stream_file_range_body, unix_to_datetime, unwrap_auth_params,
+    hash_file_md5_hex, hash_file_range_md5, json_param_bool, json_param_str,
+    load_json_state_migrating, random_hex_8, random_hex_16, resolve_driver_state_paths,
+    resolve_plugin_access_token, resolve_plugin_root_path, save_json_state,
+    stream_file_range_body, unix_to_datetime, unwrap_auth_params,
     validate_entry_name,
 };
 
@@ -367,25 +368,16 @@ impl GuangyaDriver {
             device_id = generate_did();
         }
 
-        let state_path = cfg.state_path.or_else(|| {
-            let dir = cfg.state_dir.or_else(|| {
-                std::env::var("HEXGATE_PLUGIN_STATE_DIR")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-            })?;
-            let key = if !cfg.id.trim().is_empty() {
-                cfg.id.trim()
-            } else if !cfg.name.trim().is_empty() {
-                cfg.name.trim()
-            } else {
-                device_id.as_str()
-            };
-            Some(
-                dir.join("guangyapan")
-                    .join(format!("{}.json", state_key_hash(key))),
-            )
-        });
+        let state_key = if !cfg.id.trim().is_empty() {
+            cfg.id.trim()
+        } else if !cfg.name.trim().is_empty() {
+            cfg.name.trim()
+        } else {
+            device_id.as_str()
+        };
+        let state_paths =
+            resolve_driver_state_paths(cfg.state_path, cfg.state_dir, "guangyapan", state_key);
+        let state_path = state_paths.as_ref().map(|p| p.primary.clone());
 
         let mut initial_state = GuangyaTokenState {
             access_token: cfg.access_token.trim().to_owned(),
@@ -394,8 +386,8 @@ impl GuangyaDriver {
             token_expires_at: None,
         };
 
-        if let Some(ref sp) = state_path
-            && let Some(saved) = load_json_state::<GuangyaTokenState>(sp)
+        if let Some(ref sp) = state_paths
+            && let Some(saved) = load_json_state_migrating::<GuangyaTokenState>(sp)
         {
             if initial_state.access_token.is_empty() && !saved.access_token.is_empty() {
                 initial_state.access_token = saved.access_token.clone();

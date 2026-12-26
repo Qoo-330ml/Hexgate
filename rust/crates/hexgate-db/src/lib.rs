@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 pub use models::*;
-pub use repos::Store;
+pub use repos::{Store, INTERNAL_STATE_SCOPE};
 pub use repos_emby::build_playback_stat_dedupe_keys;
 pub use repos_logs::{build_log_anomaly_fingerprint, normalize_log_anomaly_message};
 pub use repos_organizer::{
@@ -1344,43 +1344,108 @@ impl Database {
         // (e.g. "2026-01-01 12:00:00 +0800 CST" or "2026-12-25 23:59:59+08:00") to UTC RFC3339
         // across all time-compared columns inside per-table transactions.
         const TIMESTAMP_COLS: &[(&str, &str, &str)] = &[
+            ("remote_dir_cache", "id", "updated_at"),
+            ("remote_folder_cache", "id", "updated_at"),
+            ("remote_file_dir_cache", "id", "updated_at"),
+            ("remote_file_cache", "id", "updated_at"),
+            ("binding_generation_states", "scope_key", "updated_at"),
             ("pending_deletions", "id", "purge_after"),
+            ("pending_deletions", "id", "created_at"),
+            ("pending_deletions", "id", "updated_at"),
             ("emby_invites", "code", "expires_at"),
+            ("emby_invites", "code", "used_at"),
+            ("emby_invites", "code", "created_at"),
+            ("emby_invites", "code", "updated_at"),
             ("emby_user_accounts", "emby_user_id", "expires_at"),
+            ("emby_user_accounts", "emby_user_id", "grace_started_at"),
+            ("emby_user_accounts", "emby_user_id", "bound_at"),
+            ("emby_user_accounts", "emby_user_id", "last_login_at"),
+            ("emby_user_accounts", "emby_user_id", "created_at"),
+            ("emby_user_accounts", "emby_user_id", "updated_at"),
+            ("emby_user_ban_states", "emby_user_id", "cleared_at"),
+            ("emby_user_ban_states", "emby_user_id", "updated_at"),
             ("playback_stat_dedupes", "dedupe_key", "expires_at"),
             ("download_episode_claims", "id", "expires_at"),
             ("points_coupons", "id", "expires_at"),
             ("points_redeem_orders", "id", "expires_at"),
+            ("points_redeem_orders", "id", "reverted_at"),
+            ("points_redeem_orders", "id", "created_at"),
             ("payment_orders", "order_id", "expires_at"),
             ("payment_orders", "order_id", "paid_at"),
             ("payment_orders", "order_id", "granted_at"),
+            ("payment_orders", "order_id", "created_at"),
+            ("payment_orders", "order_id", "updated_at"),
+            ("payment_events", "id", "created_at"),
+            ("payment_refunds", "id", "created_at"),
+            ("payment_refunds", "id", "updated_at"),
+            ("wallet_transactions", "id", "created_at"),
             ("ip_location_cache", "ip", "expires_at"),
+            ("ip_location_cache", "ip", "uploaded_at"),
+            ("media_items", "id", "metadata_refreshed_at"),
+            ("media_items", "id", "next_refresh_at"),
+            ("subscriptions", "id", "last_activity_at"),
             ("subscription_wanted_items", "id", "next_search_at"),
+            ("subscription_wanted_items", "id", "grabbed_at"),
+            ("subscription_wanted_items", "id", "fulfilled_at"),
+            ("subscription_attempts", "id", "stalled_since"),
+            ("subscription_attempts", "id", "next_upload_retry"),
+            ("resource_candidates", "id", "published_at"),
+            ("resource_candidates", "id", "observed_at"),
             ("resource_candidates", "id", "expires_at"),
             ("resource_candidates", "id", "last_seen_at"),
             ("resource_candidates", "id", "created_at"),
             ("subscription_share_list_cache", "share_code", "expires_at"),
             ("subscription_share_skips", "id", "expires_at"),
+            ("share_transfer_snapshots", "id", "created_at"),
+            ("share_transfer_snapshots", "id", "updated_at"),
+            ("media_pipeline_jobs", "id", "last_attempt_at"),
+            ("media_pipeline_jobs", "id", "created_at"),
+            ("media_pipeline_jobs", "id", "updated_at"),
+            ("media_segments", "id", "checked_at"),
+            ("media_segments", "id", "updated_at"),
             ("segment_backfill_queue", "item_id", "next_retry_at"),
+            ("segment_backfill_queue", "item_id", "updated_at"),
             ("segment_source_circuit_state", "source", "open_until"),
+            ("segment_source_circuit_state", "source", "last_failure_at"),
+            ("segment_source_circuit_state", "source", "last_success_at"),
+            ("segment_source_circuit_state", "source", "updated_at"),
+            ("log_anomaly_throttle", "id", "first_seen_at"),
+            ("log_anomaly_throttle", "id", "last_seen_at"),
+            ("log_anomaly_throttle", "id", "last_notified_at"),
             ("log_anomaly_throttle", "id", "cooldown_until"),
+            ("log_anomaly_throttle", "id", "updated_at"),
             ("emby_playback_sessions", "id", "started_at"),
             ("emby_playback_sessions", "id", "ended_at"),
             ("system_logs", "id", "created_at"),
             ("api_request_logs", "id", "created_at"),
             ("transfer_logs", "id", "created_at"),
             ("upload_records", "id", "created_at"),
+            ("strm_task_records", "id", "started_at"),
+            ("strm_task_records", "id", "completed_at"),
             ("strm_task_records", "id", "created_at"),
+            ("strm_life_event_state", "account_key", "last_poll_at"),
+            ("strm_life_event_state", "account_key", "last_event_at"),
             ("strm_life_event_processed", "id", "processed_at"),
+            ("strm_incremental_baselines", "task_key", "last_full_sync_at"),
+            ("strm_incremental_baselines", "task_key", "updated_at"),
             ("path_pickcode", "id", "updated_at"),
             ("emby_path_cache", "id", "updated_at"),
             ("subscription_activities", "id", "created_at"),
+            ("subscription_activities", "id", "updated_at"),
+            ("hexpool_published_files", "id", "published_at"),
+            ("hexpool_published_files", "id", "updated_at"),
             ("hexpool_transfer_logs", "id", "created_at"),
             ("emby_risk_events", "id", "created_at"),
             ("emby_shadow_episodes", "id", "seen_at"),
             ("emby_shadow_episodes", "id", "emby_date_created"),
+            ("emby_shadow_episodes", "id", "emby_date_last_saved"),
+            ("emby_shadow_sync_state", "id", "last_synced"),
             ("movie_search_schedules", "id", "next_search_at"),
+            ("movie_search_schedules", "id", "last_searched_at"),
+            ("movie_search_schedules", "id", "last_rescheduled_at"),
             ("subscription_schedule_obligations", "id", "air_at"),
+            ("subscription_schedule_obligations", "id", "previous_air_at"),
+            ("subscription_schedule_obligations", "id", "last_rescheduled_at"),
         ];
         for (table, pk_col, ts_col) in TIMESTAMP_COLS {
             let probe_sql = sqlx::AssertSqlSafe(format!(
@@ -4012,5 +4077,653 @@ mod tests {
             .await
             .unwrap()
             .allow);
+    }
+
+    #[tokio::test]
+    async fn remote_dir_folder_and_file_dir_cache_repos_work() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // 1. remote_dir_cache CRUD
+        store
+            .upsert_remote_dir_cache("115-main", "115", "/Movies", "cid_100")
+            .await
+            .unwrap();
+        store
+            .upsert_remote_dir_cache("115-main", "115", "/TV", "cid_200")
+            .await
+            .unwrap();
+        store
+            .upsert_remote_dir_cache("webdav-nas", "webdav", "/Movies", "dav_1")
+            .await
+            .unwrap();
+
+        let dir_row = store
+            .get_remote_dir_cache("115-main", "/Movies")
+            .await
+            .unwrap()
+            .expect("remote_dir_cache hit");
+        assert_eq!(dir_row.folder_id, "cid_100");
+        assert_eq!(dir_row.driver_type, "115");
+
+        let by_fid = store
+            .get_remote_dir_cache_by_folder_id("115-main", "cid_200")
+            .await
+            .unwrap()
+            .expect("lookup by folder_id");
+        assert_eq!(by_fid.path, "/TV");
+
+        assert_eq!(
+            store
+                .delete_remote_dir_cache("115-main", "/TV")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .get_remote_dir_cache("115-main", "/TV")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .clear_remote_dir_cache_for_driver("115-main")
+                .await
+                .unwrap(),
+            1
+        );
+        // Other driver untouched
+        assert!(store
+            .get_remote_dir_cache("webdav-nas", "/Movies")
+            .await
+            .unwrap()
+            .is_some());
+
+        // 2. remote_folder_cache upsert, list, and atomic replace_remote_folder_children
+        store
+            .upsert_remote_folder_cache(&RemoteFolderCacheRow {
+                driver_name: "115-main".into(),
+                driver_type: "115".into(),
+                parent_path: "/".into(),
+                path: "/Zebra".into(),
+                folder_id: "cid_z".into(),
+                name: "Zebra".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_remote_folder_cache(&RemoteFolderCacheRow {
+                driver_name: "115-main".into(),
+                driver_type: "115".into(),
+                parent_path: "/".into(),
+                path: "/alpha".into(),
+                folder_id: "cid_a".into(),
+                name: "alpha".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let listed = store
+            .list_remote_folder_cache("115-main", "/")
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "alpha");
+        assert_eq!(listed[1].name, "Zebra");
+
+        let replaced = store
+            .replace_remote_folder_children(
+                &RemoteDirCacheRow {
+                    driver_name: "115-main".into(),
+                    driver_type: "115".into(),
+                    path: "/".into(),
+                    folder_id: "0".into(),
+                    ..Default::default()
+                },
+                &[RemoteFolderCacheRow {
+                    driver_name: "115-main".into(),
+                    driver_type: "115".into(),
+                    parent_path: "/".into(),
+                    path: "/Cinema".into(),
+                    folder_id: "cid_cinema".into(),
+                    name: "Cinema".into(),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced, 1);
+        let after = store
+            .list_remote_folder_cache("115-main", "/")
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].folder_id, "cid_cinema");
+        // Child folder projected into remote_dir_cache as well
+        assert_eq!(
+            store
+                .get_remote_dir_cache("115-main", "/Cinema")
+                .await
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            "cid_cinema"
+        );
+
+        // 3. remote_file_dir_cache CRUD
+        store
+            .upsert_remote_file_dir_cache("115-main", "/Cinema/4K", "cid_4k")
+            .await
+            .unwrap();
+        let fdir = store
+            .get_remote_file_dir_cache("115-main", "/Cinema/4K")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fdir.folder_id, "cid_4k");
+        assert_eq!(
+            store
+                .get_remote_file_dir_cache_by_folder_id("115-main", "cid_4k")
+                .await
+                .unwrap()
+                .unwrap()
+                .path,
+            "/Cinema/4K"
+        );
+        assert_eq!(
+            store
+                .delete_remote_file_dir_cache("115-main", "/Cinema/4K")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .get_remote_file_dir_cache("115-main", "/Cinema/4K")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn emby_path_cache_transfer_logs_share_names_and_api_logs_work() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // 1. emby_path_cache
+        store
+            .upsert_emby_path_cache("item-1", "/Media/A.mkv")
+            .await
+            .unwrap();
+        store
+            .upsert_emby_path_cache("item-2", "pickcode:pc_xyz")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_emby_path_cache("item-1").await.unwrap().as_deref(),
+            Some("/Media/A.mkv")
+        );
+        assert_eq!(store.count_emby_path_cache().await.unwrap(), 2);
+        assert_eq!(store.delete_emby_path_cache("item-1").await.unwrap(), 1);
+        assert_eq!(store.clear_emby_path_cache().await.unwrap(), 1);
+        assert_eq!(store.count_emby_path_cache().await.unwrap(), 0);
+
+        // 2. transfer_logs
+        let id1 = store
+            .insert_transfer_log(&TransferLogRow {
+                path: "/a.mkv".into(),
+                src: "/src/a.mkv".into(),
+                dst: "/dst/a.mkv".into(),
+                status: "success".into(),
+                size: 1024,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(id1 > 0);
+        let batch_n = store
+            .insert_transfer_logs_batch(&[
+                TransferLogRow {
+                    path: "/b.mkv".into(),
+                    status: "success".into(),
+                    size: 2048,
+                    ..Default::default()
+                },
+                TransferLogRow {
+                    path: "/c.mkv".into(),
+                    status: "failed".into(),
+                    size: 512,
+                    ..Default::default()
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(batch_n, 2);
+        let page1 = store.list_transfer_logs(2, 0).await.unwrap();
+        let page2 = store.list_transfer_logs(2, 2).await.unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 1);
+
+        // 3. share_transfer_original_names
+        let sid = store
+            .upsert_share_transfer_original_name(&ShareTransferOriginalNameRow {
+                original_name: "Dune.Part.Two.2024.2160p.mkv".into(),
+                original_path: "/Share/Dune.Part.Two.2024.2160p.mkv".into(),
+                share_code: "sc_abc".into(),
+                save_path: "/Inbox".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(sid > 0);
+        let found = store
+            .find_share_transfer_original_name("  dune.part.two.2024.2160p.mkv ")
+            .await
+            .unwrap()
+            .expect("case-insensitive lookup");
+        assert_eq!(found.share_code, "sc_abc");
+        let by_code = store
+            .list_share_transfer_original_names(Some("sc_abc"), 20, 0)
+            .await
+            .unwrap();
+        assert_eq!(by_code.len(), 1);
+        assert!(store
+            .list_share_transfer_original_names(Some("other"), 20, 0)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 4. api_request_logs insert & filtered listing
+        store
+            .insert_api_request_log(&ApiRequestLogEntry {
+                event_type: "http".into(),
+                category: "115".into(),
+                method: "GET".into(),
+                url: "/api/115/folders".into(),
+                status_code: 200,
+                driver_type: "115".into(),
+                account_name: "main".into(),
+                duration_ms: 42,
+                is_success: true,
+                error_msg: String::new(),
+                request_size: 0,
+                response_size: 1200,
+                client_ip: "127.0.0.1".into(),
+                extra: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .insert_api_request_log(&ApiRequestLogEntry {
+                event_type: "http".into(),
+                category: "115".into(),
+                method: "POST".into(),
+                url: "/api/115/upload".into(),
+                status_code: 502,
+                driver_type: "115".into(),
+                account_name: "main".into(),
+                duration_ms: 300,
+                is_success: false,
+                error_msg: "upstream 502".into(),
+                request_size: 128,
+                response_size: 0,
+                client_ip: "127.0.0.1".into(),
+                extra: String::new(),
+            })
+            .await
+            .unwrap();
+        let errors = store
+            .list_api_request_logs(Some("post"), Some("/api/115/"), Some(500), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].url, "/api/115/upload");
+        assert_eq!(errors[0].status_code, 502);
+        let all_115 = store
+            .list_api_request_logs(None, Some("/api/115/"), None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(all_115.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn hexpool_full_crud_sync_and_transfer_logs_work() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let f1 = store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115-a".into(),
+                sha1: "aa11".into(),
+                file_size: 1000,
+                file_name: "Movie1.mkv".into(),
+                file_path: "/Movies/Movie1.mkv".into(),
+                pick_code: "pc_1".into(),
+                media_type: "movie".into(),
+                tmdb_id: 101,
+                tmdb_title: "Movie One".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "2160p".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "strm".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(f1.sha1, "AA11");
+        assert!(f1.enabled);
+
+        let f2 = store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115-a".into(),
+                sha1: "bb22".into(),
+                file_size: 2000,
+                file_name: "Movie2.mkv".into(),
+                file_path: "/Movies/Movie2.mkv".into(),
+                pick_code: "pc_2".into(),
+                media_type: "movie".into(),
+                tmdb_id: 202,
+                tmdb_title: "Movie Two".into(),
+                tmdb_year: 2025,
+                season: 0,
+                episode: 0,
+                quality: "1080p".into(),
+                source: "BluRay".into(),
+                video_codec: "x265".into(),
+                publish_origin: "strm".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let _f3_other_driver = store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115-b".into(),
+                sha1: "aa11".into(),
+                file_size: 1000,
+                file_name: "Movie1.mkv".into(),
+                file_path: "/Backup/Movie1.mkv".into(),
+                pick_code: "pc_b1".into(),
+                media_type: "movie".into(),
+                tmdb_id: 101,
+                tmdb_title: "Movie One".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "2160p".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "strm".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // find_other_enabled_hexpool_sha1s detects AA11 is still published on 115-b
+        let still_enabled = store
+            .find_other_enabled_hexpool_sha1s(&["AA11".into(), "BB22".into()], &[f1.id, f2.id])
+            .await
+            .unwrap();
+        assert!(still_enabled.contains("AA11"));
+        assert!(!still_enabled.contains("BB22"));
+
+        // mark disabled by pick_code
+        assert_eq!(
+            store
+                .mark_hexpool_published_disabled_by_pick_code("115-a", "pc_2")
+                .await
+                .unwrap(),
+            1
+        );
+        let enabled_a = store
+            .list_hexpool_published_files(Some("115-a"), true, 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(enabled_a.len(), 1);
+        assert_eq!(enabled_a[0].sha1, "AA11");
+
+        // Re-enable via set_hexpool_published_enabled
+        assert_eq!(
+            store
+                .set_hexpool_published_enabled(f2.id, true)
+                .await
+                .unwrap(),
+            1
+        );
+        let by_path = store
+            .list_hexpool_enabled_by_paths_or_sha1s(
+                Some("115-a"),
+                &["Movies/Movie2.mkv".into()],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_path.len(), 1);
+        assert_eq!(by_path[0].id, f2.id);
+
+        // delete_hexpool_published_files_not_in_keys removes BB22 on 115-a while keeping AA11 & 115-b
+        let pruned = store
+            .delete_hexpool_published_files_not_in_keys("115-a", &["aa11".into()])
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(store.get_hexpool_published_file(f2.id).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .delete_hexpool_published_file_by_id(f1.id)
+                .await
+                .unwrap(),
+            1
+        );
+        // 115-b still untouched
+        assert_eq!(
+            store
+                .list_hexpool_published_files(Some("115-b"), true, 50, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Transfer logs pagination
+        for i in 0..3 {
+            store
+                .insert_hexpool_transfer_log(&HexPoolTransferLogRow {
+                    direction: if i == 0 { "receive".into() } else { "assist".into() },
+                    sha1: format!("SHA{i}"),
+                    file_name: format!("f{i}.mkv"),
+                    status: "success".into(),
+                    latency_ms: 15,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.count_hexpool_transfer_logs(None).await.unwrap(), 3);
+        assert_eq!(
+            store.count_hexpool_transfer_logs(Some("assist")).await.unwrap(),
+            2
+        );
+        let page = store
+            .list_hexpool_transfer_logs_page(Some("assist"), 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn media_segments_batch_over_500_and_atomic_circuit_state_work() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // Seed 520 distinct items inside one transaction so >500 chunking is exercised thoroughly.
+        let now = Utc::now().to_rfc3339();
+        let mut tx = store.begin_immediate().await.unwrap();
+        let mut item_ids = Vec::with_capacity(525);
+        for i in 0..520 {
+            let item_id = format!("item-{i:04}");
+            sqlx::query(
+                r#"INSERT INTO media_segments
+                   (item_id, segment_type, start_ms, end_ms, source, confidence, status, checked_at, created_at, updated_at)
+                   VALUES (?, 'intro', 1000, 90000, 'introdb', 0.95, 'ok', ?, ?, ?)"#,
+            )
+            .bind(&item_id)
+            .bind(&now)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            item_ids.push(item_id);
+        }
+        tx.commit().await.unwrap();
+        // Add duplicates & blanks to confirm deduplication
+        item_ids.push("item-0001".into());
+        item_ids.push("   ".into());
+
+        let grouped = store.list_media_segments_for_items(&item_ids).await.unwrap();
+        assert_eq!(grouped.len(), 520);
+        assert_eq!(grouped.get("item-0519").unwrap()[0].end_ms, 90_000);
+
+        // Atomic circuit breaker state transitions
+        let s1 = store
+            .record_segment_source_circuit_outcome("IntroDB", false, 300, 3)
+            .await
+            .unwrap();
+        assert_eq!(s1.source, "introdb");
+        assert_eq!(s1.consecutive_failures, 1);
+        assert!(s1.open_until.is_none());
+
+        let s2 = store
+            .record_segment_source_circuit_outcome("IntroDB", false, 300, 3)
+            .await
+            .unwrap();
+        assert_eq!(s2.consecutive_failures, 2);
+        assert!(s2.open_until.is_none());
+
+        let s3 = store
+            .record_segment_source_circuit_outcome("IntroDB", false, 600, 3)
+            .await
+            .unwrap();
+        assert_eq!(s3.consecutive_failures, 3);
+        let opened_until = parse_compat_timestamp(s3.open_until.as_deref().unwrap()).unwrap();
+        assert!(opened_until > Utc::now() + chrono::Duration::seconds(500));
+
+        // Shorter cooldown must NOT shrink an already-open longer window!
+        let s4 = store
+            .record_segment_source_circuit_outcome("IntroDB", false, 30, 3)
+            .await
+            .unwrap();
+        assert_eq!(s4.consecutive_failures, 4);
+        let still_until = parse_compat_timestamp(s4.open_until.as_deref().unwrap()).unwrap();
+        assert_eq!(still_until, opened_until);
+
+        // Success resets failures & closes circuit
+        let ok_state = store
+            .record_segment_source_circuit_outcome("IntroDB", true, 300, 3)
+            .await
+            .unwrap();
+        assert_eq!(ok_state.consecutive_failures, 0);
+        assert!(ok_state.open_until.is_none());
+        assert!(ok_state.last_success_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn internal_state_json_store_and_extended_timestamp_normalization_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wave13_audit23.db");
+        let db = Database::open(&db_path).await.unwrap();
+        let store = db.store();
+
+        // 1. Internal state store uses reserved "__internal__" scope isolated from normal user prefs
+        assert!(store
+            .get_internal_state_json("pt_keepalive_status")
+            .await
+            .unwrap()
+            .is_none());
+        store
+            .set_internal_state_json("pt_keepalive_status", r#"{"ok":true,"sites":3}"#)
+            .await
+            .unwrap();
+        store
+            .set_internal_state_json("debug_115_enabled", "true")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_internal_state_json("pt_keepalive_status")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"ok":true,"sites":3}"#)
+        );
+        // Never visible under admin/default user preferences
+        assert!(store.list_user_preferences("admin").await.unwrap().is_empty());
+        assert_eq!(
+            store
+                .delete_internal_state("debug_115_enabled")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .get_internal_state_json("debug_115_enabled")
+            .await
+            .unwrap()
+            .is_none());
+
+        // 2. Seed legacy space-formatted timestamps in Audit 2.3 newly covered columns & re-open DB
+        sqlx::query(
+            "INSERT INTO remote_dir_cache (driver_name, driver_type, path, folder_id, updated_at) VALUES ('115', '115', '/Test', '1', '2026-06-01 12:00:00 +0800 CST')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO share_transfer_snapshots (share_code, save_path, status, updated_at) VALUES ('sc1', '/In', 'pending', '2026-06-01 12:00:00 +0800 CST')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO segment_backfill_queue (item_id, status, next_retry_at, updated_at) VALUES ('ep-1', 'processing', '2026-06-01 12:00:00 +0800 CST', '2026-06-01 12:00:00 +0800 CST')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        db.pool().close().await;
+
+        let db2 = Database::open(&db_path).await.unwrap();
+        let dir_row = db2
+            .store()
+            .get_remote_dir_cache("115", "/Test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dir_row.updated_at, "2026-06-01T04:00:00+00:00");
+        let (snap_ts,): (String,) =
+            sqlx::query_as("SELECT updated_at FROM share_transfer_snapshots WHERE share_code = 'sc1'")
+                .fetch_one(db2.pool())
+                .await
+                .unwrap();
+        assert_eq!(snap_ts, "2026-06-01T04:00:00+00:00");
+        let (bf_ts,): (String,) =
+            sqlx::query_as("SELECT updated_at FROM segment_backfill_queue WHERE item_id = 'ep-1'")
+                .fetch_one(db2.pool())
+                .await
+                .unwrap();
+        assert_eq!(bf_ts, "2026-06-01T04:00:00+00:00");
     }
 }

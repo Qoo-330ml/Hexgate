@@ -26,12 +26,677 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bencode::{extract_magnet_info_hash, parse_torrent_metadata, MAX_TORRENT_BYTES};
 use crate::ptcatalog::{
-    load_site_config, SitePreset, DRIVER_MTEAM_API, DRIVER_TORZNAB, KEEPALIVE_MODE_MANUAL_ONLY,
+    load_site_config, SitePreset, DRIVER_MTEAM_API, DRIVER_NEXUSPHP, DRIVER_TORZNAB,
+    KEEPALIVE_MODE_MANUAL_ONLY,
 };
 use crate::{
-    configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceDiagnoseResult,
-    SourceItem, SourceItemsResponse, SourcePayload,
+    configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse,
+    SourceDiagnoseResult, SourceItem, SourceItemsResponse, SourcePayload,
 };
+
+/// Structured result for PT RSS discovery (`discover_rss` / `discover_passkey` actions),
+/// aligned with Go `internal/server/pt_rss_autofill.go`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtRssDiscoverResult {
+    pub supported: bool,
+    pub auto_rss_disabled: bool,
+    pub passkey: String,
+    pub auto_rss_url: String,
+    pub custom_rss_url: String,
+    pub effective_rss_url: String,
+    pub feed_channel: String,
+    pub discovered: bool,
+    pub message: String,
+}
+
+/// Normalized PT RSS/Atom feed item parsed by [`parse_pt_rss_xml`] and [`fetch_pt_rss_feed`],
+/// supporting RSS 2.0, Atom 1.0, NexusPHP, and M-Team/Torznab feeds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PtRssFeedItem {
+    pub site_id: String,
+    pub site_name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subtitle: String,
+    pub guid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub torrent_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub magnet: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub info_hash: String,
+    pub size_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeders: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leechers: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pub_date: String,
+    pub published_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_factor: Option<f64>,
+    #[serde(default)]
+    pub is_freeleech: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_and_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub imdb_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub douban_id: String,
+}
+
+impl PtRssFeedItem {
+    /// Convert this RSS feed item into a standard `SourceItem`.
+    pub fn into_source_item(self) -> SourceItem {
+        let download_url = if !self.torrent_url.is_empty() {
+            self.torrent_url
+        } else {
+            self.magnet.clone()
+        };
+        let source_kind = if download_url.to_ascii_lowercase().starts_with("magnet:?") {
+            "magnet"
+        } else {
+            "torrent"
+        };
+        SourceItem {
+            external_id: self.guid,
+            source_kind: source_kind.into(),
+            provider: if self.site_id.is_empty() {
+                self.site_name
+            } else {
+                self.site_id
+            },
+            category: self.category,
+            title: self.title,
+            subtitle: self.subtitle,
+            detail_url: self.detail_url,
+            download_url,
+            info_hash: self.info_hash,
+            imdb_id: self.imdb_id,
+            douban_id: self.douban_id,
+            size_bytes: self.size_bytes,
+            seeders: self.seeders,
+            leechers: self.leechers,
+            published_at: self.published_at,
+            download_factor: self.download_factor,
+            hit_and_run: self.hit_and_run,
+            ..Default::default()
+        }
+    }
+}
+
+fn re_rss_magnet() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r#"(?i)(magnet:\?xt=urn:btih:[a-z0-9]+[^\s"'<>]*)"#).unwrap())
+}
+
+fn re_rss_seeders_hint() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)(?:seeders?|做种(?:数|人数)?|种子数)\s*[:：]?\s*(\d+)").unwrap())
+}
+
+fn re_rss_leechers_hint() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)(?:leechers?|下载(?:中|数|人数)?|吸血)\s*[:：]?\s*(\d+)").unwrap())
+}
+
+fn redact_rss_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let key = k.into_owned();
+            let low = key.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "passkey" | "sign" | "authkey" | "token" | "apikey" | "api_key" | "key" | "secret"
+            ) {
+                (key, "***".to_owned())
+            } else {
+                (key, v.into_owned())
+            }
+        })
+        .collect();
+    if !pairs.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn looks_like_torrent_download_url(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    low.ends_with(".torrent")
+        || low.contains(".torrent?")
+        || low.contains("download.php")
+        || low.contains("download/")
+        || low.contains("passkey=")
+        || low.contains("gendltoken")
+        || low.contains("action=download")
+}
+
+/// Parse RSS 2.0, Atom 1.0, NexusPHP, or M-Team/Torznab XML feeds into normalized [`PtRssFeedItem`]s.
+pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec<PtRssFeedItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut out = Vec::new();
+    let mut in_entry = false;
+    let mut is_atom = false;
+    let mut cur_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut alt_link = String::new();
+    let mut guid = String::new();
+    let mut description = String::new();
+    let mut pub_date = String::new();
+    let mut category = String::new();
+    let mut enclosure_url = String::new();
+    let mut enclosure_len: i64 = 0;
+    let mut item_size: i64 = 0;
+    let mut magnet_tag = String::new();
+
+    let mut seeders: Option<i32> = None;
+    let mut leechers: Option<i32> = None;
+    let mut peers: Option<i32> = None;
+    let mut download_factor: Option<f64> = None;
+    let mut hit_and_run: Option<bool> = None;
+    let mut imdb_id = String::new();
+    let mut info_hash = String::new();
+    let mut attr_categories: Vec<String> = Vec::new();
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_tag = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
+                if local_tag == "item" || local_tag == "entry" {
+                    in_entry = true;
+                    is_atom = local_tag == "entry";
+                    title.clear();
+                    link.clear();
+                    alt_link.clear();
+                    guid.clear();
+                    description.clear();
+                    pub_date.clear();
+                    category.clear();
+                    enclosure_url.clear();
+                    enclosure_len = 0;
+                    item_size = 0;
+                    magnet_tag.clear();
+                    seeders = None;
+                    leechers = None;
+                    peers = None;
+                    download_factor = None;
+                    hit_and_run = None;
+                    imdb_id.clear();
+                    info_hash.clear();
+                    attr_categories.clear();
+                } else if in_entry {
+                    if local_tag == "enclosure" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            let v = attr
+                                .unescape_value()
+                                .map(|c| c.into_owned())
+                                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                            if k == "url" {
+                                enclosure_url = v;
+                            } else if k == "length" {
+                                enclosure_len = v.trim().parse::<i64>().unwrap_or(0);
+                            }
+                        }
+                    } else if is_atom && local_tag == "link" {
+                        apply_atom_link(&e, &mut link, &mut alt_link, &mut enclosure_url, &mut enclosure_len);
+                    } else if is_atom && local_tag == "category" && category.is_empty() {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                            if k == "term" || k == "label" {
+                                let v = attr
+                                    .unescape_value()
+                                    .map(|c| c.trim().to_owned())
+                                    .unwrap_or_else(|_| {
+                                        String::from_utf8_lossy(&attr.value).trim().to_owned()
+                                    });
+                                if !v.is_empty() {
+                                    category = v;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if tag == "torznab:attr"
+                        || tag == "newznab:attr"
+                        || tag == "mt:attr"
+                        || local_tag == "attr"
+                    {
+                        apply_torznab_attr(
+                            &e,
+                            &mut seeders,
+                            &mut leechers,
+                            &mut peers,
+                            &mut item_size,
+                            &mut download_factor,
+                            &mut hit_and_run,
+                            &mut imdb_id,
+                            &mut info_hash,
+                            &mut attr_categories,
+                        );
+                    }
+                    cur_tag = local_tag;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if !in_entry {
+                    buf.clear();
+                    continue;
+                }
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_tag = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
+                if local_tag == "enclosure" {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr
+                            .unescape_value()
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                        if k == "url" {
+                            enclosure_url = v;
+                        } else if k == "length" {
+                            enclosure_len = v.trim().parse::<i64>().unwrap_or(0);
+                        }
+                    }
+                } else if is_atom && local_tag == "link" {
+                    apply_atom_link(&e, &mut link, &mut alt_link, &mut enclosure_url, &mut enclosure_len);
+                } else if is_atom && local_tag == "category" && category.is_empty() {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        if k == "term" || k == "label" {
+                            let v = attr
+                                .unescape_value()
+                                .map(|c| c.trim().to_owned())
+                                .unwrap_or_else(|_| {
+                                    String::from_utf8_lossy(&attr.value).trim().to_owned()
+                                });
+                            if !v.is_empty() {
+                                category = v;
+                                break;
+                            }
+                        }
+                    }
+                } else if tag == "torznab:attr"
+                    || tag == "newznab:attr"
+                    || tag == "mt:attr"
+                    || local_tag == "attr"
+                {
+                    apply_torznab_attr(
+                        &e,
+                        &mut seeders,
+                        &mut leechers,
+                        &mut peers,
+                        &mut item_size,
+                        &mut download_factor,
+                        &mut hit_and_run,
+                        &mut imdb_id,
+                        &mut info_hash,
+                        &mut attr_categories,
+                    );
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if in_entry {
+                    let raw = e.decode().unwrap_or_default();
+                    let txt = quick_xml::escape::unescape(&raw)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
+                    match cur_tag.as_str() {
+                        "title" => title.push_str(&txt),
+                        "link" if !is_atom => link.push_str(&txt),
+                        "guid" | "id" => guid.push_str(&txt),
+                        "description" | "summary" | "content" => description.push_str(&txt),
+                        "pubdate" | "published" => pub_date.push_str(&txt),
+                        "updated" if pub_date.is_empty() => pub_date.push_str(&txt),
+                        "category" if category.is_empty() => category.push_str(&txt),
+                        "size" | "contentlength" => {
+                            if let Ok(n) = txt.trim().parse::<i64>()
+                                && n > 0
+                            {
+                                item_size = n;
+                            }
+                        }
+                        "seeders" => {
+                            if let Ok(n) = txt.trim().parse::<i32>()
+                                && n >= 0
+                            {
+                                seeders = Some(n);
+                            }
+                        }
+                        "leechers" => {
+                            if let Ok(n) = txt.trim().parse::<i32>()
+                                && n >= 0
+                            {
+                                leechers = Some(n);
+                            }
+                        }
+                        "infohash" => {
+                            let h = txt.trim().to_ascii_lowercase();
+                            if !h.is_empty() {
+                                info_hash = h;
+                            }
+                        }
+                        "magneturi" => magnet_tag.push_str(txt.trim()),
+                        "discount" if download_factor.is_none() => {
+                            download_factor = parse_mteam_discount(&txt);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if in_entry {
+                    let resolved = match e.resolve_char_ref() {
+                        Ok(Some(ch)) => ch.to_string(),
+                        _ => match e.decode().unwrap_or_default().as_ref() {
+                            "amp" => "&".to_owned(),
+                            "lt" => "<".to_owned(),
+                            "gt" => ">".to_owned(),
+                            "quot" => "\"".to_owned(),
+                            "apos" => "'".to_owned(),
+                            other => format!("&{other};"),
+                        },
+                    };
+                    match cur_tag.as_str() {
+                        "title" => title.push_str(&resolved),
+                        "link" if !is_atom => link.push_str(&resolved),
+                        "guid" | "id" => guid.push_str(&resolved),
+                        "description" | "summary" | "content" => description.push_str(&resolved),
+                        "magneturi" => magnet_tag.push_str(&resolved),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if in_entry {
+                    let txt = String::from_utf8_lossy(&e);
+                    match cur_tag.as_str() {
+                        "title" => title.push_str(&txt),
+                        "description" | "summary" | "content" => description.push_str(&txt),
+                        "link" if !is_atom => link.push_str(&txt),
+                        "magneturi" => magnet_tag.push_str(txt.trim()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let local_tag = tag.rsplit(':').next().unwrap_or(&tag);
+                if (local_tag == "item" || local_tag == "entry") && in_entry {
+                    in_entry = false;
+                    let raw_title = clean_space(&title);
+                    let desc_plain = strip_html_plain(&description);
+                    let combined = format!("{raw_title} {desc_plain}");
+
+                    // Resolve magnet URI (explicit tag, enclosure/link, or description regex)
+                    let mut magnet = String::new();
+                    for cand in [&magnet_tag, &enclosure_url, &link] {
+                        let t = cand.trim();
+                        if t.to_ascii_lowercase().starts_with("magnet:?") {
+                            magnet = t.to_owned();
+                            break;
+                        }
+                    }
+                    if magnet.is_empty()
+                        && let Some(caps) = re_rss_magnet().captures(&description)
+                    {
+                        magnet = caps[1].trim().to_owned();
+                    }
+
+                    // Resolve .torrent URL
+                    let torrent_url = if !enclosure_url.trim().is_empty()
+                        && !enclosure_url.trim().to_ascii_lowercase().starts_with("magnet:?")
+                    {
+                        enclosure_url.trim().to_owned()
+                    } else if !link.trim().is_empty()
+                        && !link.trim().to_ascii_lowercase().starts_with("magnet:?")
+                        && (magnet.is_empty() || looks_like_torrent_download_url(&link))
+                    {
+                        link.trim().to_owned()
+                    } else {
+                        String::new()
+                    };
+
+                    if !raw_title.is_empty() && (!torrent_url.is_empty() || !magnet.is_empty()) {
+                        let (main_title, subtitle) = split_rss_title_and_subtitle(&raw_title);
+                        let mut size_bytes = if item_size > 0 {
+                            item_size
+                        } else {
+                            enclosure_len
+                        };
+                        if size_bytes <= 0 {
+                            size_bytes = parse_human_size(&combined);
+                        }
+                        if seeders.is_none()
+                            && let Some(c) = re_rss_seeders_hint().captures(&combined)
+                        {
+                            seeders = c[1].parse::<i32>().ok();
+                        }
+                        if leechers.is_none()
+                            && let Some(c) = re_rss_leechers_hint().captures(&combined)
+                        {
+                            leechers = c[1].parse::<i32>().ok();
+                        }
+                        let final_leechers = leechers.or_else(|| match (peers, seeders) {
+                            (Some(p), Some(s)) if p >= s => Some(p - s),
+                            (Some(p), _) => Some(p),
+                            _ => None,
+                        });
+                        if imdb_id.is_empty()
+                            && let Some(caps) = re_imdb().captures(&combined)
+                        {
+                            imdb_id = caps[1].to_ascii_lowercase();
+                        }
+                        let douban_id = re_douban()
+                            .captures(&combined)
+                            .map(|c| c[1].to_owned())
+                            .unwrap_or_default();
+                        if download_factor.is_none() {
+                            if re_rss_free_tag().is_match(&combined) {
+                                download_factor = Some(0.0);
+                            } else if re_rss_half_tag().is_match(&combined) {
+                                download_factor = Some(0.5);
+                            }
+                        }
+                        if hit_and_run.is_none() && re_rss_hr_tag().is_match(&combined) {
+                            hit_and_run = Some(true);
+                        }
+                        if info_hash.is_empty() && !magnet.is_empty() {
+                            info_hash = extract_magnet_info_hash(&magnet).unwrap_or_default();
+                        }
+
+                        let detail_url = if !alt_link.trim().is_empty() {
+                            alt_link.trim().to_owned()
+                        } else if !link.trim().is_empty() && link.trim() != torrent_url {
+                            link.trim().to_owned()
+                        } else if guid.trim().starts_with("http") && guid.trim() != torrent_url {
+                            guid.trim().to_owned()
+                        } else {
+                            String::new()
+                        };
+                        let resolved_guid = if !guid.trim().is_empty() {
+                            guid.trim().to_owned()
+                        } else {
+                            re_torrent_id()
+                                .captures(&detail_url)
+                                .or_else(|| re_torrent_id().captures(&torrent_url))
+                                .map(|c| c[1].to_owned())
+                                .unwrap_or_else(|| {
+                                    if !torrent_url.is_empty() {
+                                        torrent_url.clone()
+                                    } else {
+                                        magnet.clone()
+                                    }
+                                })
+                        };
+                        let final_cat = infer_torznab_category(&category, &attr_categories);
+                        let pub_raw = pub_date.trim().to_owned();
+                        let published_at = parse_rss_pubdate(&pub_raw);
+                        let is_freeleech =
+                            download_factor.is_some_and(|f| (f - 0.0).abs() < f64::EPSILON);
+
+                        out.push(PtRssFeedItem {
+                            site_id: site_id.trim().to_owned(),
+                            site_name: site_name.trim().to_owned(),
+                            title: main_title,
+                            subtitle,
+                            guid: resolved_guid,
+                            detail_url,
+                            torrent_url,
+                            magnet,
+                            info_hash: std::mem::take(&mut info_hash),
+                            size_bytes,
+                            seeders,
+                            leechers: final_leechers,
+                            pub_date: pub_raw,
+                            published_at,
+                            category: final_cat,
+                            download_factor,
+                            is_freeleech,
+                            hit_and_run,
+                            imdb_id: std::mem::take(&mut imdb_id),
+                            douban_id,
+                        });
+                    }
+                }
+                cur_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(HexError::Parse(format!("pt rss xml parse: {e}"))),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+fn apply_atom_link(
+    e: &quick_xml::events::BytesStart<'_>,
+    link: &mut String,
+    alt_link: &mut String,
+    enclosure_url: &mut String,
+    enclosure_len: &mut i64,
+) {
+    let mut rel = String::new();
+    let mut href = String::new();
+    let mut typ = String::new();
+    let mut length = 0i64;
+    for attr in e.attributes().flatten() {
+        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+        let v = attr
+            .unescape_value()
+            .map(|c| c.trim().to_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).trim().to_owned());
+        match k.as_str() {
+            "rel" => rel = v.to_ascii_lowercase(),
+            "href" => href = v,
+            "type" => typ = v.to_ascii_lowercase(),
+            "length" => length = v.parse::<i64>().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if href.is_empty() {
+        return;
+    }
+    if rel == "enclosure" || typ.contains("bittorrent") {
+        *enclosure_url = href;
+        if length > 0 {
+            *enclosure_len = length;
+        }
+    } else if rel == "alternate" || rel.is_empty() {
+        if alt_link.is_empty() {
+            *alt_link = href.clone();
+        }
+        if link.is_empty() {
+            *link = href;
+        }
+    }
+}
+
+/// Fetch and parse a PT RSS/Atom feed (RSS 2.0 / Atom / NexusPHP / M-Team).
+/// When `passkey_redacted` is `true`, sensitive URL query params (`passkey`, `sign`, `token`,
+/// `authkey`, `apikey`, `key`) are masked as `***` on the returned items for safe UI/log display.
+pub async fn fetch_pt_rss_feed(
+    client: &reqwest::Client,
+    rss_url: &str,
+    site_id: &str,
+    site_name: &str,
+    passkey_redacted: bool,
+) -> Result<Vec<PtRssFeedItem>> {
+    let target = rss_url.trim();
+    let parsed = reqwest::Url::parse(target)
+        .map_err(|e| HexError::InvalidInput(format!("无效的 PT RSS 地址: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(HexError::InvalidInput("PT RSS 仅支持 http/https 协议".into()));
+    }
+    let resp = client
+        .get(target)
+        .header(
+            "Accept",
+            "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            HexError::Network(format!(
+                "请求 PT RSS ({}) 失败: {}",
+                redact_rss_url_credentials(target),
+                e.without_url()
+            ))
+        })?;
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err(HexError::Auth(format!("PT RSS 鉴权失败: HTTP {status}")));
+    }
+    if status == 429 {
+        return Err(HexError::RateLimited("PT RSS 触发限流: HTTP 429".into()));
+    }
+    if status >= 400 {
+        return Err(HexError::upstream(format!("PT RSS 异常状态: HTTP {status}")));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| HexError::Network(format!("读取 PT RSS 响应失败: {}", e.without_url())))?;
+    let xml = String::from_utf8_lossy(&raw);
+    let mut items = parse_pt_rss_xml(&xml, site_id, site_name)?;
+    if passkey_redacted {
+        for it in &mut items {
+            if !it.torrent_url.is_empty() {
+                it.torrent_url = redact_rss_url_credentials(&it.torrent_url);
+            }
+            if !it.detail_url.is_empty() {
+                it.detail_url = redact_rss_url_credentials(&it.detail_url);
+            }
+            if it.guid.starts_with("http://") || it.guid.starts_with("https://") {
+                it.guid = redact_rss_url_credentials(&it.guid);
+            }
+        }
+    }
+    Ok(items)
+}
 
 /// Declarative `.hexgate-site.json` v1 custom PT site adapter definition (backwards-compatible).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -490,6 +1155,28 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
                                 item_size = n;
                             }
                         }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if in_item {
+                    let resolved = match e.resolve_char_ref() {
+                        Ok(Some(ch)) => ch.to_string(),
+                        _ => match e.decode().unwrap_or_default().as_ref() {
+                            "amp" => "&".to_owned(),
+                            "lt" => "<".to_owned(),
+                            "gt" => ">".to_owned(),
+                            "quot" => "\"".to_owned(),
+                            "apos" => "'".to_owned(),
+                            other => format!("&{other};"),
+                        },
+                    };
+                    match cur_tag.as_str() {
+                        "title" => title.push_str(&resolved),
+                        "link" => link.push_str(&resolved),
+                        "guid" => guid.push_str(&resolved),
+                        "description" => description.push_str(&resolved),
                         _ => {}
                     }
                 }
@@ -2611,6 +3298,151 @@ impl PtSource {
         Ok(url.to_string())
     }
 
+    /// Discover NexusPHP passkey and compute automatic `torrentrss.php` URL without overwriting
+    /// custom `rss_url` (aligned with Go `internal/server/pt_rss_autofill.go`).
+    pub async fn discover_rss(&self, force: bool) -> PtRssDiscoverResult {
+        let supported =
+            !self.preset.auto_rss_disabled && self.preset.driver.eq_ignore_ascii_case(DRIVER_NEXUSPHP);
+        let custom_rss_url = self.rss_url.clone();
+        if !supported {
+            let effective_rss_url = custom_rss_url.clone();
+            let feed_channel = if !effective_rss_url.is_empty() {
+                "custom_rss"
+            } else {
+                "web"
+            };
+            return PtRssDiscoverResult {
+                supported: false,
+                auto_rss_disabled: self.preset.auto_rss_disabled,
+                passkey: self.passkey.clone(),
+                auto_rss_url: String::new(),
+                custom_rss_url,
+                effective_rss_url,
+                feed_channel: feed_channel.into(),
+                discovered: false,
+                message: format!(
+                    "站点 {} ({}) 不支持自动提取 Passkey 拼接 RSS",
+                    self.preset.id, self.preset.driver
+                ),
+            };
+        }
+
+        let discovered_pk = self.discover_passkey(force).await.unwrap_or_default();
+        let auto_rss_url = if !discovered_pk.is_empty() {
+            self.build_auto_rss_url(&discovered_pk, 50).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let effective_rss_url = if !custom_rss_url.is_empty() {
+            custom_rss_url.clone()
+        } else {
+            auto_rss_url.clone()
+        };
+        let feed_channel = if !custom_rss_url.is_empty() {
+            "custom_rss"
+        } else if !auto_rss_url.is_empty() {
+            "auto_rss"
+        } else {
+            "web"
+        };
+        let discovered = !discovered_pk.is_empty() || !auto_rss_url.is_empty();
+        let message = if discovered {
+            format!("已发现站点 {} Passkey 并生成自动 RSS 订阅链接", self.preset.id)
+        } else {
+            format!("未能从站点 {} 提取到 Passkey", self.preset.id)
+        };
+        PtRssDiscoverResult {
+            supported: true,
+            auto_rss_disabled: false,
+            passkey: discovered_pk,
+            auto_rss_url,
+            custom_rss_url,
+            effective_rss_url,
+            feed_channel: feed_channel.into(),
+            discovered,
+            message,
+        }
+    }
+
+    /// Dispatch standard PT plugin actions: `discover_rss` (with `discover_passkey` alias),
+    /// `keepalive`, `checkin`/`signin`, `diagnose`, and `fetch_rss`.
+    pub async fn execute_action(
+        &self,
+        action_id: &str,
+        params: &Value,
+    ) -> Result<SourceActionResponse> {
+        let act = action_id.trim().to_ascii_lowercase();
+        match act.as_str() {
+            "discover_rss" | "discover_passkey" => {
+                let force = params.get("force").and_then(Value::as_bool).unwrap_or(true);
+                let res = self.discover_rss(force).await;
+                let mut data = serde_json::to_value(&res).unwrap_or(Value::Null);
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("found".into(), json!(!res.passkey.is_empty()));
+                    obj.insert("passkey_length".into(), json!(res.passkey.len()));
+                }
+                Ok(SourceActionResponse {
+                    ok: res.discovered || !res.effective_rss_url.is_empty(),
+                    message: res.message,
+                    data,
+                })
+            }
+            "keepalive" => {
+                let res = self.keepalive().await;
+                Ok(SourceActionResponse {
+                    ok: res.ok,
+                    message: res.message.clone(),
+                    data: serde_json::to_value(&res).unwrap_or(Value::Null),
+                })
+            }
+            "checkin" | "signin" => {
+                let res = self.checkin().await;
+                Ok(SourceActionResponse {
+                    ok: res.ok,
+                    message: res.message.clone(),
+                    data: serde_json::to_value(&res).unwrap_or(Value::Null),
+                })
+            }
+            "diagnose" => {
+                let d = self.diagnose().await?;
+                Ok(SourceActionResponse {
+                    ok: d.ok,
+                    message: d.message.clone(),
+                    data: serde_json::to_value(&d).unwrap_or(Value::Null),
+                })
+            }
+            "fetch_rss" => {
+                let url = params
+                    .get("rss_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.rss_url.clone());
+                let redact = params
+                    .get("passkey_redacted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let items = fetch_pt_rss_feed(
+                    &self.http,
+                    &url,
+                    &self.preset.id,
+                    &self.preset.name,
+                    redact,
+                )
+                .await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("解析到 {} 条 RSS 种子", items.len()),
+                    data: json!({ "count": items.len(), "items": items }),
+                })
+            }
+            other => Err(HexError::InvalidInput(format!(
+                "unsupported PT action: {other}"
+            ))),
+        }
+    }
+
     /// Fetch RSS feed with ETag / Last-Modified 304 conditional caching.
     pub async fn fetch_rss_feed(
         &self,
@@ -4135,5 +4967,170 @@ mod tests {
         .unwrap();
         assert_eq!(confirm.method, "POST");
         assert_eq!(confirm.form_body.get("do").map(String::as_str), Some("confirm-news"));
+    }
+
+    #[test]
+    fn parse_pt_rss_xml_supports_rss2_nexusphp_mteam_and_atom_feeds() {
+        // 1. RSS 2.0 + NexusPHP + Torznab attributes + Free/H&R hints
+        let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+          <channel>
+            <title>TestPT RSS</title>
+            <item>
+              <title>Dune.Part.Two.2024.2160p.REMUX [沙丘2][Free][H&amp;R]</title>
+              <link>https://pt.example.com/details.php?id=9001</link>
+              <guid isPermaLink="false">https://pt.example.com/details.php?id=9001&amp;passkey=secretpk</guid>
+              <enclosure url="https://pt.example.com/download.php?id=9001&amp;passkey=secretpk" length="64424509440" type="application/x-bittorrent" />
+              <pubDate>Sat, 01 Feb 2025 12:30:00 +0800</pubDate>
+              <description><![CDATA[大小: 60 GB | 做种: 120 | 下载: 8 | tt15239678 | magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567]]></description>
+              <torznab:attr name="seeders" value="125" />
+              <torznab:attr name="peers" value="135" />
+              <torznab:attr name="downloadvolumefactor" value="0" />
+            </item>
+          </channel>
+        </rss>"#;
+        let items = parse_pt_rss_xml(rss_xml, "testpt", "TestPT").unwrap();
+        assert_eq!(items.len(), 1);
+        let it = &items[0];
+        assert_eq!(it.site_id, "testpt");
+        assert_eq!(it.site_name, "TestPT");
+        assert!(it.title.starts_with("Dune.Part.Two.2024.2160p.REMUX"));
+        assert!(it.torrent_url.contains("download.php?id=9001&passkey=secretpk"));
+        assert!(it.guid.contains("details.php?id=9001&passkey=secretpk"));
+        assert!(it.magnet.starts_with("magnet:?xt=urn:btih:"));
+        assert_eq!(it.info_hash, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(it.size_bytes, 64424509440);
+        assert_eq!(it.seeders, Some(125));
+        assert_eq!(it.leechers, Some(8)); // extracted from NexusPHP description
+        assert_eq!(it.download_factor, Some(0.0));
+        assert!(it.is_freeleech);
+        assert_eq!(it.hit_and_run, Some(true));
+        assert_eq!(it.imdb_id, "tt15239678");
+        assert!(it.published_at > 0);
+
+        // 2. Atom 1.0 feed
+        let atom_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>AtomPT</title>
+          <entry>
+            <id>urn:torrent:777</id>
+            <title>Severance.S02E01.2160p [50%]</title>
+            <link rel="alternate" href="https://atom.example.com/details/777" />
+            <link rel="enclosure" type="application/x-bittorrent" href="https://atom.example.com/dl/777.torrent?passkey=abc" length="4294967296" />
+            <updated>2025-02-02T08:00:00Z</updated>
+            <category term="TV" />
+            <summary>Seeders: 42 Leechers: 3</summary>
+          </entry>
+        </feed>"#;
+        let atom_items = parse_pt_rss_xml(atom_xml, "atompt", "AtomPT").unwrap();
+        assert_eq!(atom_items.len(), 1);
+        assert_eq!(atom_items[0].guid, "urn:torrent:777");
+        assert_eq!(atom_items[0].detail_url, "https://atom.example.com/details/777");
+        assert_eq!(
+            atom_items[0].torrent_url,
+            "https://atom.example.com/dl/777.torrent?passkey=abc"
+        );
+        assert_eq!(atom_items[0].size_bytes, 4294967296);
+        assert_eq!(atom_items[0].seeders, Some(42));
+        assert_eq!(atom_items[0].leechers, Some(3));
+        assert_eq!(atom_items[0].download_factor, Some(0.5));
+        assert!(!atom_items[0].is_freeleech);
+        assert!(atom_items[0].published_at > 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_pt_rss_feed_redacts_passkey_and_discover_rss_supports_alias() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (ct, body) = if path.starts_with("/usercp.php") {
+                    (
+                        "text/html",
+                        "<html><body>Passkey: abcdef0123456789abcdef0123456789</body></html>"
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        "application/rss+xml",
+                        r#"<rss version="2.0"><channel><item>
+                            <title>Movie.2025.2160p [Free]</title>
+                            <guid>https://pt.local/details.php?id=101&amp;passkey=topsecretkey</guid>
+                            <enclosure url="https://pt.local/download.php?id=101&amp;passkey=topsecretkey" length="1024" type="application/x-bittorrent" />
+                        </item></channel></rss>"#
+                            .to_owned(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let rss_url = format!("http://{addr}/torrentrss.php?passkey=topsecretkey");
+        let redacted = fetch_pt_rss_feed(&client, &rss_url, "demo", "DemoPT", true)
+            .await
+            .unwrap();
+        assert_eq!(redacted.len(), 1);
+        assert!(!redacted[0].torrent_url.contains("topsecretkey"));
+        assert!(redacted[0].torrent_url.contains("passkey=%2A%2A%2A") || redacted[0].torrent_url.contains("passkey=***"));
+        assert!(!redacted[0].guid.contains("topsecretkey"));
+
+        let unredacted = fetch_pt_rss_feed(&client, &rss_url, "demo", "DemoPT", false)
+            .await
+            .unwrap();
+        assert!(unredacted[0].torrent_url.contains("passkey=topsecretkey"));
+
+        // Verify PtSource::execute_action supports BOTH `discover_rss` and `discover_passkey` alias
+        let src = PtSource::from_config(PtSourceConfig {
+            id: "pt-disc".into(),
+            site_id: "hdsky".into(),
+            driver: "nexusphp".into(),
+            base_url: format!("http://{addr}"),
+            token: "c_secure_uid=123; c_secure_pass=xyz".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let act1 = src
+            .execute_action("discover_rss", &json!({ "force": true }))
+            .await
+            .unwrap();
+        assert!(act1.ok);
+        assert_eq!(
+            act1.data.get("passkey").and_then(Value::as_str),
+            Some("abcdef0123456789abcdef0123456789")
+        );
+        assert!(
+            act1.data
+                .get("auto_rss_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("passkey=abcdef0123456789abcdef0123456789")
+        );
+
+        let act2 = src
+            .execute_action("discover_passkey", &json!({ "force": false }))
+            .await
+            .unwrap();
+        assert!(act2.ok);
+        assert_eq!(act2.data.get("found").and_then(Value::as_bool), Some(true));
     }
 }

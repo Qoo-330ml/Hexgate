@@ -43,7 +43,7 @@ use tracing::warn;
 use crate::auth::{
     extract_client_ip_from_peer, verify_playback_auth, PlaybackAuthIdentity, PlaybackAuthRejection,
 };
-use crate::state::AppState;
+use crate::state::{AppState, CachedNon115Url};
 
 const CDN_OUTBOUND_QPS: f64 = 3.0;
 const CDN_OUTBOUND_BURST: f64 = 3.0;
@@ -53,6 +53,8 @@ const CDN_FAILURE_BODY_PEEK: usize = 4096;
 const CDN_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(300);
 const DEFAULT_READ_SLOT_IDLE_TTL: Duration = Duration::from_secs(45);
 const MAX_PROXY_REDIRECTS: usize = 10;
+const NON115_URL_CACHE_DEFAULT_TTL: Duration = Duration::from_secs(300);
+const NON115_URL_CACHE_MAX_ENTRIES: usize = 4096;
 
 // =============================================================================
 // CdnOutboundGuard & DeviceReadSlotGuard (Go `redir302_cdn_guard.go` parity)
@@ -554,6 +556,7 @@ where
     let mut current_url = initial_res.url.clone();
     let mut current_headers = initial_res.headers.clone();
     let mut file_name = initial_res.file_name.clone();
+    let mut transient_retried = false;
     let mut refreshed = false;
 
     let use_insecure_tls = state.drivers.driver_insecure_tls(storage)
@@ -579,7 +582,7 @@ where
     let mut final_resp: Option<reqwest::Response> = None;
     let mut peeked_403_body: Option<Vec<u8>> = None;
 
-    for attempt in 0..2 {
+    for _attempt in 0..3 {
         let mut out_headers = HeaderMap::new();
         apply_outbound_stream_headers(
             &mut out_headers,
@@ -629,13 +632,37 @@ where
         }
 
         let failure_kind = classify_cdn_403(&peek);
-        if attempt == 0 && failure_kind != CdnFailureKind::None {
-            // Evict cached URLs before self-healing retry
+        // Audit 5.10: On TransientPmt 403, first sleep 300ms and retry the ORIGINAL direct URL
+        // without wiping `pool115`'s cache or refreshing the link. Only if that retry STILL fails
+        // do we evict ONLY this specific pick_code and re-resolve once!
+        if failure_kind == CdnFailureKind::TransientPmt && !transient_retried {
+            transient_retried = true;
+            let delay = state.cdn_guard.transient_retry_delay();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            warn!(
+                ?failure_kind,
+                delay_ms = delay.as_millis() as u64,
+                "upstream CDN returned transient 403 pmt; retrying original direct URL without evicting cache"
+            );
+            continue;
+        }
+
+        if (failure_kind == CdnFailureKind::StaleLink
+            || (failure_kind == CdnFailureKind::TransientPmt && transient_retried))
+            && !refreshed
+        {
             if initial_res.driver_type.eq_ignore_ascii_case("115") {
-                state.pool115.invalidate_all();
+                if !initial_res.pick_code.trim().is_empty() {
+                    state
+                        .pool115
+                        .evict_direct_cache_by_pickcode(&initial_res.pick_code);
+                }
+            } else {
+                state.evict_non115_url_cache(Some(storage));
             }
             if let Some(ref mut refresh) = refresh_fn
-                && !refreshed
                 && let Some(fresh) = refresh().await
                 && !fresh.url.is_empty()
             {
@@ -656,19 +683,13 @@ where
                             .into_response();
                     }
                 }
+                warn!(
+                    ?failure_kind,
+                    pick_code = %initial_res.pick_code,
+                    "upstream CDN 403 persisted; evicted targeted cache entry and executing refreshed retry"
+                );
+                continue;
             }
-            if failure_kind == CdnFailureKind::TransientPmt {
-                let delay = state.cdn_guard.transient_retry_delay();
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-            }
-            warn!(
-                ?failure_kind,
-                refreshed,
-                "upstream CDN returned 403; evicted cache and executing single self-heal retry"
-            );
-            continue;
         }
 
         final_resp = Some(resp);
@@ -701,7 +722,7 @@ where
             hdrs.insert(CONTENT_DISPOSITION, cd);
         }
         hdrs.insert("x-hexgate-stream-mode", HeaderValue::from_static("proxy"));
-        if refreshed {
+        if refreshed || transient_retried {
             hdrs.insert("x-hexgate-self-healed", HeaderValue::from_static("1"));
         }
     }
@@ -752,6 +773,206 @@ pub(crate) fn compute_source_key(storage: &str, path: &str, pick_code: Option<&s
     }
 }
 
+/// Fetch ALL Emby group IDs for `emby_user_id` from `emby_user_group_members` (Audit 3.5).
+pub(crate) async fn fetch_emby_user_group_ids(state: &AppState, emby_user_id: &str) -> Vec<String> {
+    let uid = emby_user_id.trim();
+    if uid.is_empty() {
+        return Vec::new();
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT group_id FROM emby_user_group_members WHERE user_id = ? ORDER BY id ASC",
+    )
+    .bind(uid)
+    .fetch_all(state.store.pool())
+    .await
+    .unwrap_or_default()
+}
+
+struct Non115InflightGuard {
+    map: Arc<DashMap<String, Arc<tokio::sync::Notify>>>,
+    key: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for Non115InflightGuard {
+    fn drop(&mut self) {
+        self.map.remove(&self.key);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Resolve the effective non-115 storage driver name using `HostPolicyRegistry::select_storage_for_user`
+/// when multiple candidates apply (comma-separated list, load-balanced plugin group, or storage type).
+fn select_non115_storage_name(
+    state: &AppState,
+    requested_storage: &str,
+    emby_user_id: &str,
+) -> String {
+    let req = requested_storage.trim();
+    if req.is_empty() {
+        return "115".to_owned();
+    }
+    let policies = state.services.filemanager.host_policies();
+
+    // 1. Explicit comma-separated candidate list (e.g. "alist1,alist2")
+    if req.contains(',') {
+        let candidates: Vec<String> = req
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && state.drivers.get(s).is_some())
+            .map(str::to_owned)
+            .collect();
+        if let Some(chosen) = policies.select_storage_for_user(&candidates, emby_user_id) {
+            return chosen;
+        }
+        if let Some(first) = candidates.into_iter().next() {
+            return first;
+        }
+    }
+
+    // 2. Check configured plugin instances for load-balanced sibling candidates or plugin-type match
+    let cfg = state.config.read();
+    let direct_registered = state.drivers.get(req).is_some();
+
+    let mut group_candidates: Vec<String> = Vec::new();
+    if direct_registered {
+        let matched_inst = cfg.plugins.instances.iter().find(|inst| {
+            inst.enabled
+                && (inst.id.trim().eq_ignore_ascii_case(req)
+                    || inst.name.trim().eq_ignore_ascii_case(req))
+        });
+        if let Some(inst) = matched_inst {
+            let ptype = inst.plugin_type.trim().to_ascii_lowercase();
+            let is_lb = inst.host_policy.load_balance_enabled
+                || !inst.host_policy.bound_emby_users.is_empty();
+            if is_lb {
+                group_candidates.push(req.to_owned());
+                for sib in cfg.plugins.instances.iter().filter(|i| i.enabled) {
+                    if !sib.plugin_type.trim().eq_ignore_ascii_case(&ptype) {
+                        continue;
+                    }
+                    if !sib.host_policy.load_balance_enabled
+                        && sib.host_policy.bound_emby_users.is_empty()
+                    {
+                        continue;
+                    }
+                    let sib_id = if !sib.name.trim().is_empty() {
+                        sib.name.trim()
+                    } else {
+                        sib.id.trim()
+                    };
+                    if !sib_id.is_empty()
+                        && !group_candidates.iter().any(|c| c.eq_ignore_ascii_case(sib_id))
+                        && state.drivers.get(sib_id).is_some()
+                    {
+                        group_candidates.push(sib_id.to_owned());
+                    }
+                }
+            }
+        }
+    } else {
+        // Storage selector is not an exact registered driver name: try matching plugin_type or "auto"
+        let req_low = req.to_ascii_lowercase();
+        for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
+            let ptype = inst.plugin_type.trim().to_ascii_lowercase();
+            if ptype == "115" || ptype == "p115" {
+                continue;
+            }
+            if req_low == "auto" || ptype == req_low {
+                let cid = if !inst.name.trim().is_empty() {
+                    inst.name.trim()
+                } else {
+                    inst.id.trim()
+                };
+                if !cid.is_empty()
+                    && !group_candidates.iter().any(|c| c.eq_ignore_ascii_case(cid))
+                    && state.drivers.get(cid).is_some()
+                {
+                    group_candidates.push(cid.to_owned());
+                }
+            }
+        }
+        if group_candidates.is_empty() {
+            for drv in state.drivers.list() {
+                if matches!(
+                    drv.kind,
+                    hexgate_core::VfsKind::P115 | hexgate_core::VfsKind::P115Open
+                ) {
+                    continue;
+                }
+                if req_low == "auto" || drv.kind.as_str().eq_ignore_ascii_case(&req_low) {
+                    group_candidates.push(drv.name);
+                }
+            }
+        }
+    }
+    drop(cfg);
+
+    if group_candidates.len() > 1
+        && let Some(chosen) = policies.select_storage_for_user(&group_candidates, emby_user_id)
+    {
+        return chosen;
+    }
+    if !direct_registered
+        && !group_candidates.is_empty()
+        && let Some(chosen) = policies.select_storage_for_user(&group_candidates, emby_user_id)
+    {
+        return chosen;
+    }
+
+    req.to_owned()
+}
+
+fn lookup_non115_cache(state: &AppState, cache_key: &str, storage: &str) -> Option<StreamResolution> {
+    let now = Instant::now();
+    if let Some(entry) = state.non115_url_cache.get(cache_key) {
+        if now < entry.expires_at {
+            let mut res = entry.resolution.clone();
+            res.cache_hit = true;
+            res.trace = format!("cache:non115:{storage}");
+            return Some(res);
+        }
+        drop(entry);
+        state.non115_url_cache.remove(cache_key);
+    }
+    None
+}
+
+fn insert_non115_cache(
+    state: &AppState,
+    cache_key: String,
+    resolution: StreamResolution,
+    ttl: Duration,
+) {
+    if ttl.is_zero() {
+        return;
+    }
+    let now = Instant::now();
+    if state.non115_url_cache.len() >= NON115_URL_CACHE_MAX_ENTRIES {
+        state.non115_url_cache.retain(|_, v| now < v.expires_at);
+        if state.non115_url_cache.len() >= NON115_URL_CACHE_MAX_ENTRIES {
+            let mut entries: Vec<(String, Instant)> = state
+                .non115_url_cache
+                .iter()
+                .map(|e| (e.key().clone(), e.value().created_at))
+                .collect();
+            entries.sort_by_key(|(_, created)| *created);
+            let remove_n = (NON115_URL_CACHE_MAX_ENTRIES / 4).max(1);
+            for (k, _) in entries.into_iter().take(remove_n) {
+                state.non115_url_cache.remove(&k);
+            }
+        }
+    }
+    state.non115_url_cache.insert(
+        cache_key,
+        CachedNon115Url {
+            resolution,
+            created_at: now,
+            expires_at: now + ttl,
+        },
+    );
+}
+
 pub(crate) async fn resolve_source_with_context(
     state: &AppState,
     storage: &str,
@@ -767,6 +988,15 @@ pub(crate) async fn resolve_source_with_context(
         route_ctx.user_agent.clone()
     };
 
+    // Audit 3.5: Merge ALL Emby user groups from SQLite `emby_user_group_members` into route_ctx
+    let db_group_ids = fetch_emby_user_group_ids(state, &route_ctx.emby_user_id).await;
+    let effective_ctx = if db_group_ids.is_empty() {
+        route_ctx.clone()
+    } else {
+        route_ctx.with_groups(&db_group_ids)
+    };
+    let all_groups = effective_ctx.group_ids();
+
     let is_115 = storage.is_empty() || storage.eq_ignore_ascii_case("115");
 
     // P0 #15: Use real SQLite binding generation high-water mark instead of hardcoded `0`.
@@ -781,7 +1011,7 @@ pub(crate) async fn resolve_source_with_context(
         1
     };
 
-    // 1. Direct 115 pool resolution via Stage 2A `resolve_download_with_context`
+    // 1. Direct 115 pool resolution via Stage 1 `resolve_download_with_groups` (multi-group V2 routing)
     let mut resolved_pc = pick_code.filter(|s| !s.trim().is_empty());
     if resolved_pc.is_none() && is_115 && !path.is_empty() {
         let normalized = hexgate_core::normalize_cloud_path(path);
@@ -804,7 +1034,7 @@ pub(crate) async fn resolve_source_with_context(
         };
         return state
             .pool115
-            .resolve_download_with_context(&req, route_ctx)
+            .resolve_download_with_groups(&req, &effective_ctx, &all_groups, force_refresh)
             .await
             .map_err(|e| match e {
                 hexgate_core::HexError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
@@ -815,7 +1045,7 @@ pub(crate) async fn resolve_source_with_context(
             });
     }
 
-    // 1b. Cold 115 path miss: use `Pool115::resolve_path_stream_with_context` and backfill SQLite
+    // 1b. Cold 115 path miss: use `Pool115::resolve_path_stream_with_context` with full multi-group ctx
     if is_115 && !path.is_empty() && state.pool115.primary_driver().is_some() {
         let normalized = hexgate_core::normalize_cloud_path(path);
         let req = StreamRequest {
@@ -827,7 +1057,7 @@ pub(crate) async fn resolve_source_with_context(
         };
         return match state
             .pool115
-            .resolve_path_stream_with_context(&req, route_ctx)
+            .resolve_path_stream_with_context(&req, &effective_ctx)
             .await
         {
             Ok((res, maybe_file)) => {
@@ -856,7 +1086,72 @@ pub(crate) async fn resolve_source_with_context(
     }
 
     // 2. Non-115 registered VFS driver (123pan, alipan, cloud189, guangyapan, openlist, webdav, local)
-    let driver_name = if storage.is_empty() { "115" } else { storage };
+    //    with Audit 5.7 & 4.11: HostPolicyRegistry user routing + URL cache + singleflight + permit!
+    let selected_storage =
+        select_non115_storage_name(state, storage, &effective_ctx.emby_user_id);
+    let driver_name = selected_storage.as_str();
+    let normalized = hexgate_core::normalize_cloud_path(path);
+    let ua_key = user_agent.trim();
+    let cache_key = format!("{driver_name}|{normalized}|{ua_key}");
+
+    if !force_refresh
+        && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name)
+    {
+        return Ok(hit);
+    }
+
+    let sf_key = if force_refresh {
+        format!("{cache_key}|refresh")
+    } else {
+        cache_key.clone()
+    };
+
+    // Singleflight deduplication via `state.non115_inflight`
+    let _inflight_guard = {
+        let mut acquired_guard: Option<Non115InflightGuard> = None;
+        for wait_round in 0..2 {
+            if !force_refresh
+                && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name)
+            {
+                return Ok(hit);
+            }
+            let existing_notify = match state.non115_inflight.entry(sf_key.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(occ) => Some(occ.get().clone()),
+                dashmap::mapref::entry::Entry::Vacant(vac) => {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    vac.insert(notify.clone());
+                    acquired_guard = Some(Non115InflightGuard {
+                        map: state.non115_inflight.clone(),
+                        key: sf_key.clone(),
+                        notify,
+                    });
+                    None
+                }
+            };
+            if let Some(notify) = existing_notify {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                // Check cache once more after registering waiter in case leader finished concurrently
+                if !force_refresh
+                    && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name)
+                {
+                    return Ok(hit);
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(30), notified).await;
+                if let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name) {
+                    return Ok(hit);
+                }
+                if wait_round == 1 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        acquired_guard
+    };
+
     let driver = state.drivers.get(driver_name).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -864,7 +1159,18 @@ pub(crate) async fn resolve_source_with_context(
         )
     })?;
 
-    let normalized = hexgate_core::normalize_cloud_path(path);
+    // Enforce HostPolicyRegistry per-storage QPS pacing & max_concurrency semaphore
+    let _policy_permit = state
+        .services
+        .filemanager
+        .host_policies()
+        .acquire_permit(driver_name)
+        .await
+        .map_err(|e| match e {
+            hexgate_core::HexError::RateLimited(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+
     let file = {
         let trimmed = normalized.trim_end_matches('/');
         let resolved_via_parent = if let Some((parent_raw, file_name)) = trimmed.rsplit_once('/')
@@ -906,7 +1212,7 @@ pub(crate) async fn resolve_source_with_context(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
-    Ok(StreamResolution {
+    let resolution = StreamResolution {
         url: dl.url,
         file_name: if dl.file_name.is_empty() {
             file.name
@@ -919,7 +1225,17 @@ pub(crate) async fn resolve_source_with_context(
         cache_hit: false,
         trace: format!("driver:{driver_name}"),
         headers: dl.headers,
-    })
+    };
+
+    // Populate non-115 URL cache BEFORE releasing singleflight guard so waiting followers hit cache!
+    let cache_ttl = state
+        .services
+        .filemanager
+        .host_policies()
+        .cache_ttl_for(driver_name, NON115_URL_CACHE_DEFAULT_TTL);
+    insert_non115_cache(state, cache_key, resolution.clone(), cache_ttl);
+
+    Ok(resolution)
 }
 
 fn build_302_response(res: &StreamResolution) -> Response {
@@ -1231,13 +1547,15 @@ pub(crate) async fn serve_resolved_playback(
         );
     let force_refresh = explicit_force_refresh || auto_refresh;
 
+    let user_groups = fetch_emby_user_group_ids(state, &identity.emby_user_id).await;
     let route_ctx = PlaybackRouteContext {
         emby_user_id: identity.emby_user_id.clone(),
         emby_user_name: identity.emby_user_name.clone(),
         emby_group_id: identity.emby_group_id.clone(),
         client_ip: client_ip.to_owned(),
         user_agent: user_agent.clone(),
-    };
+    }
+    .with_groups(&user_groups);
 
     let result = resolve_source_with_context(
         state,
@@ -1573,13 +1891,15 @@ async fn resolve_json_impl(
     let trusted = state.config.read().system.trusted_proxies.clone();
     let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
     let user_agent = extract_user_agent(&headers);
+    let user_groups = fetch_emby_user_group_ids(&state, &identity.emby_user_id).await;
     let route_ctx = PlaybackRouteContext {
         emby_user_id: identity.emby_user_id,
         emby_user_name: identity.emby_user_name,
         emby_group_id: identity.emby_group_id,
         client_ip,
         user_agent,
-    };
+    }
+    .with_groups(&user_groups);
 
     match resolve_source_with_context(&state, storage, path, pick_code, &route_ctx, q.force_refresh)
         .await
@@ -1622,8 +1942,15 @@ pub async fn resolve_cloud_hls(
             .into_response();
     };
 
+    let client_id = state.config.read().open_platform.client_id.clone();
+    let refresh_hook = state.make_open115_token_refresh_hook(
+        (!acc.name.trim().is_empty()).then(|| acc.name.clone()),
+    );
     match Open115Client::new(&acc.access_token, &acc.refresh_token) {
         Ok(client) => {
+            let client = client
+                .with_client_id(&client_id)
+                .with_token_refresh_hook(refresh_hook);
             let result = client.video_play(&pick_code).await;
             let updated = client.current_tokens();
             if (!updated.access_token.is_empty() && updated.access_token != acc.access_token)
@@ -1777,5 +2104,382 @@ mod tests {
             parse_single_byte_range("bytes=20-10", 100),
             ParsedByteRange::Unsatisfiable
         );
+    }
+
+    #[tokio::test]
+    async fn wave13_non115_url_cache_singleflight_and_host_policy_routing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use async_trait::async_trait;
+        use hexgate_core::config::{BoundEmbyUser, PluginHostPolicy, PluginInstanceConfig};
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use hexgate_db::Database;
+
+        struct CountingSlowDriver {
+            name: String,
+            url: String,
+            calls: Arc<AtomicUsize>,
+            delay: Duration,
+        }
+
+        #[async_trait]
+        impl StorageDriver for CountingSlowDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                &self.name
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f1".into(),
+                    name: "movie.mkv".into(),
+                    path: "/Movies/movie.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "d1".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Ok(DownloadInfo {
+                    url: self.url.clone(),
+                    file_name: "movie.mkv".into(),
+                    file_size: 1024,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _prefix: &str,
+                _max_depth: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _d: &str,
+                _n: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let shared_calls = Arc::new(AtomicUsize::new(0));
+        let vip_calls = Arc::new(AtomicUsize::new(0));
+        state.drivers.register(
+            "ol_shared",
+            Arc::new(CountingSlowDriver {
+                name: "ol_shared".into(),
+                url: "https://cdn.shared.test/movie.mkv".into(),
+                calls: shared_calls.clone(),
+                delay: Duration::from_millis(80),
+            }),
+        );
+        state.drivers.register(
+            "ol_vip",
+            Arc::new(CountingSlowDriver {
+                name: "ol_vip".into(),
+                url: "https://cdn.vip.test/movie.mkv".into(),
+                calls: vip_calls.clone(),
+                delay: Duration::from_millis(10),
+            }),
+        );
+
+        // Configure HostPolicyRegistry with VIP user binding + custom cache TTL + concurrency limit
+        state
+            .services
+            .filemanager
+            .host_policies()
+            .sync_from_plugins(&[
+                PluginInstanceConfig {
+                    id: "ol_shared".into(),
+                    plugin_type: "openlist".into(),
+                    name: "ol_shared".into(),
+                    enabled: true,
+                    host_policy: PluginHostPolicy {
+                        max_concurrent: 2,
+                        priority: 10,
+                        load_balance_enabled: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ol_vip".into(),
+                    plugin_type: "openlist".into(),
+                    name: "ol_vip".into(),
+                    enabled: true,
+                    host_policy: PluginHostPolicy {
+                        max_concurrent: 2,
+                        priority: 50,
+                        load_balance_enabled: true,
+                        bound_emby_users: vec![BoundEmbyUser {
+                            id: "u-vip".into(),
+                            name: "vip".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ]);
+
+        // 1. Concurrent cache misses coalesce via singleflight -> only 1 underlying resolve_download!
+        let ctx_guest = PlaybackRouteContext {
+            emby_user_id: "u-regular".into(),
+            user_agent: "Infuse/8.0".into(),
+            client_ip: "10.0.0.1".into(),
+            ..Default::default()
+        };
+        let (r1, r2, r3) = tokio::join!(
+            resolve_source_with_context(&state, "ol_shared", "/Movies/movie.mkv", None, &ctx_guest, false),
+            resolve_source_with_context(&state, "ol_shared", "/Movies/movie.mkv", None, &ctx_guest, false),
+            resolve_source_with_context(&state, "ol_shared", "/Movies/movie.mkv", None, &ctx_guest, false),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        let r3 = r3.unwrap();
+        assert_eq!(r1.url, "https://cdn.shared.test/movie.mkv");
+        assert_eq!(r2.url, "https://cdn.shared.test/movie.mkv");
+        assert_eq!(r3.url, "https://cdn.shared.test/movie.mkv");
+        assert_eq!(
+            shared_calls.load(Ordering::SeqCst),
+            1,
+            "singleflight must deduplicate concurrent misses to 1 driver call"
+        );
+
+        // 2. Subsequent call hits non115_url_cache immediately (still 1 driver call)
+        let r4 = resolve_source_with_context(
+            &state,
+            "ol_shared",
+            "/Movies/movie.mkv",
+            None,
+            &ctx_guest,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(r4.cache_hit);
+        assert_eq!(shared_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Multi-candidate storage selection honors HostPolicyRegistry::select_storage_for_user
+        let ctx_vip = PlaybackRouteContext {
+            emby_user_id: "u-vip".into(),
+            user_agent: "Infuse/8.0".into(),
+            client_ip: "10.0.0.2".into(),
+            ..Default::default()
+        };
+        let r_vip = resolve_source_with_context(
+            &state,
+            "ol_shared,ol_vip",
+            "/Movies/movie.mkv",
+            None,
+            &ctx_vip,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_vip.url, "https://cdn.vip.test/movie.mkv");
+        assert_eq!(vip_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wave13_transient_pmt_retries_original_url_first_without_wiping_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use axum::routing::get;
+        use hexgate_db::Database;
+        use tokio::net::TcpListener;
+
+        let orig_hits = Arc::new(AtomicUsize::new(0));
+        let fresh_hits = Arc::new(AtomicUsize::new(0));
+        let orig_clone = orig_hits.clone();
+        let fresh_clone = fresh_hits.clone();
+
+        let mock = axum::Router::new()
+            .route(
+                "/orig-ok-on-retry",
+                get(move || {
+                    let c = orig_clone.clone();
+                    async move {
+                        let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            (
+                                StatusCode::FORBIDDEN,
+                                r#"{"message":"115 pmt 4-2","status":403}"#,
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, "recovered-on-original-url").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/orig-always-pmt",
+                get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        r#"{"message":"115 pmt 4-2","status":403}"#,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/fresh-url",
+                get(move || {
+                    let c = fresh_clone.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "recovered-on-fresh-url").into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let mut state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        // Speed up test delay while preserving retry semantics
+        state.cdn_guard = Arc::new(
+            CdnOutboundGuard::default().with_transient_delay(Duration::from_millis(20)),
+        );
+
+        // Case A: First 403 pmt -> retries original URL without invoking refresh_fn!
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let rc_a = refresh_calls.clone();
+        let res_a = StreamResolution {
+            url: format!("http://{addr}/orig-ok-on-retry"),
+            file_name: "demo.mkv".into(),
+            pick_code: "pc_target".into(),
+            driver_type: "115".into(),
+            ..Default::default()
+        };
+        let resp_a = stream_proxy_response(
+            &state,
+            "115",
+            &Method::GET,
+            &HeaderMap::new(),
+            &res_a,
+            Some(move || {
+                let rc = rc_a.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let body_a = axum::body::to_bytes(resp_a.into_body(), 1024).await.unwrap();
+        assert_eq!(body_a.as_ref(), b"recovered-on-original-url");
+        assert_eq!(orig_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            0,
+            "TransientPmt recovery on original URL must NOT call refresh_fn"
+        );
+
+        // Case B: Original URL fails twice with pmt -> refreshes once to fresh URL
+        let rc_b = refresh_calls.clone();
+        let fresh_url = format!("http://{addr}/fresh-url");
+        let res_b = StreamResolution {
+            url: format!("http://{addr}/orig-always-pmt"),
+            file_name: "demo.mkv".into(),
+            pick_code: "pc_target".into(),
+            driver_type: "115".into(),
+            ..Default::default()
+        };
+        let resp_b = stream_proxy_response(
+            &state,
+            "115",
+            &Method::GET,
+            &HeaderMap::new(),
+            &res_b,
+            Some(move || {
+                let rc = rc_b.clone();
+                let fu = fresh_url.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    Some(StreamResolution {
+                        url: fu,
+                        file_name: "demo.mkv".into(),
+                        pick_code: "pc_target".into(),
+                        driver_type: "115".into(),
+                        ..Default::default()
+                    })
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let body_b = axum::body::to_bytes(resp_b.into_body(), 1024).await.unwrap();
+        assert_eq!(body_b.as_ref(), b"recovered-on-fresh-url");
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fresh_hits.load(Ordering::SeqCst), 1);
+
+        // Also verify multi-group DB fetch helper returns ALL user groups in order
+        sqlx::query("INSERT INTO emby_user_group_members (group_id, user_id, created_at) VALUES ('g-alpha', 'u-multi', '2026-01-01'), ('g-beta', 'u-multi', '2026-01-01')")
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        let groups = fetch_emby_user_group_ids(&state, "u-multi").await;
+        assert_eq!(groups, vec!["g-alpha".to_owned(), "g-beta".to_owned()]);
     }
 }

@@ -1182,6 +1182,15 @@ pub struct ReconciliationReport {
     pub anomalies: ReconcileAnomalies,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaymentAnomalyAlert {
+    pub order_id: String,
+    pub provider_order_id: String,
+    /// `"fee_error"` | `"grant_exhausted"` | `"late_payment"` | `"stock_drift"`
+    pub kind: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReconcileSummary {
     pub expired_checked: usize,
@@ -1191,7 +1200,14 @@ pub struct ReconcileSummary {
     pub grants_retried: usize,
     pub grants_exhausted: usize,
     pub fee_errors: usize,
+    #[serde(default)]
+    pub anomalies_count: usize,
+    #[serde(default)]
+    pub detected_anomalies: Vec<PaymentAnomalyAlert>,
 }
+
+pub type ReconcileReport = ReconcileSummary;
+pub type PaymentAnomalyHook = Arc<dyn Fn(&ReconcileReport) + Send + Sync>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReconcilerStatus {
@@ -4331,6 +4347,7 @@ impl PaymentService {
 pub struct PaymentReconciler {
     service: PaymentService,
     running: Arc<AtomicBool>,
+    anomaly_hook: Arc<Mutex<Option<PaymentAnomalyHook>>>,
     state: Arc<Mutex<ReconcilerInner>>,
 }
 
@@ -4349,6 +4366,7 @@ impl PaymentReconciler {
         Self {
             service,
             running: Arc::new(AtomicBool::new(false)),
+            anomaly_hook: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(ReconcilerInner {
                 interval_seconds: 60,
                 last_run_at: None,
@@ -4358,6 +4376,25 @@ impl PaymentReconciler {
                 stop_tx: None,
                 handle: None,
             })),
+        }
+    }
+
+    /// Attach an admin anomaly callback invoked whenever a reconciliation pass detects
+    /// newly surfaced payment anomalies (fee mismatches, exhausted grants, stock drifts).
+    pub fn with_anomaly_hook<F>(self, hook: F) -> Self
+    where
+        F: Fn(&ReconcileReport) + Send + Sync + 'static,
+    {
+        self.set_anomaly_hook(hook);
+        self
+    }
+
+    pub fn set_anomaly_hook<F>(&self, hook: F)
+    where
+        F: Fn(&ReconcileReport) + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.anomaly_hook.lock() {
+            *g = Some(Arc::new(hook));
         }
     }
 
@@ -4483,6 +4520,15 @@ impl PaymentReconciler {
             {
                 if q.status == REMOTE_STATUS_FEE_ERROR {
                     sum.fee_errors += 1;
+                    sum.detected_anomalies.push(PaymentAnomalyAlert {
+                        order_id: order_id.clone(),
+                        provider_order_id: q.provider_order_id.clone(),
+                        kind: "fee_error".into(),
+                        detail: format!(
+                            "上游支付金额不匹配（order_id={order_id}, provider_order_id={}）",
+                            q.provider_order_id
+                        ),
+                    });
                 }
                 if q.status == REMOTE_STATUS_PAID {
                     if let Ok(mark) = self
@@ -4573,9 +4619,33 @@ impl PaymentReconciler {
                 .unwrap_or(0);
                 if latest_attempts >= MAX_AUTO_GRANT_ATTEMPTS {
                     sum.grants_exhausted += 1;
+                    sum.detected_anomalies.push(PaymentAnomalyAlert {
+                        order_id: order_id.clone(),
+                        provider_order_id: String::new(),
+                        kind: "grant_exhausted".into(),
+                        detail: format!(
+                            "订单 {order_id} 权益发放重试已耗尽（{latest_attempts}/{MAX_AUTO_GRANT_ATTEMPTS} 次），需人工介入"
+                        ),
+                    });
                 }
             }
         }
+
+        // 4. Detect inventory reserved-stock drifts so admin alerts surface mismatches promptly.
+        if let Ok(drifts) = self.service.detect_stock_drifts().await {
+            for drift in drifts {
+                sum.detected_anomalies.push(PaymentAnomalyAlert {
+                    order_id: drift.product_id.clone(),
+                    provider_order_id: String::new(),
+                    kind: "stock_drift".into(),
+                    detail: format!(
+                        "商品 {} 预占库存漂移：记录={} 实际={}",
+                        drift.product_name, drift.recorded_reserved, drift.actual_reserved
+                    ),
+                });
+            }
+        }
+        sum.anomalies_count = sum.detected_anomalies.len();
 
         if let Ok(mut st) = self.state.lock() {
             st.last_run_at = Some(now_iso);
@@ -4583,7 +4653,17 @@ impl PaymentReconciler {
             st.run_count += 1;
             st.last_summary = sum.clone();
         }
+        if !sum.detected_anomalies.is_empty() {
+            let hook = self.anomaly_hook.lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = hook {
+                cb(&sum);
+            }
+        }
         Ok(sum)
+    }
+
+    pub async fn run_once_report(&self) -> Result<ReconcileReport> {
+        self.run_once().await
     }
 }
 

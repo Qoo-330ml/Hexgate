@@ -2421,6 +2421,479 @@ impl Store {
         }
     }
 
+    pub async fn list_hexpool_published_files(
+        &self,
+        driver_name: Option<&str>,
+        enabled_only: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<HexPoolPublishedFileRow>> {
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM hexpool_published_files WHERE 1 = 1");
+        if let Some(drv) = driver_name.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND driver_name = ");
+            qb.push_bind(drv.to_string());
+        }
+        if enabled_only {
+            qb.push(" AND enabled = 1 AND user_disabled = 0");
+        }
+        qb.push(" ORDER BY updated_at DESC, id DESC LIMIT ");
+        qb.push_bind(limit.clamp(1, 1000));
+        qb.push(" OFFSET ");
+        qb.push_bind(offset.max(0));
+
+        qb.build_query_as()
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn get_hexpool_published_file(
+        &self,
+        id: i64,
+    ) -> Result<Option<HexPoolPublishedFileRow>> {
+        sqlx::query_as("SELECT * FROM hexpool_published_files WHERE id = ? LIMIT 1")
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    /// Upsert a single `hexpool_published_files` row while preserving `user_disabled`,
+    /// existing non-zero TMDB metadata when incoming `tmdb_id == 0`, and existing `publish_origin`
+    /// when incoming is empty. Returns the persisted row.
+    pub async fn upsert_hexpool_published_file(
+        &self,
+        item: &HexPoolPublishedFileRow,
+    ) -> Result<HexPoolPublishedFileRow> {
+        let driver = item.driver_name.trim().to_owned();
+        let sha1 = item.sha1.trim().to_ascii_uppercase();
+        if driver.is_empty() || sha1.is_empty() {
+            return Err(HexError::InvalidInput(
+                "driver_name and sha1 are required".into(),
+            ));
+        }
+        let origin = item.publish_origin.trim().to_ascii_lowercase();
+        let now = now_iso();
+        with_busy_retry(|| {
+            let driver = driver.clone();
+            let sha1 = sha1.clone();
+            let origin = origin.clone();
+            let now = now.clone();
+            async move {
+                let mut tx = self.begin_immediate().await?;
+                sqlx::query(
+                    r#"INSERT INTO hexpool_published_files
+                       (driver_name, sha1, file_size, file_name, file_path, pick_code, media_type,
+                        tmdb_id, tmdb_title, tmdb_year, season, episode, quality, source, video_codec,
+                        publish_origin, published_at, enabled, user_disabled, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(driver_name, sha1) DO UPDATE SET
+                         file_size = excluded.file_size,
+                         file_name = excluded.file_name,
+                         file_path = excluded.file_path,
+                         pick_code = excluded.pick_code,
+                         media_type = CASE WHEN excluded.tmdb_id <> 0 OR excluded.media_type <> '' THEN excluded.media_type ELSE hexpool_published_files.media_type END,
+                         tmdb_id = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_id ELSE hexpool_published_files.tmdb_id END,
+                         tmdb_title = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_title ELSE hexpool_published_files.tmdb_title END,
+                         tmdb_year = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_year ELSE hexpool_published_files.tmdb_year END,
+                         season = excluded.season,
+                         episode = excluded.episode,
+                         quality = excluded.quality,
+                         source = excluded.source,
+                         video_codec = excluded.video_codec,
+                         publish_origin = CASE WHEN excluded.publish_origin <> '' THEN excluded.publish_origin ELSE hexpool_published_files.publish_origin END,
+                         published_at = excluded.published_at,
+                         user_disabled = CASE WHEN hexpool_published_files.user_disabled = 1 THEN 1 ELSE excluded.user_disabled END,
+                         enabled = CASE WHEN hexpool_published_files.user_disabled = 1 OR excluded.user_disabled = 1 THEN 0 ELSE excluded.enabled END,
+                         updated_at = excluded.updated_at"#,
+                )
+                .bind(&driver)
+                .bind(&sha1)
+                .bind(item.file_size)
+                .bind(&item.file_name)
+                .bind(&item.file_path)
+                .bind(&item.pick_code)
+                .bind(&item.media_type)
+                .bind(item.tmdb_id)
+                .bind(&item.tmdb_title)
+                .bind(item.tmdb_year)
+                .bind(item.season)
+                .bind(item.episode)
+                .bind(&item.quality)
+                .bind(&item.source)
+                .bind(&item.video_codec)
+                .bind(&origin)
+                .bind(&now)
+                .bind(item.enabled && !item.user_disabled)
+                .bind(item.user_disabled)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                let saved: HexPoolPublishedFileRow = sqlx::query_as(
+                    "SELECT * FROM hexpool_published_files WHERE driver_name = ? AND sha1 = ? LIMIT 1",
+                )
+                .bind(&driver)
+                .bind(&sha1)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
+                Ok(saved)
+            }
+        })
+        .await
+    }
+
+    /// Update the `enabled` flag on a `hexpool_published_files` row without mutating `user_disabled`
+    /// (Go `HexPoolStore.SetPublishedEnabled` parity).
+    pub async fn set_hexpool_published_enabled(&self, id: i64, enabled: bool) -> Result<u64> {
+        let now = now_iso();
+        with_busy_retry(|| async {
+            let res = sqlx::query(
+                "UPDATE hexpool_published_files SET enabled = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(enabled)
+            .bind(&now)
+            .bind(id)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    /// Mark published file(s) disabled by `pick_code` (scoped to `driver_name` when non-empty).
+    pub async fn mark_hexpool_published_disabled_by_pick_code(
+        &self,
+        driver_name: &str,
+        pick_code: &str,
+    ) -> Result<u64> {
+        let pc = pick_code.trim();
+        if pc.is_empty() {
+            return Ok(0);
+        }
+        let drv = driver_name.trim();
+        let now = now_iso();
+        with_busy_retry(|| async {
+            let res = if drv.is_empty() {
+                sqlx::query(
+                    "UPDATE hexpool_published_files SET enabled = 0, updated_at = ? WHERE pick_code = ? AND enabled = 1",
+                )
+                .bind(&now)
+                .bind(pc)
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?
+            } else {
+                sqlx::query(
+                    "UPDATE hexpool_published_files SET enabled = 0, updated_at = ? WHERE driver_name = ? AND pick_code = ? AND enabled = 1",
+                )
+                .bind(&now)
+                .bind(drv)
+                .bind(pc)
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?
+            };
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    pub async fn delete_hexpool_published_file_by_id(&self, id: i64) -> Result<u64> {
+        with_busy_retry(|| async {
+            let res = sqlx::query("DELETE FROM hexpool_published_files WHERE id = ?")
+                .bind(id)
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    /// Delete rows for `driver_name` whose uppercase `sha1` is not present in `keep_sha1s`.
+    /// Safely handles arbitrarily large `keep_sha1s` sets by diffing IDs inside a single
+    /// `BEGIN IMMEDIATE` transaction and deleting stale IDs in 400-row chunks.
+    pub async fn delete_hexpool_published_files_not_in_keys(
+        &self,
+        driver_name: &str,
+        keep_sha1s: &[String],
+    ) -> Result<u64> {
+        let drv = driver_name.trim();
+        if drv.is_empty() {
+            return Ok(0);
+        }
+        let keep_set: HashSet<String> = keep_sha1s
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        with_busy_retry(|| {
+            let keep_set = &keep_set;
+            async move {
+                let mut tx = self.begin_immediate().await?;
+                let existing: Vec<(i64, String)> = sqlx::query_as(
+                    "SELECT id, sha1 FROM hexpool_published_files WHERE driver_name = ?",
+                )
+                .bind(drv)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                let stale_ids: Vec<i64> = existing
+                    .into_iter()
+                    .filter(|(_, sha1)| !keep_set.contains(&sha1.trim().to_ascii_uppercase()))
+                    .map(|(id, _)| id)
+                    .collect();
+
+                let mut deleted = 0_u64;
+                for chunk in stale_ids.chunks(400) {
+                    let mut qb = QueryBuilder::<Sqlite>::new(
+                        "DELETE FROM hexpool_published_files WHERE id IN (",
+                    );
+                    let mut sep = qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(*id);
+                    }
+                    sep.push_unseparated(")");
+                    let res = qb.build().execute(&mut *tx).await.map_err(db_err)?;
+                    deleted += res.rows_affected();
+                }
+                tx.commit().await.map_err(db_err)?;
+                Ok(deleted)
+            }
+        })
+        .await
+    }
+
+    /// Fetch enabled published rows matching any of the given `paths` or `sha1s` for a driver
+    /// (Go `HexPoolStore.ListEnabledPublishedByPathsOrSHA1s` parity for incremental STRM deletions).
+    pub async fn list_hexpool_enabled_by_paths_or_sha1s(
+        &self,
+        driver_name: Option<&str>,
+        paths: &[String],
+        sha1s: &[String],
+    ) -> Result<Vec<HexPoolPublishedFileRow>> {
+        if paths.is_empty() && sha1s.is_empty() {
+            return Ok(Vec::new());
+        }
+        let drv = driver_name.map(str::trim).filter(|s| !s.is_empty());
+        let mut seen_ids = HashSet::new();
+        let mut out = Vec::new();
+
+        if !paths.is_empty() {
+            let mut path_candidates = Vec::with_capacity(paths.len() * 2);
+            let mut seen_paths = HashSet::new();
+            for raw in paths {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if seen_paths.insert(trimmed.to_owned()) {
+                    path_candidates.push(trimmed.to_owned());
+                }
+                let alt = if let Some(stripped) = trimmed.strip_prefix('/') {
+                    stripped.to_owned()
+                } else {
+                    format!("/{trimmed}")
+                };
+                if !alt.is_empty() && seen_paths.insert(alt.clone()) {
+                    path_candidates.push(alt);
+                }
+            }
+            for chunk in path_candidates.chunks(400) {
+                let mut qb = QueryBuilder::<Sqlite>::new(
+                    "SELECT * FROM hexpool_published_files WHERE enabled = 1",
+                );
+                if let Some(d) = drv {
+                    qb.push(" AND (driver_name = ");
+                    qb.push_bind(d);
+                    qb.push(" OR driver_name = '')");
+                }
+                qb.push(" AND file_path IN (");
+                let mut sep = qb.separated(", ");
+                for p in chunk {
+                    sep.push_bind(p.as_str());
+                }
+                sep.push_unseparated(")");
+                let rows: Vec<HexPoolPublishedFileRow> = qb
+                    .build_query_as()
+                    .fetch_all(self.pool())
+                    .await
+                    .map_err(db_err)?;
+                for r in rows {
+                    if seen_ids.insert(r.id) {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+
+        if !sha1s.is_empty() {
+            let mut sha_candidates = Vec::with_capacity(sha1s.len());
+            let mut seen_shas = HashSet::new();
+            for raw in sha1s {
+                let norm = raw.trim().to_ascii_uppercase();
+                if !norm.is_empty() && seen_shas.insert(norm.clone()) {
+                    sha_candidates.push(norm);
+                }
+            }
+            for chunk in sha_candidates.chunks(400) {
+                let mut qb = QueryBuilder::<Sqlite>::new(
+                    "SELECT * FROM hexpool_published_files WHERE enabled = 1",
+                );
+                if let Some(d) = drv {
+                    qb.push(" AND (driver_name = ");
+                    qb.push_bind(d);
+                    qb.push(" OR driver_name = '')");
+                }
+                qb.push(" AND sha1 IN (");
+                let mut sep = qb.separated(", ");
+                for sh in chunk {
+                    sep.push_bind(sh.as_str());
+                }
+                sep.push_unseparated(")");
+                let rows: Vec<HexPoolPublishedFileRow> = qb
+                    .build_query_as()
+                    .fetch_all(self.pool())
+                    .await
+                    .map_err(db_err)?;
+                for r in rows {
+                    if seen_ids.insert(r.id) {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// List enabled published files scoped to an optional driver and list of `publish_origin` values
+    /// (Go `HexPoolStore.ListEnabledPublishedByOrigins` parity).
+    pub async fn list_hexpool_enabled_by_origins(
+        &self,
+        driver_name: Option<&str>,
+        origins: &[&str],
+    ) -> Result<Vec<HexPoolPublishedFileRow>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT * FROM hexpool_published_files WHERE enabled = 1",
+        );
+        if let Some(d) = driver_name.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND (driver_name = ");
+            qb.push_bind(d);
+            qb.push(" OR driver_name = '')");
+        }
+        if !origins.is_empty() {
+            qb.push(" AND publish_origin IN (");
+            let mut sep = qb.separated(", ");
+            for o in origins {
+                sep.push_bind(o.trim().to_ascii_lowercase());
+            }
+            sep.push_unseparated(")");
+        }
+        qb.push(" ORDER BY id ASC");
+        qb.build_query_as()
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    /// Return the subset of `sha1s` that still have at least one enabled row whose ID is not in
+    /// `exclude_ids` (Go `HexPoolStore.FindOtherEnabledSHA1Set` parity).
+    pub async fn find_other_enabled_hexpool_sha1s(
+        &self,
+        sha1s: &[String],
+        exclude_ids: &[i64],
+    ) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        if sha1s.is_empty() {
+            return Ok(out);
+        }
+        let excluded: HashSet<i64> = exclude_ids.iter().copied().collect();
+        let mut unique_shas = Vec::with_capacity(sha1s.len());
+        let mut seen = HashSet::new();
+        for s in sha1s {
+            let norm = s.trim().to_ascii_uppercase();
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                unique_shas.push(norm);
+            }
+        }
+        for chunk in unique_shas.chunks(400) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT id, sha1 FROM hexpool_published_files WHERE enabled = 1 AND sha1 IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for sh in chunk {
+                sep.push_bind(sh.as_str());
+            }
+            sep.push_unseparated(")");
+            let rows: Vec<(i64, String)> = qb
+                .build_query_as()
+                .fetch_all(self.pool())
+                .await
+                .map_err(db_err)?;
+            for (id, sha1) in rows {
+                if !excluded.contains(&id) {
+                    out.insert(sha1.trim().to_ascii_uppercase());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_hexpool_transfer_logs_page(
+        &self,
+        direction: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<HexPoolTransferLogRow>> {
+        let limit = limit.clamp(1, 500);
+        let offset = offset.max(0);
+        if let Some(d) = direction.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query_as(
+                "SELECT * FROM hexpool_transfer_logs WHERE direction = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            )
+            .bind(d)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+        } else {
+            sqlx::query_as(
+                "SELECT * FROM hexpool_transfer_logs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+        }
+    }
+
+    pub async fn count_hexpool_transfer_logs(&self, direction: Option<&str>) -> Result<i64> {
+        let (cnt,): (i64,) = if let Some(d) = direction.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query_as("SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = ?")
+                .bind(d)
+                .fetch_one(self.pool())
+                .await
+                .map_err(db_err)?
+        } else {
+            sqlx::query_as("SELECT COUNT(*) FROM hexpool_transfer_logs")
+                .fetch_one(self.pool())
+                .await
+                .map_err(db_err)?
+        };
+        Ok(cnt)
+    }
+
     pub async fn count_hexpool_assists_since(&self, since_iso: &str) -> Result<i64> {
         let (cnt,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = 'assist' AND created_at >= ?",

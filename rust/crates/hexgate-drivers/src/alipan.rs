@@ -19,8 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::util::{
     TtlMap, build_http_client, extra_map_json, hash_file_sha1_hex, json_param_bool, json_param_str,
-    load_json_state, parse_flexible_datetime, resolve_plugin_access_token,
-    resolve_plugin_root_path, save_json_state, state_key_hash, stream_file_range_body,
+    load_json_state_migrating, parse_flexible_datetime, resolve_driver_state_paths,
+    resolve_plugin_access_token, resolve_plugin_root_path, save_json_state,
+    stream_file_range_body,
     unwrap_auth_params, validate_entry_name,
 };
 
@@ -397,16 +398,9 @@ impl AlipanDriver {
             refresh_token: cfg.refresh_token.trim().to_owned(),
         };
 
-        let state_path = cfg.state_path.or_else(|| {
-            if tokens.refresh_token.is_empty() {
-                return None;
-            }
-            let dir = cfg.state_dir.or_else(|| {
-                std::env::var("HEXGATE_PLUGIN_STATE_DIR")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-            })?;
+        let state_paths = if cfg.state_path.is_none() && tokens.refresh_token.is_empty() {
+            None
+        } else {
             let key = if !cfg.id.trim().is_empty() {
                 cfg.id.trim()
             } else if !cfg.name.trim().is_empty() {
@@ -414,14 +408,12 @@ impl AlipanDriver {
             } else {
                 tokens.refresh_token.as_str()
             };
-            Some(
-                dir.join("alipan")
-                    .join(format!("{}.json", state_key_hash(key))),
-            )
-        });
+            resolve_driver_state_paths(cfg.state_path, cfg.state_dir, "alipan", key)
+        };
+        let state_path = state_paths.as_ref().map(|p| p.primary.clone());
 
-        if let Some(ref sp) = state_path
-            && let Some(saved) = load_json_state::<AlipanTokenState>(sp)
+        if let Some(ref sp) = state_paths
+            && let Some(saved) = load_json_state_migrating::<AlipanTokenState>(sp)
         {
             let cur_sub = extract_jwt_sub(&tokens.refresh_token);
             let saved_sub = extract_jwt_sub(&saved.refresh_token);

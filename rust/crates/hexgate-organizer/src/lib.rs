@@ -19,13 +19,14 @@ pub mod variety;
 
 // Backward-compatible core exports
 pub use engine::{
-    format_go_media_target, InboxScanCache, ManualReorganizeRequest, OrganizePlanItem,
-    OrganizeRunOptions, OrganizeRunReport, OrganizerEngine, ReorganizeResult,
+    format_go_media_target, new_shared_inbox_cache, InboxScanCache, ManualReorganizeRequest,
+    OrganizePlanItem, OrganizeRunOptions, OrganizeRunReport, OrganizerEngine, ReorganizeResult,
 };
 pub use parser::{
     apply_tv_path_context, is_episode_name, is_generic_container_dir, is_hard_sample_or_trailer,
     is_ignored_sample_or_extra, is_parsed_episode, is_season_directory_name, is_sidecar_file,
-    is_subtitle_file, is_video_file, is_video_file_with_exts, normalize_full_width_digits,
+    is_sidecar_file_with_subtitle_exts, is_subtitle_file, is_subtitle_file_with_exts,
+    is_video_file, is_video_file_with_exts, normalize_extension_set, normalize_full_width_digits,
     parse_chinese_numeral, parse_media_filename, parse_media_with_context, season_directory_number,
     should_archive_to_extras, should_ignore_local_entry_name, should_skip_episode, MediaKind,
     ParsedMedia, CONTENT_KIND_EXTRA, CONTENT_KIND_MAIN, CONTENT_KIND_PILOT, CONTENT_KIND_SAMPLE,
@@ -55,9 +56,9 @@ pub use episode_plan::{
     EpisodePlanIndex, EpisodePlanItemView, EpisodePlanSummary,
 };
 pub use localtask::{
-    atomic_copy_file, cleanup_empty_subdirs, follow_sidecar_files, transfer_local_file,
-    CrossDevicePolicy, LocalOrganizeItemResult, LocalOrganizeReport, LocalOrganizer,
-    LocalOrganizerOptions, LocalSkipIndex, LocalTransferMode,
+    atomic_copy_file, cleanup_empty_subdirs, follow_sidecar_files, follow_sidecar_files_with_exts,
+    transfer_local_file, CrossDevicePolicy, LocalOrganizeItemResult, LocalOrganizeReport,
+    LocalOrganizer, LocalOrganizerOptions, LocalSkipIndex, LocalTransferMode,
 };
 pub use media_context::{
     normalized_media_type, LockedMediaContext, MediaContext, MediaHint, MediaIdentityMode,
@@ -66,7 +67,7 @@ pub use media_context::{
 };
 pub use metadata::{
     render_episode_nfo, render_season_nfo, render_show_or_movie_nfo, MetadataScrapeReport,
-    MetadataScraper, NfoActor, NfoUniqueId,
+    MetadataScraper, NfoActor, NfoUniqueId, DEFAULT_LOGO_FILENAME, GO_COMPAT_LOGO_FILENAME,
 };
 pub use naming::{
     category_dest_path, category_policy_needs_tmdb_metadata, cleanup_rendered_path,

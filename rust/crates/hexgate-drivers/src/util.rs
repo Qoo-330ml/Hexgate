@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -73,9 +73,51 @@ pub(crate) fn random_u64_below(max_val: u64) -> u64 {
     u64::from_le_bytes(b) % max_val
 }
 
+/// Go-compatible SHA-256 truncated 12-byte (24 hex chars) token state filename hash,
+/// byte-for-byte identical to Go `hex.EncodeToString(sha256.Sum256([]byte(key))[:12])`.
 pub(crate) fn state_key_hash(key: &str) -> String {
+    let sum = hexgate_core::sha256(key.as_bytes());
+    hex::encode(&sum[..12])
+}
+
+/// Legacy Rust SHA-1 truncated 12-byte hash used prior to Wave 13 Go SHA-256 migration.
+pub(crate) fn legacy_state_key_hash(key: &str) -> String {
     let sum = Sha1::digest(key.as_bytes());
     hex::encode(&sum[..12])
+}
+
+/// Resolved token state persistence paths: Go-compatible SHA-256 primary path plus
+/// optional legacy Rust SHA-1 fallback path for seamless migration.
+#[derive(Debug, Clone)]
+pub(crate) struct StatePathSet {
+    pub(crate) primary: PathBuf,
+    pub(crate) legacy: Option<PathBuf>,
+}
+
+/// Resolve primary (Go SHA-256) and optional legacy (Rust SHA-1) state file paths for a driver.
+pub(crate) fn resolve_driver_state_paths(
+    explicit_path: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    subdir: &str,
+    key: &str,
+) -> Option<StatePathSet> {
+    if let Some(p) = explicit_path {
+        return Some(StatePathSet {
+            primary: p,
+            legacy: None,
+        });
+    }
+    let dir = state_dir.or_else(|| {
+        std::env::var("HEXGATE_PLUGIN_STATE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    })?;
+    let base = dir.join(subdir);
+    let primary = base.join(format!("{}.json", state_key_hash(key)));
+    let legacy_path = base.join(format!("{}.json", legacy_state_key_hash(key)));
+    let legacy = (legacy_path != primary).then_some(legacy_path);
+    Some(StatePathSet { primary, legacy })
 }
 
 /// Build a reqwest client with optional timeout, TLS skip-verify, and redirect policy.
@@ -247,6 +289,35 @@ pub(crate) fn should_strip_auth(orig: &reqwest::Url, target: &reqwest::Url) -> b
 pub(crate) fn load_json_state<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let raw = std::fs::read(path).ok()?;
     serde_json::from_slice(&raw).ok()
+}
+
+/// Load JSON state preferring the Go-compatible SHA-256 `primary` filename FIRST,
+/// falling back to the legacy Rust SHA-1 `legacy` filename if present.
+/// Returns `(state, loaded_from_legacy)`.
+pub(crate) fn load_json_state_with_legacy<T: DeserializeOwned>(
+    paths: &StatePathSet,
+) -> Option<(T, bool)> {
+    if let Some(val) = load_json_state::<T>(&paths.primary) {
+        return Some((val, false));
+    }
+    if let Some(ref legacy) = paths.legacy
+        && let Some(val) = load_json_state::<T>(legacy)
+    {
+        return Some((val, true));
+    }
+    None
+}
+
+/// Load JSON state checking SHA-256 first, falling back to legacy SHA-1 and migrating
+/// (persisting) to the SHA-256 primary path cleanly when loaded from legacy.
+pub(crate) fn load_json_state_migrating<T: DeserializeOwned + Serialize>(
+    paths: &StatePathSet,
+) -> Option<T> {
+    let (val, from_legacy) = load_json_state_with_legacy::<T>(paths)?;
+    if from_legacy {
+        save_json_state(&paths.primary, &val);
+    }
+    Some(val)
 }
 
 pub(crate) fn save_json_state<T: Serialize>(path: &Path, val: &T) {
@@ -673,5 +744,61 @@ pub(crate) mod mock_http {
             break;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod state_migration_tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DummyState {
+        token: String,
+    }
+
+    #[test]
+    fn state_key_hash_matches_go_sha256_prefix_12_bytes() {
+        // Go: sum := sha256.Sum256([]byte("abc")); hex.EncodeToString(sum[:12])
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223...
+        assert_eq!(state_key_hash("abc"), "ba7816bf8f01cfea414140de");
+        assert_ne!(state_key_hash("abc"), legacy_state_key_hash("abc"));
+    }
+
+    #[test]
+    fn loads_sha256_first_and_migrates_legacy_sha1_state_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = resolve_driver_state_paths(
+            None,
+            Some(tmp.path().to_path_buf()),
+            "alipan",
+            "inst-1",
+        )
+        .unwrap();
+        let legacy_path = paths.legacy.as_ref().unwrap();
+        assert_ne!(&paths.primary, legacy_path);
+
+        // 1. Only legacy SHA-1 exists -> falls back and migrates to SHA-256 primary!
+        save_json_state(
+            legacy_path,
+            &DummyState {
+                token: "from-legacy-sha1".into(),
+            },
+        );
+        assert!(!paths.primary.exists());
+
+        let loaded: DummyState = load_json_state_migrating(&paths).unwrap();
+        assert_eq!(loaded.token, "from-legacy-sha1");
+        assert!(paths.primary.exists());
+
+        // 2. When Go SHA-256 primary exists alongside legacy SHA-1 -> SHA-256 ALWAYS wins!
+        save_json_state(
+            &paths.primary,
+            &DummyState {
+                token: "from-go-sha256".into(),
+            },
+        );
+        let preferred: DummyState = load_json_state_migrating(&paths).unwrap();
+        assert_eq!(preferred.token, "from-go-sha256");
     }
 }

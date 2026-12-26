@@ -2,12 +2,11 @@
 //! optimistic-lock config, real proxy probe, paginated logs/anomalies/export, 115 debug,
 //! host metadata, WeChat Work callback, and shortcut APIs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -16,19 +15,28 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
+use futures_util::future::join_all;
 use futures_util::stream::Stream;
-use hexgate_core::config::{AdminConfig, GoNotificationConfig, MASKED_SECRET_SENTINEL};
-use hexgate_core::hexlog::{format_narrative_export, HexLogExportEntry};
-use hexgate_core::{HexError, HexgateConfig};
-use hexgate_db::SystemLogQuery;
+use hexgate_core::config::{
+    AdminConfig, GoNotificationConfig, WeChatWorkAppNotificationConfig,
+    DEFAULT_TRANSFER_INBOX_DIR, MASKED_SECRET_SENTINEL,
+};
+use hexgate_core::hexlog::{format_narrative_export, HexLogEvent, HexLogExportEntry, HexLogFact};
+use hexgate_core::trusted_proxy::is_ip_trusted;
+use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
+use hexgate_db::{MediaPipelineJobRow, ShareTransferSnapshotRow, SystemLogQuery};
+use hexgate_p115::{
+    clear_debug_115_events, is_debug_115_enabled, list_debug_115_events, set_debug_115_enabled,
+};
 use hexgate_services::{
     decrypt_wechat_work_callback, extract_wechat_work_xml_encrypt, NotificationChannel,
-    NotificationMessage, TestNotificationRequest,
+    NotificationMessage, RichNotificationMessage, TestNotificationRequest,
 };
 use hexgate_sources::SearchQuery;
+use hexgate_subscription::{extract_115_share_code, inspect_resource_links};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -39,7 +47,7 @@ use crate::auth::{
     verify_password, AdminAuth,
 };
 use crate::routes::{api_err, api_ok, verify_webhook_or_admin};
-use crate::state::AppState;
+use crate::state::{AppState, ManualOfflineTrackEntry};
 
 const CONFIG_REVISION_HEADER: &str = "x-hexgate-config-revision";
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
@@ -47,9 +55,15 @@ const MAX_PREF_VALUE_BYTES: usize = 64 * 1024;
 const MAX_WECOM_CALLBACK_BODY_BYTES: usize = 2 * 1024 * 1024;
 const EMBY_STATS_CACHE_TTL: Duration = Duration::from_secs(45);
 const EMBY_STATS_FAILURE_TTL: Duration = Duration::from_secs(30);
+const NET_IO_CACHE_TTL: Duration = Duration::from_secs(3);
+const DEFAULT_WECOM_API_BASE: &str = "https://qyapi.weixin.qq.com";
+const PAYLOAD_TOKEN_PREFIX: &str = "hexgate-payload://";
+
+type NetIoSnapshot = (Instant, u64, u64, Vec<Value>);
 
 static PROCESS_STARTED_AT: OnceLock<Instant> = OnceLock::new();
-static DEBUG_115_ENABLED: AtomicBool = AtomicBool::new(false);
+static WECOM_MENU_SYNCED_HASH: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static NET_IO_CACHE: OnceLock<Mutex<Option<NetIoSnapshot>>> = OnceLock::new();
 
 fn process_uptime_secs() -> u64 {
     PROCESS_STARTED_AT
@@ -94,16 +108,25 @@ pub fn routes() -> Router<AppState> {
                 .delete(delete_user_preference),
         )
         .route("/api/dashboard/overview", get(dashboard_overview))
+        .route("/api/dashboard/system", get(dashboard_system))
+        .route("/api/system/status", get(get_system_status))
         .route("/api/config", get(get_config).put(update_config))
         .route("/api/config/proxy/test", post(test_config_proxy))
         .route("/api/notification/test", post(test_notification))
+        .route(
+            "/api/notification/wecom/sync-menu",
+            post(sync_wecom_menu_handler),
+        )
         .route("/api/system/host", get(get_system_host))
         .route("/api/logs", get(list_logs))
+        .route("/api/logs/requests", get(list_api_request_logs_handler))
+        .route("/api/logs/api-requests", get(list_api_request_logs_handler))
         .route("/api/logs/categories", get(list_log_categories))
         .route("/api/logs/anomalies", get(list_log_anomalies))
         .route("/api/logs/export", get(export_logs))
         .route("/api/logs/clear", post(clear_logs))
         .route("/api/debug/115", get(get_debug_115).post(set_debug_115))
+        .route("/api/debug/115/clear", post(clear_debug_115))
         .route("/api/ip/{ip}", get(lookup_ip))
         .route(
             "/api/wechatwork/callback/{index}",
@@ -112,7 +135,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/shortcut/search", get(shortcut_search))
         .route("/api/shortcut/transfer", post(shortcut_transfer))
         .route("/api/shortcut/token/rotate", post(rotate_shortcut_token))
-        .route("/api/shortcut/token", delete(revoke_shortcut_token))
+        .route("/api/shortcut/token/generate", post(rotate_shortcut_token))
+        .route(
+            "/api/shortcut/token",
+            get(get_shortcut_token_status).delete(revoke_shortcut_token),
+        )
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
@@ -1446,11 +1473,121 @@ fn sample_memory_bytes() -> (u64, u64, u64, f64) {
     (0, 0, 0, 0.0)
 }
 
-fn collect_system_stats(cfg: &HexgateConfig, requested_disk_path: &str) -> Value {
+fn sample_network_io_cached() -> (u64, u64, Vec<Value>) {
+    let cache = NET_IO_CACHE.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, sent, recv, ref ifaces)) = *guard
+        && now.saturating_duration_since(ts) < NET_IO_CACHE_TTL
+    {
+        return (sent, recv, ifaces.clone());
+    }
+
+    let (sent, recv, ifaces) = sample_network_io_fresh();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, sent, recv, ifaces.clone()));
+    }
+    (sent, recv, ifaces)
+}
+
+fn sample_network_io_fresh() -> (u64, u64, Vec<Value>) {
+    let mut total_sent = 0u64;
+    let mut total_recv = 0u64;
+    let mut interfaces = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/net/dev") {
+            for line in raw.lines().skip(2) {
+                let Some((iface, rest)) = line.split_once(':') else {
+                    continue;
+                };
+                let name = iface.trim();
+                if name.is_empty() || name == "lo" {
+                    continue;
+                }
+                let cols: Vec<&str> = rest.split_whitespace().collect();
+                if cols.len() >= 9 {
+                    let rx = cols[0].parse::<u64>().unwrap_or(0);
+                    let tx = cols[8].parse::<u64>().unwrap_or(0);
+                    total_recv = total_recv.saturating_add(rx);
+                    total_sent = total_sent.saturating_add(tx);
+                    interfaces.push(json!({
+                        "name": name,
+                        "bytes_sent": tx,
+                        "bytes_recv": rx,
+                    }));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/netstat")
+            .args(["-ibn"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut seen = HashSet::new();
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 {
+                    continue;
+                }
+                let name = cols[0];
+                if name.starts_with("lo") || !cols[2].starts_with("<Link#") {
+                    continue;
+                }
+                let rx = cols[cols.len() - 5].parse::<u64>().unwrap_or(0);
+                let tx = cols[cols.len() - 2].parse::<u64>().unwrap_or(0);
+                if seen.insert(name.to_owned()) {
+                    total_recv = total_recv.saturating_add(rx);
+                    total_sent = total_sent.saturating_add(tx);
+                    interfaces.push(json!({
+                        "name": name,
+                        "bytes_sent": tx,
+                        "bytes_recv": rx,
+                    }));
+                }
+            }
+        }
+    }
+
+    (total_sent, total_recv, interfaces)
+}
+
+struct SystemStatsBundle {
+    json: Value,
+    mem_used_percent: f64,
+    disk_used_percent: f64,
+    disk_mount_point: String,
+}
+
+fn collect_system_stats(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    requested_disk_path: &str,
+) -> SystemStatsBundle {
+    let tele = state.telemetry.sample();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let (mem_total, mem_used, mem_avail, mem_pct) = sample_memory_bytes();
+
+    let (mem_total, mem_used, mem_avail, mem_pct) = if tele.memory_total_mb > 0 {
+        let total_b = tele.memory_total_mb.saturating_mul(1024 * 1024);
+        let used_b = tele
+            .memory_used_mb
+            .min(tele.memory_total_mb)
+            .saturating_mul(1024 * 1024);
+        let avail_b = total_b.saturating_sub(used_b);
+        let pct = ((used_b as f64 / total_b as f64) * 100.0 * 100.0).round() / 100.0;
+        (total_b, used_b, avail_b, pct)
+    } else {
+        sample_memory_bytes()
+    };
+
     let default_disk = cfg
         .strm
         .tasks
@@ -1464,10 +1601,11 @@ fn collect_system_stats(cfg: &HexgateConfig, requested_disk_path: &str) -> Value
         default_disk
     };
     let (disk_total, disk_used, disk_free, disk_pct, mount_point) = sample_disk_usage(disk_target);
+    let (bytes_sent, bytes_recv, interfaces) = sample_network_io_cached();
 
-    json!({
+    let stats_json = json!({
         "cpu": {
-            "usage": 0.0,
+            "usage": tele.cpu_percent,
             "cores": cores,
         },
         "mem": {
@@ -1475,6 +1613,8 @@ fn collect_system_stats(cfg: &HexgateConfig, requested_disk_path: &str) -> Value
             "used": mem_used,
             "used_percent": mem_pct,
             "available": mem_avail,
+            "used_mb": tele.memory_used_mb,
+            "total_mb": tele.memory_total_mb,
         },
         "disk": {
             "total": disk_total,
@@ -1485,11 +1625,239 @@ fn collect_system_stats(cfg: &HexgateConfig, requested_disk_path: &str) -> Value
             "paths": collect_disk_path_options(cfg),
         },
         "network": {
-            "bytes_sent": 0u64,
-            "bytes_recv": 0u64,
-            "interfaces": [],
+            "bytes_sent": bytes_sent,
+            "bytes_recv": bytes_recv,
+            "rx_bytes_per_sec": tele.net_rx_bytes_per_sec,
+            "tx_bytes_per_sec": tele.net_tx_bytes_per_sec,
+            "net_rx_bytes_per_sec": tele.net_rx_bytes_per_sec,
+            "net_tx_bytes_per_sec": tele.net_tx_bytes_per_sec,
+            "interfaces": interfaces,
         },
-    })
+        "goroutines_or_tasks": tele.goroutines_or_tasks,
+        "uptime_secs": tele.uptime_secs,
+        "telemetry": tele,
+    });
+
+    SystemStatsBundle {
+        json: stats_json,
+        mem_used_percent: mem_pct,
+        disk_used_percent: disk_pct,
+        disk_mount_point: mount_point,
+    }
+}
+
+fn is_native_playback_proxy_enabled(cfg: &HexgateConfig) -> bool {
+    let raw = std::env::var("HEXGATE_PLAYBACK_ADDR")
+        .ok()
+        .unwrap_or_else(|| cfg.server.playback_listen_addr.clone());
+    let low = raw.trim().to_ascii_lowercase();
+    !matches!(low.as_str(), "off" | "none" | "disabled" | "false")
+}
+
+async fn collect_dashboard_warnings(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    emby_configured: bool,
+    emby_avail: bool,
+    mem_used_percent: f64,
+    disk_used_percent: f64,
+    disk_mount_point: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let main_enabled = cfg
+        .cookies
+        .main_cookies
+        .iter()
+        .filter(|c| c.enabled && !c.cookie.trim().is_empty())
+        .count();
+    let active_drivers = state.drivers.list().len();
+
+    if main_enabled == 0 && active_drivers == 0 {
+        warnings.push("还没有可用的 115 Cookie 账号或 WebDAV/OpenList 存储".to_owned());
+    }
+    if cfg.system.host.trim().is_empty() || cfg.system.host.contains("请填写") {
+        warnings.push("本机 IP 或域名未填写".to_owned());
+    }
+    if !cfg
+        .strm
+        .tasks
+        .iter()
+        .any(|t| t.enabled && !t.path.trim().is_empty())
+    {
+        warnings.push("还没有可用的 STRM 任务".to_owned());
+    }
+
+    // Disabled 115 accounts (both config-disabled and runtime-disabled)
+    let mut seen_disabled = HashSet::new();
+    for (idx, acct) in cfg.cookies.main_cookies.iter().enumerate() {
+        if !acct.enabled && !acct.cookie.trim().is_empty() {
+            let name = if acct.name.trim().is_empty() {
+                format!("主账号 #{}", idx + 1)
+            } else {
+                acct.name.trim().to_owned()
+            };
+            if seen_disabled.insert(name.to_ascii_lowercase()) {
+                warnings.push(format!("115 账号「{name}」已停用"));
+            }
+        }
+    }
+    for (idx, acct) in cfg.cookies.guest_cookies.iter().enumerate() {
+        if !acct.enabled && !acct.cookie.trim().is_empty() {
+            let name = if acct.name.trim().is_empty() {
+                format!("游客账号 #{}", idx + 1)
+            } else {
+                acct.name.trim().to_owned()
+            };
+            if seen_disabled.insert(name.to_ascii_lowercase()) {
+                warnings.push(format!("115 访客账号「{name}」已停用"));
+            }
+        }
+    }
+    let pool_debug = state.pool115.debug_snapshot();
+    if let Some(accounts) = pool_debug.get("accounts").and_then(Value::as_array) {
+        for acct in accounts {
+            let rt_disabled = acct
+                .get("runtime_disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let perm_disabled = acct
+                .get("permanently_disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if rt_disabled || perm_disabled {
+                let name = acct
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("未命名")
+                    .trim();
+                let reason = acct
+                    .get("disabled_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if seen_disabled.insert(name.to_ascii_lowercase()) {
+                    if reason.is_empty() {
+                        warnings.push(format!("115 账号「{name}」已触发保护性停用"));
+                    } else {
+                        warnings.push(format!("115 账号「{name}」已触发保护性停用（{reason}）"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Emby configuration / connectivity status
+    let has_emby_url =
+        !cfg.emby.url.trim().is_empty() && !cfg.emby.url.contains("请填写");
+    let has_emby_key =
+        !cfg.emby.api_key.trim().is_empty() && !cfg.emby.api_key.contains("请填写");
+    if !emby_configured {
+        if has_emby_url || has_emby_key {
+            warnings.push("Emby 配置不完整（请同时填写服务器地址与 API Key）".to_owned());
+        } else {
+            warnings.push("尚未配置 Emby 服务器地址或 API Key".to_owned());
+        }
+    } else if !emby_avail {
+        warnings.push("Emby 服务器当前连接异常，请检查服务器地址或 API Key".to_owned());
+    }
+
+    // High pending deletions alert
+    let pending_deletions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pending_deletions WHERE status = 'pending'",
+    )
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap_or(0);
+    if pending_deletions >= 20 {
+        warnings.push(format!(
+            "延迟回收站待清理文件较多（当前 {pending_deletions} 项），请及时核查"
+        ));
+    }
+
+    // Memory / Disk utilization alerts
+    if mem_used_percent >= 90.0 {
+        warnings.push(format!(
+            "系统内存占用过高（当前 {mem_used_percent:.1}%）"
+        ));
+    }
+    if disk_used_percent >= 90.0 {
+        warnings.push(format!(
+            "磁盘空间不足（{disk_mount_point} 已使用 {disk_used_percent:.1}%）"
+        ));
+    }
+
+    warnings
+}
+
+fn infer_driver_from_emby_source_cache(state: &AppState, item_id: &str) -> String {
+    let iid = item_id.trim();
+    if iid.is_empty() {
+        return String::new();
+    }
+    let extract = |raw: &str| -> String {
+        let s = raw.trim();
+        if let Some(rest) = s.strip_prefix("pc:") {
+            if let Some((storage, _)) = rest.split_once(':') {
+                let st = storage.trim();
+                if !st.is_empty() {
+                    return st.to_owned();
+                }
+            }
+            return "115".to_owned();
+        }
+        if let Some(rest) = s.strip_prefix("path:")
+            && let Some((storage, _)) = rest.split_once(':')
+        {
+            let st = storage.trim();
+            if !st.is_empty() {
+                return st.to_owned();
+            }
+        }
+        if s.starts_with("pickcode:") {
+            return "115".to_owned();
+        }
+        String::new()
+    };
+
+    if let Some(entry) = state.emby_source_cache.get(iid) {
+        let drv = extract(&entry.value().0);
+        if !drv.is_empty() {
+            return drv;
+        }
+    }
+    let prefix = format!("{iid}|");
+    for entry in state.emby_source_cache.iter() {
+        if entry.key().starts_with(&prefix) {
+            let drv = extract(&entry.value().0);
+            if !drv.is_empty() {
+                return drv;
+            }
+        }
+    }
+    String::new()
+}
+
+async fn resolve_session_location_fast(state: &AppState, ip: &str) -> String {
+    let clean = ip.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    match tokio::time::timeout(
+        Duration::from_millis(150),
+        state.services.iplocation.lookup_info(clean),
+    )
+    .await
+    {
+        Ok(Ok(info)) => {
+            let formatted = info.formatted.trim();
+            if !formatted.is_empty() && formatted != "未知位置" {
+                formatted.to_owned()
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 async fn build_playback_heatmap(state: &AppState) -> Value {
@@ -1547,56 +1915,130 @@ async fn build_playback_heatmap(state: &AppState) -> Value {
 
 fn build_scheduled_tasks_summary(cfg: &HexgateConfig) -> Vec<Value> {
     let mut tasks = Vec::new();
-    let mut next_id = 1i64;
     let now_utc = Utc::now();
+
+    let next_for_cron = |expr: &str| -> String {
+        hexgate_core::cron::CronSchedule::parse(expr)
+            .ok()
+            .and_then(|s| s.next_after(now_utc))
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default()
+    };
+
+    let emby_configured = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+    let sub_enabled =
+        cfg.subscription.enabled && cfg.subscription.effective_scheduler_enabled();
+    let has_pt = cfg
+        .plugins
+        .instances
+        .iter()
+        .any(|i| i.enabled && i.plugin_type.trim().eq_ignore_ascii_case("pt"));
+    let delayed_enabled =
+        cfg.emby.delayed_delete_enabled || cfg.emby.delete_remote_115_enabled;
+    let hexpool_enabled = cfg.hexpool.enabled
+        && !cfg.hexpool.pool_url.trim().is_empty()
+        && !cfg.hexpool.node_token.trim().is_empty();
+
+    // Built-in scheduled jobs matching `scheduler.rs`
+    let builtins: Vec<(&str, &str, &str, String, bool)> = vec![
+        (
+            "db_cleanup",
+            "每日数据库清理",
+            "system",
+            next_for_cron("0 4 * * *"),
+            true,
+        ),
+        (
+            "115_signin",
+            "115 自动签到",
+            "115",
+            next_for_cron("5 8 * * *"),
+            cfg.cookies.sign_in_enabled,
+        ),
+        (
+            "guest_cleanup",
+            "115 访客水位清理",
+            "115",
+            next_for_cron("0 4 * * *"),
+            cfg.cookies.guest_cleanup_enabled
+                || cfg.cookies.guest_cookies.iter().any(|c| c.enabled && c.guest_cleanup_enabled),
+        ),
+        (
+            "emby_shadow_sync",
+            "Emby 影子库同步",
+            "emby",
+            next_for_cron("*/30 * * * *"),
+            emby_configured,
+        ),
+        (
+            "subscription_sweep",
+            "追剧订阅巡检",
+            "subscription",
+            (now_utc + ChronoDuration::minutes(cfg.subscription.check_interval_minutes.max(1) as i64))
+                .to_rfc3339(),
+            sub_enabled,
+        ),
+        (
+            "pt_keepalive",
+            "PT 站点保活",
+            "pt",
+            next_for_cron("15 9 * * *"),
+            has_pt,
+        ),
+        (
+            "delayed_deletions",
+            "延迟删片回收清理",
+            "filemanager",
+            next_for_cron("30 4 * * *"),
+            delayed_enabled,
+        ),
+        (
+            "hexpool_sync",
+            "HexPool 共享索引同步",
+            "hexpool",
+            next_for_cron("0 */6 * * *"),
+            hexpool_enabled,
+        ),
+    ];
+
+    for (id, name, kind, next_at, enabled) in builtins {
+        tasks.push(json!({
+            "id": id,
+            "kind": kind,
+            "name": name,
+            "enabled": enabled,
+            "running": false,
+            "next_at": next_at,
+        }));
+    }
 
     for (idx, t) in cfg.strm.tasks.iter().enumerate() {
         if !t.enabled || !t.schedule || t.cron_expr.trim().is_empty() {
             continue;
         }
-        let next_at = hexgate_core::cron::CronSchedule::parse(&t.cron_expr)
-            .ok()
-            .and_then(|s| s.next_after(now_utc))
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_default();
         tasks.push(json!({
-            "id": next_id,
+            "id": format!("strm:{idx}"),
             "kind": "strm",
             "task_index": idx,
             "name": format!("STRM · {}", if t.name.is_empty() { format!("#{}", idx + 1) } else { t.name.clone() }),
             "cron_expr": t.cron_expr,
-            "next_at": next_at,
+            "enabled": true,
+            "next_at": next_for_cron(&t.cron_expr),
         }));
-        next_id += 1;
     }
 
     for (idx, t) in cfg.organizer.tasks.iter().enumerate() {
         if !t.enabled || !t.schedule || t.cron_expr.trim().is_empty() {
             continue;
         }
-        let next_at = hexgate_core::cron::CronSchedule::parse(&t.cron_expr)
-            .ok()
-            .and_then(|s| s.next_after(now_utc))
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_default();
         tasks.push(json!({
-            "id": next_id,
+            "id": format!("organizer:{idx}"),
             "kind": "organizer",
             "task_index": idx,
             "name": format!("整理 · {}", if t.name.is_empty() { format!("#{}", idx + 1) } else { t.name.clone() }),
             "cron_expr": t.cron_expr,
-            "next_at": next_at,
-        }));
-        next_id += 1;
-    }
-
-    if cfg.subscription.enabled {
-        let mins = cfg.subscription.check_interval_minutes.max(1) as i64;
-        tasks.push(json!({
-            "id": next_id,
-            "kind": "subscription",
-            "name": "订阅自动巡检",
-            "next_at": (now_utc + ChronoDuration::minutes(mins)).to_rfc3339(),
+            "enabled": true,
+            "next_at": next_for_cron(&t.cron_expr),
         }));
     }
 
@@ -1611,6 +2053,64 @@ struct DashboardQuery {
     disk_path: String,
 }
 
+async fn dashboard_system(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<DashboardQuery>,
+) -> Response {
+    let cfg = state.config_snapshot();
+    let stats = collect_system_stats(&state, &cfg, &q.disk_path);
+    api_ok(json!({
+        "system_stats": stats.json,
+    }))
+}
+
+async fn get_system_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let cfg = state.config_snapshot();
+    let drivers = state.drivers.list();
+    let emby_configured = !cfg.emby.url.trim().is_empty()
+        && !cfg.emby.url.contains("请填写")
+        && !cfg.emby.api_key.trim().is_empty()
+        && !cfg.emby.api_key.contains("请填写");
+    let (emby_avail, _, _, _) =
+        fetch_emby_stats_cached(&state, &cfg.emby.url, &cfg.emby.api_key).await;
+    let stats = collect_system_stats(&state, &cfg, "");
+    let warnings = collect_dashboard_warnings(
+        &state,
+        &cfg,
+        emby_configured,
+        emby_avail,
+        stats.mem_used_percent,
+        stats.disk_used_percent,
+        &stats.disk_mount_point,
+    )
+    .await;
+    let main_enabled = cfg
+        .cookies
+        .main_cookies
+        .iter()
+        .filter(|c| c.enabled && !c.cookie.trim().is_empty())
+        .count();
+    let strm_running = state
+        .runtime_tasks
+        .is_kind_running(hexgate_upload::TaskKind::Strm);
+    let host_configured = !cfg.system.host.trim().is_empty() && !cfg.system.host.contains("请填写");
+    let proxy_enabled = is_native_playback_proxy_enabled(&cfg);
+
+    api_ok(json!({
+        "caddy": if proxy_enabled { "running" } else { "stopped" },
+        "proxy_mode": "native_axum",
+        "native_proxy": if proxy_enabled { "native" } else { "disabled" },
+        "engine": "hexgate-rs",
+        "configured": main_enabled > 0 || !drivers.is_empty(),
+        "warnings": warnings,
+        "strm_running": strm_running,
+        "host_configured": host_configured,
+        "emby_configured": emby_configured,
+        "telemetry": state.telemetry.sample(),
+    }))
+}
+
 async fn dashboard_overview(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -1620,8 +2120,9 @@ async fn dashboard_overview(
     let scope = q.scope.trim().to_ascii_lowercase();
 
     if scope == "system" {
+        let stats = collect_system_stats(&state, &cfg, &q.disk_path);
         return api_ok(json!({
-            "system_stats": collect_system_stats(&cfg, &q.disk_path),
+            "system_stats": stats.json,
         }));
     }
 
@@ -1637,7 +2138,10 @@ async fn dashboard_overview(
     let drivers = state.drivers.list();
     let hexpool = state.services.hexpool.stats().await.ok();
     let subscriptions = state.store.list_subscriptions().await.unwrap_or_default();
-    let emby_configured = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+    let emby_configured = !cfg.emby.url.trim().is_empty()
+        && !cfg.emby.url.contains("请填写")
+        && !cfg.emby.api_key.trim().is_empty()
+        && !cfg.emby.api_key.contains("请填写");
 
     let (emby_avail, movies, series, users) =
         fetch_emby_stats_cached(&state, &cfg.emby.url, &cfg.emby.api_key).await;
@@ -1664,54 +2168,83 @@ async fn dashboard_overview(
         .map(|p| p.entries)
         .unwrap_or_default();
 
-    let monitor_sessions: Vec<Value> = monitor_snapshots
-        .iter()
-        .map(|s| {
-            let poster_url = if !s.item_id.is_empty() {
-                format!("/api/emby/monitor/poster/{}", urlencoding::encode(&s.item_id))
+    let mut monitor_sessions: Vec<Value> = Vec::with_capacity(monitor_snapshots.len());
+    for s in &monitor_snapshots {
+        let poster_url = if !s.item_id.is_empty() {
+            format!("/api/emby/monitor/poster/{}", urlencoding::encode(&s.item_id))
+        } else {
+            String::new()
+        };
+        let ip_type = if !s.ip_type.is_empty() {
+            s.ip_type.clone()
+        } else if s.ip.contains(':') {
+            "IPv6".to_owned()
+        } else if !s.ip.is_empty() {
+            "IPv4".to_owned()
+        } else {
+            String::new()
+        };
+        let network = if !s.network.is_empty() {
+            s.network.as_str()
+        } else {
+            s.ip.as_str()
+        };
+        let location = if !s.location.trim().is_empty() {
+            s.location.clone()
+        } else {
+            resolve_session_location_fast(&state, &s.ip).await
+        };
+        let driver = if !s.driver.trim().is_empty() {
+            s.driver.clone()
+        } else {
+            let cached_drv = infer_driver_from_emby_source_cache(&state, &s.item_id);
+            if !cached_drv.is_empty() {
+                cached_drv
             } else {
-                String::new()
-            };
-            let ip_type = if !s.ip_type.is_empty() {
-                s.ip_type.clone()
-            } else if s.ip.contains(':') {
-                "IPv6".to_owned()
-            } else if !s.ip.is_empty() {
-                "IPv4".to_owned()
-            } else {
-                String::new()
-            };
-            let network = if !s.network.is_empty() {
-                s.network.as_str()
-            } else {
-                s.ip.as_str()
-            };
-            json!({
-                "session_id": s.session_id,
-                "user_id": s.user_id,
-                "user_name": s.user_name,
-                "item_id": s.item_id,
-                "series_name": s.series_name,
-                "ip": s.ip,
-                "ip_type": ip_type,
-                "network": network,
-                "location": s.location,
-                "device": s.device_name,
-                "device_name": s.device_name,
-                "client": s.client,
-                "media": s.item_name,
-                "driver": s.driver,
-                "play_method": s.play_method,
-                "poster_url": poster_url,
-                "position_ticks": s.position_ticks,
-                "runtime_ticks": s.runtime_ticks,
-                "progress": s.progress,
-                "progress_percent": s.progress,
-                "started_at": s.started_at,
-                "last_seen_at": s.last_seen_at,
-            })
-        })
-        .collect();
+                state
+                    .store
+                    .get_active_playback_session(&s.session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.driver)
+                    .unwrap_or_default()
+            }
+        };
+        let progress = if s.progress > 0.0 {
+            s.progress.clamp(0.0, 100.0)
+        } else if s.runtime_ticks > 0 && s.position_ticks > 0 {
+            (((s.position_ticks as f64 / s.runtime_ticks as f64) * 100.0).clamp(0.0, 100.0) * 10.0)
+                .round()
+                / 10.0
+        } else {
+            0.0
+        };
+        monitor_sessions.push(json!({
+            "session_id": s.session_id,
+            "user_id": s.user_id,
+            "user_name": s.user_name,
+            "item_id": s.item_id,
+            "series_name": s.series_name,
+            "ip": s.ip,
+            "ip_type": ip_type,
+            "network": network,
+            "location": location,
+            "device": s.device_name,
+            "device_name": s.device_name,
+            "client": s.client,
+            "media": s.item_name,
+            "driver": driver,
+            "play_method": s.play_method,
+            "poster_url": poster_url,
+            "position_ticks": s.position_ticks,
+            "runtime_ticks": s.runtime_ticks,
+            "progress": progress,
+            "progress_percent": progress,
+            "started_at": s.started_at,
+            "last_seen_at": s.last_seen_at,
+        }));
+    }
 
     let scheduler_bridge = state.scheduler_bridge();
     let monitor_running = cfg.emby_monitor.enabled
@@ -1737,13 +2270,45 @@ async fn dashboard_overview(
         .filter(|c| c.enabled && !c.cookie.trim().is_empty())
         .count();
     let host_configured = !cfg.system.host.trim().is_empty() && !cfg.system.host.contains("请填写");
+    let proxy_enabled = is_native_playback_proxy_enabled(&cfg);
+
+    let sys_stats_bundle = if scope != "panels" {
+        Some(collect_system_stats(&state, &cfg, &q.disk_path))
+    } else {
+        None
+    };
+    let (mem_pct, disk_pct, mount_point) = if let Some(ref b) = sys_stats_bundle {
+        (b.mem_used_percent, b.disk_used_percent, b.disk_mount_point.as_str())
+    } else {
+        let tele = state.telemetry.sample();
+        let m_pct = if tele.memory_total_mb > 0 {
+            (tele.memory_used_mb.min(tele.memory_total_mb) as f64 / tele.memory_total_mb as f64)
+                * 100.0
+        } else {
+            0.0
+        };
+        (m_pct, 0.0, "/")
+    };
+
+    let warnings = collect_dashboard_warnings(
+        &state,
+        &cfg,
+        emby_configured,
+        emby_avail,
+        mem_pct,
+        disk_pct,
+        mount_point,
+    )
+    .await;
 
     let mut payload = json!({
         "status": {
-            "caddy": "running",
+            "caddy": if proxy_enabled { "running" } else { "stopped" },
+            "proxy_mode": "native_axum",
+            "native_proxy": if proxy_enabled { "native" } else { "disabled" },
             "engine": "hexgate-rs",
             "configured": main_enabled > 0 || !drivers.is_empty(),
-            "warnings": [],
+            "warnings": warnings,
             "strm_running": strm_running,
             "host_configured": host_configured,
             "emby_configured": emby_configured,
@@ -1788,13 +2353,10 @@ async fn dashboard_overview(
         "hexpool": hexpool,
     });
 
-    if scope != "panels"
+    if let Some(bundle) = sys_stats_bundle
         && let Some(obj) = payload.as_object_mut()
     {
-        obj.insert(
-            "system_stats".into(),
-            collect_system_stats(&cfg, &q.disk_path),
-        );
+        obj.insert("system_stats".into(), bundle.json);
     }
 
     api_ok(payload)
@@ -1892,11 +2454,41 @@ async fn update_config(
     // and explicit server.admin_password updates are never shadowed by legacy admin.password.
     next.merge_secrets_from(&existing);
 
+    // Go `internal/server/config.go` parity: lock HexPool sharing scope to STRM tasks & inbox,
+    // preserve server-assigned node identity (`node_id` / `approval_status`) when omitted from
+    // full-config saves, and enforce mandatory peer assist once HexPool is configured/enabled.
+    next.hexpool.publish_driver.clear();
+    next.hexpool.publish_mode.clear();
+    next.hexpool.publish_dirs.clear();
+    next.hexpool.receive_dir = DEFAULT_TRANSFER_INBOX_DIR.to_owned();
+    if !existing.hexpool.node_id.trim().is_empty() && next.hexpool.node_id.trim().is_empty() {
+        next.hexpool.node_id = existing.hexpool.node_id.clone();
+    }
+    if !existing.hexpool.approval_status.trim().is_empty()
+        && next.hexpool.approval_status.trim().is_empty()
+    {
+        next.hexpool.approval_status = existing.hexpool.approval_status.clone();
+    }
+    if next.hexpool.enabled
+        || !next.hexpool.pool_url.trim().is_empty()
+        || !next.hexpool.node_id.trim().is_empty()
+    {
+        next.hexpool.assist_enabled = true;
+    }
+
+    let wecom_changed = wecom_apps_changed(&existing, &next);
     let masked = next.masked_for_api();
     match state.persist_config(expected_rev.as_deref(), next.clone()) {
         Ok(new_rev) => {
             state.after_config_saved(&existing, &next).await;
-            state.emit_topic_event("dashboard", json!({ "source": "config" }));
+            if wecom_changed {
+                let st_wecom = state.clone();
+                let cfg_wecom = next.clone();
+                tokio::spawn(async move {
+                    let _ = sync_wecom_menus(&st_wecom, &cfg_wecom, false).await;
+                });
+            }
+            state.emit_debounced_event("dashboard", json!({ "source": "config" }));
             state.emit_system_log(
                 "info",
                 "config",
@@ -2305,30 +2897,41 @@ async fn test_notification(
 // =============================================================================
 
 fn detect_local_ipv4() -> String {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("8.8.8.8:80").is_ok()
-        && let Ok(local) = sock.local_addr()
-        && let IpAddr::V4(v4) = local.ip()
-        && !v4.is_loopback()
-        && !v4.is_unspecified()
-        && !v4.is_link_local()
-    {
-        return v4.to_string();
+    // Offline UDP routing-table probe: `connect()` on a UDP socket selects the preferred
+    // outbound NIC without transmitting any network packet.
+    for probe in [
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+        "10.255.255.255:1",
+        "192.168.0.1:80",
+    ] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(v4) = local.ip()
+            && !v4.is_loopback()
+            && !v4.is_unspecified()
+            && !v4.is_link_local()
+        {
+            return v4.to_string();
+        }
     }
     String::new()
 }
 
-fn candidate_request_host(headers: &HeaderMap) -> String {
-    let raw = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim();
-    if raw.is_empty() {
+fn is_peer_trusted_proxy(cfg: &HexgateConfig, peer_addr: Option<SocketAddr>) -> bool {
+    let Some(peer) = peer_addr else {
+        return false;
+    };
+    let (prefixes, _) = cfg.system.parsed_trusted_proxies();
+    is_ip_trusted(peer.ip(), &prefixes)
+}
+
+fn normalize_usable_request_host(raw: &str) -> String {
+    let first = raw.split(',').next().unwrap_or("").trim();
+    if first.is_empty() {
         return String::new();
     }
-    let first = raw.split(',').next().unwrap_or("").trim();
     let host_only = if let Some(rest) = first.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
@@ -2339,11 +2942,43 @@ fn candidate_request_host(headers: &HeaderMap) -> String {
         return String::new();
     }
     if let Ok(ip) = host_only.parse::<IpAddr>()
-        && (ip.is_loopback() || ip.is_unspecified())
+        && (ip.is_loopback() || ip.is_unspecified() || ip.is_multicast())
     {
         return String::new();
     }
     host_only.to_owned()
+}
+
+fn candidate_request_host(headers: &HeaderMap, trust_forwarded: bool) -> String {
+    if trust_forwarded
+        && let Some(xfh) = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+    {
+        let clean = normalize_usable_request_host(xfh);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    let raw_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    normalize_usable_request_host(raw_host)
+}
+
+fn candidate_request_proto(headers: &HeaderMap, trust_forwarded: bool) -> String {
+    if trust_forwarded
+        && let Some(xfp) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+    {
+        let first = xfp.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
+        if matches!(first.as_str(), "http" | "https") {
+            return first;
+        }
+    }
+    "http".to_owned()
 }
 
 fn parse_port_from_addr(addr: &str) -> u16 {
@@ -2356,19 +2991,29 @@ fn parse_port_from_addr(addr: &str) -> u16 {
 async fn get_system_host(
     _auth: AdminAuth,
     State(state): State<AppState>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    let (listen_addr, playback_addr) = {
-        let cfg = state.config.read();
-        (
-            cfg.server.listen_addr.clone(),
-            cfg.server.playback_listen_addr.clone(),
-        )
+    let cfg = state.config_snapshot();
+    let listen_addr = cfg.server.listen_addr.clone();
+    let playback_addr = cfg.server.playback_listen_addr.clone();
+    let configured_host = {
+        let h = cfg.system.host.trim();
+        if h.is_empty() || h.contains("请填写") {
+            String::new()
+        } else {
+            h.to_owned()
+        }
     };
-    let request_host = candidate_request_host(&headers);
+
+    let peer_trusted = is_peer_trusted_proxy(&cfg, peer_addr);
+    let request_host = candidate_request_host(&headers, peer_trusted);
+    let proto = candidate_request_proto(&headers, peer_trusted);
     let detected_host = detect_local_ipv4();
     let host = if !request_host.is_empty() {
         request_host.clone()
+    } else if !configured_host.is_empty() {
+        configured_host.clone()
     } else {
         detected_host.clone()
     };
@@ -2387,6 +3032,10 @@ async fn get_system_host(
         "host": host,
         "request_host": request_host,
         "detected_host": detected_host,
+        "configured_host": configured_host,
+        "proto": proto,
+        "scheme": proto,
+        "trusted_proxy": peer_trusted,
         "hostname": hostname,
         "engine": "hexgate-rs",
         "version": env!("CARGO_PKG_VERSION"),
@@ -2563,18 +3212,91 @@ async fn clear_logs(_auth: AdminAuth, State(state): State<AppState>) -> Response
     }
 }
 
-async fn get_debug_115(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+#[derive(Deserialize, Default)]
+struct ApiRequestLogsQuery {
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default, alias = "path", alias = "url_prefix")]
+    path_prefix: Option<String>,
+    #[serde(default, alias = "min_status")]
+    status_min: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+    #[serde(default)]
+    page: Option<i64>,
+}
+
+async fn list_api_request_logs_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<ApiRequestLogsQuery>,
+) -> Response {
+    state.logs.flush().await;
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let offset = q
+        .offset
+        .unwrap_or_else(|| q.page.map(|p| (p.max(1) - 1) * limit).unwrap_or(0))
+        .max(0);
+    match state
+        .store
+        .list_api_request_logs(
+            q.method.as_deref(),
+            q.path_prefix.as_deref(),
+            q.status_min,
+            limit,
+            offset,
+        )
+        .await
+    {
+        Ok(rows) => {
+            let count = rows.len();
+            api_ok(json!({
+                "items": rows,
+                "data": rows,
+                "logs": rows,
+                "count": count,
+                "limit": limit,
+                "offset": offset,
+            }))
+        }
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Debug115Query {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn get_debug_115(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<Debug115Query>,
+) -> Response {
+    let limit = q.limit.unwrap_or(100);
+    let enabled = is_debug_115_enabled();
+    let events = list_debug_115_events(limit);
+    let event_count = events.len();
     let mut snapshot = state.pool115.debug_snapshot();
-    let enabled = DEBUG_115_ENABLED.load(Ordering::Relaxed);
     if let Some(obj) = snapshot.as_object_mut() {
         obj.insert("enabled".into(), json!(enabled));
+        obj.insert("events".into(), json!(events));
+        obj.insert("event_count".into(), json!(event_count));
     }
     api_ok(snapshot)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct SetDebug115Req {
-    enabled: bool,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    clear: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn set_debug_115(
@@ -2582,18 +3304,73 @@ async fn set_debug_115(
     State(state): State<AppState>,
     Json(req): Json<SetDebug115Req>,
 ) -> Response {
-    DEBUG_115_ENABLED.store(req.enabled, Ordering::Relaxed);
-    let msg = if req.enabled {
-        "已开启 115 接口调试模式"
-    } else {
-        "已关闭 115 接口调试模式"
-    };
-    state.emit_system_log("info", "system", msg, Some(json!({ "enabled": req.enabled })));
+    let mut cleared = false;
+    if req.clear == Some(true) {
+        clear_debug_115_events();
+        cleared = true;
+    }
+
+    if let Some(enabled) = req.enabled {
+        set_debug_115_enabled(enabled);
+        let persisted_val = if enabled { "true" } else { "false" };
+        if let Err(e) = state
+            .store
+            .set_internal_state_json("debug_115_enabled", persisted_val)
+            .await
+        {
+            return api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("持久化 115 调试模式失败: {e}"),
+            );
+        }
+        let ev = if enabled {
+            HexLogEvent::new("info", "system", "debug.115_enabled")
+                .narrative("已开启 115 接口调试模式，后续将详细记录全部 115 API 请求")
+                .group("调试", [HexLogFact::text("状态", "已开启")])
+                .data("enabled", json!(true))
+        } else {
+            HexLogEvent::new("info", "system", "debug.115_disabled")
+                .narrative("已关闭 115 接口调试模式")
+                .group("调试", [HexLogFact::text("状态", "已关闭")])
+                .data("enabled", json!(false))
+        };
+        state.emit_hexlog(&ev);
+    } else if cleared {
+        state.emit_system_log(
+            "info",
+            "system",
+            "已清空 115 接口调试跟踪记录",
+            Some(json!({ "action": "debug.115_cleared" })),
+        );
+    }
+
+    let enabled = is_debug_115_enabled();
+    let events = list_debug_115_events(req.limit.unwrap_or(100));
+    let event_count = events.len();
     let mut snapshot = state.pool115.debug_snapshot();
     if let Some(obj) = snapshot.as_object_mut() {
-        obj.insert("enabled".into(), json!(req.enabled));
+        obj.insert("enabled".into(), json!(enabled));
+        obj.insert("cleared".into(), json!(cleared));
+        obj.insert("events".into(), json!(events));
+        obj.insert("event_count".into(), json!(event_count));
     }
     api_ok(snapshot)
+}
+
+async fn clear_debug_115(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    clear_debug_115_events();
+    state.emit_system_log(
+        "info",
+        "system",
+        "已清空 115 接口调试跟踪记录",
+        Some(json!({ "action": "debug.115_cleared" })),
+    );
+    api_ok(json!({
+        "cleared": true,
+        "enabled": is_debug_115_enabled(),
+        "events": [],
+        "event_count": 0,
+    }))
 }
 
 async fn lookup_ip(
@@ -2608,7 +3385,974 @@ async fn lookup_ip(
 }
 
 // =============================================================================
-// WeChat Work Callback Verification & AES-256-CBC Decryption
+// Shared Parallel Source Search & Unified Transfer (WeCom + iOS Shortcut)
+// =============================================================================
+
+fn url_has_sensitive_credentials_auth(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("passkey=")
+        || lower.contains("authkey=")
+        || lower.contains("torrent_pass=")
+        || lower.contains("downhash=")
+        || lower.contains("sign=")
+        || lower.contains("token=")
+        || lower.contains("apikey=")
+        || lower.contains("api_key=")
+        || lower.contains("secret=")
+        || lower.contains("download.php?")
+        || lower.contains("mteam-id://")
+        || (lower.ends_with(".torrent") && !lower.contains("mikanani.me"))
+}
+
+fn strip_sensitive_query_params_auth(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            let low = k.trim().to_ascii_lowercase();
+            !matches!(
+                low.as_str(),
+                "passkey"
+                    | "authkey"
+                    | "torrent_pass"
+                    | "downhash"
+                    | "sign"
+                    | "token"
+                    | "key"
+                    | "apikey"
+                    | "api_key"
+                    | "secret"
+            )
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn is_pt_source_or_url_auth(plugin_type: &str, source_kind: &str, url: &str) -> bool {
+    let pt = plugin_type.trim().to_ascii_lowercase();
+    let sk = source_kind.trim().to_ascii_lowercase();
+    matches!(pt.as_str(), "pt" | "torznab")
+        || sk == "pt"
+        || url_has_sensitive_credentials_auth(url)
+}
+
+fn format_human_bytes(bytes: i64) -> String {
+    if bytes <= 0 {
+        return String::new();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut unit_idx = 0usize;
+    while val >= 1024.0 && unit_idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit_idx += 1;
+    }
+    if unit_idx == 0 {
+        format!("{} {}", bytes, UNITS[0])
+    } else {
+        format!("{val:.2} {}", UNITS[unit_idx])
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompactSearchResult {
+    title: String,
+    source: String,
+    plugin_type: String,
+    source_kind: String,
+    kind: String,
+    size_bytes: i64,
+    size: String,
+    share_code: String,
+    receive_code: String,
+    link: String,
+    payload_token: String,
+    detail_url: String,
+    info_hash: String,
+    seeders: Option<i32>,
+}
+
+impl CompactSearchResult {
+    fn to_json(&self) -> Value {
+        json!({
+            "title": self.title,
+            "source": self.source,
+            "plugin_type": self.plugin_type,
+            "source_kind": self.source_kind,
+            "kind": self.kind,
+            "size_bytes": self.size_bytes,
+            "size": self.size,
+            "share_code": self.share_code,
+            "receive_code": self.receive_code,
+            "link": self.link,
+            "download_url": self.link,
+            "payload_token": self.payload_token,
+            "detail_url": self.detail_url,
+            "info_hash": self.info_hash,
+            "seeders": self.seeders,
+        })
+    }
+}
+
+async fn search_active_sources_parallel(
+    state: &AppState,
+    query: &SearchQuery,
+    limit: usize,
+) -> Vec<CompactSearchResult> {
+    let sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = state
+        .sources
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+    if sources.is_empty() {
+        return Vec::new();
+    }
+
+    let futs = sources.into_iter().map(|(id, src)| {
+        let q = query.clone();
+        async move {
+            let plugin_type = src.kind().to_owned();
+            let res = tokio::time::timeout(Duration::from_secs(12), src.search_rich(&q)).await;
+            (id, plugin_type, res)
+        }
+    });
+
+    let settled = join_all(futs).await;
+    let mut out = Vec::new();
+    let max_items = limit.max(1);
+
+    for (id, plugin_type, res) in settled {
+        let Ok(Ok(resp)) = res else {
+            continue;
+        };
+        for it in resp.items {
+            let raw_url = it.download_url.trim();
+            let is_sensitive = is_pt_source_or_url_auth(&plugin_type, &it.source_kind, raw_url);
+            let (safe_link, payload_token) = if raw_url.is_empty() {
+                (String::new(), String::new())
+            } else if is_sensitive {
+                let tok = state.issue_payload_token(raw_url.to_owned());
+                (tok.clone(), tok)
+            } else if it.source_kind.trim().eq_ignore_ascii_case("torrent") {
+                let tok = state.issue_payload_token(raw_url.to_owned());
+                (raw_url.to_owned(), tok)
+            } else {
+                (raw_url.to_owned(), String::new())
+            };
+
+            let mut share_code = String::new();
+            let mut receive_code = it.receive_code.trim().to_owned();
+            let kind = if is_sensitive {
+                "pt".to_owned()
+            } else if let Some(found) = inspect_resource_links(raw_url).into_iter().next() {
+                if found.kind == "115_share" {
+                    share_code = found.share_code;
+                    if receive_code.is_empty() {
+                        receive_code = found.receive_code;
+                    }
+                }
+                found.kind
+            } else if it.source_kind.trim().eq_ignore_ascii_case("torrent") {
+                "torrent".to_owned()
+            } else {
+                "link".to_owned()
+            };
+
+            out.push(CompactSearchResult {
+                title: it.title.trim().to_owned(),
+                source: id.clone(),
+                plugin_type: plugin_type.clone(),
+                source_kind: it.source_kind,
+                kind,
+                size_bytes: it.size_bytes,
+                size: format_human_bytes(it.size_bytes),
+                share_code,
+                receive_code,
+                link: safe_link,
+                payload_token,
+                detail_url: strip_sensitive_query_params_auth(&it.detail_url),
+                info_hash: it.info_hash,
+                seeders: it.seeders,
+            });
+            if out.len() >= max_items {
+                return out;
+            }
+        }
+    }
+
+    out
+}
+
+fn path_under_cloud_root_auth(path: &str, root: &str) -> bool {
+    let norm_p = normalize_cloud_path(path);
+    let norm_r = normalize_cloud_path(root);
+    if norm_r == "/" {
+        return true;
+    }
+    norm_p == norm_r || norm_p.starts_with(&format!("{norm_r}/"))
+}
+
+fn resolve_transfer_inbox_path(cfg: &HexgateConfig, requested: &str) -> String {
+    let req = requested.trim();
+    if !req.is_empty() && req != "0" && req != "/" {
+        if req.starts_with('/') {
+            return normalize_cloud_path(req);
+        }
+        return req.to_owned();
+    }
+    if !cfg.organizer.share_transfer.save_path.trim().is_empty() {
+        return normalize_cloud_path(&cfg.organizer.share_transfer.save_path);
+    }
+    DEFAULT_TRANSFER_INBOX_DIR.to_owned()
+}
+
+fn matching_strm_indexes_for_transfer(
+    cfg: &HexgateConfig,
+    org_task_opt: Option<&hexgate_core::OrganizerTaskConfig>,
+    storage_name: &str,
+) -> Vec<i64> {
+    if let Some(org) = org_task_opt
+        && let Some(explicit) = org.explicit_strm_task_index()
+        && explicit < cfg.strm.tasks.len()
+    {
+        return vec![explicit as i64];
+    }
+    let st_norm = storage_name.trim().to_ascii_lowercase();
+    cfg.strm
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            if !t.enabled || t.path.trim().is_empty() {
+                return false;
+            }
+            let t_drv = if !t.storage_name.trim().is_empty() {
+                t.storage_name.trim().to_ascii_lowercase()
+            } else {
+                t.storage_type.trim().to_ascii_lowercase()
+            };
+            let drv_ok = st_norm.is_empty()
+                || st_norm == "115"
+                || t_drv.is_empty()
+                || t_drv == "115"
+                || t_drv == st_norm;
+            if !drv_ok {
+                return false;
+            }
+            if let Some(org) = org_task_opt {
+                let movie_match = !org.movie_dest_path.trim().is_empty()
+                    && (path_under_cloud_root_auth(&org.movie_dest_path, &t.path)
+                        || path_under_cloud_root_auth(&t.path, &org.movie_dest_path));
+                let tv_match = !org.tv_dest_path.trim().is_empty()
+                    && (path_under_cloud_root_auth(&org.tv_dest_path, &t.path)
+                        || path_under_cloud_root_auth(&t.path, &org.tv_dest_path));
+                movie_match || tv_match
+            } else {
+                true
+            }
+        })
+        .map(|(idx, _)| idx as i64)
+        .collect()
+}
+
+async fn ensure_cloud_dir_id_auth(
+    driver: &dyn StorageDriver,
+    target_path_or_id: &str,
+) -> hexgate_core::Result<String> {
+    let trimmed = target_path_or_id.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok(driver.get_dir_by_path("/").await?.id);
+    }
+    if !trimmed.starts_with('/') {
+        return Ok(trimmed.to_owned());
+    }
+    let norm = normalize_cloud_path(trimmed);
+    if let Ok(existing) = driver.get_dir_by_path(&norm).await {
+        return Ok(existing.id);
+    }
+    let mut cur_path = String::new();
+    let mut cur_id = driver.get_dir_by_path("/").await?.id;
+    for seg in norm.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
+        cur_path.push('/');
+        cur_path.push_str(seg);
+        if let Ok(d) = driver.get_dir_by_path(&cur_path).await {
+            cur_id = d.id;
+        } else {
+            cur_id = driver.mkdir(&cur_id, seg).await?;
+        }
+    }
+    Ok(cur_id)
+}
+
+fn parse_115_share_input(raw_link: &str, explicit_code: &str) -> Option<(String, String)> {
+    let trimmed = raw_link.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let inspected = inspect_resource_links(trimmed);
+    if let Some(found) = inspected.iter().find(|l| l.kind == "115_share") {
+        let code = found.share_code.trim().to_owned();
+        let pwd = if !explicit_code.trim().is_empty() {
+            explicit_code.trim().to_owned()
+        } else {
+            found.receive_code.trim().to_owned()
+        };
+        if !code.is_empty() {
+            return Some((code, pwd));
+        }
+    }
+    if let Some(code) = extract_115_share_code(trimmed) {
+        return Some((code, explicit_code.trim().to_owned()));
+    }
+    if !trimmed.contains("://")
+        && !trimmed.contains('/')
+        && !trimmed.contains(char::is_whitespace)
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Some((trimmed.to_owned(), explicit_code.trim().to_owned()));
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+struct UnifiedTransferInput {
+    link: String,
+    payload_token: String,
+    receive_code: String,
+    storage: String,
+    target_dir: String,
+    downloader_id: String,
+    file_ids: Vec<String>,
+    tmdb_id: i64,
+    media_type: String,
+    canonical_title: String,
+    year: i64,
+    season_number: Option<i64>,
+    auto_organize: Option<bool>,
+    auto_generate_strm: Option<bool>,
+    origin: String,
+}
+
+async fn execute_unified_transfer(
+    state: &AppState,
+    input: UnifiedTransferInput,
+) -> Result<Value, (StatusCode, String)> {
+    let cfg = state.config_snapshot();
+    let origin = if input.origin.trim().is_empty() {
+        "shortcut".to_owned()
+    } else {
+        input.origin.trim().to_owned()
+    };
+
+    // 1. Redeem ephemeral payload token if present (never leaks raw PT passkeys to clients)
+    let resolved_link = {
+        let tok = input.payload_token.trim();
+        let raw = input.link.trim();
+        if !tok.is_empty() {
+            state.resolve_payload_token(tok).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "资源检索令牌已过期或无效，请重新搜索后再试".to_owned(),
+                )
+            })?
+        } else if raw.starts_with(PAYLOAD_TOKEN_PREFIX) {
+            state.resolve_payload_token(raw).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "资源检索令牌已过期或无效，请重新搜索后再试".to_owned(),
+                )
+            })?
+        } else {
+            raw.to_owned()
+        }
+    };
+
+    if resolved_link.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "请提供 115 分享链接、磁力链接、ed2k 链接或检索令牌".to_owned(),
+        ));
+    }
+
+    let save_path = resolve_transfer_inbox_path(&cfg, &input.target_dir);
+    let matched_org = cfg
+        .organizer
+        .tasks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| {
+            t.enabled
+                && !t.task_type.eq_ignore_ascii_case("local")
+                && !t.source_path.trim().is_empty()
+                && path_under_cloud_root_auth(&save_path, &t.source_path)
+        })
+        .or_else(|| {
+            cfg.organizer
+                .tasks
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.enabled && !t.task_type.eq_ignore_ascii_case("local"))
+        });
+    let org_task_index = matched_org.map(|(i, _)| i as i64).unwrap_or(0);
+    let org_task_opt = matched_org.map(|(_, t)| t);
+
+    let storage_name = if !input.storage.trim().is_empty() {
+        input.storage.trim().to_owned()
+    } else if let Some(t) = org_task_opt
+        && !t.driver_name.trim().is_empty()
+    {
+        t.driver_name.trim().to_owned()
+    } else if !cfg.subscription.default_storage_id.trim().is_empty() {
+        cfg.subscription.default_storage_id.trim().to_owned()
+    } else {
+        "115".to_owned()
+    };
+
+    let resolve_cloud_driver = || -> Option<Arc<dyn StorageDriver>> {
+        state
+            .drivers
+            .get(&storage_name)
+            .or_else(|| {
+                state
+                    .pool115
+                    .driver_by_name(&storage_name)
+                    .map(|d| d as Arc<dyn StorageDriver>)
+            })
+            .or_else(|| state.drivers.default_115())
+            .or_else(|| {
+                state
+                    .pool115
+                    .primary_driver()
+                    .map(|d| d as Arc<dyn StorageDriver>)
+            })
+    };
+
+    let auto_organize = input
+        .auto_organize
+        .unwrap_or(cfg.organizer.share_transfer.auto_organize);
+    let auto_generate_strm = input.auto_generate_strm.unwrap_or_else(|| {
+        cfg.organizer.share_transfer.auto_generate_strm
+            || org_task_opt.is_some_and(|t| t.auto_generate_strm)
+    });
+    let strm_indexes = matching_strm_indexes_for_transfer(&cfg, org_task_opt, &storage_name);
+    let media_type = {
+        let mt = input.media_type.trim().to_ascii_lowercase();
+        if mt == "movie" || mt == "tv" {
+            mt
+        } else {
+            String::new()
+        }
+    };
+
+    // Inspect link type cleanly: magnet / ed2k / 115_share / http(s) torrent
+    let inspected = inspect_resource_links(&resolved_link);
+
+    // Case A: 115 share link or bare share code
+    if inspected.iter().any(|l| l.kind == "115_share")
+        || (!resolved_link.contains("://")
+            && !resolved_link.to_ascii_lowercase().starts_with("magnet:")
+            && !resolved_link.to_ascii_lowercase().starts_with("ed2k://"))
+    {
+        let Some((share_code, receive_code)) =
+            parse_115_share_input(&resolved_link, &input.receive_code)
+        else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "无法识别有效的 115 分享链接或分享码".to_owned(),
+            ));
+        };
+        let Some(driver) = resolve_cloud_driver() else {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("未找到支持分享转存的存储驱动: {storage_name}"),
+            ));
+        };
+        let dir_id = ensure_cloud_dir_id_auth(driver.as_ref(), &save_path)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("解析/创建转存收件箱目录 {save_path} 失败: {e}"),
+                )
+            })?;
+
+        let before_names: HashSet<String> = driver
+            .list_dir(&dir_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+
+        let file_ids_opt = (!input.file_ids.is_empty()).then_some(input.file_ids.as_slice());
+        driver
+            .receive_share_selective(&share_code, &receive_code, &dir_id, file_ids_opt)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("115 分享转存失败: {e}")))?;
+
+        let after_names: Vec<String> = driver
+            .list_dir(&dir_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .filter(|n| !before_names.contains(n))
+            .collect();
+
+        let snapshot_id = state
+            .store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                share_code: share_code.clone(),
+                receive_code: receive_code.clone(),
+                save_path: save_path.clone(),
+                task_index: org_task_index,
+                top_level_json: serde_json::to_string(&after_names).unwrap_or_else(|_| "[]".into()),
+                files_json: "[]".into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or(0);
+
+        let stage = if auto_organize {
+            "organize"
+        } else if auto_generate_strm {
+            "strm"
+        } else {
+            "completed"
+        };
+        let status = if auto_organize || auto_generate_strm {
+            "pending"
+        } else {
+            "done"
+        };
+
+        let pipeline_job_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: format!("{origin}_share_{}_{}", share_code, Uuid::now_v7().simple()),
+                identity_mode: if input.tmdb_id > 0 { "locked" } else { "infer" }.into(),
+                origin: origin.clone(),
+                subscription_id: 0,
+                media_request_id: 0,
+                media_type,
+                tmdb_id: input.tmdb_id,
+                canonical_title: input.canonical_title.trim().to_owned(),
+                original_title: input.canonical_title.trim().to_owned(),
+                media_year: input.year,
+                season_number: input.season_number,
+                start_episode_number: 0,
+                total_episode_count: 1,
+                organizer_task_index: org_task_index,
+                strm_task_indexes_json: serde_json::to_string(&strm_indexes)
+                    .unwrap_or_else(|_| "[]".into()),
+                auto_organize,
+                auto_generate_strm,
+                overwrite_existing: false,
+                snapshot_id,
+                stage: stage.into(),
+                status: status.into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("创建媒体流水线任务失败: {e}"),
+                )
+            })?;
+
+        state.emit_debounced_event(
+            "downloads",
+            json!({
+                "action": "share_transferred",
+                "origin": origin,
+                "share_code": share_code,
+                "save_path": save_path,
+                "pipeline_job_id": pipeline_job_id,
+            }),
+        );
+        state.emit_system_log(
+            "success",
+            "organizer",
+            format!(
+                "[{origin}] 115 分享转存（{share_code}）已入库至「{save_path}」，已创建流水线 #{pipeline_job_id}"
+            ),
+            Some(json!({
+                "action": "shortcut.share_transferred",
+                "origin": origin,
+                "share_code": share_code,
+                "save_path": save_path,
+                "pipeline_job_id": pipeline_job_id,
+                "snapshot_id": snapshot_id,
+            })),
+        );
+
+        return Ok(json!({
+            "ok": true,
+            "kind": "115_share",
+            "delivery": "115_share",
+            "message": "转存已受理，后续识别整理/STRM 将在后台执行",
+            "save_path": save_path,
+            "pipeline_job_id": pipeline_job_id,
+            "snapshot_id": snapshot_id,
+            "data": {
+                "share_code": share_code,
+                "receive_code": receive_code,
+                "save_path": save_path,
+                "top_level": after_names,
+                "organizer_task": org_task_index,
+                "strm_tasks": strm_indexes,
+                "pipeline_job_id": pipeline_job_id,
+            }
+        }));
+    }
+
+    // Case B: Magnet or ED2K link -> 115 offline download (or configured downloader) + MediaPipelineJob
+    if let Some(found) = inspected
+        .iter()
+        .find(|l| l.kind == "magnet" || l.kind == "ed2k")
+    {
+        let dl_url = found.url.clone();
+        let kind = found.kind.clone();
+        let prefer_downloader = !input.downloader_id.trim().is_empty();
+
+        let (delivery, delivery_target, info_hash) = if !prefer_downloader
+            && let Some(driver) = resolve_cloud_driver()
+        {
+            let dir_id = ensure_cloud_dir_id_auth(driver.as_ref(), &save_path)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        format!("解析/创建离线目录 {save_path} 失败: {e}"),
+                    )
+                })?;
+            match driver.add_offline_download(&dl_url, &dir_id).await {
+                Ok(returned_hash) => {
+                    let eff_hash = if !returned_hash.trim().is_empty() {
+                        returned_hash.trim().to_owned()
+                    } else {
+                        found.info_hash.clone()
+                    };
+                    if !eff_hash.is_empty() {
+                        state.manual_offline_tracker.insert(
+                            eff_hash.clone(),
+                            ManualOfflineTrackEntry {
+                                info_hash: eff_hash.clone(),
+                                account_name: driver.account_name().to_owned(),
+                                save_dir_id: dir_id,
+                                save_path: save_path.clone(),
+                                hint_json: json!({
+                                    "origin": origin,
+                                    "tmdb_id": input.tmdb_id,
+                                    "media_type": media_type,
+                                    "canonical_title": input.canonical_title,
+                                })
+                                .to_string(),
+                                added_at: Utc::now().timestamp(),
+                                auto_organize,
+                                strm_task_index: strm_indexes.first().copied().unwrap_or(-1),
+                            },
+                        );
+                    }
+                    ("115_offline".to_owned(), storage_name.clone(), eff_hash)
+                }
+                Err(offline_err) => {
+                    // Fallback to configured torrent downloader for magnet links if available
+                    if kind == "magnet"
+                        && let Some((dl_id, dl)) =
+                            pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
+                    {
+                        let sp = (!input.target_dir.trim().is_empty())
+                            .then_some(input.target_dir.trim());
+                        dl.add_url(&dl_url, sp, None).await.map_err(|e| {
+                            (
+                                StatusCode::BAD_GATEWAY,
+                                format!("115 离线失败({offline_err})且下载器提交失败: {e}"),
+                            )
+                        })?;
+                        ("downloader".to_owned(), dl_id, found.info_hash.clone())
+                    } else {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            format!("115 离线下载提交失败: {offline_err}"),
+                        ));
+                    }
+                }
+            }
+        } else if kind == "magnet"
+            && let Some((dl_id, dl)) =
+                pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
+        {
+            let sp = (!input.target_dir.trim().is_empty()).then_some(input.target_dir.trim());
+            dl.add_url(&dl_url, sp, None)
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("提交下载器失败: {e}")))?;
+            ("downloader".to_owned(), dl_id, found.info_hash.clone())
+        } else {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "未配置可用的 115 存储或下载器，无法提交离线任务".to_owned(),
+            ));
+        };
+
+        let pipeline_job_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: format!(
+                    "{origin}_{kind}_{}",
+                    if info_hash.is_empty() {
+                        Uuid::now_v7().simple().to_string()
+                    } else {
+                        info_hash.clone()
+                    }
+                ),
+                identity_mode: if input.tmdb_id > 0 { "locked" } else { "infer" }.into(),
+                origin: origin.clone(),
+                subscription_id: 0,
+                media_request_id: 0,
+                media_type,
+                tmdb_id: input.tmdb_id,
+                canonical_title: input.canonical_title.trim().to_owned(),
+                original_title: input.canonical_title.trim().to_owned(),
+                media_year: input.year,
+                season_number: input.season_number,
+                start_episode_number: 0,
+                total_episode_count: 1,
+                organizer_task_index: org_task_index,
+                strm_task_indexes_json: serde_json::to_string(&strm_indexes)
+                    .unwrap_or_else(|_| "[]".into()),
+                auto_organize,
+                auto_generate_strm,
+                overwrite_existing: false,
+                snapshot_id: 0,
+                stage: if auto_organize {
+                    "organize"
+                } else if auto_generate_strm {
+                    "strm"
+                } else {
+                    "completed"
+                }
+                .into(),
+                status: if auto_organize || auto_generate_strm {
+                    "pending"
+                } else {
+                    "done"
+                }
+                .into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("创建媒体流水线任务失败: {e}"),
+                )
+            })?;
+
+        state.emit_debounced_event(
+            "downloads",
+            json!({
+                "action": "offline_submitted",
+                "origin": origin,
+                "kind": kind,
+                "delivery": delivery,
+                "target": delivery_target,
+                "info_hash": info_hash,
+                "pipeline_job_id": pipeline_job_id,
+            }),
+        );
+        state.emit_system_log(
+            "success",
+            "download",
+            format!(
+                "[{origin}] 已通过 {delivery}（{delivery_target}）提交 {kind} 任务，流水线 #{pipeline_job_id}"
+            ),
+            Some(json!({
+                "action": "shortcut.offline_submitted",
+                "origin": origin,
+                "kind": kind,
+                "delivery": delivery,
+                "info_hash": info_hash,
+                "pipeline_job_id": pipeline_job_id,
+            })),
+        );
+
+        return Ok(json!({
+            "ok": true,
+            "kind": kind,
+            "delivery": delivery,
+            "target": delivery_target,
+            "info_hash": info_hash,
+            "save_path": save_path,
+            "pipeline_job_id": pipeline_job_id,
+            "message": format!("已提交 {delivery} 任务，后续将自动整理并刷新 STRM"),
+        }));
+    }
+
+    // Case C: HTTP(S) torrent / PT URL (including redeemed payload_token) -> submit to downloader
+    let lower_url = resolved_link.to_ascii_lowercase();
+    if lower_url.starts_with("http://") || lower_url.starts_with("https://") {
+        let Some((dl_id, dl)) = pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
+        else {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "未配置可用的下载器（qBittorrent / Transmission），无法投递种子链接".to_owned(),
+            ));
+        };
+        let sp = (!input.target_dir.trim().is_empty()).then_some(input.target_dir.trim());
+        dl.add_url(&resolved_link, sp, None)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("提交下载器失败: {e}")))?;
+
+        let pipeline_job_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: format!("{origin}_torrent_{}", Uuid::now_v7().simple()),
+                identity_mode: if input.tmdb_id > 0 { "locked" } else { "infer" }.into(),
+                origin: origin.clone(),
+                subscription_id: 0,
+                media_request_id: 0,
+                media_type,
+                tmdb_id: input.tmdb_id,
+                canonical_title: input.canonical_title.trim().to_owned(),
+                original_title: input.canonical_title.trim().to_owned(),
+                media_year: input.year,
+                season_number: input.season_number,
+                start_episode_number: 0,
+                total_episode_count: 1,
+                organizer_task_index: org_task_index,
+                strm_task_indexes_json: serde_json::to_string(&strm_indexes)
+                    .unwrap_or_else(|_| "[]".into()),
+                auto_organize,
+                auto_generate_strm,
+                overwrite_existing: false,
+                snapshot_id: 0,
+                stage: if auto_organize {
+                    "organize"
+                } else if auto_generate_strm {
+                    "strm"
+                } else {
+                    "completed"
+                }
+                .into(),
+                status: if auto_organize || auto_generate_strm {
+                    "pending"
+                } else {
+                    "done"
+                }
+                .into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("创建媒体流水线任务失败: {e}"),
+                )
+            })?;
+
+        state.emit_debounced_event(
+            "downloads",
+            json!({
+                "action": "torrent_submitted",
+                "origin": origin,
+                "downloader_id": dl_id,
+                "pipeline_job_id": pipeline_job_id,
+            }),
+        );
+        state.emit_system_log(
+            "success",
+            "download",
+            format!("[{origin}] 已投递种子至下载器「{dl_id}」，流水线 #{pipeline_job_id}"),
+            Some(json!({
+                "action": "shortcut.torrent_submitted",
+                "origin": origin,
+                "downloader_id": dl_id,
+                "pipeline_job_id": pipeline_job_id,
+            })),
+        );
+
+        return Ok(json!({
+            "ok": true,
+            "kind": "torrent",
+            "delivery": "downloader",
+            "downloader_id": dl_id,
+            "pipeline_job_id": pipeline_job_id,
+            "message": format!("已投递至下载器「{dl_id}」，后续将自动整理并刷新 STRM"),
+        }));
+    }
+
+    Err((
+        StatusCode::BAD_REQUEST,
+        "不支持的链接格式，请提供 115 分享链接、磁力链接、ed2k 链接或种子检索令牌".to_owned(),
+    ))
+}
+
+fn pick_downloader_for_transfer(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    explicit_id: &str,
+) -> Option<(String, Arc<dyn hexgate_sources::DownloaderClient>)> {
+    let want = explicit_id.trim();
+    if !want.is_empty()
+        && let Some(entry) = state.downloaders.get(want)
+    {
+        return Some((want.to_owned(), entry.value().clone()));
+    }
+    let default_id = cfg.subscription.default_downloader_id.trim();
+    if !default_id.is_empty()
+        && let Some(entry) = state.downloaders.get(default_id)
+    {
+        return Some((default_id.to_owned(), entry.value().clone()));
+    }
+    state
+        .downloaders
+        .iter()
+        .next()
+        .map(|e| (e.key().clone(), e.value().clone()))
+}
+
+// =============================================================================
+// WeChat Work Callback Verification, Bidirectional Interaction Bot & Menu Sync
 // =============================================================================
 
 #[derive(Deserialize, Default)]
@@ -2625,10 +4369,1113 @@ struct WeComCallbackQuery {
     echostr: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WeComInboundMessage {
+    to_user_name: String,
+    from_user_name: String,
+    create_time: i64,
+    msg_type: String,
+    content: String,
+    event: String,
+    event_key: String,
+    msg_id: String,
+    agent_id: String,
+}
+
+fn unescape_xml_entities(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rel_end = xml[start..].find(&close)?;
+    let inner = xml[start..start + rel_end].trim();
+    if let Some(cdata) = inner
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        return Some(cdata.to_owned());
+    }
+    Some(unescape_xml_entities(inner))
+}
+
+fn parse_wecom_xml(xml: &str) -> Result<WeComInboundMessage, String> {
+    let trimmed = xml.trim();
+    if trimmed.is_empty() || (!trimmed.contains("<xml") && !trimmed.contains("<MsgType>")) {
+        return Err("无效的企业微信回调 XML 报文".into());
+    }
+    let msg = WeComInboundMessage {
+        to_user_name: extract_xml_tag_value(trimmed, "ToUserName")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        from_user_name: extract_xml_tag_value(trimmed, "FromUserName")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        create_time: extract_xml_tag_value(trimmed, "CreateTime")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0),
+        msg_type: extract_xml_tag_value(trimmed, "MsgType")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        content: extract_xml_tag_value(trimmed, "Content")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        event: extract_xml_tag_value(trimmed, "Event")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        event_key: extract_xml_tag_value(trimmed, "EventKey")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        msg_id: extract_xml_tag_value(trimmed, "MsgId")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        agent_id: extract_xml_tag_value(trimmed, "AgentID")
+            .or_else(|| extract_xml_tag_value(trimmed, "AgentId"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    };
+    if msg.msg_type.is_empty() && msg.from_user_name.is_empty() {
+        return Err("企业微信回调 XML 缺少 MsgType/FromUserName 字段".into());
+    }
+    Ok(msg)
+}
+
+fn wecom_allowed_users(app: &WeChatWorkAppNotificationConfig) -> Vec<String> {
+    let mut raw_sources: Vec<String> = Vec::new();
+    if !app.admin_users.trim().is_empty() {
+        raw_sources.push(app.admin_users.clone());
+    }
+    for key in ["allowed_users", "touser", "to_user"] {
+        if let Some(val) = app.extra.get(key) {
+            if let Some(s) = val.as_str()
+                && !s.trim().is_empty()
+            {
+                raw_sources.push(s.to_owned());
+            } else if let Some(seq) = val.as_sequence() {
+                for item in seq {
+                    if let Some(s) = item.as_str()
+                        && !s.trim().is_empty()
+                    {
+                        raw_sources.push(s.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for src in raw_sources {
+        for part in src.split([',', '，', ';', '；', '|', '\n', '\r', '\t', ' ']) {
+            let p = part.trim();
+            if !p.is_empty() {
+                out.push(p.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn wecom_sender_allowed(app: &WeChatWorkAppNotificationConfig, from_user: &str) -> bool {
+    let sender = from_user.trim();
+    if sender.is_empty() {
+        return false;
+    }
+    let allowed = wecom_allowed_users(app);
+    if allowed.is_empty() {
+        return false;
+    }
+    allowed
+        .iter()
+        .any(|u| u == "*" || u.eq_ignore_ascii_case("@all") || u.eq_ignore_ascii_case(sender))
+}
+
+fn wecom_dedupe_key(msg: &WeComInboundMessage) -> String {
+    let mid = msg.msg_id.trim();
+    if !mid.is_empty() {
+        mid.to_owned()
+    } else {
+        format!(
+            "{}:{}:{}:{}",
+            msg.from_user_name.trim(),
+            msg.create_time,
+            msg.event.trim(),
+            msg.event_key.trim()
+        )
+    }
+}
+
+fn build_wecom_menu_payload() -> Value {
+    let btn = |name: &str, key: &str| {
+        json!({
+            "type": "click",
+            "name": name,
+            "key": key,
+        })
+    };
+    json!({
+        "button": [
+            {
+                "name": "资源",
+                "sub_button": [
+                    btn("搜索资源", "hexgate_search"),
+                    btn("转存115", "hexgate_transfer"),
+                    btn("我的订阅", "hexgate_subscriptions"),
+                ]
+            },
+            {
+                "name": "管理",
+                "sub_button": [
+                    btn("系统状态", "hexgate_status"),
+                    btn("任务状态", "hexgate_tasks"),
+                    btn("最近错误", "hexgate_errors"),
+                ]
+            },
+            {
+                "name": "Hexgate",
+                "sub_button": [
+                    btn("打开面板", "hexgate_panel"),
+                    btn("用户管理", "hexgate_users"),
+                    btn("邀请码", "hexgate_invites"),
+                    btn("使用帮助", "hexgate_help"),
+                ]
+            }
+        ]
+    })
+}
+
+fn wecom_menu_app_key(index: usize, app: &WeChatWorkAppNotificationConfig) -> String {
+    let corp_id = app.corp_id.trim();
+    let agent_id = app.agent_id.trim();
+    if !corp_id.is_empty() || !agent_id.is_empty() {
+        format!("{corp_id}\0{agent_id}")
+    } else {
+        format!("idx:{index}")
+    }
+}
+
+fn wecom_menu_app_fingerprint(app: &WeChatWorkAppNotificationConfig) -> String {
+    let joined = [
+        app.corp_id.trim(),
+        app.agent_id.trim(),
+        app.secret.trim(),
+        app.proxy_url.trim(),
+        app.token.trim(),
+        app.encoding_aes_key.trim(),
+    ]
+    .join("\0");
+    hex::encode(Sha256::digest(joined.as_bytes()))
+}
+
+fn wecom_apps_changed(old_cfg: &HexgateConfig, new_cfg: &HexgateConfig) -> bool {
+    type NormalizedWecomApp = (bool, String, String, String, String, String, String, String);
+    let normalize = |cfg: &HexgateConfig| -> Vec<NormalizedWecomApp> {
+        cfg.notification
+            .wechat_work_apps
+            .iter()
+            .map(|a| {
+                (
+                    a.enabled,
+                    a.corp_id.trim().to_owned(),
+                    a.agent_id.trim().to_owned(),
+                    a.secret.trim().to_owned(),
+                    a.proxy_url.trim().to_owned(),
+                    a.token.trim().to_owned(),
+                    a.encoding_aes_key.trim().to_owned(),
+                    a.admin_users.trim().to_owned(),
+                )
+            })
+            .collect()
+    };
+    normalize(old_cfg) != normalize(new_cfg)
+}
+
+fn wecom_api_base(app: &WeChatWorkAppNotificationConfig) -> String {
+    let base = app.proxy_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        DEFAULT_WECOM_API_BASE.to_owned()
+    } else {
+        base.to_owned()
+    }
+}
+
+async fn sync_wecom_menu_for_app(
+    state: &AppState,
+    app: &WeChatWorkAppNotificationConfig,
+) -> Result<(), String> {
+    let corp_id = app.corp_id.trim();
+    let secret = app.secret.trim();
+    let agent_id = app.agent_id.trim();
+    if corp_id.is_empty() || secret.is_empty() || agent_id.is_empty() {
+        return Err("企业微信应用企业ID、Secret 或 AgentId 未配置".into());
+    }
+    let token = state
+        .services
+        .notifications
+        .get_wechat_work_access_token(app)
+        .await
+        .map_err(|e| e.to_string())?;
+    let base = wecom_api_base(app);
+    let query = format!(
+        "access_token={}&agentid={}",
+        urlencoding::encode(&token),
+        urlencoding::encode(agent_id)
+    );
+
+    // Match Go `ReplaceWeChatWorkAppMenu`: delete existing menu first, then create fresh menu.
+    let del_url = format!("{base}/cgi-bin/menu/delete?{query}");
+    let del_resp = state
+        .proxy_http
+        .get(&del_url)
+        .header("User-Agent", "Hexgate")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("删除企业微信应用菜单失败: {e}"))?;
+    let del_status = del_resp.status();
+    let del_body: Value = del_resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "errcode": 0 }));
+    if !del_status.is_success() {
+        return Err(format!("删除企业微信应用菜单 HTTP {}", del_status.as_u16()));
+    }
+    let del_code = del_body.get("errcode").and_then(Value::as_i64).unwrap_or(0);
+    // errcode 46003 = menu data not exist (safe to continue to create)
+    if del_code != 0 && del_code != 46003 {
+        let errmsg = del_body
+            .get("errmsg")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return Err(format!("删除企业微信应用菜单失败 ({del_code}): {errmsg}"));
+    }
+
+    let create_url = format!("{base}/cgi-bin/menu/create?{query}");
+    let menu = build_wecom_menu_payload();
+    let create_resp = state
+        .proxy_http
+        .post(&create_url)
+        .header("User-Agent", "Hexgate")
+        .timeout(Duration::from_secs(15))
+        .json(&menu)
+        .send()
+        .await
+        .map_err(|e| format!("创建企业微信应用菜单失败: {e}"))?;
+    let create_status = create_resp.status();
+    let create_body: Value = create_resp
+        .json()
+        .await
+        .map_err(|e| format!("解析企业微信创建菜单响应失败: {e}"))?;
+    if !create_status.is_success() {
+        return Err(format!(
+            "创建企业微信应用菜单 HTTP {}",
+            create_status.as_u16()
+        ));
+    }
+    let create_code = create_body
+        .get("errcode")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if create_code != 0 {
+        let errmsg = create_body
+            .get("errmsg")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return Err(format!(
+            "创建企业微信应用菜单失败 ({create_code}): {errmsg}"
+        ));
+    }
+    Ok(())
+}
+
+async fn sync_wecom_menus(state: &AppState, cfg: &HexgateConfig, force: bool) -> Value {
+    let cache = WECOM_MENU_SYNCED_HASH.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut pending: Vec<(usize, WeChatWorkAppNotificationConfig, String, String)> = Vec::new();
+    let mut active_keys = HashSet::new();
+    let mut seen_pending = HashSet::new();
+
+    if let Ok(mut guard) = cache.lock() {
+        for (idx, app) in cfg.notification.wechat_work_apps.iter().enumerate() {
+            if !app.enabled
+                || app.corp_id.trim().is_empty()
+                || app.secret.trim().is_empty()
+                || app.agent_id.trim().is_empty()
+            {
+                continue;
+            }
+            let key = wecom_menu_app_key(idx, app);
+            active_keys.insert(key.clone());
+            let fp = wecom_menu_app_fingerprint(app);
+            if !force && guard.get(&key).is_some_and(|prev| prev == &fp) {
+                continue;
+            }
+            if !seen_pending.insert(key.clone()) {
+                continue;
+            }
+            pending.push((idx, app.clone(), key, fp));
+        }
+        guard.retain(|k, _| active_keys.contains(k));
+    }
+
+    let mut synced = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::with_capacity(pending.len());
+
+    for (idx, app, key, fp) in pending {
+        let app_name = if app.name.trim().is_empty() {
+            format!("应用 #{}", idx + 1)
+        } else {
+            app.name.trim().to_owned()
+        };
+        match sync_wecom_menu_for_app(state, &app).await {
+            Ok(()) => {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(key, fp);
+                }
+                synced += 1;
+                state.emit_system_log(
+                    "info",
+                    "wechatwork",
+                    format!("已同步企业微信应用「{app_name}」自定义菜单"),
+                    Some(json!({ "action": "wecom.menu_synced", "app_name": app_name })),
+                );
+                results.push(json!({
+                    "index": idx,
+                    "name": app_name,
+                    "ok": true,
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                state.emit_system_log(
+                    "warn",
+                    "wechatwork",
+                    format!("同步企业微信应用「{app_name}」自定义菜单失败: {err}"),
+                    Some(json!({
+                        "action": "wecom.menu_sync_failed",
+                        "app_name": app_name,
+                        "error": err,
+                    })),
+                );
+                results.push(json!({
+                    "index": idx,
+                    "name": app_name,
+                    "ok": false,
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    json!({
+        "ok": failed == 0,
+        "synced": synced,
+        "failed": failed,
+        "results": results,
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct SyncWeComMenuReq {
+    #[serde(default)]
+    index: Option<usize>,
+}
+
+async fn sync_wecom_menu_handler(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    body: Option<Json<SyncWeComMenuReq>>,
+) -> Response {
+    let cfg = state.config_snapshot();
+    if let Some(Json(req)) = body
+        && let Some(idx) = req.index
+    {
+        let Some(app) = cfg.notification.wechat_work_apps.get(idx) else {
+            return api_err(StatusCode::NOT_FOUND, "指定的企业微信应用不存在");
+        };
+        return match sync_wecom_menu_for_app(&state, app).await {
+            Ok(()) => {
+                let cache = WECOM_MENU_SYNCED_HASH.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(
+                        wecom_menu_app_key(idx, app),
+                        wecom_menu_app_fingerprint(app),
+                    );
+                }
+                api_ok(json!({
+                    "ok": true,
+                    "synced": 1,
+                    "failed": 0,
+                    "message": "企业微信自定义菜单已同步",
+                }))
+            }
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+
+    let enabled_count = cfg
+        .notification
+        .wechat_work_apps
+        .iter()
+        .filter(|a| {
+            a.enabled
+                && !a.corp_id.trim().is_empty()
+                && !a.secret.trim().is_empty()
+                && !a.agent_id.trim().is_empty()
+        })
+        .count();
+    if enabled_count == 0 {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "没有已启用且配置完整的企业微信应用（需配置 CorpID / AgentID / Secret）",
+        );
+    }
+
+    let report = sync_wecom_menus(&state, &cfg, true).await;
+    if report["failed"].as_u64().unwrap_or(0) > 0 && report["synced"].as_u64().unwrap_or(0) == 0 {
+        return (StatusCode::BAD_GATEWAY, Json(report)).into_response();
+    }
+    api_ok(report)
+}
+
+fn wecom_help_text() -> String {
+    [
+        "发送 115 分享链接 / 磁力 / ed2k：直接转存或离线并入库",
+        "发送「搜 片名」或「search 片名」：跨源快速检索",
+        "发送「状态」/「status」：查看系统状态与资源概况",
+        "发送「订阅」/「sub」：查看订阅列表（「sub run」立即巡检）",
+        "发送「strm」/「整理」：立即触发 STRM 同步或媒体整理",
+        "发送「115」/「账号」/「预算」：查看 115 账号与配额健康",
+        "发送「任务」/「错误」/「回收」/「帮助」：运维快捷查询",
+    ]
+    .join("\n")
+}
+
+fn trim_wecom_prefix<'a>(content: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let trimmed = content.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for p in prefixes {
+        let p_low = p.to_ascii_lowercase();
+        if lower.starts_with(&p_low) {
+            let rest = trimmed[p.len()..].trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
+}
+
+async fn wecom_status_summary(state: &AppState, cfg: &HexgateConfig) -> String {
+    let tele = state.telemetry.sample();
+    let pool = state.pool115.stats();
+    let drivers_count = state.drivers.list().len();
+    let active_sessions = state.services.monitor.active_session_snapshots().len();
+    let emby_configured = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+    let configured = pool.active_accounts > 0 || drivers_count > 0;
+    let proxy_label = if is_native_playback_proxy_enabled(cfg) {
+        "运行中 (Native Axum)"
+    } else {
+        "已停用"
+    };
+    format!(
+        "Hexgate：{}\n302 代理：{}\nEmby：{}\n115 活跃账号：{} 个 | 存储驱动：{} 个\n正在播放：{} 路\nCPU：{:.1}% | 内存：{}/{} MB",
+        if configured { "正常" } else { "未就绪" },
+        proxy_label,
+        if emby_configured { "已配置" } else { "未配置" },
+        pool.active_accounts,
+        drivers_count,
+        active_sessions,
+        tele.cpu_percent,
+        tele.memory_used_mb,
+        tele.memory_total_mb,
+    )
+}
+
+async fn wecom_115_accounts_summary(state: &AppState, cfg: &HexgateConfig) -> String {
+    let debug_snap = state.pool115.debug_snapshot();
+    let budgets = state.budgets.list_snapshots();
+    let mut lines = Vec::new();
+
+    if let Some(accounts) = debug_snap.get("accounts").and_then(Value::as_array) {
+        for acct in accounts {
+            let name = acct
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("未命名");
+            let is_guest = acct
+                .get("is_guest")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let avail = acct
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reason = acct
+                .get("disabled_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let role = if is_guest { "访客" } else { "主账号" };
+            let st = if avail {
+                "正常".to_owned()
+            } else if !reason.is_empty() {
+                format!("停用({reason})")
+            } else {
+                "停用".to_owned()
+            };
+            lines.push(format!("[{role}] {name}：{st}"));
+        }
+    }
+
+    for b in budgets.iter().take(8) {
+        let st = if b.background_blocked {
+            "后台让路/冷却"
+        } else {
+            "正常"
+        };
+        if b.daily_budget > 0 {
+            lines.push(format!(
+                "配额 {}：{}/{}（后台上限 {}）| {}",
+                b.account_name, b.used, b.daily_budget, b.background_limit, st
+            ));
+        } else {
+            lines.push(format!("配额 {}：已用 {}（不限）| {}", b.account_name, b.used, st));
+        }
+    }
+
+    if lines.is_empty() {
+        let disabled_cnt = cfg
+            .cookies
+            .main_cookies
+            .iter()
+            .filter(|c| !c.enabled && !c.cookie.trim().is_empty())
+            .count();
+        if disabled_cnt > 0 {
+            format!("当前无活跃 115 账号（有 {disabled_cnt} 个已停用配置）。")
+        } else {
+            "当前未配置可用的 115 账号。".to_owned()
+        }
+    } else {
+        lines.join("\n")
+    }
+}
+
+async fn wecom_subscriptions_summary(state: &AppState) -> String {
+    let subs = match state.store.list_subscriptions().await {
+        Ok(list) => list,
+        Err(e) => return format!("查询订阅失败：{e}"),
+    };
+    if subs.is_empty() {
+        return "当前暂无资源订阅。\n发送「搜 片名」搜索资源，或「sub run」触发巡检。".to_owned();
+    }
+    let mut lines = Vec::new();
+    for sub in subs.iter().take(10) {
+        let title = state
+            .store
+            .get_media_item(sub.media_item_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| m.title)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("Media #{}", sub.media_item_id));
+        let st = match sub.status.as_str() {
+            "completed" => "收齐",
+            "paused" => "暂停",
+            _ => "追更",
+        };
+        lines.push(format!(
+            "#{} [{}] {}",
+            sub.id,
+            st,
+            truncate_chars(&title, 24)
+        ));
+    }
+    lines.push("回复「sub run」或「追更」可立即触发订阅巡检。".to_owned());
+    lines.join("\n")
+}
+
+async fn wecom_tasks_summary(state: &AppState, cfg: &HexgateConfig) -> String {
+    let jobs = state
+        .scheduler_bridge()
+        .map(|b| b.list_jobs())
+        .unwrap_or_else(|| build_scheduled_tasks_summary(cfg));
+    if jobs.is_empty() {
+        return "暂无计划任务。".to_owned();
+    }
+    let lines: Vec<String> = jobs
+        .iter()
+        .take(8)
+        .map(|j| {
+            let name = j.get("name").and_then(Value::as_str).unwrap_or("未命名任务");
+            let enabled = j.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let next_at = j.get("next_at").and_then(Value::as_str).unwrap_or("-");
+            format!(
+                "{} [{}] · 下次 {}",
+                name,
+                if enabled { "启用" } else { "关闭" },
+                truncate_chars(next_at, 19)
+            )
+        })
+        .collect();
+    lines.join("\n")
+}
+
+async fn wecom_errors_summary(state: &AppState) -> String {
+    state.logs.flush().await;
+    let entries = state
+        .store
+        .query_system_logs(SystemLogQuery {
+            level: Some("error".into()),
+            limit: Some(5),
+            page: Some(1),
+            include_total: Some(false),
+            ..Default::default()
+        })
+        .await
+        .map(|p| p.entries)
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return "最近没有错误日志。".to_owned();
+    }
+    entries
+        .iter()
+        .map(|e| format!("{} {}", truncate_chars(&e.time, 16), truncate_chars(&e.message, 80)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn wecom_pending_deletions_summary(state: &AppState) -> String {
+    match state.store.list_pending_deletions(10).await {
+        Ok(items) if !items.is_empty() => items
+            .iter()
+            .map(|it| format!("#{} {}", it.id, truncate_chars(&it.remote_path, 40)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Ok(_) => "延迟回收站当前为空。".to_owned(),
+        Err(e) => format!("查询回收站失败：{e}"),
+    }
+}
+
+async fn wecom_trigger_scheduler_job(
+    state: &AppState,
+    job_id: &str,
+    label: &str,
+) -> (String, String) {
+    let Some(bridge) = state.scheduler_bridge() else {
+        return (
+            format!("{label}未就绪"),
+            "后台调度器尚未初始化，请稍后重试或在控制台手动触发。".to_owned(),
+        );
+    };
+    match bridge.trigger_job(job_id).await {
+        Ok(res) => {
+            let detail = res
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("已触发任务 {job_id}"));
+            (format!("已触发{label}"), detail)
+        }
+        Err(e) => (format!("触发{label}失败"), e.to_string()),
+    }
+}
+
+async fn wecom_quick_search(state: &AppState, keyword: &str) -> (String, String) {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return ("使用帮助".into(), wecom_help_text());
+    }
+    let query = SearchQuery {
+        keyword: kw.to_owned(),
+        ..Default::default()
+    };
+    let hits = search_active_sources_parallel(state, &query, 8).await;
+    if !hits.is_empty() {
+        let mut lines = Vec::with_capacity(hits.len() + 1);
+        for (i, h) in hits.iter().enumerate() {
+            let size_part = if h.size.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", h.size)
+            };
+            let share_hint = if !h.share_code.is_empty() {
+                format!(" [115:{}]", h.share_code)
+            } else {
+                format!(" [{}]", h.kind)
+            };
+            lines.push(format!(
+                "{}. [{}]{} {}{}",
+                i + 1,
+                h.source,
+                share_hint,
+                truncate_chars(&h.title, 42),
+                size_part
+            ));
+        }
+        lines.push("提示：直接发送 115 分享链接或磁力/ed2k 可一键转存入库。".to_owned());
+        return (format!("搜索结果：{kw}"), lines.join("\n"));
+    }
+
+    // TMDB fallback matching Go `handleWeChatWorkSearchOrHelp`
+    if let Some(tmdb) = state.shared_tmdb_client() {
+        let mut tmdb_hits = tmdb.search_options("movie", kw, None).await.unwrap_or_default();
+        if tmdb_hits.is_empty() {
+            tmdb_hits = tmdb.search_options("tv", kw, None).await.unwrap_or_default();
+        }
+        if !tmdb_hits.is_empty() {
+            let lines: Vec<String> = tmdb_hits
+                .iter()
+                .take(5)
+                .map(|m| {
+                    let kind = if m.media_type == "tv" { "剧集" } else { "电影" };
+                    let year_str = m.year.map(|y| format!(" ({y})")).unwrap_or_default();
+                    format!("[{kind}] {}{} | TMDB:{}", m.title, year_str, m.tmdb_id)
+                })
+                .collect();
+            return (format!("TMDB 搜索：{kw}"), lines.join("\n"));
+        }
+    }
+
+    (
+        "搜索无结果".into(),
+        format!("未找到「{kw}」的可用资源。\n发送 115 分享链接或磁力/ed2k 可直接转存入库。"),
+    )
+}
+
+async fn dispatch_wecom_message(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    msg: &WeComInboundMessage,
+) -> Option<(String, String, String)> {
+    let msg_type = msg.msg_type.trim().to_ascii_lowercase();
+
+    if msg_type == "event" {
+        let ev = msg.event.trim().to_ascii_lowercase();
+        let key = msg.event_key.trim();
+        if ev != "click" && key.is_empty() {
+            return None;
+        }
+        let public_base = notification_public_base_url(cfg).unwrap_or_default();
+        let make_link = |title: &str, path: &str| -> (String, String, String) {
+            if public_base.is_empty() {
+                (
+                    title.to_owned(),
+                    "请先配置 system.public_host 或 system.host。".to_owned(),
+                    String::new(),
+                )
+            } else {
+                let full = format!("{public_base}{path}");
+                (title.to_owned(), full.clone(), full)
+            }
+        };
+        let reply = match key.to_ascii_lowercase().as_str() {
+            "hexgate_search" | "search" => (
+                "搜索资源".into(),
+                "请直接发送电影/剧集名称，或发送「搜 关键词」。".into(),
+                String::new(),
+            ),
+            "hexgate_transfer" | "transfer" => (
+                "转存115".into(),
+                "请直接发送 115 分享链接、磁力链接或 ed2k 链接。".into(),
+                String::new(),
+            ),
+            "hexgate_subscriptions" | "sub" | "subscriptions" => (
+                "我的订阅".into(),
+                wecom_subscriptions_summary(state).await,
+                String::new(),
+            ),
+            "hexgate_status" | "status" => (
+                "系统状态".into(),
+                wecom_status_summary(state, cfg).await,
+                String::new(),
+            ),
+            "hexgate_tasks" | "tasks" => (
+                "任务状态".into(),
+                wecom_tasks_summary(state, cfg).await,
+                String::new(),
+            ),
+            "hexgate_errors" | "errors" => (
+                "最近错误".into(),
+                wecom_errors_summary(state).await,
+                String::new(),
+            ),
+            "hexgate_panel" => make_link("Hexgate 面板", "/"),
+            "hexgate_users" => make_link("用户管理", "/monitor?section=management&tab=users"),
+            "hexgate_invites" => make_link("邀请码", "/monitor?section=management&tab=invites"),
+            "hexgate_strm" | "strm" => {
+                let (t, c) = wecom_trigger_scheduler_job(state, "strm:0", "STRM 同步").await;
+                (t, c, String::new())
+            }
+            "hexgate_organize" | "organize" => {
+                let (t, c) = wecom_trigger_scheduler_job(state, "organizer:0", "媒体整理").await;
+                (t, c, String::new())
+            }
+            _ => ("使用帮助".into(), wecom_help_text(), String::new()),
+        };
+        return Some(reply);
+    }
+
+    if msg_type != "text" {
+        return Some((
+            "暂不支持".into(),
+            "请发送 115 分享链接、磁力/ed2k 或命令关键词（发送「帮助」查看命令）。".into(),
+            String::new(),
+        ));
+    }
+
+    let content = msg.content.trim();
+    if content.is_empty() {
+        return None;
+    }
+
+    // 1. Direct 115 share link, magnet, or ed2k -> automatic transfer/offline + MediaPipelineJob
+    let inspected = inspect_resource_links(content);
+    if !inspected.is_empty() {
+        return match execute_unified_transfer(
+            state,
+            UnifiedTransferInput {
+                link: content.to_owned(),
+                origin: "wechatwork".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            Ok(res) => {
+                let save_path = res
+                    .get("save_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_TRANSFER_INBOX_DIR);
+                let job_id = res
+                    .get("pipeline_job_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let kind = res.get("kind").and_then(Value::as_str).unwrap_or("link");
+                Some((
+                    "转存/离线已受理".into(),
+                    format!("类型：{kind}\n保存目录：{save_path}\n媒体流水线：#{job_id}"),
+                    String::new(),
+                ))
+            }
+            Err((_, err)) => Some(("转存失败".into(), err, String::new())),
+        };
+    }
+
+    let lower = content.to_ascii_lowercase();
+    match lower.as_str() {
+        "帮助" | "help" => return Some(("使用帮助".into(), wecom_help_text(), String::new())),
+        "状态" | "status" => {
+            return Some((
+                "系统状态".into(),
+                wecom_status_summary(state, cfg).await,
+                String::new(),
+            ));
+        }
+        "任务" | "tasks" => {
+            return Some((
+                "任务状态".into(),
+                wecom_tasks_summary(state, cfg).await,
+                String::new(),
+            ));
+        }
+        "错误" | "errors" => {
+            return Some((
+                "最近错误".into(),
+                wecom_errors_summary(state).await,
+                String::new(),
+            ));
+        }
+        "115" | "账号" | "预算" | "budget" => {
+            return Some((
+                "115 账号与配额".into(),
+                wecom_115_accounts_summary(state, cfg).await,
+                String::new(),
+            ));
+        }
+        "回收" | "待删除" | "deletions" => {
+            return Some((
+                "延迟回收站".into(),
+                wecom_pending_deletions_summary(state).await,
+                String::new(),
+            ));
+        }
+        "订阅" | "sub" | "subs" | "subscriptions" => {
+            return Some((
+                "我的订阅".into(),
+                wecom_subscriptions_summary(state).await,
+                String::new(),
+            ));
+        }
+        "追更" | "sub run" | "订阅 触发" | "触发订阅" => {
+            let (t, c) =
+                wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
+            return Some((t, c, String::new()));
+        }
+        "strm" => {
+            let (t, c) = wecom_trigger_scheduler_job(state, "strm:0", "STRM 同步").await;
+            return Some((t, c, String::new()));
+        }
+        "整理" | "organize" => {
+            let (t, c) = wecom_trigger_scheduler_job(state, "organizer:0", "媒体整理").await;
+            return Some((t, c, String::new()));
+        }
+        _ => {}
+    }
+
+    if let Some(arg) = trim_wecom_prefix(content, &["strm "]) {
+        let idx = arg.parse::<usize>().unwrap_or(0);
+        let (t, c) =
+            wecom_trigger_scheduler_job(state, &format!("strm:{idx}"), "STRM 同步").await;
+        return Some((t, c, String::new()));
+    }
+
+    if let Some(arg) = trim_wecom_prefix(content, &["整理 ", "organize "]) {
+        let idx = arg.parse::<usize>().unwrap_or(0);
+        let (t, c) =
+            wecom_trigger_scheduler_job(state, &format!("organizer:{idx}"), "媒体整理").await;
+        return Some((t, c, String::new()));
+    }
+
+    if let Some(arg) = trim_wecom_prefix(content, &["订阅 ", "sub ", "追更 ", "搜源 "]) {
+        let low_arg = arg.to_ascii_lowercase();
+        if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检")
+            || arg.parse::<i64>().is_ok()
+        {
+            let (t, c) =
+                wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
+            return Some((t, c, String::new()));
+        }
+        let (t, c) = wecom_quick_search(state, arg).await;
+        return Some((t, c, String::new()));
+    }
+
+    if let Some(kw) = trim_wecom_prefix(content, &["搜 ", "搜索 ", "search "]) {
+        let (t, c) = wecom_quick_search(state, kw).await;
+        return Some((t, c, String::new()));
+    }
+
+    // Default: search across active sources / TMDB, falling back to help when unconfigured
+    if !state.sources.is_empty() || state.shared_tmdb_client().is_some() {
+        let (t, c) = wecom_quick_search(state, content).await;
+        Some((t, c, String::new()))
+    } else {
+        Some(("使用帮助".into(), wecom_help_text(), String::new()))
+    }
+}
+
+async fn handle_wecom_interaction(
+    state: AppState,
+    app: WeChatWorkAppNotificationConfig,
+    plain_xml: String,
+) {
+    let app_name = if app.name.trim().is_empty() {
+        "未命名".to_owned()
+    } else {
+        app.name.trim().to_owned()
+    };
+
+    let msg = match parse_wecom_xml(&plain_xml) {
+        Ok(m) => m,
+        Err(err) => {
+            state.emit_system_log(
+                "warn",
+                "wechatwork",
+                format!("解析企业微信应用「{app_name}」回调 XML 失败: {err}"),
+                Some(json!({ "action": "wecom.parse_failed", "app_name": app_name })),
+            );
+            return;
+        }
+    };
+
+    if !wecom_sender_allowed(&app, &msg.from_user_name) {
+        state.emit_system_log(
+            "warn",
+            "wechatwork",
+            format!(
+                "已拒绝未授权企业微信用户「{}」向应用「{app_name}」发起交互",
+                if msg.from_user_name.is_empty() {
+                    "空"
+                } else {
+                    &msg.from_user_name
+                }
+            ),
+            Some(json!({
+                "action": "wecom.unauthorized",
+                "app_name": app_name,
+                "from_user": msg.from_user_name,
+            })),
+        );
+        return;
+    }
+
+    let dedupe_key = wecom_dedupe_key(&msg);
+    if state.check_and_mark_wecom_msg_dedupe(&dedupe_key) {
+        return;
+    }
+
+    let cfg = state.config_snapshot();
+    let Some((title, content, link)) = dispatch_wecom_message(&state, &cfg, &msg).await else {
+        return;
+    };
+
+    let reply = RichNotificationMessage {
+        title: title.clone(),
+        content,
+        image: String::new(),
+        icon: String::new(),
+        link,
+    };
+    if let Err(err) = state
+        .services
+        .notifications
+        .send_wechat_work_app_to(&app, &msg.from_user_name, &reply)
+        .await
+    {
+        state.emit_system_log(
+            "warn",
+            "wechatwork",
+            format!(
+                "回复企业微信用户「{}」消息失败（标题：{title}）: {err}",
+                msg.from_user_name
+            ),
+            Some(json!({
+                "action": "wecom.reply_failed",
+                "app_name": app_name,
+                "from_user": msg.from_user_name,
+                "title": title,
+            })),
+        );
+    }
+}
+
 fn load_wecom_app(
     state: &AppState,
     index: usize,
-) -> Result<hexgate_core::config::WeChatWorkAppNotificationConfig, Response> {
+) -> Result<WeChatWorkAppNotificationConfig, Response> {
     let cfg = state.config.read();
     let Some(app) = cfg.notification.wechat_work_apps.get(index).cloned() else {
         return Err((StatusCode::NOT_FOUND, "wechat work app not found").into_response());
@@ -2719,6 +5566,11 @@ async fn wechatwork_callback_post(
                     "bytes": plain.len(),
                 })),
             );
+            // Promptly ACK within WeCom's 5s timeout and execute bidirectional command + reply asynchronously.
+            let state_bg = state.clone();
+            tokio::spawn(async move {
+                handle_wecom_interaction(state_bg, app, plain).await;
+            });
             (StatusCode::OK, "success").into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -2726,13 +5578,21 @@ async fn wechatwork_callback_post(
 }
 
 // =============================================================================
-// Shortcuts (Search / Share Transfer / Token Rotate & Revoke)
+// iOS Shortcuts (Search / Unified Transfer / Config-Only Token Lifecycle)
 // =============================================================================
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ShortcutSearchQuery {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default, rename = "type")]
+    media_type: String,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    limit: Option<usize>,
     #[serde(default)]
     token: String,
 }
@@ -2788,29 +5648,102 @@ async fn shortcut_search(
     if let Err(resp) = verify_shortcut_token(&state, &headers, &q.token) {
         return resp;
     }
-    let query = SearchQuery {
-        keyword: q.q,
+    let keyword = if !q.q.trim().is_empty() {
+        q.q.trim().to_owned()
+    } else {
+        q.query.trim().to_owned()
+    };
+    if keyword.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少搜索关键词 q");
+    }
+
+    let media_type = if q.media_type.trim().eq_ignore_ascii_case("tv") {
+        "tv".to_owned()
+    } else {
+        "movie".to_owned()
+    };
+    let limit = q.limit.unwrap_or(20).clamp(1, 50);
+
+    let search_query = SearchQuery {
+        keyword: keyword.clone(),
+        media_type: media_type.clone(),
         ..Default::default()
     };
-    let mut results = Vec::new();
-    let sources: Vec<_> = state.sources.iter().map(|e| e.value().clone()).collect();
-    for src in sources {
-        if let Ok(items) = src.search(&query).await {
-            results.extend(items);
-        }
-    }
-    api_ok(json!({ "count": results.len(), "items": results }))
+    let compact_items = search_active_sources_parallel(&state, &search_query, limit).await;
+    let items_json: Vec<Value> = compact_items.iter().map(CompactSearchResult::to_json).collect();
+
+    // Optional TMDB enrichment matching Go `shortcut.go` when TMDB key is configured
+    let tmdb_results: Vec<Value> = if items_json.is_empty()
+        && let Some(tmdb) = state.shared_tmdb_client()
+    {
+        tmdb.search_options(&media_type, &keyword, q.year)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .take(8)
+            .map(|m| {
+                json!({
+                    "tmdb_id": m.tmdb_id,
+                    "title": m.title,
+                    "original_title": m.original_title,
+                    "year": m.year,
+                    "media_type": m.media_type,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let results_out = if !items_json.is_empty() {
+        items_json.clone()
+    } else {
+        tmdb_results.clone()
+    };
+
+    api_ok(json!({
+        "query": keyword,
+        "count": items_json.len(),
+        "items": items_json,
+        "results": results_out,
+        "tmdb_results": tmdb_results,
+    }))
 }
 
-#[derive(Deserialize)]
-struct ShareTransferReq {
-    #[serde(default)]
+#[derive(Deserialize, Default)]
+struct ShortcutTransferReq {
+    #[serde(default, alias = "storage_id", alias = "driver_name")]
     storage: String,
+    #[serde(default, alias = "url", alias = "share_url")]
+    link: String,
+    #[serde(default)]
     share_code: String,
     #[serde(default)]
+    payload_token: String,
+    #[serde(default, alias = "pwd", alias = "password")]
     receive_code: String,
-    #[serde(default)]
+    #[serde(default, alias = "save_path")]
     target_dir: String,
+    #[serde(default)]
+    downloader_id: String,
+    #[serde(default)]
+    file_ids: Vec<String>,
+    #[serde(default)]
+    tmdb_id: i64,
+    #[serde(default)]
+    media_type: String,
+    #[serde(default, alias = "title")]
+    canonical_title: String,
+    #[serde(default, alias = "media_year")]
+    year: i64,
+    #[serde(default, alias = "season")]
+    season_number: Option<i64>,
+    #[serde(default)]
+    auto_organize: Option<bool>,
+    #[serde(default)]
+    auto_generate_strm: Option<bool>,
+    #[serde(default)]
+    origin: String,
     #[serde(default)]
     token: String,
 }
@@ -2818,25 +5751,63 @@ struct ShareTransferReq {
 async fn shortcut_transfer(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<ShareTransferReq>,
+    Json(req): Json<ShortcutTransferReq>,
 ) -> Response {
     if let Err(resp) = verify_shortcut_token(&state, &headers, &req.token) {
         return resp;
     }
-    match state
-        .services
-        .filemanager
-        .share_transfer(
-            &req.storage,
-            &req.share_code,
-            &req.receive_code,
-            &req.target_dir,
-        )
-        .await
+    let effective_link = if !req.link.trim().is_empty() {
+        req.link
+    } else {
+        req.share_code
+    };
+    let origin = if req.origin.trim().is_empty() {
+        "shortcut".to_owned()
+    } else {
+        req.origin
+    };
+    match execute_unified_transfer(
+        &state,
+        UnifiedTransferInput {
+            link: effective_link,
+            payload_token: req.payload_token,
+            receive_code: req.receive_code,
+            storage: req.storage,
+            target_dir: req.target_dir,
+            downloader_id: req.downloader_id,
+            file_ids: req.file_ids,
+            tmdb_id: req.tmdb_id,
+            media_type: req.media_type,
+            canonical_title: req.canonical_title,
+            year: req.year,
+            season_number: req.season_number,
+            auto_organize: req.auto_organize,
+            auto_generate_strm: req.auto_generate_strm,
+            origin,
+        },
+    )
+    .await
     {
-        Ok(()) => api_ok(json!({ "ok": true })),
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        Ok(payload) => api_ok(payload),
+        Err((status, msg)) => api_err(status, msg),
     }
+}
+
+async fn get_shortcut_token_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    // Strictly read from config.yaml (`system.shortcut_token`) — never fall back to SQLite.
+    let tok = state.config.read().system.shortcut_token.trim().to_owned();
+    let configured = !tok.is_empty();
+    let preview = if tok.len() > 8 {
+        format!("{}****{}", &tok[..4], &tok[tok.len() - 4..])
+    } else if configured {
+        MASKED_SECRET_SENTINEL.to_owned()
+    } else {
+        String::new()
+    };
+    api_ok(json!({
+        "configured": configured,
+        "masked": preview,
+    }))
 }
 
 async fn rotate_shortcut_token(_auth: AdminAuth, State(state): State<AppState>) -> Response {
@@ -3454,5 +6425,1029 @@ mod tests {
 
         assert_eq!(overview["scheduled_tasks"][0]["id"], 42);
         assert_eq!(overview["scheduled_tasks"][0]["name"], "Live STRM Job");
+    }
+
+    #[tokio::test]
+    async fn dashboard_real_telemetry_live_warnings_and_enriched_sessions() {
+        let (_dir, state, app, tok) = setup_app().await;
+
+        // Seed a disabled 115 account & 20 pending deletions to trigger real live warnings
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.cookies.main_cookies.push(CookieAccount {
+                name: "main-disabled".into(),
+                cookie: "UID=555_A1_xyz; CID=c; SEID=s".into(),
+                enabled: false,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+        }
+        for i in 0..20 {
+            state
+                .store
+                .enqueue_pending_deletion(&hexgate_db::PendingDeletionRow {
+                    id: 0,
+                    source: "emby_delete".into(),
+                    driver_name: "115".into(),
+                    remote_file_id: format!("fid-{i}"),
+                    remote_path: format!("/Movies/old-{i}.mkv"),
+                    local_path: String::new(),
+                    size_bytes: 1024,
+                    reason: "emby_delete".into(),
+                    status: "pending".into(),
+                    purge_after: "2099-01-01T00:00:00Z".into(),
+                    error_message: String::new(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // Seed emby_source_cache + active session without prefilled location/driver/progress
+        state.emby_source_cache.insert(
+            "item-enrich".into(),
+            (
+                "pc:115-main:pc_demo_1".into(),
+                Instant::now() + Duration::from_secs(300),
+            ),
+        );
+        state
+            .services
+            .monitor
+            .record_playback(
+                ActivePlaybackSession {
+                    session_id: "sess-enrich-1".into(),
+                    user_id: "u-enrich".into(),
+                    user_name: "Trinity".into(),
+                    item_id: "item-enrich".into(),
+                    item_name: "Inception".into(),
+                    client_ip: "192.168.1.50".into(),
+                    device_name: "Apple TV".into(),
+                    client_name: "Infuse".into(),
+                    position_ticks: 5_000_000,
+                    runtime_ticks: 20_000_000,
+                    progress: 0.0,
+                    ..Default::default()
+                },
+                5,
+            )
+            .await
+            .unwrap();
+
+        // 1. Full overview includes real telemetry, honest native proxy status, warnings, enriched sessions & built-in jobs
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/dashboard/overview",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let overview: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(overview["status"]["proxy_mode"], "native_axum");
+        assert_eq!(overview["status"]["caddy"], "running");
+        assert_eq!(overview["status"]["native_proxy"], "native");
+        assert!(overview["system_stats"]["cpu"]["cores"].as_u64().unwrap() >= 1);
+        assert!(overview["system_stats"]["telemetry"]["goroutines_or_tasks"].as_u64().unwrap() >= 1);
+        assert!(overview["system_stats"]["network"].get("rx_bytes_per_sec").is_some());
+        assert!(overview["system_stats"]["network"].get("tx_bytes_per_sec").is_some());
+
+        let warnings: Vec<String> = overview["status"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        assert!(!warnings.is_empty(), "warnings must not be hardcoded empty");
+        assert!(
+            warnings.iter().any(|w| w.contains("main-disabled")),
+            "expected disabled 115 account warning in {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("延迟回收站") && w.contains("20")),
+            "expected high pending deletions warning in {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("Emby")),
+            "expected missing Emby config warning in {warnings:?}"
+        );
+
+        let sess = &overview["emby_monitor"]["sessions"][0];
+        assert_eq!(sess["session_id"], "sess-enrich-1");
+        assert_eq!(sess["location"], "内网/本地");
+        assert_eq!(sess["driver"], "115-main");
+        assert_eq!(sess["progress"], 25.0);
+        assert_eq!(sess["progress_percent"], 25.0);
+
+        // Built-in scheduled jobs present even without SchedulerBridge
+        let job_ids: Vec<&str> = overview["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|j| j.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(job_ids.contains(&"db_cleanup"));
+        assert!(job_ids.contains(&"115_signin"));
+        assert!(job_ids.contains(&"subscription_sweep"));
+
+        // 2. Dedicated /api/dashboard/system and /api/system/status endpoints
+        let (st, _, sys_bytes) =
+            send_req(&app, "GET", "/api/dashboard/system", Some(&tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let sys_json: Value = serde_json::from_slice(&sys_bytes).unwrap();
+        assert!(sys_json["system_stats"]["telemetry"].is_object());
+
+        let (st, _, status_bytes) =
+            send_req(&app, "GET", "/api/system/status", Some(&tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_json["proxy_mode"], "native_axum");
+        assert!(!status_json["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn debug_115_toggles_real_p115_flag_persists_sqlite_and_manages_trace_ring() {
+        static DEBUG_TEST_SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        let _lock = DEBUG_TEST_SERIAL
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let (_dir, state, app, tok) = setup_app().await;
+        clear_debug_115_events();
+        set_debug_115_enabled(false);
+
+        // Enable via POST /api/debug/115
+        let (st, _, bytes) = send_req(
+            &app,
+            "POST",
+            "/api/debug/115",
+            Some(&tok),
+            &[],
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp["enabled"], true);
+        assert!(is_debug_115_enabled());
+        assert_eq!(
+            state
+                .store
+                .get_internal_state_json("debug_115_enabled")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+
+        // Record a trace event through hexgate_p115 and verify GET /api/debug/115 returns it sanitized
+        hexgate_p115::record_debug_115_event(hexgate_p115::Debug115Event::new(
+            "sdk",
+            "main1",
+            "GET",
+            "https://webapi.115.com/files?cid=0&access_token=SUPERSECRET",
+            200,
+            18,
+            true,
+            "UID=999_A1_1; ok",
+        ));
+
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/debug/115?limit=10",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let got: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(got["enabled"], true);
+        let events = got["events"].as_array().unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events[0]["account"], "main1");
+        assert!(!events[0]["endpoint"].as_str().unwrap().contains("SUPERSECRET"));
+        assert!(!events[0]["detail"].as_str().unwrap().contains("999_A1_1"));
+
+        // Clear via POST /api/debug/115/clear
+        let (st, _, bytes) = send_req(
+            &app,
+            "POST",
+            "/api/debug/115/clear",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let cleared: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cleared["cleared"], true);
+        assert!(list_debug_115_events(10).is_empty());
+
+        // Disable & verify persistence
+        let (st, _, bytes) = send_req(
+            &app,
+            "POST",
+            "/api/debug/115",
+            Some(&tok),
+            &[],
+            Some(json!({ "enabled": false, "clear": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let off: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(off["enabled"], false);
+        assert!(!is_debug_115_enabled());
+        assert_eq!(
+            state
+                .store
+                .get_internal_state_json("debug_115_enabled")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("false")
+        );
+    }
+
+    #[tokio::test]
+    async fn system_host_rejects_untrusted_forwarded_headers_and_honors_trusted_proxy() {
+        let (_dir, state, app, tok) = setup_app().await;
+
+        // 1. Without ConnectInfo / trusted_proxies, X-Forwarded-Host & X-Forwarded-Proto MUST be ignored
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/system/host",
+            Some(&tok),
+            &[
+                ("host", "127.0.0.1:2084"),
+                ("x-forwarded-host", "evil.attacker.example"),
+                ("x-forwarded-proto", "https"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let untrusted_resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(untrusted_resp["trusted_proxy"], false);
+        assert_eq!(untrusted_resp["request_host"], "");
+        assert_eq!(untrusted_resp["proto"], "http");
+        assert_ne!(untrusted_resp["host"], "evil.attacker.example");
+        if let Some(detected) = untrusted_resp["detected_host"].as_str()
+            && !detected.is_empty()
+        {
+            let ip: IpAddr = detected.parse().unwrap();
+            assert!(!ip.is_loopback() && !ip.is_unspecified());
+            assert_eq!(untrusted_resp["host"], detected);
+        }
+
+        // 2. Configure trusted_proxies = ["10.0.0.0/8"] and test trusted vs untrusted peer SocketAddr
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.system.trusted_proxies = vec!["10.0.0.0/8".into()];
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        let mut trusted_req = Request::builder()
+            .method("GET")
+            .uri("/api/system/host")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::HOST, "127.0.0.1:2084")
+            .header("x-forwarded-host", "media.internal.example:8443")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        trusted_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 7], 51234))));
+        let resp = app.clone().oneshot(trusted_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let trusted_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(trusted_json["trusted_proxy"], true);
+        assert_eq!(trusted_json["request_host"], "media.internal.example");
+        assert_eq!(trusted_json["host"], "media.internal.example");
+        assert_eq!(trusted_json["proto"], "https");
+
+        // Untrusted external peer MUST still have X-Forwarded-Host rejected
+        let mut ext_req = Request::builder()
+            .method("GET")
+            .uri("/api/system/host")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::HOST, "127.0.0.1:2084")
+            .header("x-forwarded-host", "spoofed.evil.example")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        ext_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 9], 51234))));
+        let resp2 = app.clone().oneshot(ext_req).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2 = axum::body::to_bytes(resp2.into_body(), 65536).await.unwrap();
+        let ext_json: Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(ext_json["trusted_proxy"], false);
+        assert_eq!(ext_json["request_host"], "");
+        assert_eq!(ext_json["proto"], "http");
+        assert_ne!(ext_json["host"], "spoofed.evil.example");
+    }
+
+    #[tokio::test]
+    async fn api_request_logs_endpoint_filters_by_method_path_prefix_and_status() {
+        let (_dir, state, app, tok) = setup_app().await;
+
+        let mk_entry = |method: &str, url: &str, status: i64| hexgate_db::ApiRequestLogEntry {
+            event_type: "api".into(),
+            category: "115".into(),
+            method: method.into(),
+            url: url.into(),
+            status_code: status,
+            driver_type: "115".into(),
+            account_name: "main1".into(),
+            duration_ms: 42,
+            is_success: status < 400,
+            error_msg: if status >= 400 { "upstream err".into() } else { String::new() },
+            request_size: 128,
+            response_size: 256,
+            client_ip: "127.0.0.1".into(),
+            extra: "{}".into(),
+        };
+        state
+            .store
+            .insert_api_request_log(&mk_entry("GET", "/api/115/files", 200))
+            .await
+            .unwrap();
+        state
+            .store
+            .insert_api_request_log(&mk_entry("POST", "/api/115/upload", 502))
+            .await
+            .unwrap();
+        state
+            .store
+            .insert_api_request_log(&mk_entry("POST", "/api/emby/sync", 500))
+            .await
+            .unwrap();
+
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/logs/requests?method=post&path_prefix=/api/115/&status_min=500&limit=10",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let filtered: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(filtered["count"], 1);
+        assert_eq!(filtered["items"][0]["method"], "POST");
+        assert_eq!(filtered["items"][0]["url"], "/api/115/upload");
+        assert_eq!(filtered["items"][0]["status_code"], 502);
+
+        // Alias path /api/logs/api-requests returns both /api/115/ logs
+        let (st, _, bytes2) = send_req(
+            &app,
+            "GET",
+            "/api/logs/api-requests?path_prefix=/api/115/",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let all_115: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(all_115["count"], 2);
+    }
+
+    #[tokio::test]
+    async fn wecom_interaction_xml_allowlist_dedupe_commands_menu_sync_and_hexpool_config_lock() {
+        // Mock WeCom HTTP API (gettoken, menu/delete, menu/create, message/send)
+        let menu_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sent_replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let menu_ops_del = menu_ops.clone();
+        let menu_ops_create = menu_ops.clone();
+        let sent_clone = sent_replies.clone();
+
+        let mock_wecom = Router::new()
+            .route(
+                "/cgi-bin/gettoken",
+                get(|| async {
+                    Json(json!({
+                        "errcode": 0,
+                        "errmsg": "ok",
+                        "access_token": "mock_wecom_token_123",
+                        "expires_in": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/menu/delete",
+                get(move || {
+                    let ops = menu_ops_del.clone();
+                    async move {
+                        ops.lock().unwrap().push("delete".into());
+                        Json(json!({ "errcode": 0, "errmsg": "ok" }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/menu/create",
+                post(move |Json(payload): Json<Value>| {
+                    let ops = menu_ops_create.clone();
+                    async move {
+                        let btn_count = payload["button"].as_array().map(|a| a.len()).unwrap_or(0);
+                        ops.lock().unwrap().push(format!("create:{btn_count}"));
+                        Json(json!({ "errcode": 0, "errmsg": "ok" }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/message/send",
+                post(move |Json(payload): Json<Value>| {
+                    let replies = sent_clone.clone();
+                    async move {
+                        replies.lock().unwrap().push(payload);
+                        Json(json!({ "errcode": 0, "errmsg": "ok" }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wecom_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_wecom).await;
+        });
+
+        // 1. Unit checks for XML parsing, allowlist, menu payload
+        let parsed_text = parse_wecom_xml(
+            "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><FromUserName><![CDATA[alice]]></FromUserName><CreateTime>1700000001</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[状态]]></Content><MsgId>msg_1001</MsgId></xml>",
+        )
+        .unwrap();
+        assert_eq!(parsed_text.from_user_name, "alice");
+        assert_eq!(parsed_text.msg_type, "text");
+        assert_eq!(parsed_text.content, "状态");
+        assert_eq!(parsed_text.msg_id, "msg_1001");
+
+        let parsed_click = parse_wecom_xml(
+            "<xml><FromUserName><![CDATA[alice]]></FromUserName><CreateTime>1700000002</CreateTime><MsgType><![CDATA[event]]></MsgType><Event><![CDATA[click]]></Event><EventKey><![CDATA[hexgate_status]]></EventKey></xml>",
+        )
+        .unwrap();
+        assert_eq!(parsed_click.event, "click");
+        assert_eq!(parsed_click.event_key, "hexgate_status");
+
+        let menu_payload = build_wecom_menu_payload();
+        assert_eq!(menu_payload["button"].as_array().unwrap().len(), 3);
+        assert_eq!(menu_payload["button"][0]["name"], "资源");
+        assert_eq!(menu_payload["button"][1]["name"], "管理");
+        assert_eq!(menu_payload["button"][2]["name"], "Hexgate");
+
+        let (_dir, state, app, tok) = setup_app().await;
+        // 43-char standard base64 (without trailing '=') representing 32 bytes of 0x33
+        let aes_key = "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM".to_owned();
+        assert_eq!(aes_key.len(), 43);
+
+        // Configure WeCom app + webhook key + HexPool node_id
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.system.webhook_api_key = "wk-wecom-test".into();
+            cfg.hexpool.node_id = "node-immutable-42".into();
+            cfg.hexpool.approval_status = "approved".into();
+            cfg.notification.enabled = true;
+            cfg.notification.wechat_work_apps = vec![WeChatWorkAppNotificationConfig {
+                name: "OpsBot".into(),
+                enabled: true,
+                corp_id: "ww123".into(),
+                agent_id: "1000002".into(),
+                secret: "wecom-secret".into(),
+                proxy_url: format!("http://{wecom_addr}"),
+                token: "cbToken".into(),
+                encoding_aes_key: aes_key.clone(),
+                admin_users: "alice".into(),
+                ..Default::default()
+            }];
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // Verify allowlist helper
+        let app_cfg = state.config_snapshot().notification.wechat_work_apps[0].clone();
+        assert!(wecom_sender_allowed(&app_cfg, "alice"));
+        assert!(wecom_sender_allowed(&app_cfg, "ALICE"));
+        assert!(!wecom_sender_allowed(&app_cfg, "mallory"));
+        assert!(!wecom_sender_allowed(&WeChatWorkAppNotificationConfig::default(), "alice"));
+
+        // 2. Manual POST /api/notification/wecom/sync-menu -> delete before create with 3 columns
+        let (st, _, bytes) = send_req(
+            &app,
+            "POST",
+            "/api/notification/wecom/sync-menu",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sync_res: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(sync_res["ok"], true);
+        assert_eq!(sync_res["synced"], 1);
+        assert_eq!(
+            *menu_ops.lock().unwrap(),
+            vec!["delete".to_owned(), "create:3".to_owned()]
+        );
+
+        // 3. End-to-end encrypted callback POST: allowed user gets reply, duplicate MsgId is deduped,
+        //    unauthorized user is silently rejected!
+        let post_wecom_cb = |plain_xml: &str| {
+            let app = app.clone();
+            let aes_key = aes_key.clone();
+            let plain_xml = plain_xml.to_owned();
+            async move {
+                let (enc, sig) = hexgate_services::encrypt_wechat_work_callback(
+                    "cbToken",
+                    &aes_key,
+                    "ww123",
+                    "1700000100",
+                    "nonce7",
+                    &plain_xml,
+                )
+                .unwrap();
+                let body = format!("<xml><Encrypt><![CDATA[{enc}]]></Encrypt></xml>");
+                let uri = format!(
+                    "/api/wechatwork/callback/0?key=wk-wecom-test&msg_signature={sig}&timestamp=1700000100&nonce=nonce7"
+                );
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .body(Body::from(body))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let text = String::from_utf8(
+                    axum::body::to_bytes(resp.into_body(), 65536)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap();
+                (status, text)
+            }
+        };
+
+        let status_xml = "<xml><ToUserName><![CDATA[ww123]]></ToUserName><FromUserName><![CDATA[alice]]></FromUserName><CreateTime>1700000100</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[状态]]></Content><MsgId>dup_msg_1</MsgId></xml>";
+        let (st, txt) = post_wecom_cb(status_xml).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(txt, "success");
+
+        // Send duplicate MsgId immediately -> dedupe must suppress second reply
+        let (st, txt) = post_wecom_cb(status_xml).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(txt, "success");
+
+        // Send unauthorized user message -> allowlist must block reply
+        let unauth_xml = "<xml><ToUserName><![CDATA[ww123]]></ToUserName><FromUserName><![CDATA[mallory]]></FromUserName><CreateTime>1700000101</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[状态]]></Content><MsgId>unauth_msg_2</MsgId></xml>";
+        let (st, txt) = post_wecom_cb(unauth_xml).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(txt, "success");
+
+        // Send menu click event from allowed user
+        let click_xml = "<xml><ToUserName><![CDATA[ww123]]></ToUserName><FromUserName><![CDATA[alice]]></FromUserName><CreateTime>1700000102</CreateTime><MsgType><![CDATA[event]]></MsgType><Event><![CDATA[click]]></Event><EventKey><![CDATA[hexgate_help]]></EventKey></xml>";
+        let (st, txt) = post_wecom_cb(click_xml).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(txt, "success");
+
+        // Wait briefly for async WeCom reply tasks to hit mock server
+        for _ in 0..40 {
+            if sent_replies.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let replies = sent_replies.lock().unwrap().clone();
+        assert_eq!(
+            replies.len(),
+            2,
+            "expected exactly 2 replies (1 status + 1 click help, dedupe & allowlist suppressed others), got {replies:?}"
+        );
+        assert!(replies.iter().all(|r| r["touser"] == "alice"));
+        let contents: Vec<&str> = replies
+            .iter()
+            .filter_map(|r| r["text"]["content"].as_str())
+            .collect();
+        assert!(
+            contents.iter().any(|c| c.contains("Native Axum")),
+            "expected status reply containing Native Axum, got {contents:?}"
+        );
+        assert!(
+            contents.iter().any(|c| c.contains("使用帮助")),
+            "expected help reply from click event, got {contents:?}"
+        );
+
+        // 4. PUT /api/config locks HexPool scope, preserves server-assigned node_id, enforces assist_enabled,
+        //    and triggers async WeCom menu sync when WeCom config changes
+        let (st, headers, cfg_bytes) =
+            send_req(&app, "GET", "/api/config", Some(&tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let rev = headers
+            .get(CONFIG_REVISION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut cfg_doc: Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        cfg_doc["data"]["hexpool"]["enabled"] = json!(true);
+        cfg_doc["data"]["hexpool"]["assist_enabled"] = json!(false);
+        cfg_doc["data"]["hexpool"]["publish_driver"] = json!("rogue_drv");
+        cfg_doc["data"]["hexpool"]["publish_mode"] = json!("custom");
+        cfg_doc["data"]["hexpool"]["publish_dirs"] = json!(["/escape"]);
+        cfg_doc["data"]["hexpool"]["receive_dir"] = json!("/tampered");
+        cfg_doc["data"]["hexpool"]["node_id"] = json!("");
+        // Tweak WeCom token to trigger auto menu sync on config save
+        cfg_doc["data"]["notification"]["wechat_work_apps"][0]["token"] = json!("cbTokenV2");
+
+        let (st, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/config",
+            Some(&tok),
+            &[(CONFIG_REVISION_HEADER, &rev)],
+            Some(json!({ "data": cfg_doc["data"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let saved = state.config_snapshot();
+        assert_eq!(saved.hexpool.node_id, "node-immutable-42");
+        assert_eq!(saved.hexpool.approval_status, "approved");
+        assert!(saved.hexpool.assist_enabled);
+        assert!(saved.hexpool.publish_driver.is_empty());
+        assert!(saved.hexpool.publish_mode.is_empty());
+        assert!(saved.hexpool.publish_dirs.is_empty());
+        assert_eq!(saved.hexpool.receive_dir, DEFAULT_TRANSFER_INBOX_DIR);
+
+        for _ in 0..40 {
+            if menu_ops.lock().unwrap().len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(menu_ops.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn shortcut_parallel_search_redacts_pt_passkey_and_transfer_runs_real_pipeline() {
+        use async_trait::async_trait;
+        use hexgate_core::{
+            BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsFile, VfsKind,
+        };
+        use hexgate_sources::{
+            DownloaderClient, DownloaderTask, ResourceSource, SourceItem, SourceItemsResponse,
+        };
+        use hexgate_subscription::CandidateInput;
+
+        struct MockPtAndShareSource;
+        #[async_trait]
+        impl ResourceSource for MockPtAndShareSource {
+            fn id(&self) -> &str {
+                "pt_mock"
+            }
+            fn kind(&self) -> &str {
+                "pt"
+            }
+            async fn search(
+                &self,
+                _query: &SearchQuery,
+            ) -> hexgate_core::Result<Vec<CandidateInput>> {
+                Ok(Vec::new())
+            }
+            async fn search_rich(
+                &self,
+                _query: &SearchQuery,
+            ) -> hexgate_core::Result<SourceItemsResponse> {
+                Ok(SourceItemsResponse {
+                    items: vec![
+                        SourceItem {
+                            external_id: "pt-1".into(),
+                            source_kind: "pt".into(),
+                            provider: "pt".into(),
+                            title: "Dune.Part.Two.2024.2160p.REMUX".into(),
+                            detail_url: "https://pt.example/details.php?id=99&passkey=LEAKME999"
+                                .into(),
+                            download_url:
+                                "https://pt.example/download.php?id=99&passkey=LEAKME999".into(),
+                            size_bytes: 12 * 1024 * 1024 * 1024,
+                            seeders: Some(88),
+                            ..Default::default()
+                        },
+                        SourceItem {
+                            external_id: "sh-1".into(),
+                            source_kind: "cloud_share".into(),
+                            provider: "pansou".into(),
+                            title: "Dune.2024.115.Share".into(),
+                            download_url: "https://115cdn.com/s/sw998877?password=abcd".into(),
+                            receive_code: "abcd".into(),
+                            size_bytes: 5 * 1024 * 1024 * 1024,
+                            ..Default::default()
+                        },
+                    ],
+                    warnings: Vec::new(),
+                })
+            }
+        }
+
+        struct Mock115Driver {
+            received_shares: Arc<Mutex<Vec<(String, String, String)>>>,
+            offline_urls: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        #[async_trait]
+        impl StorageDriver for Mock115Driver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "mock115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                Ok(VfsFile {
+                    id: if path == "/" { "0" } else { "dir_inbox" }.into(),
+                    name: path.into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn resolve_download(
+                &self,
+                _pick_code: &str,
+                _user_agent: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Ok("dir_inbox".into())
+            }
+            async fn move_files(
+                &self,
+                _dst_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn receive_share(
+                &self,
+                share_code: &str,
+                receive_code: &str,
+                target_dir_id: &str,
+            ) -> hexgate_core::Result<()> {
+                self.received_shares.lock().unwrap().push((
+                    share_code.to_owned(),
+                    receive_code.to_owned(),
+                    target_dir_id.to_owned(),
+                ));
+                Ok(())
+            }
+            async fn add_offline_download(
+                &self,
+                url: &str,
+                target_dir_id: &str,
+            ) -> hexgate_core::Result<String> {
+                self.offline_urls
+                    .lock()
+                    .unwrap()
+                    .push((url.to_owned(), target_dir_id.to_owned()));
+                Ok("0123456789abcdef0123456789abcdef01234567".into())
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &std::path::Path,
+                _remote_dir_id: &str,
+                _remote_name: &str,
+            ) -> hexgate_core::Result<UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _offset: usize,
+                _limit: usize,
+            ) -> hexgate_core::Result<Vec<BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        struct MockDownloader {
+            submitted: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl DownloaderClient for MockDownloader {
+            fn id(&self) -> &str {
+                "qb1"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> hexgate_core::Result<Vec<DownloaderTask>> {
+                Ok(Vec::new())
+            }
+            async fn add_url(
+                &self,
+                url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> hexgate_core::Result<()> {
+                self.submitted.lock().unwrap().push(url.to_owned());
+                Ok(())
+            }
+            async fn pause(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                _hashes: &[String],
+                _delete_files: bool,
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_dir, state, app, admin_tok) = setup_app().await;
+        let received_shares = Arc::new(Mutex::new(Vec::new()));
+        let offline_urls = Arc::new(Mutex::new(Vec::new()));
+        let submitted_dl = Arc::new(Mutex::new(Vec::new()));
+
+        // 1. GET /api/shortcut/token status before and after rotate
+        let (st, _, b0) =
+            send_req(&app, "GET", "/api/shortcut/token", Some(&admin_tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&b0).unwrap()["configured"], false);
+
+        let (st, _, brot) = send_req(
+            &app,
+            "POST",
+            "/api/shortcut/token/rotate",
+            Some(&admin_tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sc_tok = serde_json::from_slice::<Value>(&brot).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (st, _, b1) =
+            send_req(&app, "GET", "/api/shortcut/token", Some(&admin_tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let st_json: Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(st_json["configured"], true);
+        assert!(!st_json["masked"].as_str().unwrap().contains(&sc_tok));
+
+        // Register mock source, 115 driver, and downloader after token rotation (since persist_config reloads registries)
+        state
+            .sources
+            .insert("pt_mock".into(), Arc::new(MockPtAndShareSource));
+        state.drivers.register(
+            "115",
+            Arc::new(Mock115Driver {
+                received_shares: received_shares.clone(),
+                offline_urls: offline_urls.clone(),
+            }),
+        );
+        state.downloaders.insert(
+            "qb1".into(),
+            Arc::new(MockDownloader {
+                submitted: submitted_dl.clone(),
+            }),
+        );
+
+        // 2. Parallel search redacts raw PT passkey behind payload_token
+        let (st, _, sbytes) = send_req(
+            &app,
+            "GET",
+            "/api/shortcut/search?q=dune",
+            None,
+            &[("x-shortcut-token", &sc_tok)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let raw_text = String::from_utf8(sbytes.clone()).unwrap();
+        assert!(
+            !raw_text.contains("LEAKME999"),
+            "shortcut search MUST NEVER leak PT passkey: {raw_text}"
+        );
+        let sjson: Value = serde_json::from_slice(&sbytes).unwrap();
+        assert_eq!(sjson["count"], 2);
+        let pt_item = &sjson["items"][0];
+        let payload_token = pt_item["payload_token"].as_str().unwrap().to_owned();
+        assert!(payload_token.starts_with(PAYLOAD_TOKEN_PREFIX));
+        assert_eq!(pt_item["size"], "12.00 GB");
+
+        // 3. Transfer 115 share link -> calls 115 receive_share & enqueues MediaPipelineJob
+        let (st, _, t1) = send_req(
+            &app,
+            "POST",
+            "/api/shortcut/transfer",
+            None,
+            &[("x-shortcut-token", &sc_tok)],
+            Some(json!({
+                "link": "https://115cdn.com/s/sw998877?password=abcd",
+                "canonical_title": "Dune"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let t1_json: Value = serde_json::from_slice(&t1).unwrap();
+        assert_eq!(t1_json["ok"], true);
+        assert_eq!(t1_json["kind"], "115_share");
+        assert_eq!(t1_json["save_path"], DEFAULT_TRANSFER_INBOX_DIR);
+        assert!(t1_json["pipeline_job_id"].as_i64().unwrap() > 0);
+        assert_eq!(
+            *received_shares.lock().unwrap(),
+            vec![("sw998877".into(), "abcd".into(), "dir_inbox".into())]
+        );
+
+        // 4. Transfer PT item via payload_token -> redeems server-side & submits to qb1
+        let (st, _, t2) = send_req(
+            &app,
+            "POST",
+            "/api/shortcut/transfer",
+            None,
+            &[("x-shortcut-token", &sc_tok)],
+            Some(json!({ "payload_token": payload_token })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let t2_json: Value = serde_json::from_slice(&t2).unwrap();
+        assert_eq!(t2_json["delivery"], "downloader");
+        assert_eq!(
+            *submitted_dl.lock().unwrap(),
+            vec!["https://pt.example/download.php?id=99&passkey=LEAKME999".to_owned()]
+        );
+
+        // 5. Transfer magnet -> submits to 115 offline & tracks manual offline + MediaPipelineJob
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune";
+        let (st, _, t3) = send_req(
+            &app,
+            "POST",
+            "/api/shortcut/transfer",
+            None,
+            &[("x-shortcut-token", &sc_tok)],
+            Some(json!({ "link": magnet })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let t3_json: Value = serde_json::from_slice(&t3).unwrap();
+        assert_eq!(t3_json["kind"], "magnet");
+        assert_eq!(t3_json["delivery"], "115_offline");
+        assert_eq!(offline_urls.lock().unwrap().len(), 1);
+        assert!(state
+            .manual_offline_tracker
+            .contains_key("0123456789abcdef0123456789abcdef01234567"));
+
+        // 6. Expired/unknown payload_token -> 400 Bad Request
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/shortcut/transfer",
+            None,
+            &[("x-shortcut-token", &sc_tok)],
+            Some(json!({ "payload_token": "hexgate-payload://deadbeef" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Verify all 3 pipeline jobs persisted in SQLite with origin = "shortcut"
+        let jobs = state.store.list_media_pipeline_jobs(10).await.unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(jobs.iter().all(|j| j.origin == "shortcut"));
     }
 }

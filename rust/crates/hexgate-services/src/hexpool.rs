@@ -9,7 +9,7 @@
 //!   `HexError::RateLimited` immediately without sleeping when saturated.
 //! - Target 115 driver routing by `published.driver_name` + short-lived `DownloadURLCache`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use hexgate_core::budget::RequestPriority;
 use hexgate_core::config::HexPoolConfig;
-use hexgate_core::{DownloadInfo, HexError, Result, StorageDriver, StreamRequest};
+use hexgate_core::{DownloadInfo, HexError, Result, StorageDriver, StreamRequest, VfsFile};
 use hexgate_db::{
     HexPoolPublishedFileRow, HexPoolTransferLogRow as DbHexPoolTransferLogRow, Store,
 };
@@ -41,6 +41,11 @@ pub const MAX_RANGE_BYTES: u64 = 256 * 1024; // 256 KiB hard upper bound (P0-07)
 pub const MAX_BATCH_SIZE: usize = 200;
 pub const DEFAULT_WS_PING_SECS: u64 = 25;
 pub const DEFAULT_WEBHOOK_SKEW_SECS: i64 = 300;
+pub const DEFAULT_MIN_MEDIA_SIZE_BYTES: i64 = 50 * 1024 * 1024; // 50 MiB
+pub const HEXPOOL_VIDEO_EXTENSIONS: &[&str] = &[
+    ".mkv", ".mp4", ".ts", ".m2ts", ".iso", ".avi", ".mov", ".wmv", ".flv", ".webm", ".rmvb",
+];
+const HEXPOOL_SCAN_MAX_DEPTH: usize = 16;
 
 pub const HEXPOOL_HEADER_TIMESTAMP: &str = "X-HexPool-Timestamp";
 pub const HEXPOOL_HEADER_SIGNATURE: &str = "X-HexPool-Signature";
@@ -1013,6 +1018,695 @@ impl HexPoolGatewayClient {
 }
 
 // =============================================================================
+// HexPool Purity Filter, Metadata Extraction & Publish Scan / STRM Ingest Types
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractedMediaMeta {
+    pub title: String,
+    pub year: i64,
+    pub media_type: String,
+    pub season: i64,
+    pub episode: i64,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub video_codec: String,
+}
+
+/// Filters candidate cloud video files for HexPool publishing:
+/// - Strict video extension allowlist (`.mkv`, `.mp4`, `.ts`, `.m2ts`, `.iso`, `.avi`, `.mov`,
+///   `.wmv`, `.flv`, `.webm`, `.rmvb`)
+/// - Configurable minimum file size threshold (default 50 MiB)
+/// - Rejects sample/trailer/preview/ncop/nced/extras/hidden/temp clutter patterns
+/// - Extracts clean media metadata (`title`, `year`, `media_type`, `season`, `episode`, quality/codec)
+#[derive(Debug, Clone)]
+pub struct HexPoolPurityFilter {
+    pub min_size_bytes: i64,
+    pub exclude_dirs: Vec<String>,
+    pub exclude_samples: bool,
+    pub allowed_extensions: Vec<String>,
+}
+
+impl Default for HexPoolPurityFilter {
+    fn default() -> Self {
+        Self {
+            min_size_bytes: DEFAULT_MIN_MEDIA_SIZE_BYTES,
+            exclude_dirs: Vec::new(),
+            exclude_samples: true,
+            allowed_extensions: HEXPOOL_VIDEO_EXTENSIONS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl HexPoolPurityFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_config(cfg: &HexPoolConfig) -> Self {
+        let min_size_bytes = if cfg.min_file_size_mb > 0 {
+            (cfg.min_file_size_mb as i64).saturating_mul(1024 * 1024)
+        } else {
+            DEFAULT_MIN_MEDIA_SIZE_BYTES
+        };
+        Self {
+            min_size_bytes,
+            exclude_dirs: cfg.exclude_dirs.clone(),
+            exclude_samples: cfg.exclude_samples,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_min_size_bytes(mut self, min_size_bytes: i64) -> Self {
+        self.min_size_bytes = min_size_bytes.max(0);
+        self
+    }
+
+    pub fn with_exclude_dirs(mut self, exclude_dirs: Vec<String>) -> Self {
+        self.exclude_dirs = exclude_dirs;
+        self
+    }
+
+    pub fn with_exclude_samples(mut self, exclude_samples: bool) -> Self {
+        self.exclude_samples = exclude_samples;
+        self
+    }
+
+    pub fn is_excluded_dir(&self, dir_path: &str) -> bool {
+        let clean = normalize_hexpool_path(dir_path).to_ascii_lowercase();
+        if clean.is_empty() {
+            return false;
+        }
+        for raw in &self.exclude_dirs {
+            let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if norm.contains('/') {
+                let prefix = normalize_hexpool_path(&norm).to_ascii_lowercase();
+                if prefix == "/" || clean == prefix || clean.starts_with(&format!("{prefix}/")) {
+                    return true;
+                }
+            } else {
+                let seg_match = norm.trim_matches('/');
+                if clean.split('/').any(|seg| seg == seg_match) {
+                    return true;
+                }
+            }
+        }
+        for seg in clean.split('/').filter(|s| !s.is_empty()) {
+            if is_hidden_or_system_segment(seg) {
+                return true;
+            }
+            if self.exclude_samples && is_sample_or_extras_dir(seg) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluate whether a file passes all HexPool purity rules.
+    /// Returns `Ok(())` for clean publishable media or `Err(reason_code)` describing why it was rejected.
+    pub fn is_pure_media_file(
+        &self,
+        name: &str,
+        path: &str,
+        size: i64,
+    ) -> std::result::Result<(), &'static str> {
+        let clean_path = normalize_hexpool_path(path);
+        let eff_name = if !name.trim().is_empty() {
+            name.trim()
+        } else {
+            clean_path.rsplit('/').next().unwrap_or("").trim()
+        };
+        if eff_name.is_empty() {
+            return Err("empty_name");
+        }
+        if is_hidden_or_system_segment(eff_name) {
+            return Err("hidden_file");
+        }
+        let lower_name = eff_name.to_ascii_lowercase();
+        if is_temp_filename(&lower_name) {
+            return Err("temp_file");
+        }
+
+        // Check parent path segments for hidden/system, configured excluded dirs, or sample/extras dirs
+        if let Some((parent, _)) = clean_path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            for seg in parent.split('/').filter(|s| !s.is_empty()) {
+                if is_hidden_or_system_segment(seg) {
+                    return Err("hidden_dir");
+                }
+                if self.exclude_samples && is_sample_or_extras_dir(&seg.to_ascii_lowercase()) {
+                    return Err("extras_or_sample_dir");
+                }
+            }
+            if self.is_excluded_dir(parent) {
+                return Err("excluded_dir");
+            }
+        }
+
+        // Video extension allowlist
+        let ext = match lower_name.rfind('.') {
+            Some(pos) if pos > 0 => &lower_name[pos..],
+            _ => "",
+        };
+        if !self
+            .allowed_extensions
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        {
+            return Err("unsupported_extension");
+        }
+
+        // Sample / trailer / preview / ncop / nced / extras filename patterns
+        let stem = &lower_name[..lower_name.len() - ext.len()];
+        if self.exclude_samples && has_sample_or_extra_pattern(stem) {
+            return Err("sample_or_extra");
+        }
+
+        // Minimum file size threshold
+        if size <= 0 || (self.min_size_bytes > 0 && size < self.min_size_bytes) {
+            return Err("below_min_size");
+        }
+
+        Ok(())
+    }
+
+    /// Extract clean media metadata (`title`, `year`, `media_type`, `season`, `episode`,
+    /// `quality`, `source`, `video_codec`) from filename and cloud path.
+    pub fn extract_metadata(&self, name: &str, path: &str) -> ExtractedMediaMeta {
+        extract_media_metadata(name, path)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HexPoolScanReport {
+    pub driver_name: String,
+    pub scanned: usize,
+    pub pure_matched: usize,
+    pub upserted: usize,
+    pub skipped: usize,
+    pub stale_pruned: usize,
+    pub gateway_upserted: usize,
+    pub gateway_revoked: usize,
+    #[serde(default)]
+    pub skipped_reasons: HashMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Candidate file emitted by a STRM generation or incremental life-event run for HexPool ingestion.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HexPoolStmCandidate {
+    #[serde(default)]
+    pub driver_name: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub file_name: String,
+    pub file_size: i64,
+    pub pick_code: String,
+    pub sha1: String,
+    #[serde(default)]
+    pub tmdb_id: i64,
+    #[serde(default)]
+    pub tmdb_title: String,
+    #[serde(default)]
+    pub tmdb_year: i64,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub season: i64,
+    #[serde(default)]
+    pub episode: i64,
+    #[serde(default)]
+    pub publish_origin: String,
+}
+
+pub type HexPoolStrmCandidate = HexPoolStmCandidate;
+
+fn normalize_hexpool_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return String::new();
+    }
+    hexgate_core::normalize_cloud_path(&replaced)
+}
+
+fn is_hidden_or_system_segment(seg: &str) -> bool {
+    let t = seg.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    t.starts_with('.')
+        || lower == "@eadir"
+        || lower == "#recycle"
+        || lower == "$recycle.bin"
+        || lower == "thumbs.db"
+}
+
+fn is_temp_filename(lower_name: &str) -> bool {
+    [
+        ".part",
+        ".tmp",
+        ".temp",
+        ".crdownload",
+        ".!qb",
+        ".downloading",
+        ".aria2",
+        ".bc!",
+        ".ut",
+        ".partial",
+        ".hgpart",
+    ]
+    .iter()
+    .any(|suf| lower_name.ends_with(suf))
+        || lower_name.contains(".hgpart-")
+        || lower_name.starts_with("~$")
+}
+
+fn is_sample_or_extras_dir(lower_seg: &str) -> bool {
+    matches!(
+        lower_seg,
+        "sample"
+            | "samples"
+            | "trailer"
+            | "trailers"
+            | "preview"
+            | "previews"
+            | "teaser"
+            | "teasers"
+            | "featurettes"
+            | "featurette"
+            | "behind the scenes"
+            | "deleted scenes"
+            | "interviews"
+            | "bdmv"
+            | "certificate"
+            | "extras"
+            | "extra"
+            | "bonus"
+            | "menus"
+            | "menu"
+            | "theme-music"
+            | "backdrops"
+            | "ncop"
+            | "nced"
+            | "pv"
+            | "cm"
+            | "sp"
+            | "scans"
+    )
+}
+
+fn has_sample_or_extra_pattern(lower_stem: &str) -> bool {
+    if lower_stem.contains("behind the scenes")
+        || lower_stem.contains("deleted scenes")
+        || lower_stem.contains("making of")
+    {
+        return true;
+    }
+    for tok in tokenize_media_words(lower_stem) {
+        let alpha = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+        if matches!(
+            alpha,
+            "sample"
+                | "samples"
+                | "trailer"
+                | "trailers"
+                | "teaser"
+                | "teasers"
+                | "preview"
+                | "previews"
+                | "ncop"
+                | "nced"
+                | "creditless"
+                | "extras"
+                | "extra"
+                | "featurette"
+                | "featurettes"
+                | "bonus"
+                | "behindthescenes"
+                | "deletedscenes"
+        ) {
+            return true;
+        }
+        // Reject explicit numbered PV/CM/Menu tokens such as pv1, pv02, cm1, menu01
+        if (matches!(alpha, "pv" | "cm" | "menu") && (tok == alpha || tok.len() > alpha.len()))
+            && !tok.is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn tokenize_media_words(s: &str) -> Vec<&str> {
+    s.split(|c: char| {
+        matches!(
+            c,
+            ' ' | '.' | '_' | '-' | '[' | ']' | '(' | ')' | '{' | '}' | '/' | '\\' | '【' | '】' | '（' | '）'
+        )
+    })
+    .filter(|t| !t.is_empty())
+    .collect()
+}
+
+/// Extract clean media metadata (`title`, `year`, `media_type`, `season`, `episode`,
+/// `quality`, `source`, `video_codec`) from filename and cloud path (Go `inferVideoMetaFromPath` parity).
+pub fn extract_media_metadata(name: &str, path: &str) -> ExtractedMediaMeta {
+    let clean_path = normalize_hexpool_path(path);
+    let eff_name = if !name.trim().is_empty() {
+        name.trim()
+    } else {
+        clean_path.rsplit('/').next().unwrap_or("").trim()
+    };
+    let stem = match eff_name.rfind('.') {
+        Some(pos) if pos > 0 => &eff_name[..pos],
+        _ => eff_name,
+    }
+    .trim();
+
+    let (parent_name, grand_parent_name) = split_parent_dirs(&clean_path);
+    let mut meta = ExtractedMediaMeta {
+        media_type: "movie".to_owned(),
+        ..Default::default()
+    };
+
+    let mut episode_only = false;
+    if let Some((s, e)) = parse_season_episode(stem) {
+        meta.media_type = "tv".to_owned();
+        meta.season = s;
+        meta.episode = e;
+    } else if let Some(e) = parse_episode_only(stem) {
+        meta.media_type = "tv".to_owned();
+        meta.episode = e;
+        episode_only = true;
+    }
+
+    if let Some(dir_season) = parse_season_dir(&parent_name) {
+        meta.media_type = "tv".to_owned();
+        if meta.season == 0 {
+            meta.season = dir_season;
+        }
+    }
+    if episode_only && meta.season == 0 {
+        meta.season = 1;
+    }
+
+    let lower_stem = stem.to_ascii_lowercase();
+    for tok in tokenize_media_words(&lower_stem) {
+        if meta.quality.is_empty() {
+            meta.quality = match tok {
+                "2160p" => "2160P".to_owned(),
+                "4k" | "uhd" => "4K".to_owned(),
+                "1080p" => "1080P".to_owned(),
+                "1080i" => "1080I".to_owned(),
+                "720p" => "720P".to_owned(),
+                "480p" => "480P".to_owned(),
+                _ => String::new(),
+            };
+        }
+        if meta.source.is_empty() {
+            meta.source = match tok {
+                "remux" => "REMUX".to_owned(),
+                "bluray" | "blu" => "BLURAY".to_owned(),
+                "bdrip" => "BDRIP".to_owned(),
+                "webdl" | "web" => "WEB-DL".to_owned(),
+                "webrip" => "WEBRIP".to_owned(),
+                "hdtv" => "HDTV".to_owned(),
+                "dvdrip" => "DVDRIP".to_owned(),
+                _ => String::new(),
+            };
+        }
+        if meta.video_codec.is_empty() {
+            meta.video_codec = match tok {
+                "hevc" | "h265" | "x265" => "HEVC".to_owned(),
+                "h264" | "x264" | "avc" => "H264".to_owned(),
+                "av1" => "AV1".to_owned(),
+                _ => String::new(),
+            };
+        }
+    }
+    if meta.source.is_empty() && lower_stem.contains("web-dl") {
+        meta.source = "WEB-DL".to_owned();
+    } else if meta.source.is_empty() && lower_stem.contains("blu-ray") {
+        meta.source = "BLURAY".to_owned();
+    }
+    if meta.video_codec.is_empty() && lower_stem.contains("h.265") {
+        meta.video_codec = "HEVC".to_owned();
+    } else if meta.video_codec.is_empty() && lower_stem.contains("h.264") {
+        meta.video_codec = "H264".to_owned();
+    }
+
+    for cand in [stem, parent_name.as_str(), grand_parent_name.as_str()] {
+        if let Some(y) = find_release_year(cand) {
+            meta.year = y;
+            break;
+        }
+    }
+
+    let mut title = clean_media_title(stem);
+    if title.chars().count() < 2 {
+        if parse_season_dir(&parent_name).is_some()
+            && !grand_parent_name.is_empty()
+            && grand_parent_name != "/"
+        {
+            title = clean_media_title(&grand_parent_name);
+        } else if !parent_name.is_empty() && parent_name != "/" {
+            title = clean_media_title(&parent_name);
+        }
+    }
+    if title.is_empty() {
+        title = stem.to_owned();
+    }
+    meta.title = title;
+    meta
+}
+
+fn split_parent_dirs(clean_path: &str) -> (String, String) {
+    let Some((dir, _)) = clean_path.rsplit_once('/') else {
+        return (String::new(), String::new());
+    };
+    if dir.is_empty() {
+        return (String::new(), String::new());
+    }
+    let parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let parent = parts.last().copied().unwrap_or("").to_owned();
+    let grandparent = if parts.len() >= 2 {
+        parts[parts.len() - 2].to_owned()
+    } else {
+        String::new()
+    };
+    (parent, grandparent)
+}
+
+fn parse_season_episode(stem: &str) -> Option<(i64, i64)> {
+    let bytes = stem.as_bytes();
+    for i in 0..bytes.len() {
+        let ch = bytes[i];
+        if !ch.eq_ignore_ascii_case(&b's') {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let mut j = i + 1;
+        let s_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() && (j - s_start) < 2 {
+            j += 1;
+        }
+        if j == s_start {
+            continue;
+        }
+        let s_num: i64 = stem[s_start..j].parse().ok()?;
+        let mut k = j;
+        if k < bytes.len() && matches!(bytes[k], b'.' | b'-' | b'_' | b' ') {
+            k += 1;
+        }
+        if k < bytes.len() && bytes[k].eq_ignore_ascii_case(&b'e') {
+            k += 1;
+            let e_start = k;
+            while k < bytes.len() && bytes[k].is_ascii_digit() && (k - e_start) < 4 {
+                k += 1;
+            }
+            if k > e_start && (k == bytes.len() || !bytes[k].is_ascii_alphanumeric()) {
+                let e_num: i64 = stem[e_start..k].parse().ok()?;
+                return Some((s_num, e_num));
+            }
+        }
+    }
+    None
+}
+
+fn parse_episode_only(stem: &str) -> Option<i64> {
+    let lower = stem.to_ascii_lowercase();
+    for tok in tokenize_media_words(&lower) {
+        let rest = tok
+            .strip_prefix("ep")
+            .or_else(|| tok.strip_prefix('e'));
+        if let Some(digits) = rest
+            && !digits.is_empty()
+            && digits.len() <= 3
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(ep) = digits.parse::<i64>()
+            && ep > 0
+        {
+            return Some(ep);
+        }
+    }
+    // Chinese pattern: 第05集 / 第5话
+    if let Some(pos) = stem.find('第') {
+        let after = &stem[pos + '第'.len_utf8()..];
+        let trimmed = after.trim_start();
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let rest = trimmed[digits.len()..].trim_start();
+            if (rest.starts_with('集') || rest.starts_with('话') || rest.starts_with('話'))
+                && let Ok(ep) = digits.parse::<i64>()
+                && ep > 0
+            {
+                return Some(ep);
+            }
+        }
+    }
+    None
+}
+
+fn parse_season_dir(dir_name: &str) -> Option<i64> {
+    let lower = dir_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let tokens = tokenize_media_words(&lower);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if *tok == "season"
+            && let Some(next) = tokens.get(idx + 1)
+            && let Ok(n) = next.parse::<i64>()
+            && (1..=99).contains(&n)
+        {
+            return Some(n);
+        }
+        if let Some(rest) = tok.strip_prefix("season")
+            && !rest.is_empty()
+            && let Ok(n) = rest.parse::<i64>()
+            && (1..=99).contains(&n)
+        {
+            return Some(n);
+        }
+        if let Some(rest) = tok.strip_prefix('s')
+            && !rest.is_empty()
+            && rest.len() <= 2
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = rest.parse::<i64>()
+            && (1..=99).contains(&n)
+        {
+            return Some(n);
+        }
+    }
+    if let Some(pos) = dir_name.find('第') {
+        let after = &dir_name[pos + '第'.len_utf8()..];
+        let trimmed = after.trim_start();
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let rest = trimmed[digits.len()..].trim_start();
+            if rest.starts_with('季')
+                && let Ok(n) = digits.parse::<i64>()
+                && (1..=99).contains(&n)
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn find_release_year(raw: &str) -> Option<i64> {
+    let mut found = None;
+    for tok in tokenize_media_words(raw) {
+        if tok.len() == 4
+            && tok.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(y) = tok.parse::<i64>()
+            && (1900..=2099).contains(&y)
+        {
+            found = Some(y);
+            break;
+        }
+    }
+    found
+}
+
+fn clean_media_title(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for tok in tokenize_media_words(raw) {
+        let lower = tok.to_ascii_lowercase();
+        let is_stop = is_season_ep_token(&lower)
+            || (tok.len() == 4
+                && tok.bytes().all(|b| b.is_ascii_digit())
+                && tok
+                    .parse::<i64>()
+                    .is_ok_and(|y| (1900..=2099).contains(&y))
+                && !kept.is_empty())
+            || matches!(
+                lower.as_str(),
+                "2160p"
+                    | "4k"
+                    | "uhd"
+                    | "1080p"
+                    | "1080i"
+                    | "720p"
+                    | "480p"
+                    | "remux"
+                    | "bluray"
+                    | "blu"
+                    | "bdrip"
+                    | "web"
+                    | "webdl"
+                    | "webrip"
+                    | "hdtv"
+                    | "dvdrip"
+                    | "hevc"
+                    | "x265"
+                    | "h265"
+                    | "x264"
+                    | "h264"
+                    | "avc"
+                    | "av1"
+                    | "hdr"
+                    | "hdr10"
+                    | "dv"
+                    | "atmos"
+                    | "aac"
+                    | "dts"
+                    | "ddp"
+                    | "ddp5"
+                    | "truehd"
+            );
+        if is_stop {
+            break;
+        }
+        kept.push(tok);
+    }
+    kept.join(" ").trim_matches(|c| c == '-' || c == ' ').to_owned()
+}
+
+fn is_season_ep_token(lower_tok: &str) -> bool {
+    parse_season_episode(lower_tok).is_some()
+        || lower_tok
+            .strip_prefix("ep")
+            .or_else(|| lower_tok.strip_prefix('e'))
+            .is_some_and(|d| !d.is_empty() && d.len() <= 3 && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// =============================================================================
 // Core HexPool Service
 // =============================================================================
 
@@ -1024,6 +1718,8 @@ pub struct HexPoolService {
     assist_limiter: AssistLimiter,
     dl_cache: DownloadUrlCache,
     config: Arc<RwLock<Option<HexPoolConfig>>>,
+    purity_filter_override: Arc<RwLock<Option<HexPoolPurityFilter>>>,
+    assist_driver_override: Arc<RwLock<Option<Arc<dyn StorageDriver>>>>,
     ws_connected: Arc<AtomicBool>,
 }
 
@@ -1040,6 +1736,8 @@ impl HexPoolService {
             assist_limiter: AssistLimiter::default_limits(),
             dl_cache: DownloadUrlCache::new(DEFAULT_DOWNLOAD_URL_CACHE_TTL),
             config: Arc::new(RwLock::new(None)),
+            purity_filter_override: Arc::new(RwLock::new(None)),
+            assist_driver_override: Arc::new(RwLock::new(None)),
             ws_connected: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1055,6 +1753,36 @@ impl HexPoolService {
             assist_limiter: limiter,
             config: Arc::new(RwLock::new(Some(cfg))),
             ..self
+        }
+    }
+
+    /// Override the purity filter used by `scan_and_sync_driver` and `ingest_strm_changes`.
+    pub fn with_purity_filter(self, filter: HexPoolPurityFilter) -> Self {
+        if let Ok(mut g) = self.purity_filter_override.write() {
+            *g = Some(filter);
+        }
+        self
+    }
+
+    /// Attach a custom `StorageDriver` fallback for assist download resolution (useful in tests
+    /// or non-Pool115 driver setups).
+    pub fn with_assist_driver(self, driver: Arc<dyn StorageDriver>) -> Self {
+        if let Ok(mut g) = self.assist_driver_override.write() {
+            *g = Some(driver);
+        }
+        self
+    }
+
+    pub fn purity_filter(&self) -> HexPoolPurityFilter {
+        if let Ok(g) = self.purity_filter_override.read()
+            && let Some(ref custom) = *g
+        {
+            return custom.clone();
+        }
+        if let Some(cfg) = self.config() {
+            HexPoolPurityFilter::from_config(&cfg)
+        } else {
+            HexPoolPurityFilter::default()
         }
     }
 
@@ -1255,9 +1983,33 @@ impl HexPoolService {
         let _assist_permit = self.assist_limiter.acquire().await?;
 
         let driver_name = published.driver_name.trim();
-        let dl_info = self
+        let dl_info = match self
             .resolve_download_for_assist(driver_name, &published.file_path, &pick_code)
-            .await?;
+            .await
+        {
+            Ok(info) => info,
+            Err(err) => {
+                if is_missing_source_error(&err) {
+                    self.auto_disable_missing_source(driver_name, &pick_code)
+                        .await;
+                    let _ = self
+                        .record_transfer_log(
+                            "assist",
+                            &published.sha1,
+                            &published.file_name,
+                            &req.requester,
+                            "failed",
+                            started.elapsed().as_millis() as i64,
+                            &err.to_string(),
+                        )
+                        .await;
+                    return Err(HexError::NotFound(format!(
+                        "assist source missing and auto-disabled: {err}"
+                    )));
+                }
+                return Err(err);
+            }
+        };
 
         let range_res = self
             .fetch_range_bytes(&dl_info, start, end, span)
@@ -1268,11 +2020,46 @@ impl HexPoolService {
             Err(first_err) => {
                 // Evict possibly stale cached URL and retry once with fresh URL.
                 self.dl_cache.delete(driver_name, &pick_code, ASSIST_UA);
-                let fresh_dl = self
+                let fresh_dl = match self
                     .resolve_download_for_assist(driver_name, &published.file_path, &pick_code)
                     .await
-                    .map_err(|_| first_err)?;
-                self.fetch_range_bytes(&fresh_dl, start, end, span).await?
+                {
+                    Ok(info) => info,
+                    Err(refresh_err) => {
+                        if is_missing_source_error(&refresh_err) || is_missing_source_error(&first_err) {
+                            self.auto_disable_missing_source(driver_name, &pick_code)
+                                .await;
+                            return Err(HexError::NotFound(format!(
+                                "assist source missing and auto-disabled: {refresh_err}"
+                            )));
+                        }
+                        return Err(first_err);
+                    }
+                };
+                match self.fetch_range_bytes(&fresh_dl, start, end, span).await {
+                    Ok(b) => b,
+                    Err(retry_err) => {
+                        if is_missing_source_error(&retry_err) {
+                            self.auto_disable_missing_source(driver_name, &pick_code)
+                                .await;
+                            let _ = self
+                                .record_transfer_log(
+                                    "assist",
+                                    &published.sha1,
+                                    &published.file_name,
+                                    &req.requester,
+                                    "failed",
+                                    started.elapsed().as_millis() as i64,
+                                    &retry_err.to_string(),
+                                )
+                                .await;
+                            return Err(HexError::NotFound(format!(
+                                "assist source returned 404 and auto-disabled: {retry_err}"
+                            )));
+                        }
+                        return Err(retry_err);
+                    }
+                }
             }
         };
 
@@ -1344,6 +2131,32 @@ impl HexPoolService {
         }
     }
 
+    async fn auto_disable_missing_source(&self, driver_name: &str, pick_code: &str) {
+        self.dl_cache.delete(driver_name, pick_code, ASSIST_UA);
+        match self
+            .store
+            .mark_hexpool_published_disabled_by_pick_code(driver_name, pick_code)
+            .await
+        {
+            Ok(affected) => {
+                warn!(
+                    driver = %driver_name,
+                    pick_code = %pick_code,
+                    disabled_rows = affected,
+                    "hexpool assist source missing/404; auto-disabled published entries"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    driver = %driver_name,
+                    pick_code = %pick_code,
+                    error = %e,
+                    "failed to auto-disable missing hexpool published entry"
+                );
+            }
+        }
+    }
+
     async fn resolve_download_for_assist(
         &self,
         driver_name: &str,
@@ -1352,6 +2165,18 @@ impl HexPoolService {
     ) -> Result<DownloadInfo> {
         if let Some(cached) = self.dl_cache.get(driver_name, pick_code, ASSIST_UA) {
             return Ok(cached);
+        }
+
+        if let Some(override_drv) = self
+            .assist_driver_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            let info = override_drv.resolve_download(pick_code, ASSIST_UA).await?;
+            self.dl_cache
+                .set(driver_name, pick_code, ASSIST_UA, info.clone());
+            return Ok(info);
         }
 
         // Route directly to target 115 account by `published.driver_name` when available.
@@ -1390,6 +2215,449 @@ impl HexPoolService {
         self.dl_cache
             .set(driver_name, pick_code, ASSIST_UA, info.clone());
         Ok(info)
+    }
+
+    /// Scan target cloud directories on `driver`, filter through [`HexPoolPurityFilter`], upsert
+    /// pure items into SQLite via `Store::upsert_hexpool_published_file`, optionally prune stale
+    /// rows via `Store::delete_hexpool_published_files_not_in_keys`, and push batch upsert/revoke
+    /// updates to the configured HexPool gateway if enabled.
+    pub async fn scan_and_sync_driver(
+        &self,
+        driver_name: &str,
+        driver: Arc<dyn StorageDriver>,
+        root_paths: &[String],
+        delete_stale: bool,
+    ) -> Result<HexPoolScanReport> {
+        let eff_driver = if driver_name.trim().is_empty() {
+            driver.account_name().trim().to_owned()
+        } else {
+            driver_name.trim().to_owned()
+        };
+        let filter = self.purity_filter();
+        let mut report = HexPoolScanReport {
+            driver_name: eff_driver.clone(),
+            ..Default::default()
+        };
+
+        let mut keep_sha1s: Vec<String> = Vec::new();
+        let mut keep_sha1_set: HashSet<String> = HashSet::new();
+        let mut gateway_upsert_map: HashMap<String, ResourceMetadata> = HashMap::new();
+
+        for raw_root in root_paths {
+            let norm_root = normalize_hexpool_path(raw_root);
+            if norm_root.is_empty() || filter.is_excluded_dir(&norm_root) {
+                continue;
+            }
+            let root_entry = match driver.get_dir_by_path(&norm_root).await {
+                Ok(e) => e,
+                Err(e) => {
+                    report.errors.push(format!("{norm_root}: {e}"));
+                    continue;
+                }
+            };
+
+            let files: Vec<VfsFile> = if !root_entry.is_dir {
+                vec![root_entry]
+            } else {
+                self.collect_driver_files_for_scan(&driver, &root_entry.id, &norm_root, &filter)
+                    .await
+                    .unwrap_or_else(|e| {
+                        report.errors.push(format!("{norm_root}: {e}"));
+                        Vec::new()
+                    })
+            };
+
+            for file in files {
+                if file.is_dir {
+                    continue;
+                }
+                report.scanned += 1;
+                let file_path = if !file.path.trim().is_empty() {
+                    normalize_hexpool_path(&file.path)
+                } else {
+                    format!("{}/{}", norm_root.trim_end_matches('/'), file.name.trim())
+                };
+                let file_name = if !file.name.trim().is_empty() {
+                    file.name.trim().to_owned()
+                } else {
+                    file_path.rsplit('/').next().unwrap_or("").to_owned()
+                };
+
+                if let Err(reason) = filter.is_pure_media_file(&file_name, &file_path, file.size) {
+                    report.skipped += 1;
+                    *report.skipped_reasons.entry(reason.to_owned()).or_default() += 1;
+                    continue;
+                }
+                let sha1 = match validate_sha1(&file.sha1) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        report.skipped += 1;
+                        *report
+                            .skipped_reasons
+                            .entry("invalid_sha1".to_owned())
+                            .or_default() += 1;
+                        continue;
+                    }
+                };
+                if file.pick_code.trim().is_empty() {
+                    report.skipped += 1;
+                    *report
+                        .skipped_reasons
+                        .entry("missing_pick_code".to_owned())
+                        .or_default() += 1;
+                    continue;
+                }
+
+                let meta = filter.extract_metadata(&file_name, &file_path);
+                let row = HexPoolPublishedFileRow {
+                    id: 0,
+                    driver_name: eff_driver.clone(),
+                    sha1: sha1.clone(),
+                    file_size: file.size,
+                    file_name,
+                    file_path,
+                    pick_code: file.pick_code.trim().to_owned(),
+                    media_type: meta.media_type,
+                    tmdb_id: 0,
+                    tmdb_title: meta.title,
+                    tmdb_year: meta.year,
+                    season: meta.season,
+                    episode: meta.episode,
+                    quality: meta.quality,
+                    source: meta.source,
+                    video_codec: meta.video_codec,
+                    publish_origin: "scan".into(),
+                    enabled: true,
+                    user_disabled: false,
+                    updated_at: String::new(),
+                };
+                report.pure_matched += 1;
+                match self.store.upsert_hexpool_published_file(&row).await {
+                    Ok(saved) => {
+                        if keep_sha1_set.insert(saved.sha1.clone()) {
+                            keep_sha1s.push(saved.sha1.clone());
+                        }
+                        if saved.enabled && !saved.user_disabled {
+                            report.upserted += 1;
+                            gateway_upsert_map
+                                .entry(saved.sha1.clone())
+                                .or_insert_with(|| ResourceMetadata::from(&saved));
+                        } else {
+                            report.skipped += 1;
+                            *report
+                                .skipped_reasons
+                                .entry("user_disabled".to_owned())
+                                .or_default() += 1;
+                        }
+                    }
+                    Err(e) => {
+                        report.skipped += 1;
+                        report.errors.push(format!("{sha1}: {e}"));
+                    }
+                }
+            }
+        }
+
+        // Optionally prune stale published rows for this driver not observed in the scan
+        let mut revoke_sha1s: Vec<String> = Vec::new();
+        if delete_stale && report.errors.is_empty() {
+            let existing = self
+                .store
+                .list_hexpool_published_files(Some(&eff_driver), false, 1000, 0)
+                .await
+                .unwrap_or_default();
+            let stale_rows: Vec<&HexPoolPublishedFileRow> = existing
+                .iter()
+                .filter(|r| !keep_sha1_set.contains(&r.sha1.trim().to_ascii_uppercase()))
+                .collect();
+            let stale_ids: Vec<i64> = stale_rows.iter().map(|r| r.id).collect();
+            let stale_shas: Vec<String> = stale_rows
+                .iter()
+                .map(|r| r.sha1.trim().to_ascii_uppercase())
+                .collect();
+            let still_held = if stale_shas.is_empty() {
+                HashSet::new()
+            } else {
+                self.store
+                    .find_other_enabled_hexpool_sha1s(&stale_shas, &stale_ids)
+                    .await
+                    .unwrap_or_default()
+            };
+            let pruned = self
+                .store
+                .delete_hexpool_published_files_not_in_keys(&eff_driver, &keep_sha1s)
+                .await?;
+            report.stale_pruned = pruned as usize;
+            let mut seen_revoke = HashSet::new();
+            for sha in stale_shas {
+                if !still_held.contains(&sha) && seen_revoke.insert(sha.clone()) {
+                    revoke_sha1s.push(sha);
+                }
+            }
+        }
+
+        let upsert_items: Vec<ResourceMetadata> = gateway_upsert_map.into_values().collect();
+        self.push_scan_deltas_to_gateway(&upsert_items, &revoke_sha1s, &mut report)
+            .await;
+
+        Ok(report)
+    }
+
+    async fn collect_driver_files_for_scan(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        root_dir_id: &str,
+        root_path: &str,
+        filter: &HexPoolPurityFilter,
+    ) -> Result<Vec<VfsFile>> {
+        match driver.list_flat_tree(root_dir_id, root_path, Some(4)).await {
+            Ok(flat) if !flat.is_empty() => return Ok(flat),
+            Ok(_) | Err(HexError::Unsupported(_)) => {}
+            Err(e) => return Err(e),
+        }
+
+        // Bounded BFS fallback via `list_dir`
+        let mut out = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(root_dir_id.to_owned());
+        let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+        queue.push_back((root_dir_id.to_owned(), root_path.to_owned(), 0));
+
+        while let Some((cur_id, cur_path, depth)) = queue.pop_front() {
+            let children = driver.list_dir(&cur_id).await?;
+            for mut child in children {
+                let child_path = if !child.path.trim().is_empty() {
+                    normalize_hexpool_path(&child.path)
+                } else {
+                    format!("{}/{}", cur_path.trim_end_matches('/'), child.name.trim())
+                };
+                child.path = child_path.clone();
+                if child.is_dir {
+                    if depth < HEXPOOL_SCAN_MAX_DEPTH
+                        && !filter.is_excluded_dir(&child_path)
+                        && !child.id.trim().is_empty()
+                        && visited.insert(child.id.clone())
+                    {
+                        queue.push_back((child.id.clone(), child_path, depth + 1));
+                    }
+                } else {
+                    out.push(child);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Incrementally ingest added/updated STRM candidates and remove deleted paths triggered
+    /// after STRM generation or 115 life-event runs.
+    pub async fn ingest_strm_changes(
+        &self,
+        added_entries: &[HexPoolStmCandidate],
+        removed_paths: &[String],
+    ) -> Result<HexPoolScanReport> {
+        let filter = self.purity_filter();
+        let default_driver = self
+            .config()
+            .map(|c| c.publish_driver)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "115".to_owned());
+        let mut report = HexPoolScanReport {
+            driver_name: default_driver.clone(),
+            ..Default::default()
+        };
+
+        let mut gateway_upsert_map: HashMap<String, ResourceMetadata> = HashMap::new();
+        for cand in added_entries {
+            report.scanned += 1;
+            let file_path = normalize_hexpool_path(&cand.file_path);
+            let file_name = if !cand.file_name.trim().is_empty() {
+                cand.file_name.trim().to_owned()
+            } else {
+                file_path.rsplit('/').next().unwrap_or("").to_owned()
+            };
+            if let Err(reason) = filter.is_pure_media_file(&file_name, &file_path, cand.file_size) {
+                report.skipped += 1;
+                *report.skipped_reasons.entry(reason.to_owned()).or_default() += 1;
+                continue;
+            }
+            let sha1 = match validate_sha1(&cand.sha1) {
+                Ok(s) => s,
+                Err(_) => {
+                    report.skipped += 1;
+                    *report
+                        .skipped_reasons
+                        .entry("invalid_sha1".to_owned())
+                        .or_default() += 1;
+                    continue;
+                }
+            };
+            if cand.pick_code.trim().is_empty() {
+                report.skipped += 1;
+                *report
+                    .skipped_reasons
+                    .entry("missing_pick_code".to_owned())
+                    .or_default() += 1;
+                continue;
+            }
+
+            let extracted = filter.extract_metadata(&file_name, &file_path);
+            let driver_name = if !cand.driver_name.trim().is_empty() {
+                cand.driver_name.trim().to_owned()
+            } else {
+                default_driver.clone()
+            };
+            let publish_origin = if !cand.publish_origin.trim().is_empty() {
+                cand.publish_origin.trim().to_owned()
+            } else {
+                "strm".to_owned()
+            };
+            let row = HexPoolPublishedFileRow {
+                id: 0,
+                driver_name,
+                sha1: sha1.clone(),
+                file_size: cand.file_size,
+                file_name,
+                file_path,
+                pick_code: cand.pick_code.trim().to_owned(),
+                media_type: if !cand.media_type.trim().is_empty() {
+                    cand.media_type.trim().to_owned()
+                } else {
+                    extracted.media_type
+                },
+                tmdb_id: cand.tmdb_id,
+                tmdb_title: if !cand.tmdb_title.trim().is_empty() {
+                    cand.tmdb_title.trim().to_owned()
+                } else {
+                    extracted.title
+                },
+                tmdb_year: if cand.tmdb_year > 0 {
+                    cand.tmdb_year
+                } else {
+                    extracted.year
+                },
+                season: if cand.season > 0 {
+                    cand.season
+                } else {
+                    extracted.season
+                },
+                episode: if cand.episode > 0 {
+                    cand.episode
+                } else {
+                    extracted.episode
+                },
+                quality: extracted.quality,
+                source: extracted.source,
+                video_codec: extracted.video_codec,
+                publish_origin,
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            };
+            report.pure_matched += 1;
+            match self.store.upsert_hexpool_published_file(&row).await {
+                Ok(saved) => {
+                    if saved.enabled && !saved.user_disabled {
+                        report.upserted += 1;
+                        gateway_upsert_map
+                            .entry(saved.sha1.clone())
+                            .or_insert_with(|| ResourceMetadata::from(&saved));
+                    } else {
+                        report.skipped += 1;
+                        *report
+                            .skipped_reasons
+                            .entry("user_disabled".to_owned())
+                            .or_default() += 1;
+                    }
+                }
+                Err(e) => {
+                    report.skipped += 1;
+                    report.errors.push(format!("{sha1}: {e}"));
+                }
+            }
+        }
+
+        let mut revoke_sha1s: Vec<String> = Vec::new();
+        if !removed_paths.is_empty() {
+            let norm_removed: Vec<String> = removed_paths
+                .iter()
+                .map(|p| normalize_hexpool_path(p))
+                .filter(|p| !p.is_empty())
+                .collect();
+            let matched = self
+                .store
+                .list_hexpool_enabled_by_paths_or_sha1s(None, &norm_removed, &[])
+                .await?;
+            let matched_ids: Vec<i64> = matched.iter().map(|r| r.id).collect();
+            let matched_shas: Vec<String> = matched
+                .iter()
+                .map(|r| r.sha1.trim().to_ascii_uppercase())
+                .collect();
+            let still_held = if matched_shas.is_empty() {
+                HashSet::new()
+            } else {
+                self.store
+                    .find_other_enabled_hexpool_sha1s(&matched_shas, &matched_ids)
+                    .await
+                    .unwrap_or_default()
+            };
+            for row in &matched {
+                if self.store.delete_hexpool_published_file_by_id(row.id).await? > 0 {
+                    report.stale_pruned += 1;
+                }
+            }
+            let mut seen_revoke = HashSet::new();
+            for sha in matched_shas {
+                if !still_held.contains(&sha)
+                    && !gateway_upsert_map.contains_key(&sha)
+                    && seen_revoke.insert(sha.clone())
+                {
+                    revoke_sha1s.push(sha);
+                }
+            }
+        }
+
+        let upsert_items: Vec<ResourceMetadata> = gateway_upsert_map.into_values().collect();
+        self.push_scan_deltas_to_gateway(&upsert_items, &revoke_sha1s, &mut report)
+            .await;
+
+        Ok(report)
+    }
+
+    async fn push_scan_deltas_to_gateway(
+        &self,
+        upsert_items: &[ResourceMetadata],
+        revoke_sha1s: &[String],
+        report: &mut HexPoolScanReport,
+    ) {
+        let Some(cfg) = self.config() else {
+            return;
+        };
+        if !cfg.enabled || cfg.pool_url.trim().is_empty() || cfg.node_token.trim().is_empty() {
+            return;
+        }
+        let gw = HexPoolGatewayClient::from_config(&cfg);
+        if !upsert_items.is_empty() {
+            match gw.publish_batch(upsert_items).await {
+                Ok(resp) => {
+                    report.gateway_upserted += resp.upserted;
+                }
+                Err(e) => {
+                    warn!(error = %e, "hexpool gateway batch publish failed");
+                    report.errors.push(format!("gateway publish: {e}"));
+                }
+            }
+        }
+        if !revoke_sha1s.is_empty() {
+            match gw.unpublish_batch(revoke_sha1s).await {
+                Ok(resp) => {
+                    report.gateway_revoked += resp.deleted;
+                }
+                Err(e) => {
+                    warn!(error = %e, "hexpool gateway batch revoke failed");
+                    report.errors.push(format!("gateway revoke: {e}"));
+                }
+            }
+        }
     }
 
     async fn fetch_range_bytes(
@@ -1912,6 +3180,22 @@ impl HexPoolTunnelClient {
                 }
             }
         }
+    }
+}
+
+fn is_missing_source_error(err: &HexError) -> bool {
+    match err {
+        HexError::NotFound(_) => true,
+        HexError::Upstream { code: 404, .. } => true,
+        HexError::Upstream { message, .. } | HexError::Other(message) => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("404")
+                || lower.contains("not found")
+                || lower.contains("文件不存在")
+                || lower.contains("已删除")
+                || lower.contains("pick_code")
+        }
+        _ => false,
     }
 }
 

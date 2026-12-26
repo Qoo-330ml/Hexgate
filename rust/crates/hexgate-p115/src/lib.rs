@@ -1,6 +1,7 @@
 pub mod chat_transfer;
 pub mod coplay;
 pub mod crypto;
+pub mod debug;
 pub mod driver;
 pub mod guest_cleanup;
 pub mod instant_transfer;
@@ -16,10 +17,16 @@ pub use chat_transfer::{
     split_chat_batch_entries,
 };
 pub use coplay::{CoPlayFileOperator, CoPlayManager, CoPlaySession, CoPlayStats};
+pub use debug::{
+    DEBUG_115_RING_CAPACITY, Debug115Event, clear_debug_115_events, is_debug_115_enabled,
+    list_debug_115_events, record_debug_115_event, sanitize_debug_115_text,
+    sanitize_debug_115_url, set_debug_115_enabled,
+};
 pub use driver::Driver115;
 pub use guest_cleanup::{
     GuestCleanupAccountReport, GuestCleanupConfig, GuestCleanupOperator, GuestCleanupReport,
-    GuestCleanupService, is_safe_cleanup_dir_path, select_oldest_files_to_delete,
+    GuestCleanupService, GuestFileLedger, GuestFileRecord, is_safe_cleanup_dir_path,
+    select_oldest_files_to_delete,
 };
 pub use instant_transfer::{
     GuestAccountSpec, GuestRoutingTable, InstantTransferAdapter, InstantTransferManager,
@@ -27,7 +34,8 @@ pub use instant_transfer::{
     sha1_range_from_download_url,
 };
 pub use open_api::{
-    Open115Client, OpenDeviceCodeSession, OpenTokenBundle, OpenUserInfo, OpenVideoPlayInfo,
+    Open115AccountInfo, Open115Client, Open115QrResult, Open115QrStatus, Open115TokenRefreshHook,
+    Open115TokenSnapshot, OpenDeviceCodeSession, OpenTokenBundle, OpenUserInfo, OpenVideoPlayInfo,
     derive_code_challenge, generate_code_verifier, is_open_token_expired_code,
 };
 pub use oss::{
@@ -38,10 +46,11 @@ pub use oss::{
     recover_oss_203_upload,
 };
 pub use pool::{
-    DirectCacheEntry, DisabledAccountEvent, PlaybackRouteContext, PlaybackRouteDecision,
-    PlaybackRoutePlan, Pool115, PoolCacheStats, PoolConfig, PoolEntryConfig,
-    PoolGuestCleanupTarget, account_binding_fingerprint, cookie_binding_fingerprint,
-    direct_cache_key, open115_binding_fingerprint,
+    DirectCacheEntry, DisabledAccountEvent, LAST_ISSUED_PROTECTION_TTL, PlaybackRouteContext,
+    PlaybackRouteDecision, PlaybackRoutePlan, Pool115, PoolCacheStats, PoolConfig, PoolEntryConfig,
+    PoolGuestCleanupTarget, SWR_WINDOW_RATIO_PCT, account_binding_fingerprint,
+    cookie_binding_fingerprint, direct_cache_key, is_within_swr_window,
+    open115_binding_fingerprint,
 };
 pub use sdk::{
     AccountInfo, ApiEndpoints, CookieFailureHook, Credential, IndexInfo, LoginDeviceInfo,

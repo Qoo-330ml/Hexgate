@@ -2,7 +2,9 @@
 //! (aligned with Go `metadata.go`).
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,13 @@ use crate::tmdb::{
 
 const DEFAULT_TMDB_IMAGE_BASE_URL: &str = "https://image.tmdb.org/t/p/original";
 const WRITTEN_NFO_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Default Emby/Kodi logo filename written by [`MetadataScraper`].
+pub const DEFAULT_LOGO_FILENAME: &str = "clearlogo.png";
+/// Go Hexgate (`internal/organizer/metadata.go`) compatible logo filename.
+pub const GO_COMPAT_LOGO_FILENAME: &str = "logo.png";
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetadataScrapeReport {
@@ -45,6 +54,7 @@ pub struct NfoUniqueId {
 pub struct MetadataScraper {
     tmdb: Arc<TmdbClient>,
     image_base_url: String,
+    logo_filename: String,
     written_nfo_cache: DashMap<PathBuf, Instant>,
 }
 
@@ -53,6 +63,7 @@ impl MetadataScraper {
         Self {
             tmdb,
             image_base_url: DEFAULT_TMDB_IMAGE_BASE_URL.to_owned(),
+            logo_filename: DEFAULT_LOGO_FILENAME.to_owned(),
             written_nfo_cache: DashMap::new(),
         }
     }
@@ -60,6 +71,34 @@ impl MetadataScraper {
     pub fn with_image_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.image_base_url = base_url.into().trim_end_matches('/').to_owned();
         self
+    }
+
+    /// Override the downloaded logo filename (e.g. `"logo.png"` for Go Hexgate compatibility
+    /// or `"clearlogo.png"` for Emby/Kodi default).
+    pub fn with_logo_filename(mut self, filename: impl Into<String>) -> Self {
+        let name = filename.into();
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            self.logo_filename = trimmed.to_owned();
+        }
+        self
+    }
+
+    /// Use Go `internal/organizer/metadata.go`'s `logo.png` filename when downloading logos.
+    pub fn with_go_compat_logo_filename(self) -> Self {
+        self.with_logo_filename(GO_COMPAT_LOGO_FILENAME)
+    }
+
+    pub fn logo_filename(&self) -> &str {
+        &self.logo_filename
+    }
+
+    /// Returns true if either the configured logo filename, `clearlogo.png`, or Go's `logo.png`
+    /// already exists on disk in `root_dir` (preventing redundant re-downloads after migration).
+    fn has_existing_logo(&self, root_dir: &Path) -> bool {
+        root_dir.join(&self.logo_filename).exists()
+            || root_dir.join(DEFAULT_LOGO_FILENAME).exists()
+            || root_dir.join(GO_COMPAT_LOGO_FILENAME).exists()
     }
 
     /// Scrape NFO metadata (`movie.nfo`, `tvshow.nfo`, `season.nfo`, `<ep>.nfo`) and download
@@ -187,8 +226,12 @@ impl MetadataScraper {
             &details.backdrop_path,
             root_dir.join("fanart.jpg"),
         );
-        if cfg.logo && !details.logo_path.is_empty() {
-            queue_tmdb_img(true, &details.logo_path, root_dir.join("clearlogo.png"));
+        if cfg.logo && !details.logo_path.is_empty() && !self.has_existing_logo(root_dir) {
+            queue_tmdb_img(
+                true,
+                &details.logo_path,
+                root_dir.join(&self.logo_filename),
+            );
         }
 
         if is_tv {
@@ -242,9 +285,9 @@ impl MetadataScraper {
                 (cfg.thumb, &["moviethumb", "tvthumb"], root_dir.join("thumb.jpg")),
                 (cfg.disc, &["moviedisc"], root_dir.join("disc.png")),
                 (
-                    cfg.logo && details.logo_path.is_empty(),
+                    cfg.logo && details.logo_path.is_empty() && !self.has_existing_logo(root_dir),
                     &["hdmovielogo", "movielogo", "hdtvlogo", "clearlogo"],
-                    root_dir.join("clearlogo.png"),
+                    root_dir.join(&self.logo_filename),
                 ),
             ];
             let needed: Vec<_> = fanart_choices
@@ -563,23 +606,60 @@ fn first_fanart_url(payload: &FanartPayload, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn write_text_atomic(target: &Path, content: &str) -> Result<()> {
+fn unique_temp_path(parent: &Path, prefix: &str, target: &Path, fallback_name: &str) -> PathBuf {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback_name);
+    parent.join(format!(
+        ".hexgate-{prefix}-{}-{seq}-{file_name}.tmp",
+        std::process::id()
+    ))
+}
+
+fn write_bytes_atomic(
+    target: &Path,
+    prefix: &str,
+    fallback_name: &str,
+    bytes: &[u8],
+) -> Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(HexError::Io)?;
-    let tmp_name = format!(
-        ".hexgate-nfo-{}-{}.tmp",
-        std::process::id(),
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("meta")
-    );
-    let tmp_path = parent.join(tmp_name);
-    std::fs::write(&tmp_path, content.as_bytes()).map_err(HexError::Io)?;
+
+    let (mut file, tmp_path) = {
+        let mut attempts = 0usize;
+        loop {
+            let candidate = unique_temp_path(parent, prefix, target, fallback_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (f, candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(HexError::Io(e)),
+            }
+        }
+    };
+
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(HexError::Io(e));
+    }
+    drop(file);
+
     std::fs::rename(&tmp_path, target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
         HexError::Io(e)
     })
+}
+
+fn write_text_atomic(target: &Path, content: &str) -> Result<()> {
+    write_bytes_atomic(target, "nfo", "meta", content.as_bytes())
 }
 
 async fn download_image_atomic(client: &reqwest::Client, url: &str, target: &Path) -> Result<()> {
@@ -601,22 +681,7 @@ async fn download_image_atomic(client: &reqwest::Client, url: &str, target: &Pat
         .bytes()
         .await
         .map_err(|e| HexError::Network(e.to_string()))?;
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(HexError::Io)?;
-    let tmp_name = format!(
-        ".hexgate-img-{}-{}.tmp",
-        std::process::id(),
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("art")
-    );
-    let tmp_path = parent.join(tmp_name);
-    std::fs::write(&tmp_path, &bytes).map_err(HexError::Io)?;
-    std::fs::rename(&tmp_path, target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        HexError::Io(e)
-    })
+    write_bytes_atomic(target, "img", "art", &bytes)
 }
 
 #[cfg(test)]
@@ -758,5 +823,131 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_root);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_atomic_writes_never_collide_and_logo_png_compatibility_works() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-meta-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        // 1. Unique temp paths never collide even for the same target within the same PID
+        let target_nfo = tmp_root.join("tvshow.nfo");
+        let p1 = unique_temp_path(&tmp_root, "nfo", &target_nfo, "meta");
+        let p2 = unique_temp_path(&tmp_root, "nfo", &target_nfo, "meta");
+        assert_ne!(p1, p2);
+
+        // 2. 16 concurrent atomic writes to the same target file succeed without collision or leftover `.tmp`
+        let mut handles = Vec::new();
+        for i in 0..16usize {
+            let target = target_nfo.clone();
+            handles.push(tokio::spawn(async move {
+                write_text_atomic(&target, &format!("<tvshow><title>Show {i}</title></tvshow>"))
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        let content = std::fs::read_to_string(&target_nfo).unwrap();
+        assert!(content.starts_with("<tvshow><title>Show "));
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&tmp_root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        // 3. Go `logo.png` filename compatibility (both opt-in writing & detecting existing Go `logo.png`)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (ctype, bytes): (&str, Vec<u8>) = if path.starts_with("/img/") {
+                        ("image/png", b"FAKEPNGDATA".to_vec())
+                    } else {
+                        (
+                            "application/json",
+                            serde_json::json!({
+                                "id": 27205,
+                                "title": "Inception",
+                                "original_title": "Inception",
+                                "release_date": "2010-07-16",
+                                "images": {"logos": [{"file_path": "/logo.png"}]},
+                                "credits": {"cast": [], "crew": []}
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let tmdb = Arc::new(
+            TmdbClient::new("k", "zh-CN").with_base_urls(vec![format!("http://{addr}/3")]),
+        );
+        let cfg = LocalMetadataConfig {
+            enabled: true,
+            nfo: false,
+            poster: false,
+            backdrop: false,
+            logo: true,
+            ..Default::default()
+        };
+        let tmdb_match = TmdbMatch {
+            tmdb_id: 27205,
+            title: "Inception".into(),
+            media_type: "movie".into(),
+            ..Default::default()
+        };
+        let parsed = parse_media_filename("Inception.2010.mkv");
+
+        // Go-compat scraper writes `logo.png`
+        let go_dir = tmp_root.join("go_compat_movie");
+        std::fs::create_dir_all(&go_dir).unwrap();
+        let go_video = go_dir.join("Inception (2010).mkv");
+        std::fs::write(&go_video, b"vid").unwrap();
+        let go_scraper = MetadataScraper::new(tmdb.clone())
+            .with_image_base_url(format!("http://{addr}/img"))
+            .with_go_compat_logo_filename();
+        assert_eq!(go_scraper.logo_filename(), GO_COMPAT_LOGO_FILENAME);
+        let go_rep = go_scraper
+            .scrape_for_video(&cfg, &tmdb_match, &go_video, &parsed)
+            .await
+            .unwrap();
+        assert!(go_dir.join("logo.png").exists());
+        assert_eq!(go_rep.images_downloaded, vec![go_dir.join("logo.png")]);
+
+        // Default scraper respects pre-existing Go `logo.png` and does not re-download `clearlogo.png`
+        let default_scraper =
+            MetadataScraper::new(tmdb).with_image_base_url(format!("http://{addr}/img"));
+        assert_eq!(default_scraper.logo_filename(), DEFAULT_LOGO_FILENAME);
+        let skip_rep = default_scraper
+            .scrape_for_video(&cfg, &tmdb_match, &go_video, &parsed)
+            .await
+            .unwrap();
+        assert!(skip_rep.images_downloaded.is_empty());
+        assert!(!go_dir.join("clearlogo.png").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        srv.abort();
     }
 }

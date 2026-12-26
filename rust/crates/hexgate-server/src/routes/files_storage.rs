@@ -2,7 +2,7 @@
 //! streaming cross-driver `bridge-copy`, cross-account `115/rapid-transfer`, manual organize,
 //! share transfers, and delayed pending deletions recycle bin.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,11 +17,13 @@ use dashmap::DashMap;
 use hexgate_core::config::DEFAULT_TRANSFER_INBOX_DIR;
 use hexgate_core::{normalize_cloud_path, HexgateConfig, StorageDriver, VfsFile};
 use hexgate_db::{
-    binding_scope_for_strm_task, MediaPipelineJobRow, PendingDeletionRow, ShareTransferSnapshotRow,
+    binding_scope_for_strm_task, MediaPipelineJobRow, PendingDeletionRow,
+    ShareTransferOriginalNameRow, ShareTransferSnapshotRow, TransferLogQuery, TransferLogRow,
 };
 use hexgate_organizer::{
     LocalOrganizer, LocalOrganizerOptions, OrganizeRunOptions, OrganizerEngine,
 };
+use hexgate_p115::{sha1_range_from_download_url, Driver115};
 use hexgate_services::{
     P115RapidTransferRequest, TransferCancelToken, TransferEndpoint, TransferProgress,
 };
@@ -80,9 +82,16 @@ struct BridgeCopyStatus {
     files_total: usize,
     bytes_done: u64,
     bytes_total: u64,
+    bytes_copied: u64,
     downloaded: usize,
     uploaded: usize,
+    copied: usize,
+    rapid: usize,
+    existed: usize,
+    skipped: usize,
     failed: usize,
+    dirs_created: usize,
+    source_deleted: bool,
     failures: Vec<String>,
     cancelled: bool,
     message: String,
@@ -138,8 +147,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/files/share-transfer", post(files_share_transfer))
         .route("/api/files/offline", post(files_offline))
         .route("/api/files/space", get(files_space))
-        // Cross-driver Bridge Copy, Organize & 115 Rapid Transfer
+        .route("/api/files/cache/clear", post(files_clear_cache))
+        .route("/api/files/cache", delete(files_clear_cache))
+        .route("/api/files/transfer-logs", get(list_file_transfer_logs))
+        // Cross-driver Bridge Copy / Move, Organize & 115 Rapid Transfer
         .route("/api/files/bridge-copy", post(files_bridge_copy))
+        .route("/api/files/bridge-move", post(files_bridge_move))
         .route(
             "/api/files/bridge-copy/status",
             get(files_bridge_copy_status_latest),
@@ -420,17 +433,18 @@ async fn list_storage_folders(
         Ok(f) => f,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("目录不存在: {e}")),
     };
-    let entries = match state
+    let listing = match state
         .services
         .filemanager
-        .list_with_refresh(&storage, &lookup_path, q.refresh)
+        .list_with_cache(&storage, &lookup_path, q.is_refresh())
         .await
     {
         Ok(list) => list,
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("读取目录失败: {e}")),
     };
 
-    let mut folders: Vec<Value> = entries
+    let mut folders: Vec<Value> = listing
+        .entries
         .into_iter()
         .filter(|e| e.is_dir)
         .map(|f| {
@@ -463,6 +477,8 @@ async fn list_storage_folders(
         "id": current.id,
         "driver_name": storage,
         "driver_type": driver_type,
+        "cached": listing.cached,
+        "cache_source": listing.cache_source,
         "folders": folders,
     }))
 }
@@ -656,7 +672,14 @@ struct StoragePathQuery {
     #[serde(default)]
     query: String,
     #[serde(default)]
-    refresh: bool,
+    refresh: Option<String>,
+    #[serde(default)]
+    force_refresh: Option<String>,
+}
+
+fn parse_query_bool_opt(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
 }
 
 impl StoragePathQuery {
@@ -668,6 +691,11 @@ impl StoragePathQuery {
         } else {
             String::new()
         }
+    }
+
+    fn is_refresh(&self) -> bool {
+        parse_query_bool_opt(self.refresh.as_deref())
+            || parse_query_bool_opt(self.force_refresh.as_deref())
     }
 }
 
@@ -724,23 +752,35 @@ async fn files_list(
     } else {
         normalize_cloud_path(&q.path)
     };
-    let entries = if !q.query.trim().is_empty() {
-        state
-            .services
-            .filemanager
-            .search(&storage, &path, &q.query)
-            .await
-    } else {
-        state
-            .services
-            .filemanager
-            .list_with_refresh(&storage, &path, q.refresh)
-            .await
+    let listing = match state
+        .services
+        .filemanager
+        .list_with_cache(&storage, &path, q.is_refresh())
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
-    match entries {
-        Ok(files) => api_ok(json!({ "files": files })),
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-    }
+    let query_lower = q.query.trim().to_ascii_lowercase();
+    let files: Vec<VfsFile> = if query_lower.is_empty() {
+        listing.entries
+    } else {
+        listing
+            .entries
+            .into_iter()
+            .filter(|f| {
+                f.name.to_ascii_lowercase().contains(&query_lower)
+                    || f.path.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect()
+    };
+    api_ok(json!({
+        "files": files,
+        "cached": listing.cached,
+        "cache_source": listing.cache_source,
+        "current_id": listing.dir_id,
+        "updated_at": listing.updated_at,
+    }))
 }
 
 async fn files_list_scoped(
@@ -802,10 +842,10 @@ async fn files_list_scoped(
         format!("/{clean_path}")
     };
 
-    let entries = match state
+    let listing = match state
         .services
         .filemanager
-        .list_with_refresh(&storage, &lookup_path, q.refresh)
+        .list_with_cache(&storage, &lookup_path, q.is_refresh())
         .await
     {
         Ok(list) => list,
@@ -814,9 +854,10 @@ async fn files_list_scoped(
 
     let query_lower = q.query.trim().to_ascii_lowercase();
     let mut files: Vec<VfsFile> = if query_lower.is_empty() {
-        entries
+        listing.entries
     } else {
-        entries
+        listing
+            .entries
             .into_iter()
             .filter(|f| {
                 f.name.to_ascii_lowercase().contains(&query_lower)
@@ -832,7 +873,7 @@ async fn files_list_scoped(
 
     let formatted: Vec<Value> = files
         .into_iter()
-        .map(|f| format_managed_cloud_file(f, &clean_path, ""))
+        .map(|f| format_managed_cloud_file(f, &clean_path, &listing.dir_id))
         .collect();
     let storage_type = state
         .drivers
@@ -844,9 +885,132 @@ async fn files_list_scoped(
         "source": source,
         "driver_name": storage,
         "storage_type": storage_type,
-        "cached": false,
+        "current_id": listing.dir_id,
+        "cached": listing.cached,
+        "cache_source": listing.cache_source,
+        "updated_at": listing.updated_at,
         "files": formatted,
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct ClearCacheQuery {
+    #[serde(default)]
+    storage: String,
+    #[serde(default)]
+    driver_name: String,
+}
+
+async fn files_clear_cache(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<ClearCacheQuery>,
+    body: Bytes,
+) -> Response {
+    let body_q: ClearCacheQuery = serde_json::from_slice(&body).unwrap_or_default();
+    let storage = if !q.driver_name.trim().is_empty() {
+        q.driver_name.trim().to_owned()
+    } else if !q.storage.trim().is_empty() {
+        q.storage.trim().to_owned()
+    } else if !body_q.driver_name.trim().is_empty() {
+        body_q.driver_name.trim().to_owned()
+    } else if !body_q.storage.trim().is_empty() {
+        body_q.storage.trim().to_owned()
+    } else {
+        "115".to_owned()
+    };
+
+    match state.services.filemanager.clear_remote_cache(&storage).await {
+        Ok(cleared) => api_ok(json!({
+            "ok": true,
+            "storage": storage,
+            "cleared": cleared,
+            "message": format!("已清除存储「{storage}」的目录缓存"),
+        })),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TransferLogsQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+    #[serde(default)]
+    page: Option<i64>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+async fn list_file_transfer_logs(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<TransferLogsQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let has_filter = q
+        .path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || q.status
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+    if has_filter {
+        let page = q.page.unwrap_or(1).max(1);
+        let offset = (page - 1) * limit;
+        return match state
+            .store
+            .query_transfer_logs(&TransferLogQuery {
+                path: q.path,
+                status: q.status,
+                page: Some(page),
+                limit: Some(limit.min(200)),
+            })
+            .await
+        {
+            Ok((logs, total)) => api_ok(json!({
+                "logs": logs,
+                "items": logs,
+                "data": logs,
+                "total": total,
+                "limit": limit.min(200),
+                "offset": offset,
+            })),
+            Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+
+    let offset = q
+        .offset
+        .unwrap_or_else(|| q.page.map(|p| (p.max(1) - 1) * limit).unwrap_or(0))
+        .max(0);
+    match state.store.list_transfer_logs(limit, offset).await {
+        Ok(logs) => {
+            let total = state
+                .store
+                .query_transfer_logs(&TransferLogQuery {
+                    page: Some(1),
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .await
+                .map(|(_, t)| t)
+                .unwrap_or(logs.len() as i64);
+            api_ok(json!({
+                "logs": logs,
+                "items": logs,
+                "data": logs,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }))
+        }
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 // =============================================================================
@@ -924,6 +1088,7 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
         };
         return match driver.mkdir(req.parent_id.trim(), req.name.trim()).await {
             Ok(id) => {
+                let _ = state.services.filemanager.clear_remote_cache(&storage).await;
                 state.emit_system_log(
                     "info",
                     "file",
@@ -948,6 +1113,7 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
 
     match state.services.filemanager.mkdir(&storage, &target_path).await {
         Ok(id) => {
+            let _ = state.services.filemanager.clear_remote_cache(&storage).await;
             state.emit_system_log(
                 "info",
                 "file",
@@ -1044,6 +1210,7 @@ async fn files_rename_inner(state: &AppState, source: &str, req: RenameReq) -> R
         .await
     {
         Ok(()) => {
+            let _ = state.services.filemanager.clear_remote_cache(&storage).await;
             state.emit_system_log(
                 "info",
                 "file",
@@ -1220,6 +1387,7 @@ async fn files_transfer_inner(
     };
     match res {
         Ok(()) => {
+            let _ = state.services.filemanager.clear_remote_cache(&storage).await;
             state.emit_system_log(
                 "info",
                 "file",
@@ -1342,6 +1510,7 @@ async fn files_delete_inner(
             .await
         {
             Ok(()) => {
+                let _ = state.services.filemanager.clear_remote_cache(&storage).await;
                 state.emit_system_log(
                     "info",
                     "file",
@@ -1398,8 +1567,12 @@ struct BridgeCopyReq {
     #[serde(default)]
     dst: Option<TransferEndpoint>,
     #[serde(default)]
+    is_dir: Option<bool>,
+    #[serde(default, rename = "async", alias = "async_mode")]
     async_mode: bool,
-    // Go frontend file manager bridge-copy contract
+    #[serde(default, rename = "move", alias = "move_source")]
+    move_source: bool,
+    // Go frontend file manager bridge-copy / bridge-move contract
     #[serde(default)]
     source: String,
     #[serde(default)]
@@ -1426,16 +1599,61 @@ struct BridgeCopyReq {
     destination: String,
 }
 
+struct BridgePair {
+    src: TransferEndpoint,
+    dst: TransferEndpoint,
+    is_dir: Option<bool>,
+    is_download: bool,
+    src_label: String,
+    dst_label: String,
+    item_path: String,
+    src_cloud_storage: Option<String>,
+    dst_cloud_storage: Option<String>,
+}
+
+fn endpoint_label(ep: &TransferEndpoint) -> (String, String, Option<String>) {
+    match ep {
+        TransferEndpoint::Local { root, path } => {
+            (format!("local:{root}"), path.clone(), None)
+        }
+        TransferEndpoint::Cloud {
+            storage,
+            path,
+            file_name,
+            ..
+        } => {
+            let p = if !path.trim().is_empty() {
+                path.clone()
+            } else {
+                file_name.clone()
+            };
+            (storage.clone(), p, Some(storage.clone()))
+        }
+    }
+}
+
 fn build_bridge_pairs(
     state: &AppState,
     req: &BridgeCopyReq,
-) -> Result<Vec<(TransferEndpoint, TransferEndpoint, bool)>, String> {
+) -> Result<Vec<BridgePair>, String> {
     if let (Some(src), Some(dst)) = (req.src.clone(), req.dst.clone()) {
         let is_download = matches!(
             (&src, &dst),
             (TransferEndpoint::Cloud { .. }, TransferEndpoint::Local { .. })
         );
-        return Ok(vec![(src, dst, is_download)]);
+        let (src_label, item_path, src_cloud_storage) = endpoint_label(&src);
+        let (dst_label, _, dst_cloud_storage) = endpoint_label(&dst);
+        return Ok(vec![BridgePair {
+            src,
+            dst,
+            is_dir: req.is_dir,
+            is_download,
+            src_label,
+            dst_label,
+            item_path,
+            src_cloud_storage,
+            dst_cloud_storage,
+        }]);
     }
 
     let src_local = req.source.trim().eq_ignore_ascii_case("local");
@@ -1471,35 +1689,48 @@ fn build_bridge_pairs(
                     } else {
                         item.id.clone()
                     };
-                    pairs.push((
-                        TransferEndpoint::Cloud {
+                    let item_path = cloud_path.clone();
+                    pairs.push(BridgePair {
+                        src: TransferEndpoint::Cloud {
                             storage: src_storage.clone(),
                             path: cloud_path,
                             pick_code: item.pick_code.clone(),
                             file_name: item.name.clone(),
                         },
-                        TransferEndpoint::Local {
+                        dst: TransferEndpoint::Local {
                             root: dst_root.clone(),
                             path: dst_path.clone(),
                         },
-                        true,
-                    ));
+                        is_dir: Some(item.is_dir),
+                        is_download: true,
+                        src_label: src_storage.clone(),
+                        dst_label: format!("local:{dst_root}"),
+                        item_path,
+                        src_cloud_storage: Some(src_storage.clone()),
+                        dst_cloud_storage: None,
+                    });
                 }
             } else {
                 for id in &req.source_ids {
-                    pairs.push((
-                        TransferEndpoint::Cloud {
+                    pairs.push(BridgePair {
+                        src: TransferEndpoint::Cloud {
                             storage: src_storage.clone(),
                             path: id.clone(),
                             pick_code: String::new(),
                             file_name: String::new(),
                         },
-                        TransferEndpoint::Local {
+                        dst: TransferEndpoint::Local {
                             root: dst_root.clone(),
                             path: dst_path.clone(),
                         },
-                        true,
-                    ));
+                        is_dir: req.is_dir,
+                        is_download: true,
+                        src_label: src_storage.clone(),
+                        dst_label: format!("local:{dst_root}"),
+                        item_path: id.clone(),
+                        src_cloud_storage: Some(src_storage.clone()),
+                        dst_cloud_storage: None,
+                    });
                 }
             }
         }
@@ -1523,19 +1754,26 @@ fn build_bridge_pairs(
                 normalize_cloud_path(&req.destination)
             };
             for p in &req.paths {
-                pairs.push((
-                    TransferEndpoint::Local {
+                let clean_p = clean_rel_path(p);
+                pairs.push(BridgePair {
+                    src: TransferEndpoint::Local {
                         root: src_root.clone(),
-                        path: clean_rel_path(p),
+                        path: clean_p.clone(),
                     },
-                    TransferEndpoint::Cloud {
+                    dst: TransferEndpoint::Cloud {
                         storage: dst_storage.clone(),
                         path: dst_path.clone(),
                         pick_code: String::new(),
                         file_name: String::new(),
                     },
-                    false,
-                ));
+                    is_dir: req.is_dir,
+                    is_download: false,
+                    src_label: format!("local:{src_root}"),
+                    dst_label: dst_storage.clone(),
+                    item_path: clean_p,
+                    src_cloud_storage: None,
+                    dst_cloud_storage: Some(dst_storage.clone()),
+                });
             }
         }
         (false, false) => {
@@ -1564,39 +1802,52 @@ fn build_bridge_pairs(
                     } else {
                         item.id.clone()
                     };
-                    pairs.push((
-                        TransferEndpoint::Cloud {
+                    let item_path = cloud_path.clone();
+                    pairs.push(BridgePair {
+                        src: TransferEndpoint::Cloud {
                             storage: src_storage.clone(),
                             path: cloud_path,
                             pick_code: item.pick_code.clone(),
                             file_name: item.name.clone(),
                         },
-                        TransferEndpoint::Cloud {
+                        dst: TransferEndpoint::Cloud {
                             storage: dst_storage.clone(),
                             path: dst_path.clone(),
                             pick_code: String::new(),
                             file_name: item.name.clone(),
                         },
-                        false,
-                    ));
+                        is_dir: Some(item.is_dir),
+                        is_download: false,
+                        src_label: src_storage.clone(),
+                        dst_label: dst_storage.clone(),
+                        item_path,
+                        src_cloud_storage: Some(src_storage.clone()),
+                        dst_cloud_storage: Some(dst_storage.clone()),
+                    });
                 }
             } else {
                 for id in &req.source_ids {
-                    pairs.push((
-                        TransferEndpoint::Cloud {
+                    pairs.push(BridgePair {
+                        src: TransferEndpoint::Cloud {
                             storage: src_storage.clone(),
                             path: id.clone(),
                             pick_code: String::new(),
                             file_name: String::new(),
                         },
-                        TransferEndpoint::Cloud {
+                        dst: TransferEndpoint::Cloud {
                             storage: dst_storage.clone(),
                             path: dst_path.clone(),
                             pick_code: String::new(),
                             file_name: String::new(),
                         },
-                        false,
-                    ));
+                        is_dir: req.is_dir,
+                        is_download: false,
+                        src_label: src_storage.clone(),
+                        dst_label: dst_storage.clone(),
+                        item_path: id.clone(),
+                        src_cloud_storage: Some(src_storage.clone()),
+                        dst_cloud_storage: Some(dst_storage.clone()),
+                    });
                 }
             }
         }
@@ -1612,7 +1863,8 @@ fn build_bridge_pairs(
 async fn execute_bridge_copy_batch(
     state: AppState,
     task_id: String,
-    pairs: Vec<(TransferEndpoint, TransferEndpoint, bool)>,
+    pairs: Vec<BridgePair>,
+    move_source: bool,
     cancel_tok: TransferCancelToken,
     handle: hexgate_upload::TaskHandle,
 ) -> BridgeCopyStatus {
@@ -1622,11 +1874,19 @@ async fn execute_bridge_copy_batch(
 
     let mut downloaded = 0usize;
     let mut uploaded = 0usize;
+    let mut copied = 0usize;
+    let mut rapid = 0usize;
+    let mut existed = 0usize;
+    let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut dirs_created = 0usize;
+    let mut bytes_copied = 0u64;
+    let mut source_deleted = false;
     let mut cancelled = false;
     let mut failures = Vec::new();
+    let mut invalidated_storages: HashSet<String> = HashSet::new();
 
-    for (idx, (src, dst, is_download)) in pairs.into_iter().enumerate() {
+    for (idx, pair) in pairs.into_iter().enumerate() {
         if cancel_tok.is_cancelled() || handle.is_cancelled() {
             cancel_tok.cancel();
             cancelled = true;
@@ -1635,70 +1895,178 @@ async fn execute_bridge_copy_batch(
         let tid_cb = task_id.clone();
         let handle_cb = handle.clone();
         let cancel_cb = cancel_tok.clone();
-        let res = state
-            .services
-            .filemanager
-            .bridge_copy(
-                &src,
-                &dst,
-                Some(&staging_dir),
-                Some(&cancel_tok),
-                Some(move |p: TransferProgress| {
-                    if handle_cb.is_cancelled() {
-                        cancel_cb.cancel();
-                    }
-                    handle_cb.update_progress(
-                        idx + p.files_done,
-                        total_files,
-                        p.bytes_done,
-                        p.bytes_total,
-                        p.current_file.clone(),
-                        p.message.clone(),
-                    );
-                    if let Some(mut entry) = bridge_tasks().get_mut(&tid_cb) {
-                        entry.status.phase = p.phase;
-                        entry.status.current_file = p.current_file;
-                        entry.status.files_done = idx + p.files_done;
-                        entry.status.files_total = total_files;
-                        entry.status.bytes_done = p.bytes_done;
-                        entry.status.bytes_total = p.bytes_total;
-                        entry.status.message = p.message;
-                    }
-                }),
-            )
-            .await;
+        let progress_cb = move |p: TransferProgress| {
+            if handle_cb.is_cancelled() {
+                cancel_cb.cancel();
+            }
+            handle_cb.update_progress(
+                idx + p.files_done,
+                total_files.max(p.files_total),
+                p.bytes_done,
+                p.bytes_total,
+                p.current_file.clone(),
+                p.message.clone(),
+            );
+            if let Some(mut entry) = bridge_tasks().get_mut(&tid_cb) {
+                entry.status.phase = p.phase;
+                entry.status.current_file = p.current_file;
+                entry.status.files_done = idx + p.files_done;
+                entry.status.files_total = total_files.max(p.files_total);
+                entry.status.bytes_done = p.bytes_done;
+                entry.status.bytes_total = p.bytes_total;
+                entry.status.message = p.message;
+            }
+        };
+
+        let res = match (move_source, pair.is_dir) {
+            (true, Some(is_dir)) => {
+                state
+                    .services
+                    .filemanager
+                    .bridge_move_item(
+                        &pair.src,
+                        is_dir,
+                        &pair.dst,
+                        Some(&staging_dir),
+                        Some(&cancel_tok),
+                        Some(progress_cb),
+                    )
+                    .await
+            }
+            (true, None) => {
+                state
+                    .services
+                    .filemanager
+                    .bridge_move(
+                        &pair.src,
+                        &pair.dst,
+                        Some(&staging_dir),
+                        Some(&cancel_tok),
+                        Some(progress_cb),
+                    )
+                    .await
+            }
+            (false, Some(is_dir)) => {
+                state
+                    .services
+                    .filemanager
+                    .bridge_copy_item(
+                        &pair.src,
+                        is_dir,
+                        &pair.dst,
+                        Some(&staging_dir),
+                        Some(&cancel_tok),
+                        Some(progress_cb),
+                    )
+                    .await
+            }
+            (false, None) => {
+                state
+                    .services
+                    .filemanager
+                    .bridge_copy(
+                        &pair.src,
+                        &pair.dst,
+                        Some(&staging_dir),
+                        Some(&cancel_tok),
+                        Some(progress_cb),
+                    )
+                    .await
+            }
+        };
 
         match res {
-            Ok(r) if r.cancelled => {
-                cancelled = true;
-                break;
-            }
             Ok(r) => {
-                if is_download {
-                    downloaded += r.files_copied.max(1);
+                copied += r.copied;
+                rapid += r.rapid;
+                existed += r.existed;
+                skipped += r.skipped;
+                failed += r.failed;
+                dirs_created += r.dirs_created;
+                bytes_copied = bytes_copied.saturating_add(r.bytes_copied);
+                source_deleted = source_deleted || r.source_deleted;
+                failures.extend(r.failures);
+                let item_transferred = r.files_copied.max(r.copied + r.rapid);
+                if pair.is_download {
+                    downloaded += item_transferred;
                 } else {
-                    uploaded += r.files_copied.max(1);
+                    uploaded += item_transferred;
+                }
+                if let Some(dst_st) = pair.dst_cloud_storage {
+                    invalidated_storages.insert(dst_st);
+                }
+                if move_source && r.source_deleted
+                    && let Some(src_st) = pair.src_cloud_storage
+                {
+                    invalidated_storages.insert(src_st);
+                }
+
+                let log_status = if r.cancelled {
+                    "cancelled"
+                } else if r.failed > 0 && item_transferred == 0 && r.existed == 0 && r.dirs_created == 0 {
+                    "failed"
+                } else if r.failed > 0 {
+                    "partial"
+                } else {
+                    "completed"
+                };
+                let _ = state
+                    .store
+                    .insert_transfer_log(&TransferLogRow {
+                        id: 0,
+                        path: pair.item_path.clone(),
+                        src: pair.src_label.clone(),
+                        dst: pair.dst_label.clone(),
+                        status: log_status.to_owned(),
+                        size: r.bytes_copied as i64,
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    })
+                    .await;
+
+                if r.cancelled {
+                    cancelled = true;
+                    break;
                 }
             }
             Err(e) => {
                 failed += 1;
                 failures.push(e.to_string());
+                let _ = state
+                    .store
+                    .insert_transfer_log(&TransferLogRow {
+                        id: 0,
+                        path: pair.item_path.clone(),
+                        src: pair.src_label.clone(),
+                        dst: pair.dst_label.clone(),
+                        status: "failed".to_owned(),
+                        size: 0,
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    })
+                    .await;
             }
         }
     }
 
+    for st in invalidated_storages {
+        let _ = state.services.filemanager.clear_remote_cache(&st).await;
+    }
+
+    let op_cn = if move_source { "跨来源移动" } else { "跨来源复制" };
     let ended_at = Utc::now().to_rfc3339();
+    let any_success = downloaded + uploaded + copied + rapid + existed + dirs_created > 0;
     let msg = if cancelled {
-        "跨来源复制已取消".to_owned()
+        format!("{op_cn}已取消")
     } else if failed > 0 {
-        format!("跨来源复制完成，失败 {failed} 个")
+        format!("{op_cn}完成，失败 {failed} 个")
     } else {
-        "跨来源复制完成".to_owned()
+        format!("{op_cn}完成")
     };
 
     if cancelled {
         handle.mark_cancelled(&msg);
-    } else if failed > 0 && downloaded == 0 && uploaded == 0 {
+    } else if failed > 0 && !any_success {
         handle.fail(failures.join("; "));
     } else {
         handle.complete(&msg);
@@ -1708,15 +2076,22 @@ async fn execute_bridge_copy_batch(
         entry.status.running = false;
         entry.status.phase = if cancelled {
             "cancelled".into()
-        } else if failed > 0 && downloaded == 0 && uploaded == 0 {
+        } else if failed > 0 && !any_success {
             "failed".into()
         } else {
             "completed".into()
         };
         entry.status.files_done = downloaded + uploaded;
+        entry.status.bytes_copied = bytes_copied;
         entry.status.downloaded = downloaded;
         entry.status.uploaded = uploaded;
+        entry.status.copied = copied;
+        entry.status.rapid = rapid;
+        entry.status.existed = existed;
+        entry.status.skipped = skipped;
         entry.status.failed = failed;
+        entry.status.dirs_created = dirs_created;
+        entry.status.source_deleted = source_deleted;
         entry.status.failures = failures.clone();
         entry.status.cancelled = cancelled;
         entry.status.message = msg.clone();
@@ -1726,9 +2101,16 @@ async fn execute_bridge_copy_batch(
         BridgeCopyStatus {
             task_id: task_id.clone(),
             running: false,
+            bytes_copied,
             downloaded,
             uploaded,
+            copied,
+            rapid,
+            existed,
+            skipped,
             failed,
+            dirs_created,
+            source_deleted,
             failures,
             cancelled,
             message: msg.clone(),
@@ -1741,28 +2123,36 @@ async fn execute_bridge_copy_batch(
         if failed > 0 { "warn" } else { "info" },
         "file",
         format!(
-            "跨来源复制结束：下载 {} 项、上传 {} 项、失败 {} 项",
-            final_status.downloaded, final_status.uploaded, final_status.failed
+            "{op_cn}结束：复制 {} 项、秒传 {} 项、已存在 {} 项、跳过 {} 项、新建目录 {} 个、失败 {} 项",
+            final_status.copied,
+            final_status.rapid,
+            final_status.existed,
+            final_status.skipped,
+            final_status.dirs_created,
+            final_status.failed
         ),
-        Some(json!({ "task_id": task_id, "cancelled": final_status.cancelled })),
+        Some(json!({
+            "task_id": task_id,
+            "move": move_source,
+            "source_deleted": final_status.source_deleted,
+            "cancelled": final_status.cancelled,
+        })),
     );
     final_status
 }
 
-async fn files_bridge_copy(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    Json(req): Json<BridgeCopyReq>,
-) -> Response {
+async fn run_bridge_transfer(state: AppState, req: BridgeCopyReq) -> Response {
     let pairs = match build_bridge_pairs(&state, &req) {
         Ok(p) => p,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e),
     };
+    let move_source = req.move_source;
+    let label = if move_source { "bridge-move" } else { "bridge-copy" };
 
     let task_id = format!("bridge_{}", &Uuid::now_v7().simple().to_string()[..12]);
     let handle = match state
         .runtime_tasks
-        .start(&task_id, TaskKind::Upload, "bridge-copy", None)
+        .start(&task_id, TaskKind::Upload, label, None)
     {
         Ok(h) => h,
         Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
@@ -1791,22 +2181,39 @@ async fn files_bridge_copy(
         let st = state.clone();
         let tid = task_id.clone();
         tokio::spawn(async move {
-            let _ = execute_bridge_copy_batch(st, tid, pairs, cancel_tok, handle).await;
+            let _ =
+                execute_bridge_copy_batch(st, tid, pairs, move_source, cancel_tok, handle).await;
         });
         return api_ok(json!({
             "task_id": task_id,
             "running": true,
-            "message": "跨来源复制任务已启动",
+            "message": if move_source { "跨来源移动任务已启动" } else { "跨来源复制任务已启动" },
         }));
     }
 
-    let result = execute_bridge_copy_batch(state, task_id.clone(), pairs, cancel_tok, handle).await;
-    if result.failed > 0 && result.downloaded == 0 && result.uploaded == 0 && !result.cancelled {
+    let result =
+        execute_bridge_copy_batch(state, task_id.clone(), pairs, move_source, cancel_tok, handle)
+            .await;
+    let any_success = result.downloaded
+        + result.uploaded
+        + result.copied
+        + result.rapid
+        + result.existed
+        + result.dirs_created
+        > 0;
+    if result.failed > 0 && !any_success && !result.cancelled {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
-                "error": result.failures.first().cloned().unwrap_or_else(|| "跨来源复制失败".into()),
+                "error": result.failures.first().cloned().unwrap_or_else(|| "跨来源传输失败".into()),
                 "task_id": task_id,
+                "copied": result.copied,
+                "rapid": result.rapid,
+                "existed": result.existed,
+                "skipped": result.skipped,
+                "failed": result.failed,
+                "dirs_created": result.dirs_created,
+                "source_deleted": result.source_deleted,
                 "failures": result.failures,
             })),
         )
@@ -1817,13 +2224,35 @@ async fn files_bridge_copy(
         "message": result.message,
         "downloaded": result.downloaded,
         "uploaded": result.uploaded,
-        "rapid": 0,
-        "normal": result.uploaded,
-        "existed": 0,
+        "copied": result.copied,
+        "rapid": result.rapid,
+        "normal": result.uploaded.saturating_sub(result.rapid),
+        "existed": result.existed,
+        "skipped": result.skipped,
         "failed": result.failed,
+        "dirs_created": result.dirs_created,
+        "bytes_copied": result.bytes_copied,
+        "source_deleted": result.source_deleted,
         "failures": result.failures,
         "cancelled": result.cancelled,
     }))
+}
+
+async fn files_bridge_copy(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<BridgeCopyReq>,
+) -> Response {
+    run_bridge_transfer(state, req).await
+}
+
+async fn files_bridge_move(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(mut req): Json<BridgeCopyReq>,
+) -> Response {
+    req.move_source = true;
+    run_bridge_transfer(state, req).await
 }
 
 async fn files_bridge_copy_status_latest(_auth: AdminAuth) -> Response {
@@ -2479,9 +2908,129 @@ struct RapidTransferReq {
     #[serde(default)]
     source_items: Vec<SourceItemInput>,
     #[serde(default)]
-    files: Vec<VfsFile>,
+    files: Vec<SourceItemInput>,
     #[serde(default, alias = "target_dir_path")]
     destination: String,
+    #[serde(default, rename = "async", alias = "async_mode")]
+    async_mode: Option<bool>,
+}
+
+fn strip_115_account_prefix(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s
+            .strip_prefix("storage:")
+            .or_else(|| s.strip_prefix("STORAGE:"))
+            .or_else(|| s.strip_prefix("plugin:"))
+            .or_else(|| s.strip_prefix("PLUGIN:"))
+            .or_else(|| s.strip_prefix("115:"))
+            .or_else(|| s.strip_prefix("p115:"))
+            .or_else(|| s.strip_prefix("P115:"))
+        {
+            s = rest.trim();
+        } else {
+            return s.to_owned();
+        }
+    }
+}
+
+fn extract_uid_from_cookie_str(cookie: &str) -> Option<String> {
+    for part in cookie.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("uid")
+        {
+            let numeric = v.trim().split('_').next().unwrap_or("").trim();
+            if !numeric.is_empty() && numeric.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(numeric.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_115_account_uid(state: &AppState, account_name: &str) -> Option<String> {
+    let clean = strip_115_account_prefix(account_name);
+    if clean.is_empty() {
+        return None;
+    }
+
+    // 1. Live pool115 driver credential (authoritative numeric 115 UID)
+    if let Some(drv) = state.pool115.driver_by_name(&clean)
+        && let Some(cred) = drv.client().credential()
+    {
+        if let Some(uid) = cred.numeric_user_id() {
+            return Some(uid.to_string());
+        }
+        let prefix = cred.uid.split('_').next().unwrap_or("").trim();
+        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(prefix.to_owned());
+        }
+    }
+
+    // 2. Configured main & guest 115 cookies in config.yaml
+    let cfg = state.config.read();
+    for (idx, c) in cfg.cookies.main_cookies.iter().enumerate() {
+        let label = if c.name.trim().is_empty() {
+            format!("主账号 #{}", idx + 1)
+        } else {
+            c.name.trim().to_owned()
+        };
+        let fallback_id = format!("115-main-{}", idx + 1);
+        let uid_str = c.uid().map(|u| u.to_string());
+        if label.eq_ignore_ascii_case(&clean)
+            || fallback_id.eq_ignore_ascii_case(&clean)
+            || uid_str.as_deref() == Some(clean.as_str())
+        {
+            if let Some(u) = uid_str {
+                return Some(u);
+            }
+            if let Some(u) = extract_uid_from_cookie_str(&c.cookie) {
+                return Some(u);
+            }
+        }
+    }
+    for (idx, c) in cfg.cookies.guest_cookies.iter().enumerate() {
+        let label = if c.name.trim().is_empty() {
+            format!("访客账号 #{}", idx + 1)
+        } else {
+            c.name.trim().to_owned()
+        };
+        let fallback_id = format!("115-guest-{}", idx + 1);
+        let uid_str = c.uid().map(|u| u.to_string());
+        if label.eq_ignore_ascii_case(&clean)
+            || fallback_id.eq_ignore_ascii_case(&clean)
+            || uid_str.as_deref() == Some(clean.as_str())
+        {
+            if let Some(u) = uid_str {
+                return Some(u);
+            }
+            if let Some(u) = extract_uid_from_cookie_str(&c.cookie) {
+                return Some(u);
+            }
+        }
+    }
+
+    // 3. Plugin instances of type 115
+    for inst in &cfg.plugins.instances {
+        if !inst.plugin_type.eq_ignore_ascii_case("115")
+            && !inst.plugin_type.eq_ignore_ascii_case("p115")
+        {
+            continue;
+        }
+        if inst.id.eq_ignore_ascii_case(&clean) || inst.name.eq_ignore_ascii_case(&clean) {
+            if let Some(u) = extract_uid_from_cookie_str(&inst.token) {
+                return Some(u);
+            }
+            if let Some(cookie_val) = inst.extra.get("cookie").and_then(|v| v.as_str())
+                && let Some(u) = extract_uid_from_cookie_str(cookie_val)
+            {
+                return Some(u);
+            }
+        }
+    }
+
+    None
 }
 
 async fn resolve_rapid_transfer_files(
@@ -2489,11 +3038,25 @@ async fn resolve_rapid_transfer_files(
     req: &RapidTransferReq,
 ) -> Result<Vec<VfsFile>, String> {
     if !req.files.is_empty() {
-        return Ok(req.files.clone());
+        return Ok(req
+            .files
+            .iter()
+            .map(|item| VfsFile {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                path: item.path.clone(),
+                size: item.size,
+                is_dir: item.is_dir,
+                pick_code: item.pick_code.clone(),
+                sha1: item.sha1.clone(),
+                ..Default::default()
+            })
+            .collect());
     }
+    let clean_src = strip_115_account_prefix(&req.source_driver_name);
     let src_driver = state
         .pool115
-        .driver_by_name(req.source_driver_name.trim())
+        .driver_by_name(&clean_src)
         .or_else(|| state.pool115.primary_driver())
         .ok_or_else(|| format!("未找到源 115 账号: {}", req.source_driver_name))?;
 
@@ -2547,6 +3110,516 @@ async fn resolve_rapid_transfer_files(
     Ok(out)
 }
 
+struct RapidExecOutcome {
+    method_used: String,
+    total_items: usize,
+    transferred: usize,
+    existed: usize,
+    failed: usize,
+    bytes_total: i64,
+    cancelled: bool,
+    failures: Vec<String>,
+    message: String,
+}
+
+const RAPID_FALLBACK_MAX_DEPTH: usize = 32;
+const UA_115_DISK_RAPID: &str = "Mozilla/5.0 115disk/30.5.1";
+
+async fn rapid_transfer_single_file_sha1(
+    http: &reqwest::Client,
+    source: &Driver115,
+    target: &Driver115,
+    file: &VfsFile,
+    target_dir_id: &str,
+    target_children: &mut Vec<VfsFile>,
+) -> Result<bool, String> {
+    if let Some(existing) = target_children.iter().find(|c| c.name == file.name) {
+        if !existing.is_dir
+            && !file.sha1.trim().is_empty()
+            && existing
+                .sha1
+                .trim()
+                .eq_ignore_ascii_case(file.sha1.trim())
+        {
+            return Ok(true); // existed
+        }
+        return Err(format!("目标目录已存在同名冲突项: {}", file.name));
+    }
+    if file.size <= 0 || file.sha1.trim().is_empty() {
+        return Err(format!("源文件缺少大小或 SHA-1，无法秒传: {}", file.name));
+    }
+
+    let init = target
+        .rapid_upload_single(
+            file.size as u64,
+            &file.name,
+            target_dir_id,
+            file.sha1.trim(),
+            "",
+            "",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if init.status == 2 {
+        target_children.push(file.clone());
+        return Ok(false);
+    }
+    if init.status == 7 {
+        if file.pick_code.trim().is_empty() {
+            return Err(format!("115 秒传二次校验缺少 pick_code: {}", file.name));
+        }
+        let dl = source
+            .resolve_download(&file.pick_code, UA_115_DISK_RAPID)
+            .await
+            .map_err(|e| format!("获取源文件校验流失败: {e}"))?;
+        let sign_val = sha1_range_from_download_url(http, &dl.url, &dl.headers, &init.sign_check)
+            .await
+            .map_err(|e| format!("计算范围 SHA-1 失败: {e}"))?;
+        let retry = target
+            .rapid_upload_single(
+                file.size as u64,
+                &file.name,
+                target_dir_id,
+                file.sha1.trim(),
+                &init.sign_key,
+                &sign_val,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if retry.status != 2 {
+            return Err(format!(
+                "115 二次校验秒传未命中 {} (status={})",
+                file.name, retry.status
+            ));
+        }
+        target_children.push(file.clone());
+        return Ok(false);
+    }
+
+    Err(format!(
+        "115 SHA-1 秒传未命中 {} (status={})",
+        file.name, init.status
+    ))
+}
+
+/// Recursive directory SHA-1 rapid-transfer fallback used when 115 chat-transfer fails (e.g.
+/// daily send limit `43400012`) on selections containing folders.
+async fn rapid_transfer_recursive_sha1_fallback(
+    state: &AppState,
+    source_account: &str,
+    target_account: &str,
+    files: &[VfsFile],
+    target_dir_path: &str,
+    cancel: &TransferCancelToken,
+    handle: &hexgate_upload::TaskHandle,
+) -> Result<RapidExecOutcome, String> {
+    let clean_src = strip_115_account_prefix(source_account);
+    let clean_dst = strip_115_account_prefix(target_account);
+    let source = state
+        .pool115
+        .driver_by_name(&clean_src)
+        .ok_or_else(|| format!("未找到源 115 账号: {source_account}"))?;
+    let target = state
+        .pool115
+        .driver_by_name(&clean_dst)
+        .ok_or_else(|| format!("未找到目标 115 账号: {target_account}"))?;
+
+    let base_dir_id = target
+        .ensure_dir_path(target_dir_path)
+        .await
+        .map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let mut target_dir_ids: HashMap<String, String> = HashMap::new();
+    target_dir_ids.insert(target_dir_path.to_owned(), base_dir_id.clone());
+    let mut target_children_cache: HashMap<String, Vec<VfsFile>> = HashMap::new();
+    let mut visited_src_dirs: HashSet<String> = HashSet::new();
+
+    // BFS queue: (src_dir_id, target_cloud_path, depth)
+    let mut dir_queue: VecDeque<(String, String, usize)> = VecDeque::new();
+    // Flat file queue: (VfsFile, target_cloud_path)
+    let mut file_queue: Vec<(VfsFile, String)> = Vec::new();
+
+    for f in files {
+        if f.is_dir {
+            let sub_target = if target_dir_path == "/" {
+                format!("/{}", f.name.trim_matches('/'))
+            } else {
+                format!(
+                    "{}/{}",
+                    target_dir_path.trim_end_matches('/'),
+                    f.name.trim_matches('/')
+                )
+            };
+            let src_dir_id = if !f.id.trim().is_empty() {
+                f.id.clone()
+            } else if !f.path.trim().is_empty() {
+                source
+                    .get_dir_by_path(&normalize_cloud_path(&f.path))
+                    .await
+                    .map(|d| d.id)
+                    .map_err(|e| format!("解析源目录 {} 失败: {e}", f.path))?
+            } else {
+                return Err(format!("源目录缺少 ID 与路径: {}", f.name));
+            };
+            if visited_src_dirs.insert(src_dir_id.clone()) {
+                dir_queue.push_back((src_dir_id, sub_target, 0));
+            }
+        } else {
+            file_queue.push((f.clone(), target_dir_path.to_owned()));
+        }
+    }
+
+    let mut total_items = file_queue.len();
+    let mut transferred = 0usize;
+    let mut existed = 0usize;
+    let mut failed = 0usize;
+    let mut bytes_total = 0i64;
+    let mut failures = Vec::new();
+
+    // Expand all directories recursively (up to depth 32, cycle-protected)
+    while let Some((src_dir_id, dst_path, depth)) = dir_queue.pop_front() {
+        if cancel.is_cancelled() || handle.is_cancelled() {
+            cancel.cancel();
+            return Ok(RapidExecOutcome {
+                method_used: "sha1_rapid_recursive".into(),
+                total_items,
+                transferred,
+                existed,
+                failed,
+                bytes_total,
+                cancelled: true,
+                failures,
+                message: "任务已取消".into(),
+            });
+        }
+        if !target_dir_ids.contains_key(&dst_path) {
+            let ensured = target
+                .ensure_dir_path(&dst_path)
+                .await
+                .map_err(|e| format!("创建目标子目录 {dst_path} 失败: {e}"))?;
+            target_dir_ids.insert(dst_path.clone(), ensured);
+        }
+        let entries = match source.list_dir(&src_dir_id).await {
+            Ok(list) => list,
+            Err(e) => {
+                failed += 1;
+                failures.push(format!("读取源目录 {dst_path} 失败: {e}"));
+                continue;
+            }
+        };
+        for child in entries {
+            if child.is_dir {
+                if depth >= RAPID_FALLBACK_MAX_DEPTH {
+                    continue;
+                }
+                if visited_src_dirs.insert(child.id.clone()) {
+                    let child_dst = format!(
+                        "{}/{}",
+                        dst_path.trim_end_matches('/'),
+                        child.name.trim_matches('/')
+                    );
+                    dir_queue.push_back((child.id, child_dst, depth + 1));
+                }
+            } else {
+                total_items += 1;
+                file_queue.push((child, dst_path.clone()));
+            }
+        }
+    }
+
+    handle.set_total(total_items, 0);
+    if let Ok(mut g) = rapid_state().lock() {
+        g.status.total = total_items;
+    }
+
+    for (idx, (file, dst_path)) in file_queue.into_iter().enumerate() {
+        if cancel.is_cancelled() || handle.is_cancelled() {
+            cancel.cancel();
+            return Ok(RapidExecOutcome {
+                method_used: "sha1_rapid_recursive".into(),
+                total_items,
+                transferred,
+                existed,
+                failed,
+                bytes_total,
+                cancelled: true,
+                failures,
+                message: "任务已取消".into(),
+            });
+        }
+
+        let dst_dir_id = if let Some(id) = target_dir_ids.get(&dst_path) {
+            id.clone()
+        } else {
+            match target.ensure_dir_path(&dst_path).await {
+                Ok(id) => {
+                    target_dir_ids.insert(dst_path.clone(), id.clone());
+                    id
+                }
+                Err(e) => {
+                    failed += 1;
+                    failures.push(format!("{}: {e}", file.name));
+                    continue;
+                }
+            }
+        };
+
+        if !target_children_cache.contains_key(&dst_dir_id) {
+            let children = target.list_dir(&dst_dir_id).await.unwrap_or_default();
+            target_children_cache.insert(dst_dir_id.clone(), children);
+        }
+        let children = target_children_cache.entry(dst_dir_id.clone()).or_default();
+
+        handle.update_progress(
+            idx,
+            total_items,
+            bytes_total.max(0) as u64,
+            0,
+            file.name.clone(),
+            format!("递归 SHA-1 秒传 {}", file.name),
+        );
+
+        match rapid_transfer_single_file_sha1(
+            &state.cdn_http,
+            &source,
+            &target,
+            &file,
+            &dst_dir_id,
+            children,
+        )
+        .await
+        {
+            Ok(true) => {
+                existed += 1;
+            }
+            Ok(false) => {
+                transferred += 1;
+                bytes_total = bytes_total.saturating_add(file.size.max(0));
+            }
+            Err(err) => {
+                failed += 1;
+                failures.push(format!("{}: {err}", file.name));
+            }
+        }
+
+        if let Ok(mut g) = rapid_state().lock() {
+            g.status.processed = transferred + existed + failed;
+            g.status.transferred = transferred;
+            g.status.existed = existed;
+            g.status.failed = failed;
+        }
+    }
+
+    let _ = state
+        .services
+        .filemanager
+        .clear_remote_cache(target_account)
+        .await;
+    let message = format!(
+        "转存完成（sha1_rapid_recursive）：成功 {transferred}，已存在 {existed}，失败 {failed}"
+    );
+    Ok(RapidExecOutcome {
+        method_used: "sha1_rapid_recursive".into(),
+        total_items,
+        transferred,
+        existed,
+        failed,
+        bytes_total,
+        cancelled: false,
+        failures,
+        message,
+    })
+}
+
+async fn execute_rapid_transfer_job(
+    state: AppState,
+    transfer_req: P115RapidTransferRequest,
+    cancel_tok: TransferCancelToken,
+    handle: hexgate_upload::TaskHandle,
+) -> Result<RapidExecOutcome, String> {
+    let total = transfer_req.files.len();
+    let has_dirs = transfer_req.files.iter().any(|f| f.is_dir);
+    let files_bytes: i64 = transfer_req.files.iter().map(|f| f.size.max(0)).sum();
+    let handle_cb = handle.clone();
+    let cancel_cb = cancel_tok.clone();
+
+    let primary_res = state
+        .services
+        .filemanager
+        .p115_rapid_transfer(
+            &transfer_req,
+            Some(&cancel_tok),
+            Some(move |p: TransferProgress| {
+                if handle_cb.is_cancelled() {
+                    cancel_cb.cancel();
+                }
+                handle_cb.update_progress(
+                    p.files_done,
+                    p.files_total.max(total),
+                    p.bytes_done,
+                    p.bytes_total,
+                    p.current_file.clone(),
+                    p.message.clone(),
+                );
+                if let Ok(mut g) = rapid_state().lock() {
+                    g.status.processed = p.files_done;
+                    if p.files_total > 0 {
+                        g.status.total = p.files_total;
+                    }
+                    if !p.message.is_empty() {
+                        g.status.message = p.message;
+                    }
+                }
+            }),
+        )
+        .await;
+
+    let outcome_res = match primary_res {
+        Ok(outcome) => {
+            let msg = if outcome.cancelled {
+                "任务已取消".to_owned()
+            } else {
+                format!(
+                    "转存完成（{}）：成功 {}，已存在 {}",
+                    outcome.method_used, outcome.transferred, outcome.existed
+                )
+            };
+            Ok(RapidExecOutcome {
+                method_used: outcome.method_used,
+                total_items: outcome.total_items,
+                transferred: outcome.transferred,
+                existed: outcome.existed,
+                failed: 0,
+                bytes_total: files_bytes,
+                cancelled: outcome.cancelled,
+                failures: Vec::new(),
+                message: msg,
+            })
+        }
+        Err(e) if has_dirs && !cancel_tok.is_cancelled() => {
+            // Chat transfer failed (e.g. 43400012 daily send limit) on folder selection ->
+            // recursively walk directories and SHA-1 instant-transfer every file instead of rejecting!
+            if let Ok(mut g) = rapid_state().lock() {
+                g.status.message = format!("聊天转存失败，切换目录递归 SHA-1 秒传回退: {e}");
+            }
+            rapid_transfer_recursive_sha1_fallback(
+                &state,
+                &transfer_req.source_account,
+                &transfer_req.target_account,
+                &transfer_req.files,
+                &transfer_req.target_dir_path,
+                &cancel_tok,
+                &handle,
+            )
+            .await
+        }
+        Err(e) => Err(e.to_string()),
+    };
+
+    let ended_at = Utc::now().to_rfc3339();
+    let log_path = transfer_req
+        .files
+        .first()
+        .map(|f| {
+            if !f.path.trim().is_empty() {
+                f.path.clone()
+            } else if !f.name.trim().is_empty() {
+                f.name.clone()
+            } else {
+                transfer_req.target_dir_path.clone()
+            }
+        })
+        .unwrap_or_else(|| transfer_req.target_dir_path.clone());
+
+    match outcome_res {
+        Ok(outcome) => {
+            if outcome.cancelled {
+                handle.mark_cancelled(&outcome.message);
+            } else if outcome.failed > 0 && outcome.transferred == 0 && outcome.existed == 0 {
+                handle.fail(outcome.failures.join("; "));
+            } else {
+                handle.complete(&outcome.message);
+            }
+            if let Ok(mut g) = rapid_state().lock() {
+                g.status.running = false;
+                g.status.method_used = outcome.method_used.clone();
+                g.status.total = outcome.total_items;
+                g.status.processed = outcome.transferred + outcome.existed + outcome.failed;
+                g.status.transferred = outcome.transferred;
+                g.status.existed = outcome.existed;
+                g.status.failed = outcome.failed;
+                g.status.message = outcome.message.clone();
+                g.status.ended_at = Some(ended_at);
+                g.cancel = None;
+            }
+            let _ = state
+                .services
+                .filemanager
+                .clear_remote_cache(&transfer_req.target_account)
+                .await;
+            let status_str = if outcome.cancelled {
+                "cancelled"
+            } else if outcome.failed > 0 && outcome.transferred == 0 && outcome.existed == 0 {
+                "failed"
+            } else if outcome.failed > 0 {
+                "partial"
+            } else {
+                "completed"
+            };
+            let _ = state
+                .store
+                .insert_transfer_log(&TransferLogRow {
+                    id: 0,
+                    path: log_path,
+                    src: transfer_req.source_account.clone(),
+                    dst: transfer_req.target_account.clone(),
+                    status: status_str.to_owned(),
+                    size: outcome.bytes_total,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await;
+            state.emit_system_log(
+                if outcome.failed > 0 { "warn" } else { "success" },
+                "file",
+                outcome.message.clone(),
+                None,
+            );
+            Ok(outcome)
+        }
+        Err(err_msg) => {
+            handle.fail(&err_msg);
+            if let Ok(mut g) = rapid_state().lock() {
+                g.status.running = false;
+                g.status.failed = g.status.failed.max(1);
+                g.status.message = err_msg.clone();
+                g.status.ended_at = Some(ended_at);
+                g.cancel = None;
+            }
+            let _ = state
+                .store
+                .insert_transfer_log(&TransferLogRow {
+                    id: 0,
+                    path: log_path,
+                    src: transfer_req.source_account.clone(),
+                    dst: transfer_req.target_account.clone(),
+                    status: "failed".to_owned(),
+                    size: 0,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await;
+            state.emit_system_log(
+                "error",
+                "file",
+                format!("115 跨账号秒传失败: {err_msg}"),
+                None,
+            );
+            Err(err_msg)
+        }
+    }
+}
+
 async fn files_rapid_transfer(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -2559,6 +3632,19 @@ async fn files_rapid_transfer(
     }
     if source_name.eq_ignore_ascii_case(&target_name) {
         return api_err(StatusCode::BAD_REQUEST, "同一账号内复制请直接粘贴");
+    }
+
+    // Same-UID guard: reject transfers when two account names/terminals resolve to the same 115 UID!
+    if let (Some(src_uid), Some(dst_uid)) = (
+        resolve_115_account_uid(&state, &source_name),
+        resolve_115_account_uid(&state, &target_name),
+    ) && !src_uid.is_empty()
+        && src_uid == dst_uid
+    {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("源账号与目标账号属于同一个 115 账号（UID {src_uid}），无需跨账号秒传"),
+        );
     }
 
     let files = match resolve_rapid_transfer_files(&state, &req).await {
@@ -2578,6 +3664,8 @@ async fn files_rapid_transfer(
     let cancel_tok = TransferCancelToken::new();
     let now_iso = Utc::now().to_rfc3339();
     let total = files.len();
+    let has_folder = files.iter().any(|f| f.is_dir);
+    let run_async = req.async_mode.unwrap_or(has_folder);
     handle.set_total(total, 0);
 
     if let Ok(mut guard) = rapid_state().lock() {
@@ -2612,95 +3700,51 @@ async fn files_rapid_transfer(
         chat_base_url: None,
     };
 
-    let st = state.clone();
-    tokio::spawn(async move {
-        let handle_cb = handle.clone();
-        let cancel_cb = cancel_tok.clone();
-        let res = st
-            .services
-            .filemanager
-            .p115_rapid_transfer(
-                &transfer_req,
-                Some(&cancel_tok),
-                Some(move |p: TransferProgress| {
-                    if handle_cb.is_cancelled() {
-                        cancel_cb.cancel();
-                    }
-                    handle_cb.update_progress(
-                        p.files_done,
-                        p.files_total.max(total),
-                        p.bytes_done,
-                        p.bytes_total,
-                        p.current_file.clone(),
-                        p.message.clone(),
-                    );
-                    if let Ok(mut g) = rapid_state().lock() {
-                        g.status.processed = p.files_done;
-                        if p.files_total > 0 {
-                            g.status.total = p.files_total;
-                        }
-                        if !p.message.is_empty() {
-                            g.status.message = p.message;
-                        }
-                    }
-                }),
-            )
-            .await;
+    if run_async {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let _ = execute_rapid_transfer_job(st, transfer_req, cancel_tok, handle).await;
+        });
+        return api_ok(json!({
+            "task_id": task_id,
+            "running": true,
+            "message": "跨账号复制任务已启动，可在页面查看进度",
+        }));
+    }
 
-        let ended_at = Utc::now().to_rfc3339();
-        match res {
-            Ok(outcome) => {
-                let msg = if outcome.cancelled {
-                    "任务已取消".to_owned()
-                } else {
-                    format!(
-                        "转存完成（{}）：成功 {}，已存在 {}",
-                        outcome.method_used, outcome.transferred, outcome.existed
-                    )
-                };
-                if outcome.cancelled {
-                    handle.mark_cancelled(&msg);
-                } else {
-                    handle.complete(&msg);
-                }
-                if let Ok(mut g) = rapid_state().lock() {
-                    g.status.running = false;
-                    g.status.method_used = outcome.method_used;
-                    g.status.total = outcome.total_items;
-                    g.status.processed = outcome.transferred + outcome.existed;
-                    g.status.transferred = outcome.transferred;
-                    g.status.existed = outcome.existed;
-                    g.status.message = msg.clone();
-                    g.status.ended_at = Some(ended_at);
-                    g.cancel = None;
-                }
-                st.emit_system_log("success", "file", msg, None);
+    // Synchronous fast path for single/flat file transfers (or explicit `async: false`)
+    match execute_rapid_transfer_job(state, transfer_req, cancel_tok, handle).await {
+        Ok(outcome) => {
+            if outcome.failed > 0 && outcome.transferred == 0 && outcome.existed == 0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": outcome.failures.first().cloned().unwrap_or_else(|| outcome.message.clone()),
+                        "task_id": task_id,
+                        "method_used": outcome.method_used,
+                        "transferred": outcome.transferred,
+                        "existed": outcome.existed,
+                        "failed": outcome.failed,
+                        "failures": outcome.failures,
+                    })),
+                )
+                    .into_response();
             }
-            Err(e) => {
-                let err_msg = e.to_string();
-                handle.fail(&err_msg);
-                if let Ok(mut g) = rapid_state().lock() {
-                    g.status.running = false;
-                    g.status.failed = g.status.failed.max(1);
-                    g.status.message = err_msg.clone();
-                    g.status.ended_at = Some(ended_at);
-                    g.cancel = None;
-                }
-                st.emit_system_log(
-                    "error",
-                    "file",
-                    format!("115 跨账号秒传失败: {err_msg}"),
-                    None,
-                );
-            }
+            api_ok(json!({
+                "task_id": task_id,
+                "running": false,
+                "method_used": outcome.method_used,
+                "total": outcome.total_items,
+                "transferred": outcome.transferred,
+                "existed": outcome.existed,
+                "failed": outcome.failed,
+                "failures": outcome.failures,
+                "cancelled": outcome.cancelled,
+                "message": outcome.message,
+            }))
         }
-    });
-
-    api_ok(json!({
-        "task_id": task_id,
-        "running": true,
-        "message": "跨账号秒传任务已启动",
-    }))
+        Err(err) => api_err(StatusCode::BAD_REQUEST, err),
+    }
 }
 
 async fn files_rapid_transfer_status(_auth: AdminAuth) -> Response {
@@ -2773,6 +3817,8 @@ struct ShareTransferReq {
     overwrite_existing: bool,
     #[serde(default, alias = "selected_file_ids")]
     file_ids: Vec<String>,
+    #[serde(default, alias = "selected_file_names")]
+    file_names: Vec<String>,
 }
 
 fn merge_share_transfer_req(mut base: ShareTransferReq, body: ShareTransferReq) -> ShareTransferReq {
@@ -2832,6 +3878,9 @@ fn merge_share_transfer_req(mut base: ShareTransferReq, body: ShareTransferReq) 
     }
     if !body.file_ids.is_empty() {
         base.file_ids = body.file_ids;
+    }
+    if !body.file_names.is_empty() {
+        base.file_names = body.file_names;
     }
     base
 }
@@ -3051,14 +4100,123 @@ async fn execute_share_transfer_pipeline(
         return api_err(StatusCode::BAD_GATEWAY, format!("分享转存失败: {e}"));
     }
 
-    let after_names: Vec<String> = driver
+    let after_entries: Vec<VfsFile> = driver
         .list_dir(&dir_id)
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|f| f.name)
-        .filter(|n| !before_names.contains(n))
+        .filter(|f| !before_names.contains(&f.name))
         .collect();
+    let after_names: Vec<String> = after_entries.iter().map(|f| f.name.clone()).collect();
+
+    // Record original share-transfer file names (including nested files up to 3 levels deep)
+    // into `share_transfer_original_names` so Organizer deduplication works end-to-end.
+    let mut orig_rows: Vec<ShareTransferOriginalNameRow> = Vec::new();
+    let mut walk_queue: VecDeque<(String, String, usize)> = VecDeque::new();
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    for entry in &after_entries {
+        let entry_path = if !entry.path.trim().is_empty() {
+            normalize_cloud_path(&entry.path)
+        } else {
+            format!(
+                "{}/{}",
+                save_path.trim_end_matches('/'),
+                entry.name.trim_matches('/')
+            )
+        };
+        if !entry.name.trim().is_empty() {
+            orig_rows.push(ShareTransferOriginalNameRow {
+                id: 0,
+                original_name: entry.name.clone(),
+                normalized_name: String::new(),
+                original_path: entry_path.clone(),
+                share_code: share_code.clone(),
+                save_path: save_path.clone(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            });
+        }
+        if entry.is_dir && !entry.id.trim().is_empty() && visited_dirs.insert(entry.id.clone()) {
+            walk_queue.push_back((entry.id.clone(), entry_path, 1));
+        }
+    }
+    while let Some((sub_id, sub_path, depth)) = walk_queue.pop_front() {
+        if orig_rows.len() >= 500 || depth > 3 {
+            break;
+        }
+        if let Ok(children) = driver.list_dir(&sub_id).await {
+            for child in children {
+                if orig_rows.len() >= 500 {
+                    break;
+                }
+                let child_path = format!(
+                    "{}/{}",
+                    sub_path.trim_end_matches('/'),
+                    child.name.trim_matches('/')
+                );
+                if !child.name.trim().is_empty() {
+                    orig_rows.push(ShareTransferOriginalNameRow {
+                        id: 0,
+                        original_name: child.name.clone(),
+                        normalized_name: String::new(),
+                        original_path: child_path.clone(),
+                        share_code: share_code.clone(),
+                        save_path: save_path.clone(),
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    });
+                }
+                if child.is_dir
+                    && depth < 3
+                    && !child.id.trim().is_empty()
+                    && visited_dirs.insert(child.id.clone())
+                {
+                    walk_queue.push_back((child.id, child_path, depth + 1));
+                }
+            }
+        }
+    }
+    for fname in &req.file_names {
+        let trimmed = fname.trim();
+        if !trimmed.is_empty() {
+            orig_rows.push(ShareTransferOriginalNameRow {
+                id: 0,
+                original_name: trimmed.to_owned(),
+                normalized_name: String::new(),
+                original_path: format!("{}/{}", save_path.trim_end_matches('/'), trimmed),
+                share_code: share_code.clone(),
+                save_path: save_path.clone(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            });
+        }
+    }
+    if !orig_rows.is_empty() {
+        let _ = state
+            .store
+            .batch_record_share_transfer_original_names(&orig_rows)
+            .await;
+    }
+
+    let _ = state
+        .services
+        .filemanager
+        .clear_remote_cache(&storage_name)
+        .await;
+    let total_received_size: i64 = after_entries.iter().map(|f| f.size.max(0)).sum();
+    let _ = state
+        .store
+        .insert_transfer_log(&TransferLogRow {
+            id: 0,
+            path: save_path.clone(),
+            src: format!("115_share:{share_code}"),
+            dst: storage_name.clone(),
+            status: "completed".to_owned(),
+            size: total_received_size,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await;
 
     let strm_indexes: Vec<i64> =
         matching_strm_tasks_for_organizer(&cfg, org_task_opt, &storage_name, &[])
@@ -4144,5 +5302,464 @@ mod tests {
                 .is_none()
         );
         assert!(!strm_file.exists());
+    }
+
+    struct StatefulTreeDriver {
+        kind: VfsKind,
+        account: String,
+        dirs: StdMutex<HashMap<String, Vec<VfsFile>>>,
+        paths: StdMutex<HashMap<String, VfsFile>>,
+        uploaded: StdMutex<Vec<(String, String, Vec<u8>)>>,
+        deleted: StdMutex<Vec<Vec<String>>>,
+        list_calls: std::sync::atomic::AtomicUsize,
+        share_inject_files: StdMutex<Vec<VfsFile>>,
+    }
+
+    impl StatefulTreeDriver {
+        fn new(kind: VfsKind, account: &str) -> Self {
+            let mut paths = HashMap::new();
+            paths.insert(
+                "/".into(),
+                VfsFile {
+                    id: "root".into(),
+                    name: "/".into(),
+                    path: "/".into(),
+                    is_dir: true,
+                    ..Default::default()
+                },
+            );
+            Self {
+                kind,
+                account: account.to_owned(),
+                dirs: StdMutex::new(HashMap::new()),
+                paths: StdMutex::new(paths),
+                uploaded: StdMutex::new(Vec::new()),
+                deleted: StdMutex::new(Vec::new()),
+                list_calls: std::sync::atomic::AtomicUsize::new(0),
+                share_inject_files: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageDriver for StatefulTreeDriver {
+        fn kind(&self) -> VfsKind {
+            self.kind
+        }
+        fn account_name(&self) -> &str {
+            &self.account
+        }
+        async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
+            let norm = normalize_cloud_path(path);
+            if let Some(f) = self.paths.lock().unwrap().get(&norm).cloned() {
+                return Ok(f);
+            }
+            Err(HexError::NotFound(format!("path not found: {norm}")))
+        }
+        async fn list_dir(&self, dir_id: &str) -> HexResult<Vec<VfsFile>> {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self
+                .dirs
+                .lock()
+                .unwrap()
+                .get(dir_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn list_flat_tree(
+            &self,
+            _dir_id: &str,
+            _root_path: &str,
+            _max_depth: Option<u8>,
+        ) -> HexResult<Vec<VfsFile>> {
+            Ok(Vec::new())
+        }
+        async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> HexResult<DownloadInfo> {
+            Err(HexError::Unsupported("mock".into()))
+        }
+        async fn mkdir(&self, parent_id: &str, name: &str) -> HexResult<String> {
+            let new_id = format!("{parent_id}/{name}");
+            let parent_path = self
+                .paths
+                .lock()
+                .unwrap()
+                .values()
+                .find(|v| v.id == parent_id)
+                .map(|v| v.path.clone())
+                .unwrap_or_else(|| "/".into());
+            let new_path = if parent_path == "/" {
+                format!("/{name}")
+            } else {
+                format!("{parent_path}/{name}")
+            };
+            let entry = VfsFile {
+                id: new_id.clone(),
+                parent_id: parent_id.to_owned(),
+                name: name.to_owned(),
+                path: new_path.clone(),
+                is_dir: true,
+                ..Default::default()
+            };
+            self.paths.lock().unwrap().insert(new_path, entry.clone());
+            self.dirs
+                .lock()
+                .unwrap()
+                .entry(parent_id.to_owned())
+                .or_default()
+                .push(entry);
+            Ok(new_id)
+        }
+        async fn batch_rename(&self, _renames: &HashMap<String, String>) -> HexResult<()> {
+            Ok(())
+        }
+        async fn move_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn copy_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn delete_files(&self, file_ids: &[String]) -> HexResult<()> {
+            self.deleted.lock().unwrap().push(file_ids.to_vec());
+            Ok(())
+        }
+        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+            Ok(Vec::new())
+        }
+        async fn upload_file(
+            &self,
+            local_path: &StdPath,
+            remote_dir_id: &str,
+            remote_name: &str,
+        ) -> HexResult<UploadOutcome> {
+            let bytes = std::fs::read(local_path).unwrap();
+            let size = bytes.len() as i64;
+            self.uploaded
+                .lock()
+                .unwrap()
+                .push((remote_dir_id.to_owned(), remote_name.to_owned(), bytes));
+            self.dirs
+                .lock()
+                .unwrap()
+                .entry(remote_dir_id.to_owned())
+                .or_default()
+                .push(VfsFile {
+                    id: format!("{remote_dir_id}/{remote_name}"),
+                    parent_id: remote_dir_id.to_owned(),
+                    name: remote_name.to_owned(),
+                    size,
+                    is_dir: false,
+                    ..Default::default()
+                });
+            Ok(UploadOutcome {
+                rapid: remote_name.contains("rapid"),
+                file_name: remote_name.to_owned(),
+                file_size: size,
+                sha1: String::new(),
+                remote_dir_id: remote_dir_id.to_owned(),
+                pick_code: Some("pc_up".into()),
+            })
+        }
+        async fn space_info(&self) -> HexResult<SpaceInfo> {
+            Ok(SpaceInfo::default())
+        }
+        async fn receive_share(
+            &self,
+            _share_code: &str,
+            _receive_code: &str,
+            target_dir_id: &str,
+        ) -> HexResult<()> {
+            let injected = self.share_inject_files.lock().unwrap().clone();
+            self.dirs
+                .lock()
+                .unwrap()
+                .entry(target_dir_id.to_owned())
+                .or_default()
+                .extend(injected);
+            Ok(())
+        }
+        async fn receive_share_selective(
+            &self,
+            share_code: &str,
+            receive_code: &str,
+            target_dir_id: &str,
+            _file_ids: Option<&[String]>,
+        ) -> HexResult<()> {
+            self.receive_share(share_code, receive_code, target_dir_id)
+                .await
+        }
+    }
+
+    async fn get_json(app: &Router, uri: &str, token: &str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (st, val)
+    }
+
+    #[tokio::test]
+    async fn persistent_remote_dir_cache_hit_miss_refresh_and_write_invalidation() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let drv = Arc::new(StatefulTreeDriver::new(VfsKind::WebDav, "dav-cache"));
+        drv.dirs.lock().unwrap().insert(
+            "root".into(),
+            vec![VfsFile {
+                id: "f_1".into(),
+                parent_id: "root".into(),
+                name: "Movie.mkv".into(),
+                path: "/Movie.mkv".into(),
+                size: 2048,
+                is_dir: false,
+                ..Default::default()
+            }],
+        );
+        state.drivers.register("dav-cache", drv.clone());
+
+        // 1. First list -> live miss (cached: false, cache_source: "live")
+        let (st1, res1) = get_json(
+            &app,
+            "/api/files/cloud/list?driver_name=dav-cache&path=/",
+            &tok,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "res1={res1}");
+        assert_eq!(res1["cached"], false);
+        assert_eq!(res1["cache_source"], "live");
+        assert_eq!(res1["files"].as_array().unwrap().len(), 1);
+        assert_eq!(drv.list_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Second list -> cache hit (cached: true) without hitting driver again
+        let (st2, res2) = get_json(
+            &app,
+            "/api/files/cloud/list?driver_name=dav-cache&path=/",
+            &tok,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(res2["cached"], true);
+        assert_eq!(res2["cache_source"], "memory");
+        assert_eq!(drv.list_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3. `/api/files/list?force_refresh=true` bypasses cache -> cached: false
+        let (st3, res3) = get_json(
+            &app,
+            "/api/files/list?storage=dav-cache&path=/&force_refresh=true",
+            &tok,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(res3["cached"], false);
+        assert_eq!(res3["cache_source"], "live");
+        assert_eq!(drv.list_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 4. Write op (mkdir) invalidates cache -> next list must be live again
+        let (st_mk, _) = post_json(
+            &app,
+            "/api/files/cloud/mkdir",
+            Some(&tok),
+            json!({ "driver_name": "dav-cache", "path": "/", "name": "NewFolder" }),
+        )
+        .await;
+        assert_eq!(st_mk, StatusCode::OK);
+
+        let (st4, res4) = get_json(
+            &app,
+            "/api/files/cloud/list?driver_name=dav-cache&path=/",
+            &tok,
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(res4["cached"], false);
+        assert_eq!(res4["files"].as_array().unwrap().len(), 2);
+        assert_eq!(drv.list_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn recursive_directory_bridge_copy_move_and_transfer_logs_persistence() {
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let local_root = dir.path().join("media_root");
+        let pack_dir = local_root.join("SeriesPack");
+        std::fs::create_dir_all(pack_dir.join("Season 1")).unwrap();
+        std::fs::write(pack_dir.join("rapid_ep01.mkv"), b"rapid-video-bytes").unwrap();
+        std::fs::write(pack_dir.join("Season 1").join("ep02.mkv"), b"normal-ep2").unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.file_manager.local_roots = vec![LocalRootConfig {
+                name: "media".into(),
+                path: local_root.to_string_lossy().into_owned(),
+                ..Default::default()
+            }];
+        }
+        state
+            .services
+            .filemanager
+            .set_local_roots(&state.config.read().file_manager.local_roots)
+            .unwrap();
+
+        let cloud_dst = Arc::new(StatefulTreeDriver::new(VfsKind::P115, "dst-cloud"));
+        cloud_dst.paths.lock().unwrap().insert(
+            "/UploadDest".into(),
+            VfsFile {
+                id: "cid_dest".into(),
+                name: "UploadDest".into(),
+                path: "/UploadDest".into(),
+                is_dir: true,
+                ..Default::default()
+            },
+        );
+        state.drivers.register("dst-cloud", cloud_dst.clone());
+
+        // 1. Recursive directory bridge-copy (Local dir -> Cloud dir)
+        let (st_cp, res_cp) = post_json(
+            &app,
+            "/api/files/bridge-copy",
+            Some(&tok),
+            json!({
+                "source": "local",
+                "target": "cloud",
+                "source_root": "media",
+                "target_driver_name": "dst-cloud",
+                "paths": ["SeriesPack"],
+                "destination": "/UploadDest"
+            }),
+        )
+        .await;
+        assert_eq!(st_cp, StatusCode::OK, "res_cp={res_cp}");
+        assert_eq!(res_cp["failed"], 0);
+        assert_eq!(res_cp["rapid"], 1);
+        assert_eq!(res_cp["copied"], 1);
+        assert!(res_cp["dirs_created"].as_u64().unwrap_or(0) >= 2);
+        assert!(pack_dir.exists(), "bridge-copy must preserve local source dir");
+
+        // 2. Recursive directory bridge-move (Local dir -> Cloud dir) deletes source on clean completion
+        let move_dir = local_root.join("MovePack");
+        std::fs::create_dir_all(&move_dir).unwrap();
+        std::fs::write(move_dir.join("clip.mkv"), b"clip-payload").unwrap();
+
+        let (st_mv, res_mv) = post_json(
+            &app,
+            "/api/files/bridge-move",
+            Some(&tok),
+            json!({
+                "source": "local",
+                "target": "cloud",
+                "source_root": "media",
+                "target_driver_name": "dst-cloud",
+                "paths": ["MovePack"],
+                "destination": "/UploadDest"
+            }),
+        )
+        .await;
+        assert_eq!(st_mv, StatusCode::OK, "res_mv={res_mv}");
+        assert_eq!(res_mv["failed"], 0);
+        assert_eq!(res_mv["copied"], 1);
+        assert_eq!(res_mv["source_deleted"], true);
+        assert!(!move_dir.exists(), "bridge-move must delete local source dir when failed == 0");
+
+        // 3. Transfer logs persisted and queryable via GET /api/files/transfer-logs
+        let (st_logs, res_logs) = get_json(&app, "/api/files/transfer-logs?limit=10&offset=0", &tok).await;
+        assert_eq!(st_logs, StatusCode::OK, "res_logs={res_logs}");
+        let logs = res_logs["logs"].as_array().unwrap();
+        assert!(logs.len() >= 2, "expected >= 2 transfer_logs, got {}", logs.len());
+        assert_eq!(logs[0]["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn p115_rapid_transfer_rejects_same_uid_across_different_account_names() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::config::CookieAccount {
+                    name: "主号终端A".into(),
+                    cookie: "UID=987654_A1_1700000000; CID=cid1; SEID=seid1; KID=kid1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: "主号终端B".into(),
+                    cookie: "UID=987654_R1_1700000001; CID=cid2; SEID=seid2; KID=kid2".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ];
+        }
+
+        let (st, body) = post_json(
+            &app,
+            "/api/files/115/rapid-transfer",
+            Some(&tok),
+            json!({
+                "source_driver_name": "主号终端A",
+                "target_driver_name": "主号终端B",
+                "files": [{ "id": "f1", "name": "test.mkv", "size": 100, "sha1": "AABBCC" }],
+                "destination": "/Movies"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("987654"));
+    }
+
+    #[tokio::test]
+    async fn share_transfer_records_original_names_for_organizer_dedupe() {
+        let (_dir, state, app, _tok) = test_app_and_token().await;
+        let drv = Arc::new(StatefulTreeDriver::new(VfsKind::P115, "115"));
+        drv.share_inject_files.lock().unwrap().push(VfsFile {
+            id: "dir_shared_pack".into(),
+            name: "Dune.Part.Two.2024.2160p".into(),
+            is_dir: true,
+            ..Default::default()
+        });
+        drv.dirs.lock().unwrap().insert(
+            "dir_shared_pack".into(),
+            vec![VfsFile {
+                id: "f_shared_mkv".into(),
+                parent_id: "dir_shared_pack".into(),
+                name: "Dune.Part.Two.2024.2160p.REMUX.mkv".into(),
+                size: 1024 * 1024,
+                is_dir: false,
+                ..Default::default()
+            }],
+        );
+        state.drivers.register("115", drv);
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "share-hook".into();
+            cfg.organizer.share_transfer.enabled = true;
+        }
+
+        let (st, body) = post_json(
+            &app,
+            "/api/share-transfer?key=share-hook",
+            None,
+            json!({
+                "link": "https://115cdn.com/s/swdedupe1?password=zzzz"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+
+        // Both top-level folder and nested video file must be persisted into share_transfer_original_names!
+        let found_nested = state
+            .store
+            .find_share_transfer_original_name("Dune.Part.Two.2024.2160p.REMUX.mkv")
+            .await
+            .unwrap();
+        assert!(
+            found_nested.is_some(),
+            "nested share file original name should be recorded for Organizer deduplication"
+        );
+        assert_eq!(found_nested.unwrap().share_code, "swdedupe1");
     }
 }

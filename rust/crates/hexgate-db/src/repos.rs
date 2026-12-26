@@ -10,6 +10,11 @@ use sqlx::SqlitePool;
 use crate::models::*;
 use crate::repos_organizer::{normalize_organizer_correction_title, BINDING_GENERATION_GLOBAL_SCOPE};
 
+/// Internal-only `user_preferences.user_key` scope reserved for server runtime state
+/// (`pt_keepalive_status`, `pt_rss_autofill_state`, `plugin_scheduler_state`, `debug_115_enabled`, etc.).
+/// Blocked from HTTP `/api/user/preferences` access because it begins with `"__"`.
+pub const INTERNAL_STATE_SCOPE: &str = "__internal__";
+
 pub(crate) fn db_err(e: sqlx::Error) -> HexError {
     HexError::Other(format!("sqlite error: {e}"))
 }
@@ -2103,6 +2108,65 @@ impl Store {
             .await
             .map_err(db_err)?;
         Ok(res.rows_affected())
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Persistent JSON State Store (reusing `user_preferences` under `"__internal__"`)
+    // -------------------------------------------------------------------------
+
+    /// Read an internal persistent JSON state blob stored under `INTERNAL_STATE_SCOPE` (`"__internal__"`).
+    /// Never exposed via HTTP `/api/user/preferences`.
+    pub async fn get_internal_state_json(&self, key: &str) -> Result<Option<String>> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let row = self
+            .get_user_preference(INTERNAL_STATE_SCOPE, key)
+            .await?;
+        Ok(row.map(|r| r.value_json))
+    }
+
+    /// Persist an internal JSON state blob under `INTERNAL_STATE_SCOPE` (`"__internal__"`).
+    /// Never exposed via HTTP `/api/user/preferences`.
+    pub async fn set_internal_state_json(&self, key: &str, value_json: &str) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(HexError::InvalidInput(
+                "internal state key is required".into(),
+            ));
+        }
+        let now = now_iso();
+        crate::with_busy_retry(|| async {
+            sqlx::query(
+                r#"INSERT INTO user_preferences (user_key, pref_key, value_json, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(user_key, pref_key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at = excluded.updated_at"#,
+            )
+            .bind(INTERNAL_STATE_SCOPE)
+            .bind(key)
+            .bind(value_json)
+            .bind(&now)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove an internal persistent JSON state key stored under `INTERNAL_STATE_SCOPE`.
+    pub async fn delete_internal_state(&self, key: &str) -> Result<u64> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(0);
+        }
+        crate::with_busy_retry(|| async {
+            self.delete_user_preference(INTERNAL_STATE_SCOPE, key).await
+        })
+        .await
     }
 
     pub async fn list_hexpool_published(&self, limit: i64) -> Result<Vec<HexPoolPublishedFileRow>> {

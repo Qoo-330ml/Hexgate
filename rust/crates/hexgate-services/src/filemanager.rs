@@ -3,9 +3,9 @@
 //! `bridge_copy`, 115 chat-first `p115_rapid_transfer`, cross-driver `?query=` search, and
 //! Pending Deletion Recycle Bin.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -16,15 +16,23 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 use hexgate_core::config::{FileManagerConfig, LocalRootConfig};
 use hexgate_core::{HexError, Result, SpaceInfo, StorageDriver, VfsFile, VfsKind};
-use hexgate_db::{PendingDeletionRow, Store};
+use hexgate_db::{
+    PendingDeletionRow, RemoteDirCacheRow, RemoteFileCacheRow, RemoteFileDirCacheRow,
+    RemoteFolderCacheRow, Store,
+};
 use hexgate_drivers::DriverRegistry;
 use hexgate_p115::{
     is_chat_send_limit_error, sha1_range_from_download_url, ChatCancelToken, ChatTransferClient,
     ChatTransferRequest, Driver115, Pool115,
 };
 use serde::{Deserialize, Serialize};
+use sha1::{Digest as _, Sha1};
 use tracing::warn;
 use uuid::Uuid;
+
+pub use crate::host_policy::{HostPolicyPermit, HostPolicyRegistry, StorageHostPolicy};
+
+pub const BRIDGE_COPY_MAX_DEPTH: usize = 32;
 
 const LIST_CACHE_TTL: Duration = Duration::from_secs(60);
 const LIST_CACHE_MAX_ENTRIES: usize = 512;
@@ -92,6 +100,35 @@ pub struct BridgeCopyResult {
     pub files_copied: usize,
     pub destination_path: String,
     pub cancelled: bool,
+    #[serde(default)]
+    pub copied: usize,
+    #[serde(default)]
+    pub rapid: usize,
+    #[serde(default)]
+    pub existed: usize,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub dirs_created: usize,
+    #[serde(default)]
+    pub source_deleted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+}
+
+/// Directory listing result annotated with genuine cache hit/miss metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CachedDirListing {
+    pub entries: Vec<VfsFile>,
+    pub cached: bool,
+    /// `"memory"` | `"sqlite"` | `"live"`
+    pub cache_source: String,
+    pub dir_id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,14 +635,23 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 // =============================================================================
 
 #[derive(Clone)]
+struct MemListCacheEntry {
+    entries: Vec<VfsFile>,
+    dir_id: String,
+    updated_at: String,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct FileManagerService {
     drivers: DriverRegistry,
-    store: Store,
+    store: Arc<RwLock<Store>>,
     pool115: Arc<RwLock<Option<Pool115>>>,
     local: LocalFileManager,
+    host_policies: HostPolicyRegistry,
     http: reqwest::Client,
     http_insecure: reqwest::Client,
-    list_cache: Arc<DashMap<String, (Vec<VfsFile>, Instant)>>,
+    list_cache: Arc<DashMap<String, MemListCacheEntry>>,
 }
 
 impl FileManagerService {
@@ -621,13 +667,41 @@ impl FileManagerService {
             .unwrap_or_default();
         Self {
             drivers,
-            store,
+            store: Arc::new(RwLock::new(store)),
             pool115: Arc::new(RwLock::new(None)),
             local: LocalFileManager::default(),
+            host_policies: HostPolicyRegistry::new(),
             http,
             http_insecure,
             list_cache: Arc::new(DashMap::new()),
         }
+    }
+
+    pub fn with_store(self, store: Store) -> Self {
+        self.set_store(store);
+        self
+    }
+
+    pub fn set_store(&self, store: Store) {
+        if let Ok(mut g) = self.store.write() {
+            *g = store;
+        }
+    }
+
+    pub fn store(&self) -> Store {
+        self.store
+            .read()
+            .expect("filemanager store lock poisoned")
+            .clone()
+    }
+
+    pub fn with_host_policies(mut self, policies: HostPolicyRegistry) -> Self {
+        self.host_policies = policies;
+        self
+    }
+
+    pub fn host_policies(&self) -> &HostPolicyRegistry {
+        &self.host_policies
     }
 
     pub fn with_pool115(self, pool115: Pool115) -> Self {
@@ -796,19 +870,42 @@ impl FileManagerService {
         Ok(trimmed.to_owned())
     }
 
-    fn cache_storage_prefix(storage: &str) -> String {
+    fn cache_driver_key(storage: &str) -> String {
         let s = normalize_storage_id(storage);
         if s.is_empty() {
-            "default|".to_owned()
+            "default".to_owned()
         } else {
-            format!("{s}|")
+            s.to_owned()
         }
+    }
+
+    fn cache_storage_prefix(storage: &str) -> String {
+        format!("{}|", Self::cache_driver_key(storage))
     }
 
     fn invalidate_storage_cache(&self, storage: &str) {
         let prefix = Self::cache_storage_prefix(storage);
         self.list_cache
             .retain(|k, _| !k.starts_with(&prefix) && !k.starts_with("default|"));
+    }
+
+    /// Clear both in-memory L1 cache and SQLite persistent `remote_dir_cache` / `remote_folder_cache`
+    /// / `remote_file_cache` for a storage driver.
+    pub async fn clear_remote_cache(&self, storage: &str) -> Result<u64> {
+        self.invalidate_storage_cache(storage);
+        let driver_key = Self::cache_driver_key(storage);
+        let store = self.store();
+        let dir_cleared = store.clear_remote_dir_cache_for_driver(&driver_key).await?;
+        let other_cleared = store.purge_driver_remote_caches(&driver_key).await?;
+        Ok(dir_cleared + other_cleared)
+    }
+
+    async fn invalidate_storage_cache_persistent(&self, storage: &str) {
+        self.invalidate_storage_cache(storage);
+        let driver_key = Self::cache_driver_key(storage);
+        let store = self.store();
+        let _ = store.clear_remote_dir_cache_for_driver(&driver_key).await;
+        let _ = store.purge_driver_remote_caches(&driver_key).await;
     }
 
     pub async fn list(&self, storage: &str, path: &str) -> Result<Vec<VfsFile>> {
@@ -821,6 +918,28 @@ impl FileManagerService {
         path: &str,
         refresh: bool,
     ) -> Result<Vec<VfsFile>> {
+        Ok(self.list_with_cache(storage, path, refresh).await?.entries)
+    }
+
+    /// Alias for [`Self::list_with_cache`].
+    pub async fn list_cached(
+        &self,
+        storage: &str,
+        path: &str,
+        force_refresh: bool,
+    ) -> Result<CachedDirListing> {
+        self.list_with_cache(storage, path, force_refresh).await
+    }
+
+    /// List a remote directory using L1 memory cache -> SQLite persistent `remote_dir_cache` /
+    /// `remote_folder_cache` / `remote_file_cache` -> live cloud driver, returning genuine
+    /// `cached: true/false` metadata and persisting fresh listings into SQLite across restarts.
+    pub async fn list_with_cache(
+        &self,
+        storage: &str,
+        path: &str,
+        force_refresh: bool,
+    ) -> Result<CachedDirListing> {
         let trimmed_path = path.trim();
         let norm_key = if trimmed_path.is_empty() || trimmed_path == "/" {
             "/".to_owned()
@@ -829,35 +948,255 @@ impl FileManagerService {
         } else {
             trimmed_path.to_owned()
         };
-        let cache_key = format!("{}{}", Self::cache_storage_prefix(storage), norm_key);
+        let driver_key = Self::cache_driver_key(storage);
+        let cache_key = format!("{driver_key}|{norm_key}");
+        let mem_ttl = self.host_policies.cache_ttl_for(storage, LIST_CACHE_TTL);
 
-        if !refresh
+        // 1. L1 in-memory TTL cache
+        if !force_refresh
             && let Some(hit) = self.list_cache.get(&cache_key)
-            && hit.1.elapsed() < LIST_CACHE_TTL
+            && hit.cached_at.elapsed() < mem_ttl
         {
-            return Ok(hit.0.clone());
+            return Ok(CachedDirListing {
+                entries: hit.entries.clone(),
+                cached: true,
+                cache_source: "memory".into(),
+                dir_id: hit.dir_id.clone(),
+                path: norm_key,
+                updated_at: hit.updated_at.clone(),
+            });
         }
 
-        let driver = self.resolve_driver(storage)?;
-        let dir_id = if norm_key == "/" {
-            driver.get_dir_by_path("/").await?.id
-        } else if norm_key.starts_with('/') {
-            driver.get_dir_by_path(&norm_key).await?.id
-        } else {
-            norm_key
-        };
-        let entries = driver.list_dir(&dir_id).await?;
+        // 2. L2 SQLite persistent cache (survives restarts)
+        let store = self.store();
+        if !force_refresh {
+            if let Ok(Some(file_dir)) = store
+                .get_remote_file_dir_cache(&driver_key, &norm_key)
+                .await
+                && let Ok(children) = store
+                    .list_remote_file_children(&driver_key, &norm_key)
+                    .await
+            {
+                let entries: Vec<VfsFile> = children
+                    .into_iter()
+                    .map(|r| VfsFile {
+                        id: r.file_id,
+                        parent_id: r.parent_id,
+                        name: r.name,
+                        path: r.path,
+                        size: r.size,
+                        is_dir: r.is_dir,
+                        pick_code: r.pick_code,
+                        sha1: r.sha1,
+                        thumb_url: String::new(),
+                        modified_at: (r.modified_at > 0)
+                            .then(|| chrono::DateTime::from_timestamp(r.modified_at, 0))
+                            .flatten(),
+                    })
+                    .collect();
+                self.insert_mem_list_cache(
+                    cache_key,
+                    entries.clone(),
+                    file_dir.folder_id.clone(),
+                    file_dir.updated_at.clone(),
+                    mem_ttl,
+                );
+                return Ok(CachedDirListing {
+                    entries,
+                    cached: true,
+                    cache_source: "sqlite".into(),
+                    dir_id: file_dir.folder_id,
+                    path: norm_key,
+                    updated_at: file_dir.updated_at,
+                });
+            }
 
+            if let Ok(Some(dir_row)) = store.get_remote_dir_cache(&driver_key, &norm_key).await
+                && let Ok(folders) = store
+                    .list_remote_folder_cache(&driver_key, &norm_key)
+                    .await
+                && !folders.is_empty()
+            {
+                let entries: Vec<VfsFile> = folders
+                    .into_iter()
+                    .map(|f| VfsFile {
+                        id: f.folder_id,
+                        parent_id: dir_row.folder_id.clone(),
+                        name: f.name,
+                        path: f.path,
+                        size: 0,
+                        is_dir: true,
+                        ..Default::default()
+                    })
+                    .collect();
+                self.insert_mem_list_cache(
+                    cache_key,
+                    entries.clone(),
+                    dir_row.folder_id.clone(),
+                    dir_row.updated_at.clone(),
+                    mem_ttl,
+                );
+                return Ok(CachedDirListing {
+                    entries,
+                    cached: true,
+                    cache_source: "sqlite".into(),
+                    dir_id: dir_row.folder_id,
+                    path: norm_key,
+                    updated_at: dir_row.updated_at,
+                });
+            }
+        }
+
+        // 3. Live driver fetch (reusing cached folder_id from remote_dir_cache when available)
+        let driver = self.resolve_driver(storage)?;
+        let cached_dir_id = if !force_refresh && norm_key.starts_with('/') {
+            store
+                .get_remote_dir_cache(&driver_key, &norm_key)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.folder_id)
+                .filter(|id| !id.trim().is_empty())
+        } else {
+            None
+        };
+
+        let (dir_id, entries) = if let Some(cid) = cached_dir_id {
+            match driver.list_dir(&cid).await {
+                Ok(items) => (cid, items),
+                Err(_) => {
+                    let fresh_id = driver.get_dir_by_path(&norm_key).await?.id;
+                    let items = driver.list_dir(&fresh_id).await?;
+                    (fresh_id, items)
+                }
+            }
+        } else {
+            let resolved_id = if norm_key == "/" {
+                driver.get_dir_by_path("/").await?.id
+            } else if norm_key.starts_with('/') {
+                driver.get_dir_by_path(&norm_key).await?.id
+            } else {
+                norm_key.clone()
+            };
+            let items = driver.list_dir(&resolved_id).await?;
+            (resolved_id, items)
+        };
+
+        let now_iso = Utc::now().to_rfc3339();
+        let driver_type = driver.kind().as_str().to_owned();
+
+        // Persist directory mapping + child folders + child files into SQLite
+        let _ = store
+            .upsert_remote_dir_cache(&driver_key, &driver_type, &norm_key, &dir_id)
+            .await;
+
+        let mut folder_rows = Vec::new();
+        let mut file_rows = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let child_path = if !entry.path.trim().is_empty() {
+                hexgate_core::normalize_cloud_path(&entry.path)
+            } else {
+                join_cloud_child_path(&norm_key, &entry.name)
+            };
+            if entry.is_dir {
+                folder_rows.push(RemoteFolderCacheRow {
+                    id: 0,
+                    driver_name: driver_key.clone(),
+                    driver_type: driver_type.clone(),
+                    parent_path: norm_key.clone(),
+                    path: child_path.clone(),
+                    folder_id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    updated_at: now_iso.clone(),
+                });
+            }
+            file_rows.push(RemoteFileCacheRow {
+                id: 0,
+                driver_name: driver_key.clone(),
+                parent_path: norm_key.clone(),
+                path: child_path,
+                file_id: entry.id.clone(),
+                parent_id: if entry.parent_id.is_empty() {
+                    dir_id.clone()
+                } else {
+                    entry.parent_id.clone()
+                },
+                name: entry.name.clone(),
+                is_dir: entry.is_dir,
+                size: entry.size,
+                modified_at: entry.modified_at.map_or(0, |dt| dt.timestamp()),
+                pick_code: entry.pick_code.clone(),
+                sha1: entry.sha1.clone(),
+                updated_at: now_iso.clone(),
+            });
+        }
+        let _ = store
+            .replace_remote_folder_children(
+                &RemoteDirCacheRow {
+                    id: 0,
+                    driver_name: driver_key.clone(),
+                    driver_type,
+                    path: norm_key.clone(),
+                    folder_id: dir_id.clone(),
+                    updated_at: now_iso.clone(),
+                },
+                &folder_rows,
+            )
+            .await;
+        let _ = store
+            .replace_remote_file_children(
+                &RemoteFileDirCacheRow {
+                    id: 0,
+                    driver_name: driver_key,
+                    path: norm_key.clone(),
+                    folder_id: dir_id.clone(),
+                    updated_at: now_iso.clone(),
+                },
+                &file_rows,
+            )
+            .await;
+
+        self.insert_mem_list_cache(
+            cache_key,
+            entries.clone(),
+            dir_id.clone(),
+            now_iso.clone(),
+            mem_ttl,
+        );
+        Ok(CachedDirListing {
+            entries,
+            cached: false,
+            cache_source: "live".into(),
+            dir_id,
+            path: norm_key,
+            updated_at: now_iso,
+        })
+    }
+
+    fn insert_mem_list_cache(
+        &self,
+        cache_key: String,
+        entries: Vec<VfsFile>,
+        dir_id: String,
+        updated_at: String,
+        ttl: Duration,
+    ) {
         if self.list_cache.len() >= LIST_CACHE_MAX_ENTRIES {
             self.list_cache
-                .retain(|_, (_, ts)| ts.elapsed() < LIST_CACHE_TTL);
+                .retain(|_, v| v.cached_at.elapsed() < ttl);
             if self.list_cache.len() >= LIST_CACHE_MAX_ENTRIES {
                 self.list_cache.clear();
             }
         }
-        self.list_cache
-            .insert(cache_key, (entries.clone(), Instant::now()));
-        Ok(entries)
+        self.list_cache.insert(
+            cache_key,
+            MemListCacheEntry {
+                entries,
+                dir_id,
+                updated_at,
+                cached_at: Instant::now(),
+            },
+        );
     }
 
     /// Filter files in a storage directory (or `"local:<root>"`) by `?query=`.
@@ -959,7 +1298,7 @@ impl FileManagerService {
         };
         let parent_id = driver.get_dir_by_path(parent_path).await?.id;
         let id = driver.mkdir(&parent_id, name).await?;
-        self.invalidate_storage_cache(storage);
+        self.invalidate_storage_cache_persistent(storage).await;
         Ok(id)
     }
 
@@ -968,7 +1307,7 @@ impl FileManagerService {
         let mut map = HashMap::with_capacity(1);
         map.insert(file_id.to_owned(), new_name.to_owned());
         driver.batch_rename(&map).await?;
-        self.invalidate_storage_cache(storage);
+        self.invalidate_storage_cache_persistent(storage).await;
         Ok(())
     }
 
@@ -981,7 +1320,7 @@ impl FileManagerService {
         let driver = self.resolve_driver(storage)?;
         let resolved_dir = self.resolve_target_dir_id(&driver, target_dir_id).await?;
         driver.move_files(&resolved_dir, file_ids).await?;
-        self.invalidate_storage_cache(storage);
+        self.invalidate_storage_cache_persistent(storage).await;
         Ok(())
     }
 
@@ -994,7 +1333,7 @@ impl FileManagerService {
         let driver = self.resolve_driver(storage)?;
         let resolved_dir = self.resolve_target_dir_id(&driver, target_dir_id).await?;
         driver.copy_files(&resolved_dir, file_ids).await?;
-        self.invalidate_storage_cache(storage);
+        self.invalidate_storage_cache_persistent(storage).await;
         Ok(())
     }
 
@@ -1006,21 +1345,139 @@ impl FileManagerService {
     pub async fn delete_immediate(&self, storage: &str, file_ids: &[String]) -> Result<()> {
         let driver = self.resolve_driver(storage)?;
         driver.delete_files(file_ids).await?;
-        self.invalidate_storage_cache(storage);
+        self.invalidate_storage_cache_persistent(storage).await;
         Ok(())
     }
 
     // -------------------------------------------------------------------------
-    // Cross-Driver Streaming `bridge_copy` (Progress & Cancellation)
+    // Cross-Driver Recursive Streaming `bridge_copy` & `bridge_move`
     // -------------------------------------------------------------------------
 
-    /// Stream-copy a file across any combination of `Local` and `Cloud` endpoints with live
-    /// progress callbacks and cooperative cancellation.
-    /// When bridging Cloud -> Cloud, writes temporary staged bytes strictly into `staging_dir`
-    /// (never hardcoding `/tmp`) and cleans up automatically on success, error, or cancellation.
+    /// Stream-copy a file or directory recursively across any combination of `Local` and `Cloud`
+    /// endpoints with live progress callbacks, cooperative cancellation, `max_depth = 32` symlink/cycle
+    /// protection, 115 SHA-1 rapid dedupe, and genuine `copied`/`rapid`/`existed`/`skipped`/`failed` counts.
     pub async fn bridge_copy<F>(
         &self,
         src: &TransferEndpoint,
+        dst: &TransferEndpoint,
+        staging_dir: Option<&Path>,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        self.bridge_copy_with_dir_hint(src, None, dst, staging_dir, cancel, on_progress)
+            .await
+    }
+
+    /// Explicit directory-hinted variant of [`Self::bridge_copy`] for callers that already know
+    /// `is_dir` from a `VfsFile` listing entry.
+    pub async fn bridge_copy_item<F>(
+        &self,
+        src: &TransferEndpoint,
+        is_dir: bool,
+        dst: &TransferEndpoint,
+        staging_dir: Option<&Path>,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        self.bridge_copy_with_dir_hint(src, Some(is_dir), dst, staging_dir, cancel, on_progress)
+            .await
+    }
+
+    /// Cross-driver recursive move: executes [`Self::bridge_copy`] and deletes the source item or
+    /// directory **ONLY** when every descendant transferred with `failed == 0` and `!cancelled`.
+    pub async fn bridge_move<F>(
+        &self,
+        src: &TransferEndpoint,
+        dst: &TransferEndpoint,
+        staging_dir: Option<&Path>,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        self.bridge_move_with_dir_hint(src, None, dst, staging_dir, cancel, on_progress)
+            .await
+    }
+
+    /// Explicit directory-hinted variant of [`Self::bridge_move`].
+    pub async fn bridge_move_item<F>(
+        &self,
+        src: &TransferEndpoint,
+        is_dir: bool,
+        dst: &TransferEndpoint,
+        staging_dir: Option<&Path>,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        self.bridge_move_with_dir_hint(src, Some(is_dir), dst, staging_dir, cancel, on_progress)
+            .await
+    }
+
+    async fn bridge_move_with_dir_hint<F>(
+        &self,
+        src: &TransferEndpoint,
+        is_dir_hint: Option<bool>,
+        dst: &TransferEndpoint,
+        staging_dir: Option<&Path>,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let mut res = self
+            .bridge_copy_with_dir_hint(src, is_dir_hint, dst, staging_dir, cancel, on_progress)
+            .await?;
+        if res.cancelled || res.failed > 0 {
+            return Ok(res);
+        }
+
+        match src {
+            TransferEndpoint::Local { root, path } => {
+                self.local.delete(root, std::slice::from_ref(path))?;
+                res.source_deleted = true;
+            }
+            TransferEndpoint::Cloud {
+                storage,
+                path,
+                pick_code,
+                ..
+            } => {
+                let src_driver = self.resolve_driver(storage)?;
+                let delete_id = if path.trim().starts_with('/') {
+                    match src_driver.get_dir_by_path(path).await {
+                        Ok(entry) if !entry.id.trim().is_empty() => entry.id,
+                        _ => path.trim().to_owned(),
+                    }
+                } else if !path.trim().is_empty() {
+                    path.trim().to_owned()
+                } else {
+                    pick_code.trim().to_owned()
+                };
+                if !delete_id.is_empty() {
+                    src_driver.delete_files(&[delete_id]).await?;
+                    self.invalidate_storage_cache_persistent(storage).await;
+                    res.source_deleted = true;
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    async fn bridge_copy_with_dir_hint<F>(
+        &self,
+        src: &TransferEndpoint,
+        is_dir_hint: Option<bool>,
         dst: &TransferEndpoint,
         staging_dir: Option<&Path>,
         cancel: Option<&TransferCancelToken>,
@@ -1053,9 +1510,38 @@ impl FileManagerService {
                     .file_name()
                     .ok_or_else(|| HexError::InvalidInput("invalid source filename".into()))?;
                 let target_abs = dst_dir.join(base);
-                validate_local_transfer_target(&src_abs, &target_abs)?;
                 let name = base.to_string_lossy().into_owned();
-                let bytes_total = fs::metadata(&src_abs).map(|m| m.len()).unwrap_or(0);
+                let meta = fs::symlink_metadata(&src_abs).map_err(io_err)?;
+                if meta.file_type().is_symlink() {
+                    return Err(HexError::InvalidInput(
+                        "copying symbolic links is not supported".into(),
+                    ));
+                }
+                if meta.is_dir() {
+                    if target_abs == src_abs || target_abs.starts_with(&src_abs) {
+                        return Err(HexError::InvalidInput(
+                            "cannot move or copy directory into itself".into(),
+                        ));
+                    }
+                    let mut res = BridgeCopyResult {
+                        destination_path: target_abs.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    };
+                    let mut visited = HashSet::new();
+                    copy_local_dir_recursive_bounded(
+                        &src_abs,
+                        &target_abs,
+                        0,
+                        &mut visited,
+                        cancel,
+                        &mut on_progress,
+                        &mut res,
+                    )?;
+                    return Ok(res);
+                }
+
+                validate_local_transfer_target(&src_abs, &target_abs)?;
+                let bytes_total = meta.len();
                 emit_transfer_progress(
                     &mut on_progress,
                     TransferProgress {
@@ -1068,7 +1554,7 @@ impl FileManagerService {
                         message: format!("copying local {name}"),
                     },
                 );
-                let copied = copy_local_path(&src_abs, &target_abs, cancel)?;
+                let copied = copy_local_file_streaming(&src_abs, &target_abs, cancel)?;
                 emit_transfer_progress(
                     &mut on_progress,
                     TransferProgress {
@@ -1084,8 +1570,10 @@ impl FileManagerService {
                 Ok(BridgeCopyResult {
                     bytes_copied: copied,
                     files_copied: 1,
+                    copied: 1,
                     destination_path: target_abs.to_string_lossy().into_owned(),
                     cancelled: false,
+                    ..Default::default()
                 })
             }
 
@@ -1102,6 +1590,27 @@ impl FileManagerService {
                 },
             ) => {
                 let driver = self.resolve_driver(src_storage)?;
+                let dst_dir = self.local.resolve_dir(dst_root, dst_dir_rel)?;
+
+                let resolved_dir = self
+                    .detect_cloud_source_dir(&driver, src_path, pick_code, is_dir_hint)
+                    .await?;
+                if let Some((root_dir_id, dir_name)) = resolved_dir {
+                    let chosen_dir = resolve_transfer_filename(file_name, &dir_name, src_path);
+                    validate_local_name(&chosen_dir)?;
+                    let target_root = dst_dir.join(&chosen_dir);
+                    return self
+                        .bridge_copy_cloud_dir_to_local(
+                            src_storage,
+                            &driver,
+                            &root_dir_id,
+                            &target_root,
+                            cancel,
+                            &mut on_progress,
+                        )
+                        .await;
+                }
+
                 let dl_ref = if !pick_code.trim().is_empty() {
                     pick_code.trim().to_owned()
                 } else {
@@ -1110,7 +1619,6 @@ impl FileManagerService {
                 let dl = driver.resolve_download(&dl_ref, UA_115_DISK).await?;
                 let name = resolve_transfer_filename(file_name, &dl.file_name, src_path);
                 validate_local_name(&name)?;
-                let dst_dir = self.local.resolve_dir(dst_root, dst_dir_rel)?;
                 let target_abs = dst_dir.join(&name);
                 if fs::symlink_metadata(&target_abs).is_ok() {
                     return Err(HexError::InvalidInput("destination file already exists".into()));
@@ -1137,14 +1645,17 @@ impl FileManagerService {
                                 files_copied: 0,
                                 destination_path: String::new(),
                                 cancelled: true,
+                                ..Default::default()
                             });
                         }
                         fs::rename(&part_abs, &target_abs).map_err(io_err)?;
                         Ok(BridgeCopyResult {
                             bytes_copied: copied,
                             files_copied: 1,
+                            copied: 1,
                             destination_path: target_abs.to_string_lossy().into_owned(),
                             cancelled: false,
+                            ..Default::default()
                         })
                     }
                     Err(e) => {
@@ -1167,12 +1678,42 @@ impl FileManagerService {
                 },
             ) => {
                 let src_abs = self.local.resolve_item_path(src_root, src_path)?;
-                let meta = fs::metadata(&src_abs).map_err(io_err)?;
-                if meta.is_dir() {
+                let meta = fs::symlink_metadata(&src_abs).map_err(io_err)?;
+                if meta.file_type().is_symlink() {
                     return Err(HexError::InvalidInput(
-                        "bridge_copy Local->Cloud currently supports single files".into(),
+                        "uploading symbolic links is not supported".into(),
                     ));
                 }
+                let dst_driver = self.resolve_driver(dst_storage)?;
+                let base_dir_id = self.resolve_target_dir_id(&dst_driver, dst_dir_path).await?;
+                let mut existing_cache: HashMap<String, Vec<VfsFile>> = HashMap::new();
+
+                if meta.is_dir() {
+                    let root_name = if !file_name.trim().is_empty() {
+                        file_name.trim().to_owned()
+                    } else {
+                        src_abs
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "folder".into())
+                    };
+                    let res = self
+                        .bridge_copy_local_dir_to_cloud(
+                            &src_abs,
+                            &root_name,
+                            dst_storage,
+                            &dst_driver,
+                            &base_dir_id,
+                            dst_dir_path,
+                            &mut existing_cache,
+                            cancel,
+                            &mut on_progress,
+                        )
+                        .await?;
+                    self.invalidate_storage_cache_persistent(dst_storage).await;
+                    return Ok(res);
+                }
+
                 let name = if !file_name.trim().is_empty() {
                     file_name.trim().to_owned()
                 } else {
@@ -1194,28 +1735,34 @@ impl FileManagerService {
                         message: format!("uploading {name} to {dst_storage}"),
                     },
                 );
-                let dst_driver = self.resolve_driver(dst_storage)?;
-                let target_dir_id = self.resolve_target_dir_id(&dst_driver, dst_dir_path).await?;
-                dst_driver.upload_file(&src_abs, &target_dir_id, &name).await?;
-                self.invalidate_storage_cache(dst_storage);
+                let mut res = BridgeCopyResult {
+                    destination_path: join_cloud_child_path(dst_dir_path, &name),
+                    ..Default::default()
+                };
+                self.upload_local_file_to_cloud_tracked(
+                    &src_abs,
+                    &name,
+                    dst_storage,
+                    &dst_driver,
+                    &base_dir_id,
+                    &mut existing_cache,
+                    &mut res,
+                )
+                .await?;
+                self.invalidate_storage_cache_persistent(dst_storage).await;
                 emit_transfer_progress(
                     &mut on_progress,
                     TransferProgress {
                         phase: "completed".into(),
-                        current_file: name.clone(),
+                        current_file: name,
                         files_done: 1,
                         files_total: 1,
-                        bytes_done: size,
+                        bytes_done: res.bytes_copied,
                         bytes_total: size,
                         message: "upload completed".into(),
                     },
                 );
-                Ok(BridgeCopyResult {
-                    bytes_copied: size,
-                    files_copied: 1,
-                    destination_path: format!("{}/{}", dst_dir_path.trim_end_matches('/'), name),
-                    cancelled: false,
-                })
+                Ok(res)
             }
 
             (
@@ -1234,6 +1781,37 @@ impl FileManagerService {
             ) => {
                 let src_driver = self.resolve_driver(src_storage)?;
                 let dst_driver = self.resolve_driver(dst_storage)?;
+                let stage_base = self.resolve_staging_dir(staging_dir)?;
+
+                let resolved_dir = self
+                    .detect_cloud_source_dir(&src_driver, src_path, pick_code, is_dir_hint)
+                    .await?;
+                if let Some((root_dir_id, dir_name)) = resolved_dir {
+                    let chosen_dir = if !dst_name.trim().is_empty() {
+                        dst_name.trim().to_owned()
+                    } else {
+                        resolve_transfer_filename(src_name, &dir_name, src_path)
+                    };
+                    let base_dir_id = self.resolve_target_dir_id(&dst_driver, dst_dir_path).await?;
+                    let res = self
+                        .bridge_copy_cloud_dir_to_cloud(
+                            src_storage,
+                            &src_driver,
+                            &root_dir_id,
+                            &chosen_dir,
+                            dst_storage,
+                            &dst_driver,
+                            &base_dir_id,
+                            dst_dir_path,
+                            &stage_base,
+                            cancel,
+                            &mut on_progress,
+                        )
+                        .await?;
+                    self.invalidate_storage_cache_persistent(dst_storage).await;
+                    return Ok(res);
+                }
+
                 let dl_ref = if !pick_code.trim().is_empty() {
                     pick_code.trim().to_owned()
                 } else {
@@ -1246,24 +1824,8 @@ impl FileManagerService {
                     resolve_transfer_filename(src_name, &dl.file_name, src_path)
                 };
 
-                // Stage inside explicit external staging_dir (or local root / cwd `.tmp`), NEVER hardcoded `/tmp`.
-                let stage_base = match staging_dir {
-                    Some(dir) => dir.to_path_buf(),
-                    None => self
-                        .local
-                        .roots()
-                        .first()
-                        .map(|r| r.path.join(".hexgate-staging"))
-                        .unwrap_or_else(|| {
-                            std::env::current_dir()
-                                .unwrap_or_else(|_| PathBuf::from("."))
-                                .join(".tmp")
-                                .join("bridge-staging")
-                        }),
-                };
-                fs::create_dir_all(&stage_base).map_err(io_err)?;
-                let stage_file = stage_base.join(format!("bridge-{}.bin", Uuid::now_v7().simple()));
-
+                let stage_file =
+                    stage_base.join(format!("bridge-{}.bin", Uuid::now_v7().simple()));
                 let dl_res = self
                     .stream_download_to_file(
                         src_storage,
@@ -1276,7 +1838,7 @@ impl FileManagerService {
                         &mut on_progress,
                     )
                     .await;
-                let (copied, cancelled) = match dl_res {
+                let (downloaded, cancelled) = match dl_res {
                     Ok(pair) => pair,
                     Err(e) => {
                         let _ = fs::remove_file(&stage_file);
@@ -1286,10 +1848,11 @@ impl FileManagerService {
                 if cancelled {
                     let _ = fs::remove_file(&stage_file);
                     return Ok(BridgeCopyResult {
-                        bytes_copied: copied,
+                        bytes_copied: downloaded,
                         files_copied: 0,
                         destination_path: String::new(),
                         cancelled: true,
+                        ..Default::default()
                     });
                 }
 
@@ -1300,43 +1863,786 @@ impl FileManagerService {
                         current_file: chosen_name.clone(),
                         files_done: 0,
                         files_total: 1,
-                        bytes_done: copied,
-                        bytes_total: copied,
+                        bytes_done: downloaded,
+                        bytes_total: downloaded,
                         message: format!("uploading {chosen_name} to {dst_storage}"),
                     },
                 );
                 let target_dir_id = self.resolve_target_dir_id(&dst_driver, dst_dir_path).await?;
-                let upload_res = dst_driver
-                    .upload_file(&stage_file, &target_dir_id, &chosen_name)
+                let mut existing_cache: HashMap<String, Vec<VfsFile>> = HashMap::new();
+                let mut res = BridgeCopyResult {
+                    destination_path: join_cloud_child_path(dst_dir_path, &chosen_name),
+                    ..Default::default()
+                };
+                let upload_res = self
+                    .upload_local_file_to_cloud_tracked(
+                        &stage_file,
+                        &chosen_name,
+                        dst_storage,
+                        &dst_driver,
+                        &target_dir_id,
+                        &mut existing_cache,
+                        &mut res,
+                    )
                     .await;
                 let _ = fs::remove_file(&stage_file);
                 upload_res?;
-                self.invalidate_storage_cache(dst_storage);
+                self.invalidate_storage_cache_persistent(dst_storage).await;
 
                 emit_transfer_progress(
                     &mut on_progress,
                     TransferProgress {
                         phase: "completed".into(),
-                        current_file: chosen_name.clone(),
+                        current_file: chosen_name,
                         files_done: 1,
                         files_total: 1,
-                        bytes_done: copied,
-                        bytes_total: copied,
+                        bytes_done: res.bytes_copied,
+                        bytes_total: downloaded,
                         message: "cloud-to-cloud bridge copy completed".into(),
                     },
                 );
-                Ok(BridgeCopyResult {
-                    bytes_copied: copied,
-                    files_copied: 1,
-                    destination_path: format!(
-                        "{}/{}",
-                        dst_dir_path.trim_end_matches('/'),
-                        chosen_name
-                    ),
-                    cancelled: false,
-                })
+                Ok(res)
             }
         }
+    }
+
+    fn resolve_staging_dir(&self, staging_dir: Option<&Path>) -> Result<PathBuf> {
+        // Stage inside explicit external staging_dir (or local root / cwd `.tmp`), NEVER hardcoded `/tmp`.
+        let stage_base = match staging_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => self
+                .local
+                .roots()
+                .first()
+                .map(|r| r.path.join(".hexgate-staging"))
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .join(".tmp")
+                        .join("bridge-staging")
+                }),
+        };
+        fs::create_dir_all(&stage_base).map_err(io_err)?;
+        Ok(stage_base)
+    }
+
+    async fn detect_cloud_source_dir(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        src_path: &str,
+        pick_code: &str,
+        is_dir_hint: Option<bool>,
+    ) -> Result<Option<(String, String)>> {
+        if let Some(false) = is_dir_hint {
+            return Ok(None);
+        }
+        if let Some(true) = is_dir_hint {
+            let trimmed = src_path.trim();
+            if trimmed.starts_with('/') {
+                let entry = driver.get_dir_by_path(trimmed).await?;
+                let name = if !entry.name.trim().is_empty() && entry.name != "/" {
+                    entry.name
+                } else {
+                    trimmed.rsplit('/').next().unwrap_or("folder").to_owned()
+                };
+                return Ok(Some((entry.id, name)));
+            }
+            return Ok(Some((trimmed.to_owned(), trimmed.to_owned())));
+        }
+
+        // Auto-detect when caller used `TransferEndpoint::Cloud` without explicit `is_dir_hint`:
+        if !pick_code.trim().is_empty() {
+            return Ok(None);
+        }
+        let trimmed = src_path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+
+        if driver.kind() == VfsKind::Local {
+            if let Ok(entry) = driver.get_dir_by_path(trimmed).await
+                && entry.is_dir
+            {
+                let name = if !entry.name.trim().is_empty() && entry.name != "/" {
+                    entry.name
+                } else {
+                    trimmed.rsplit('/').next().unwrap_or("folder").to_owned()
+                };
+                return Ok(Some((entry.id, name)));
+            }
+            return Ok(None);
+        }
+
+        // Probe download first so mock drivers that hardcode `get_dir_by_path().is_dir = true`
+        // for downloadable files continue working seamlessly; if download fails on a directory,
+        // inspect via `get_dir_by_path` / `list_dir`.
+        if let Ok(dl) = driver.resolve_download(trimmed, UA_115_DISK).await
+            && !dl.url.trim().is_empty()
+        {
+            if let Some(local_p) = dl.url.strip_prefix("file://")
+                && Path::new(local_p).is_dir()
+            {
+                let name = Path::new(local_p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "folder".into());
+                return Ok(Some((trimmed.to_owned(), name)));
+            }
+            return Ok(None);
+        }
+
+        if trimmed.starts_with('/') {
+            if let Ok(entry) = driver.get_dir_by_path(trimmed).await
+                && entry.is_dir
+            {
+                let name = if !entry.name.trim().is_empty() && entry.name != "/" {
+                    entry.name
+                } else {
+                    trimmed.rsplit('/').next().unwrap_or("folder").to_owned()
+                };
+                return Ok(Some((entry.id, name)));
+            }
+        } else if driver.list_dir(trimmed).await.is_ok() {
+            return Ok(Some((trimmed.to_owned(), trimmed.to_owned())));
+        }
+        Ok(None)
+    }
+
+    async fn ensure_cloud_subdir(
+        &self,
+        dst_driver: &Arc<dyn StorageDriver>,
+        parent_id: &str,
+        dir_name: &str,
+        existing_cache: &mut HashMap<String, Vec<VfsFile>>,
+    ) -> Result<(String, bool)> {
+        let children = self
+            .cached_target_children(dst_driver, parent_id, existing_cache)
+            .await;
+        if let Some(found) = children
+            .iter()
+            .find(|c| c.is_dir && c.name.eq_ignore_ascii_case(dir_name))
+        {
+            return Ok((found.id.clone(), false));
+        }
+        let new_id = dst_driver.mkdir(parent_id, dir_name).await?;
+        existing_cache
+            .entry(parent_id.to_owned())
+            .or_default()
+            .push(VfsFile {
+                id: new_id.clone(),
+                parent_id: parent_id.to_owned(),
+                name: dir_name.to_owned(),
+                is_dir: true,
+                ..Default::default()
+            });
+        Ok((new_id, true))
+    }
+
+    async fn cached_target_children(
+        &self,
+        dst_driver: &Arc<dyn StorageDriver>,
+        dir_id: &str,
+        existing_cache: &mut HashMap<String, Vec<VfsFile>>,
+    ) -> Vec<VfsFile> {
+        if let Some(cached) = existing_cache.get(dir_id) {
+            return cached.clone();
+        }
+        let fetched = dst_driver.list_dir(dir_id).await.unwrap_or_default();
+        existing_cache.insert(dir_id.to_owned(), fetched.clone());
+        fetched
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_local_file_to_cloud_tracked(
+        &self,
+        local_path: &Path,
+        remote_name: &str,
+        dst_storage: &str,
+        dst_driver: &Arc<dyn StorageDriver>,
+        target_dir_id: &str,
+        existing_cache: &mut HashMap<String, Vec<VfsFile>>,
+        res: &mut BridgeCopyResult,
+    ) -> Result<()> {
+        let size = fs::metadata(local_path).map_err(io_err)?.len();
+        let existing = self
+            .cached_target_children(dst_driver, target_dir_id, existing_cache)
+            .await;
+        let mut computed_sha1: Option<String> = None;
+
+        if let Some(found) = existing
+            .iter()
+            .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(remote_name))
+        {
+            let matched = if !found.sha1.trim().is_empty() {
+                let local_sha1 = sha1_file_upper_hex(local_path)?;
+                let eq = found.sha1.trim().eq_ignore_ascii_case(&local_sha1);
+                computed_sha1 = Some(local_sha1);
+                eq
+            } else {
+                found.size == size as i64
+            };
+            if matched {
+                res.existed += 1;
+                return Ok(());
+            }
+        }
+
+        // Local -> 115 SHA-1 rapid dedupe when target is a 115 account in Pool115
+        if matches!(dst_driver.kind(), VfsKind::P115 | VfsKind::P115Open)
+            && size > 0
+            && let Ok(drv115) = self.resolve_115_driver(dst_storage)
+        {
+            let sha1 = match computed_sha1 {
+                Some(ref s) => s.clone(),
+                None => sha1_file_upper_hex(local_path)?,
+            };
+            if let Ok(init) = drv115
+                .rapid_upload_single(size, remote_name, target_dir_id, &sha1, "", "")
+                .await
+            {
+                if init.status == 2 {
+                    res.rapid += 1;
+                    res.files_copied += 1;
+                    res.bytes_copied += size;
+                    existing_cache
+                        .entry(target_dir_id.to_owned())
+                        .or_default()
+                        .push(VfsFile {
+                            name: remote_name.to_owned(),
+                            size: size as i64,
+                            sha1,
+                            is_dir: false,
+                            ..Default::default()
+                        });
+                    return Ok(());
+                } else if init.status == 7
+                    && let Ok(range_sha1) =
+                        sha1_range_from_local_file(local_path, &init.sign_check)
+                    && let Ok(retry) = drv115
+                        .rapid_upload_single(
+                            size,
+                            remote_name,
+                            target_dir_id,
+                            &sha1,
+                            &init.sign_key,
+                            &range_sha1,
+                        )
+                        .await
+                    && retry.status == 2
+                {
+                    res.rapid += 1;
+                    res.files_copied += 1;
+                    res.bytes_copied += size;
+                    existing_cache
+                        .entry(target_dir_id.to_owned())
+                        .or_default()
+                        .push(VfsFile {
+                            name: remote_name.to_owned(),
+                            size: size as i64,
+                            sha1,
+                            is_dir: false,
+                            ..Default::default()
+                        });
+                    return Ok(());
+                }
+            }
+        }
+
+        let outcome = dst_driver
+            .upload_file(local_path, target_dir_id, remote_name)
+            .await?;
+        if outcome.rapid {
+            res.rapid += 1;
+        } else {
+            res.copied += 1;
+        }
+        res.files_copied += 1;
+        res.bytes_copied += size;
+        existing_cache
+            .entry(target_dir_id.to_owned())
+            .or_default()
+            .push(VfsFile {
+                name: remote_name.to_owned(),
+                size: size as i64,
+                sha1: outcome.sha1,
+                is_dir: false,
+                ..Default::default()
+            });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bridge_copy_local_dir_to_cloud<F>(
+        &self,
+        local_root: &Path,
+        root_name: &str,
+        dst_storage: &str,
+        dst_driver: &Arc<dyn StorageDriver>,
+        base_dir_id: &str,
+        dst_dir_path: &str,
+        existing_cache: &mut HashMap<String, Vec<VfsFile>>,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: &mut Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let mut res = BridgeCopyResult {
+            destination_path: join_cloud_child_path(dst_dir_path, root_name),
+            ..Default::default()
+        };
+        let (target_root_id, created) = self
+            .ensure_cloud_subdir(dst_driver, base_dir_id, root_name, existing_cache)
+            .await?;
+        if created {
+            res.dirs_created += 1;
+        }
+
+        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+        if let Ok(canon) = fs::canonicalize(local_root) {
+            visited_dirs.insert(canon);
+        }
+        let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::new();
+        queue.push_back((local_root.to_path_buf(), target_root_id, 0));
+
+        while let Some((cur_local, cur_remote_id, depth)) = queue.pop_front() {
+            if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                res.cancelled = true;
+                return Ok(res);
+            }
+            if depth >= BRIDGE_COPY_MAX_DEPTH {
+                res.skipped += 1;
+                res.failures.push(format!(
+                    "{}: max recursion depth ({BRIDGE_COPY_MAX_DEPTH}) exceeded",
+                    cur_local.display()
+                ));
+                continue;
+            }
+            let read_dir = match fs::read_dir(&cur_local) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    res.failed += 1;
+                    res.failures.push(format!("{}: {e}", cur_local.display()));
+                    continue;
+                }
+            };
+            let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+
+            for entry in entries {
+                if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                    res.cancelled = true;
+                    return Ok(res);
+                }
+                let child_path = entry.path();
+                let child_name = entry.file_name().to_string_lossy().into_owned();
+                let meta = match fs::symlink_metadata(&child_path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        res.failed += 1;
+                        res.failures.push(format!("{child_name}: {e}"));
+                        continue;
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    res.skipped += 1;
+                    continue;
+                }
+                if meta.is_dir() {
+                    if let Ok(canon) = fs::canonicalize(&child_path)
+                        && !visited_dirs.insert(canon)
+                    {
+                        res.skipped += 1;
+                        continue;
+                    }
+                    match self
+                        .ensure_cloud_subdir(dst_driver, &cur_remote_id, &child_name, existing_cache)
+                        .await
+                    {
+                        Ok((sub_id, created)) => {
+                            if created {
+                                res.dirs_created += 1;
+                            }
+                            queue.push_back((child_path, sub_id, depth + 1));
+                        }
+                        Err(e) => {
+                            res.failed += 1;
+                            res.failures.push(format!("{child_name}: {e}"));
+                        }
+                    }
+                } else {
+                    emit_transfer_progress(
+                        on_progress,
+                        TransferProgress {
+                            phase: "uploading".into(),
+                            current_file: child_name.clone(),
+                            files_done: res.files_copied,
+                            files_total: res.files_copied + 1,
+                            bytes_done: res.bytes_copied,
+                            bytes_total: res.bytes_copied + meta.len(),
+                            message: format!("uploading {child_name} to {dst_storage}"),
+                        },
+                    );
+                    if let Err(e) = self
+                        .upload_local_file_to_cloud_tracked(
+                            &child_path,
+                            &child_name,
+                            dst_storage,
+                            dst_driver,
+                            &cur_remote_id,
+                            existing_cache,
+                            &mut res,
+                        )
+                        .await
+                    {
+                        res.failed += 1;
+                        res.failures.push(format!("{child_name}: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bridge_copy_cloud_dir_to_local<F>(
+        &self,
+        src_storage: &str,
+        src_driver: &Arc<dyn StorageDriver>,
+        root_dir_id: &str,
+        target_root: &Path,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: &mut Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        fs::create_dir_all(target_root).map_err(io_err)?;
+        let mut res = BridgeCopyResult {
+            destination_path: target_root.to_string_lossy().into_owned(),
+            dirs_created: 1,
+            ..Default::default()
+        };
+        let mut visited_ids: HashSet<String> = HashSet::new();
+        visited_ids.insert(root_dir_id.to_owned());
+
+        let mut queue: VecDeque<(String, PathBuf, usize)> = VecDeque::new();
+        queue.push_back((root_dir_id.to_owned(), target_root.to_path_buf(), 0));
+
+        while let Some((cur_dir_id, cur_local_dir, depth)) = queue.pop_front() {
+            if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                res.cancelled = true;
+                return Ok(res);
+            }
+            if depth >= BRIDGE_COPY_MAX_DEPTH {
+                res.skipped += 1;
+                res.failures.push(format!(
+                    "{cur_dir_id}: max recursion depth ({BRIDGE_COPY_MAX_DEPTH}) exceeded"
+                ));
+                continue;
+            }
+            let children = match src_driver.list_dir(&cur_dir_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    res.failed += 1;
+                    res.failures.push(format!("{cur_dir_id}: {e}"));
+                    continue;
+                }
+            };
+
+            for child in children {
+                if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                    res.cancelled = true;
+                    return Ok(res);
+                }
+                if validate_local_name(&child.name).is_err() {
+                    res.skipped += 1;
+                    continue;
+                }
+                let child_local = cur_local_dir.join(child.name.trim());
+                if child.is_dir {
+                    let next_id = if !child.id.trim().is_empty() {
+                        child.id.clone()
+                    } else {
+                        child.path.clone()
+                    };
+                    if next_id.is_empty() || !visited_ids.insert(next_id.clone()) {
+                        res.skipped += 1;
+                        continue;
+                    }
+                    if let Err(e) = fs::create_dir_all(&child_local) {
+                        res.failed += 1;
+                        res.failures.push(format!("{}: {e}", child.name));
+                        continue;
+                    }
+                    res.dirs_created += 1;
+                    queue.push_back((next_id, child_local, depth + 1));
+                } else {
+                    if let Ok(existing_meta) = fs::symlink_metadata(&child_local)
+                        && existing_meta.is_file()
+                        && (child.size <= 0 || existing_meta.len() == child.size as u64)
+                    {
+                        res.existed += 1;
+                        continue;
+                    }
+                    let dl_ref = if !child.pick_code.trim().is_empty() {
+                        child.pick_code.trim().to_owned()
+                    } else if !child.path.trim().is_empty() {
+                        child.path.trim().to_owned()
+                    } else {
+                        child.id.trim().to_owned()
+                    };
+                    let dl = match src_driver.resolve_download(&dl_ref, UA_115_DISK).await {
+                        Ok(info) => info,
+                        Err(e) => {
+                            res.failed += 1;
+                            res.failures.push(format!("{}: {e}", child.name));
+                            continue;
+                        }
+                    };
+                    let part_abs = cur_local_dir
+                        .join(format!(".{}.hgpart-{}", child.name.trim(), Uuid::now_v7().simple()));
+                    match self
+                        .stream_download_to_file(
+                            src_storage,
+                            &dl.url,
+                            &dl.headers,
+                            &part_abs,
+                            &child.name,
+                            dl.file_size.max(child.size).max(0) as u64,
+                            cancel,
+                            on_progress,
+                        )
+                        .await
+                    {
+                        Ok((copied, true)) => {
+                            let _ = fs::remove_file(&part_abs);
+                            res.bytes_copied += copied;
+                            res.cancelled = true;
+                            return Ok(res);
+                        }
+                        Ok((copied, false)) => {
+                            if let Err(e) = fs::rename(&part_abs, &child_local) {
+                                let _ = fs::remove_file(&part_abs);
+                                res.failed += 1;
+                                res.failures.push(format!("{}: {e}", child.name));
+                            } else {
+                                res.copied += 1;
+                                res.files_copied += 1;
+                                res.bytes_copied += copied;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&part_abs);
+                            res.failed += 1;
+                            res.failures.push(format!("{}: {e}", child.name));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bridge_copy_cloud_dir_to_cloud<F>(
+        &self,
+        src_storage: &str,
+        src_driver: &Arc<dyn StorageDriver>,
+        root_dir_id: &str,
+        root_name: &str,
+        dst_storage: &str,
+        dst_driver: &Arc<dyn StorageDriver>,
+        base_dir_id: &str,
+        dst_dir_path: &str,
+        stage_base: &Path,
+        cancel: Option<&TransferCancelToken>,
+        on_progress: &mut Option<F>,
+    ) -> Result<BridgeCopyResult>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let mut existing_cache: HashMap<String, Vec<VfsFile>> = HashMap::new();
+        let mut res = BridgeCopyResult {
+            destination_path: join_cloud_child_path(dst_dir_path, root_name),
+            ..Default::default()
+        };
+        let (target_root_id, created) = self
+            .ensure_cloud_subdir(dst_driver, base_dir_id, root_name, &mut existing_cache)
+            .await?;
+        if created {
+            res.dirs_created += 1;
+        }
+
+        let mut visited_ids: HashSet<String> = HashSet::new();
+        visited_ids.insert(root_dir_id.to_owned());
+        let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+        queue.push_back((root_dir_id.to_owned(), target_root_id, 0));
+
+        while let Some((cur_src_id, cur_dst_id, depth)) = queue.pop_front() {
+            if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                res.cancelled = true;
+                return Ok(res);
+            }
+            if depth >= BRIDGE_COPY_MAX_DEPTH {
+                res.skipped += 1;
+                res.failures.push(format!(
+                    "{cur_src_id}: max recursion depth ({BRIDGE_COPY_MAX_DEPTH}) exceeded"
+                ));
+                continue;
+            }
+            let children = match src_driver.list_dir(&cur_src_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    res.failed += 1;
+                    res.failures.push(format!("{cur_src_id}: {e}"));
+                    continue;
+                }
+            };
+
+            for child in children {
+                if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                    res.cancelled = true;
+                    return Ok(res);
+                }
+                if child.is_dir {
+                    let next_src_id = if !child.id.trim().is_empty() {
+                        child.id.clone()
+                    } else {
+                        child.path.clone()
+                    };
+                    if next_src_id.is_empty() || !visited_ids.insert(next_src_id.clone()) {
+                        res.skipped += 1;
+                        continue;
+                    }
+                    match self
+                        .ensure_cloud_subdir(
+                            dst_driver,
+                            &cur_dst_id,
+                            &child.name,
+                            &mut existing_cache,
+                        )
+                        .await
+                    {
+                        Ok((next_dst_id, created)) => {
+                            if created {
+                                res.dirs_created += 1;
+                            }
+                            queue.push_back((next_src_id, next_dst_id, depth + 1));
+                        }
+                        Err(e) => {
+                            res.failed += 1;
+                            res.failures.push(format!("{}: {e}", child.name));
+                        }
+                    }
+                    continue;
+                }
+
+                // Check existing match before downloading anything
+                let target_existing = self
+                    .cached_target_children(dst_driver, &cur_dst_id, &mut existing_cache)
+                    .await;
+                if let Some(found) = target_existing
+                    .iter()
+                    .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(&child.name))
+                {
+                    let sha_match = !child.sha1.trim().is_empty()
+                        && !found.sha1.trim().is_empty()
+                        && child.sha1.trim().eq_ignore_ascii_case(found.sha1.trim());
+                    let size_match =
+                        found.sha1.trim().is_empty() && child.size > 0 && found.size == child.size;
+                    if sha_match || size_match {
+                        res.existed += 1;
+                        continue;
+                    }
+                }
+
+                // Fast zero-download 115 SHA-1 rapid attempt if source already provides SHA-1
+                if matches!(dst_driver.kind(), VfsKind::P115 | VfsKind::P115Open)
+                    && child.size > 0
+                    && child.sha1.trim().len() == 40
+                    && let Ok(drv115) = self.resolve_115_driver(dst_storage)
+                    && let Ok(init) = drv115
+                        .rapid_upload_single(
+                            child.size as u64,
+                            &child.name,
+                            &cur_dst_id,
+                            child.sha1.trim(),
+                            "",
+                            "",
+                        )
+                        .await
+                    && init.status == 2
+                {
+                    res.rapid += 1;
+                    res.files_copied += 1;
+                    res.bytes_copied += child.size as u64;
+                    continue;
+                }
+
+                // Streaming download to staging file + upload to target driver
+                let dl_ref = if !child.pick_code.trim().is_empty() {
+                    child.pick_code.trim().to_owned()
+                } else if !child.path.trim().is_empty() {
+                    child.path.trim().to_owned()
+                } else {
+                    child.id.trim().to_owned()
+                };
+                let dl = match src_driver.resolve_download(&dl_ref, UA_115_DISK).await {
+                    Ok(info) => info,
+                    Err(e) => {
+                        res.failed += 1;
+                        res.failures.push(format!("{}: {e}", child.name));
+                        continue;
+                    }
+                };
+                let stage_file =
+                    stage_base.join(format!("bridge-{}.bin", Uuid::now_v7().simple()));
+                match self
+                    .stream_download_to_file(
+                        src_storage,
+                        &dl.url,
+                        &dl.headers,
+                        &stage_file,
+                        &child.name,
+                        dl.file_size.max(child.size).max(0) as u64,
+                        cancel,
+                        on_progress,
+                    )
+                    .await
+                {
+                    Ok((_, true)) => {
+                        let _ = fs::remove_file(&stage_file);
+                        res.cancelled = true;
+                        return Ok(res);
+                    }
+                    Ok((_, false)) => {
+                        let up_res = self
+                            .upload_local_file_to_cloud_tracked(
+                                &stage_file,
+                                &child.name,
+                                dst_storage,
+                                dst_driver,
+                                &cur_dst_id,
+                                &mut existing_cache,
+                                &mut res,
+                            )
+                            .await;
+                        let _ = fs::remove_file(&stage_file);
+                        if let Err(e) = up_res {
+                            res.failed += 1;
+                            res.failures.push(format!("{}: {e}", child.name));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&stage_file);
+                        res.failed += 1;
+                        res.failures.push(format!("{}: {e}", child.name));
+                    }
+                }
+            }
+        }
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1354,6 +2660,27 @@ impl FileManagerService {
     where
         F: FnMut(TransferProgress),
     {
+        if let Some(local_src) = url.strip_prefix("file://") {
+            let src_path = Path::new(local_src);
+            if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                return Ok((0, true));
+            }
+            let copied = copy_local_file_streaming(src_path, dest_file, cancel)?;
+            emit_transfer_progress(
+                on_progress,
+                TransferProgress {
+                    phase: "downloading".into(),
+                    current_file: display_name.to_owned(),
+                    files_done: 0,
+                    files_total: 1,
+                    bytes_done: copied,
+                    bytes_total: copied.max(expected_total),
+                    message: format!("copied local {display_name}"),
+                },
+            );
+            return Ok((copied, false));
+        }
+
         let mut req = self.http_client_for_storage(storage).get(url);
         for (k, v) in headers {
             req = req.header(k, v);
@@ -1473,7 +2800,8 @@ impl FileManagerService {
 
         let fallback_reason = match chat_res {
             Ok(cr) => {
-                self.invalidate_storage_cache(&req.target_account);
+                self.invalidate_storage_cache_persistent(&req.target_account)
+                    .await;
                 return Ok(P115RapidTransferResult {
                     method_used: "chat".into(),
                     total_items: cr.total_items,
@@ -1617,7 +2945,8 @@ impl FileManagerService {
             }
         }
 
-        self.invalidate_storage_cache(&req.target_account);
+        self.invalidate_storage_cache_persistent(&req.target_account)
+            .await;
         emit_transfer_progress(
             &mut on_progress,
             TransferProgress {
@@ -1672,11 +3001,12 @@ impl FileManagerService {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        self.store.enqueue_pending_deletion(&row).await
+        self.store().enqueue_pending_deletion(&row).await
     }
 
     pub async fn purge_due_deletions(&self, limit: i64) -> Result<usize> {
-        let due = self.store.list_due_pending_deletions(limit).await?;
+        let store = self.store();
+        let due = store.list_due_pending_deletions(limit).await?;
         if due.is_empty() {
             return Ok(0);
         }
@@ -1724,8 +3054,7 @@ impl FileManagerService {
                 } else {
                     "failed"
                 };
-                let _ = self
-                    .store
+                let _ = store
                     .update_pending_deletion_status(item.id, status, &err_msg)
                     .await;
             }
@@ -1739,8 +3068,7 @@ impl FileManagerService {
                 Err(e) => {
                     let msg = e.to_string();
                     for item in remote_rows {
-                        let _ = self
-                            .store
+                        let _ = store
                             .update_pending_deletion_status(item.id, "failed", &msg)
                             .await;
                     }
@@ -1759,8 +3087,7 @@ impl FileManagerService {
                                 let _ = tokio::fs::remove_file(&item.local_path).await;
                             }
                             purged += 1;
-                            let _ = self
-                                .store
+                            let _ = store
                                 .update_pending_deletion_status(item.id, "purged", "")
                                 .await;
                         }
@@ -1768,8 +3095,7 @@ impl FileManagerService {
                     Err(e) => {
                         let msg = e.to_string();
                         for item in chunk {
-                            let _ = self
-                                .store
+                            let _ = store
                                 .update_pending_deletion_status(item.id, "failed", &msg)
                                 .await;
                         }
@@ -1785,15 +3111,15 @@ impl FileManagerService {
                 }
             }
             if any_remote_deleted {
-                self.invalidate_storage_cache(&driver_name);
+                self.invalidate_storage_cache_persistent(&driver_name).await;
             }
         }
         Ok(purged)
     }
 
     pub async fn restore_pending_deletion(&self, id: i64) -> Result<()> {
-        let item = self
-            .store
+        let store = self.store();
+        let item = store
             .get_pending_deletion(id)
             .await?
             .ok_or_else(|| HexError::NotFound(format!("pending deletion {id} not found")))?;
@@ -1803,14 +3129,14 @@ impl FileManagerService {
                 item.status
             )));
         }
-        self.store
+        store
             .update_pending_deletion_status(id, "restored", "")
             .await
     }
 
     pub async fn purge_single_deletion(&self, id: i64) -> Result<()> {
-        let item = self
-            .store
+        let store = self.store();
+        let item = store
             .get_pending_deletion(id)
             .await?
             .ok_or_else(|| HexError::NotFound(format!("pending deletion {id} not found")))?;
@@ -1824,7 +3150,8 @@ impl FileManagerService {
                     {
                         err_msg = e.to_string();
                     } else {
-                        self.invalidate_storage_cache(&item.driver_name);
+                        self.invalidate_storage_cache_persistent(&item.driver_name)
+                            .await;
                     }
                 }
                 Err(e) => {
@@ -1836,7 +3163,7 @@ impl FileManagerService {
             let _ = tokio::fs::remove_file(&item.local_path).await;
         }
         let status = if err_msg.is_empty() { "purged" } else { "failed" };
-        self.store
+        store
             .update_pending_deletion_status(id, status, &err_msg)
             .await
     }
@@ -1853,7 +3180,7 @@ impl FileManagerService {
         driver
             .receive_share(share_code, receive_code, &dir_id)
             .await?;
-        self.invalidate_storage_cache(storage);
+        self.invalidate_storage_cache_persistent(storage).await;
         Ok(())
     }
 
@@ -1883,6 +3210,162 @@ impl FileManagerService {
         let driver = self.resolve_driver(storage)?;
         driver.space_info().await
     }
+}
+
+fn join_cloud_child_path(parent: &str, name: &str) -> String {
+    let base = parent.trim().trim_end_matches('/');
+    let child = name.trim().trim_start_matches('/');
+    if base.is_empty() || base == "/" {
+        format!("/{child}")
+    } else {
+        format!("{base}/{child}")
+    }
+}
+
+fn sha1_file_upper_hex(path: &Path) -> Result<String> {
+    let mut f = File::open(path).map_err(io_err)?;
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; STREAM_COPY_BUF_SIZE];
+    loop {
+        let n = f.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode_upper(hasher.finalize()))
+}
+
+fn sha1_range_from_local_file(path: &Path, sign_check: &str) -> Result<String> {
+    let (start_s, end_s) = sign_check
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| HexError::InvalidInput(format!("invalid sign_check: {sign_check}")))?;
+    let start: u64 = start_s
+        .trim()
+        .parse()
+        .map_err(|_| HexError::InvalidInput(format!("invalid sign_check start: {sign_check}")))?;
+    let end: u64 = end_s
+        .trim()
+        .parse()
+        .map_err(|_| HexError::InvalidInput(format!("invalid sign_check end: {sign_check}")))?;
+    if end < start {
+        return Err(HexError::InvalidInput(format!(
+            "sign_check end < start: {sign_check}"
+        )));
+    }
+    let span = (end - start + 1) as usize;
+    let mut f = File::open(path).map_err(io_err)?;
+    f.seek(SeekFrom::Start(start)).map_err(io_err)?;
+    let mut buf = vec![0u8; span];
+    f.read_exact(&mut buf).map_err(io_err)?;
+    let mut hasher = Sha1::new();
+    hasher.update(&buf);
+    Ok(hex::encode_upper(hasher.finalize()))
+}
+
+fn copy_local_dir_recursive_bounded<F: FnMut(TransferProgress)>(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    cancel: Option<&TransferCancelToken>,
+    on_progress: &mut Option<F>,
+    res: &mut BridgeCopyResult,
+) -> Result<()> {
+    if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+        res.cancelled = true;
+        return Ok(());
+    }
+    if depth >= BRIDGE_COPY_MAX_DEPTH {
+        res.skipped += 1;
+        res.failures.push(format!(
+            "{}: max recursion depth ({BRIDGE_COPY_MAX_DEPTH}) exceeded",
+            src_dir.display()
+        ));
+        return Ok(());
+    }
+    if let Ok(canon) = fs::canonicalize(src_dir)
+        && !visited.insert(canon)
+    {
+        res.skipped += 1;
+        return Ok(());
+    }
+    if !dst_dir.exists() {
+        fs::create_dir_all(dst_dir).map_err(io_err)?;
+        res.dirs_created += 1;
+    }
+
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(src_dir).map_err(io_err)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+            res.cancelled = true;
+            return Ok(());
+        }
+        let child_src = entry.path();
+        let child_dst = dst_dir.join(entry.file_name());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = match fs::symlink_metadata(&child_src) {
+            Ok(m) => m,
+            Err(e) => {
+                res.failed += 1;
+                res.failures.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            res.skipped += 1;
+            continue;
+        }
+        if meta.is_dir() {
+            copy_local_dir_recursive_bounded(
+                &child_src,
+                &child_dst,
+                depth + 1,
+                visited,
+                cancel,
+                on_progress,
+                res,
+            )?;
+        } else {
+            if let Ok(existing) = fs::symlink_metadata(&child_dst)
+                && existing.is_file()
+                && existing.len() == meta.len()
+            {
+                res.existed += 1;
+                continue;
+            }
+            emit_transfer_progress(
+                on_progress,
+                TransferProgress {
+                    phase: "copying".into(),
+                    current_file: name.clone(),
+                    files_done: res.files_copied,
+                    files_total: res.files_copied + 1,
+                    bytes_done: res.bytes_copied,
+                    bytes_total: res.bytes_copied + meta.len(),
+                    message: format!("copying local {name}"),
+                },
+            );
+            match copy_local_file_streaming(&child_src, &child_dst, cancel) {
+                Ok(n) => {
+                    res.copied += 1;
+                    res.files_copied += 1;
+                    res.bytes_copied += n;
+                }
+                Err(e) => {
+                    if cancel.is_some_and(TransferCancelToken::is_cancelled) {
+                        res.cancelled = true;
+                        return Ok(());
+                    }
+                    res.failed += 1;
+                    res.failures.push(format!("{name}: {e}"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn emit_transfer_progress<F: FnMut(TransferProgress)>(

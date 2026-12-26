@@ -1,17 +1,19 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hexgate_core::{EmbyConfig, HexError, LuxIntegrationConfig, Result};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 const EMBY_UPDATE_CHUNK_SIZE: usize = 100;
+pub const EMBY_MEDIA_FOLDERS_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_EMBY_WATCHER_DEBOUNCE_MS: u64 = 400;
 pub const DEFAULT_EMBY_WATCHER_MAX_BATCH: usize = 100;
 
@@ -155,6 +157,36 @@ pub fn map_and_group_emby_paths(
     out
 }
 
+fn is_lexical_path_within(path: &str, parent: &str) -> bool {
+    let clean_path = normalize_lexical_path(path);
+    let clean_parent = normalize_lexical_path(parent);
+    if clean_path.is_empty() || clean_parent.is_empty() || clean_path == clean_parent {
+        return false;
+    }
+    if clean_parent == "/" {
+        return clean_path.starts_with('/') && clean_path.len() > 1;
+    }
+    clean_path
+        .strip_prefix(&clean_parent)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Return `true` if `path` matches, lies inside, or is an ancestor of any configured Emby/Jellyfin
+/// library root path (matching Go `embyPathMatchesLibrary`).
+pub fn emby_path_matches_library(path: &str, library_roots: &[String]) -> bool {
+    let clean_path = normalize_lexical_path(path);
+    if clean_path.is_empty() {
+        return false;
+    }
+    library_roots.iter().any(|root| {
+        let clean_root = normalize_lexical_path(root);
+        !clean_root.is_empty()
+            && (clean_root == clean_path
+                || is_lexical_path_within(&clean_path, &clean_root)
+                || is_lexical_path_within(&clean_root, &clean_path))
+    })
+}
+
 fn is_strm_path_str(p: &str) -> bool {
     Path::new(p)
         .extension()
@@ -174,6 +206,85 @@ struct EmbyTargetServer {
     base_url: String,
     api_key: String,
     is_primary: bool,
+}
+
+impl EmbyTargetServer {
+    fn cache_key(&self) -> String {
+        format!("{}\0{}", self.base_url, self.api_key)
+    }
+
+    fn base_has_emby_suffix(&self) -> bool {
+        let lower = self.base_url.to_ascii_lowercase();
+        lower == "/emby" || lower.ends_with("/emby")
+    }
+
+    fn base_without_emby_suffix(&self) -> &str {
+        if self.base_has_emby_suffix() {
+            let trimmed = &self.base_url[..self.base_url.len() - 5];
+            trimmed.trim_end_matches('/')
+        } else {
+            &self.base_url
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbyApiPrefix {
+    /// Call `{base_url}/emby{endpoint}` first, falling back to `{base_url}{endpoint}` on 404.
+    EmbySubpath,
+    /// Call `{base_url}{endpoint}` directly (Jellyfin / root-mounted servers).
+    Direct,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMediaFolders {
+    roots: Vec<String>,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVirtualFolder {
+    #[serde(default, rename = "Path")]
+    path: String,
+    #[serde(default, rename = "Locations")]
+    locations: Vec<String>,
+    #[serde(default, rename = "LibraryOptions")]
+    library_options: Option<RawVirtualFolderLibraryOptions>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVirtualFolderLibraryOptions {
+    #[serde(default, rename = "PathInfos")]
+    path_infos: Vec<RawVirtualFolderPathInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVirtualFolderPathInfo {
+    #[serde(default, rename = "Path")]
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLegacyMediaFoldersResponse {
+    #[serde(default, rename = "Items")]
+    items: Vec<RawLegacyMediaFolderItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLegacyMediaFolderItem {
+    #[serde(default, rename = "Path")]
+    path: String,
+    #[serde(default, rename = "Locations")]
+    locations: Vec<String>,
+    #[serde(default, rename = "PhysicalLocations")]
+    physical_locations: Vec<String>,
+}
+
+fn push_unique_non_empty(dst: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+        dst.push(trimmed.to_owned());
+    }
 }
 
 fn collect_emby_targets(cfg: &EmbyConfig) -> Vec<EmbyTargetServer> {
@@ -205,10 +316,16 @@ fn collect_emby_targets(cfg: &EmbyConfig) -> Vec<EmbyTargetServer> {
     targets
 }
 
-/// Triggers Lux or Emby incremental library refresh right after STRM generation or deletion.
+/// Triggers Lux, Jellyfin, or Emby incremental library refresh right after STRM generation or deletion.
+/// - Authenticates via `X-Emby-Token` header (never leaks `?api_key=` in URLs).
+/// - Automatically detects Jellyfin/root servers when `/emby/...` responds 404.
+/// - Caches `MediaFolders` library roots for 60s and skips unmapped update paths when fetched cleanly.
+/// - Splits `/Library/Media/Updated` payloads into 100-item chunks and falls back to `POST /Library/Refresh` on 404.
 #[derive(Clone)]
 pub struct MediaServerNotifier {
     http: reqwest::Client,
+    folders_cache: Arc<Mutex<HashMap<String, CachedMediaFolders>>>,
+    prefix_cache: Arc<Mutex<HashMap<String, EmbyApiPrefix>>>,
 }
 
 impl MediaServerNotifier {
@@ -217,7 +334,195 @@ impl MediaServerNotifier {
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_default();
-        Self { http }
+        Self {
+            http,
+            folders_cache: Arc::new(Mutex::new(HashMap::new())),
+            prefix_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Clear all cached 60s `MediaFolders` entries (e.g. after Emby/Jellyfin config changes).
+    pub fn invalidate_media_folders_cache(&self) {
+        if let Ok(mut guard) = self.folders_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    fn candidate_urls(&self, target: &EmbyTargetServer, endpoint: &str) -> Vec<(String, EmbyApiPrefix)> {
+        let ep = if endpoint.starts_with('/') {
+            endpoint.to_owned()
+        } else {
+            format!("/{endpoint}")
+        };
+        if target.base_has_emby_suffix() {
+            let mut out = vec![(format!("{}{ep}", target.base_url), EmbyApiPrefix::Direct)];
+            let stripped = target.base_without_emby_suffix();
+            if !stripped.is_empty() && stripped != target.base_url {
+                out.push((format!("{stripped}{ep}"), EmbyApiPrefix::Direct));
+            }
+            return out;
+        }
+        let cached_prefix = self
+            .prefix_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&target.cache_key()).copied());
+        match cached_prefix {
+            Some(EmbyApiPrefix::Direct) => {
+                vec![(format!("{}{ep}", target.base_url), EmbyApiPrefix::Direct)]
+            }
+            _ => vec![
+                (
+                    format!("{}/emby{ep}", target.base_url),
+                    EmbyApiPrefix::EmbySubpath,
+                ),
+                (format!("{}{ep}", target.base_url), EmbyApiPrefix::Direct),
+            ],
+        }
+    }
+
+    fn remember_prefix(&self, target: &EmbyTargetServer, prefix: EmbyApiPrefix) {
+        if let Ok(mut guard) = self.prefix_cache.lock() {
+            guard.insert(target.cache_key(), prefix);
+        }
+    }
+
+    /// Execute a `GET` against an Emby/Jellyfin endpoint using `X-Emby-Token` with automatic
+    /// `/emby/...` -> `/...` 404 fallback for Jellyfin servers.
+    async fn emby_get_with_fallback(
+        &self,
+        target: &EmbyTargetServer,
+        endpoint: &str,
+    ) -> std::result::Result<reqwest::Response, HexError> {
+        let candidates = self.candidate_urls(target, endpoint);
+        let mut last_resp: Option<reqwest::Response> = None;
+        for (idx, (url, prefix)) in candidates.iter().enumerate() {
+            let resp = self
+                .http
+                .get(url)
+                .header("X-Emby-Token", &target.api_key)
+                .send()
+                .await
+                .map_err(|e| HexError::Network(format!("emby GET {endpoint} ({}): {e}", target.name)))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND && idx + 1 < candidates.len() {
+                last_resp = Some(resp);
+                continue;
+            }
+            if resp.status().is_success() {
+                self.remember_prefix(target, *prefix);
+            }
+            return Ok(resp);
+        }
+        last_resp.ok_or_else(|| {
+            HexError::Network(format!("emby GET {endpoint} ({}): no candidate URL", target.name))
+        })
+    }
+
+    /// Execute a `POST` against an Emby/Jellyfin endpoint using `X-Emby-Token` with automatic
+    /// `/emby/...` -> `/...` 404 fallback for Jellyfin servers.
+    async fn emby_post_with_fallback(
+        &self,
+        target: &EmbyTargetServer,
+        endpoint: &str,
+        body: Option<&serde_json::Value>,
+    ) -> std::result::Result<reqwest::Response, HexError> {
+        let candidates = self.candidate_urls(target, endpoint);
+        let mut last_resp: Option<reqwest::Response> = None;
+        for (idx, (url, prefix)) in candidates.iter().enumerate() {
+            let mut req = self.http.post(url).header("X-Emby-Token", &target.api_key);
+            if let Some(payload) = body {
+                req = req.json(payload);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| HexError::Network(format!("emby POST {endpoint} ({}): {e}", target.name)))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND && idx + 1 < candidates.len() {
+                last_resp = Some(resp);
+                continue;
+            }
+            if resp.status().is_success() {
+                self.remember_prefix(target, *prefix);
+            }
+            return Ok(resp);
+        }
+        last_resp.ok_or_else(|| {
+            HexError::Network(format!("emby POST {endpoint} ({}): no candidate URL", target.name))
+        })
+    }
+
+    /// Fetch configured library root paths from `/Library/VirtualFolders` (falling back to
+    /// `/Library/MediaFolders`), cached for 60 seconds per `(base_url, api_key)`.
+    /// Returns `(Some(roots), from_cache)` when fetched cleanly with >= 1 root path,
+    /// or `(None, false)` on fetch/parse error so callers degrade gracefully.
+    async fn get_media_folder_roots(
+        &self,
+        target: &EmbyTargetServer,
+        force_refresh: bool,
+    ) -> (Option<Vec<String>>, bool) {
+        let key = target.cache_key();
+        if !force_refresh
+            && let Ok(guard) = self.folders_cache.lock()
+            && let Some(entry) = guard.get(&key)
+            && Instant::now() < entry.expires_at
+        {
+            return (Some(entry.roots.clone()), true);
+        }
+
+        let mut roots = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Ok(resp) = self
+            .emby_get_with_fallback(target, "/Library/VirtualFolders")
+            .await
+            && resp.status().is_success()
+            && let Ok(items) = resp.json::<Vec<RawVirtualFolder>>().await
+        {
+            for folder in items {
+                for loc in &folder.locations {
+                    push_unique_non_empty(&mut roots, &mut seen, loc);
+                }
+                if let Some(opts) = folder.library_options {
+                    for pi in &opts.path_infos {
+                        push_unique_non_empty(&mut roots, &mut seen, &pi.path);
+                    }
+                }
+                push_unique_non_empty(&mut roots, &mut seen, &folder.path);
+            }
+        }
+
+        if roots.is_empty()
+            && let Ok(resp) = self
+                .emby_get_with_fallback(target, "/Library/MediaFolders")
+                .await
+            && resp.status().is_success()
+            && let Ok(raw) = resp.json::<RawLegacyMediaFoldersResponse>().await
+        {
+            for item in raw.items {
+                for loc in &item.locations {
+                    push_unique_non_empty(&mut roots, &mut seen, loc);
+                }
+                for loc in &item.physical_locations {
+                    push_unique_non_empty(&mut roots, &mut seen, loc);
+                }
+                push_unique_non_empty(&mut roots, &mut seen, &item.path);
+            }
+        }
+
+        if roots.is_empty() {
+            return (None, false);
+        }
+
+        if let Ok(mut guard) = self.folders_cache.lock() {
+            guard.insert(
+                key,
+                CachedMediaFolders {
+                    roots: roots.clone(),
+                    expires_at: Instant::now() + EMBY_MEDIA_FOLDERS_CACHE_TTL,
+                },
+            );
+        }
+        (Some(roots), false)
     }
 
     pub async fn notify_lux(
@@ -255,7 +560,7 @@ impl MediaServerNotifier {
         self.notify_emby_paths(cfg, &[]).await
     }
 
-    /// Prefer targeted Emby incremental path updates (`POST /emby/Library/Media/Updated`)
+    /// Prefer targeted Emby/Jellyfin incremental path updates (`POST /Library/Media/Updated`)
     /// with `hexgate_strm_path -> emby_strm_path` prefix mapping and fanout to enabled
     /// `additional_servers`; falls back to full library refresh when no paths are given.
     pub async fn notify_emby_paths(&self, cfg: &EmbyConfig, paths: &[String]) -> Result<()> {
@@ -263,10 +568,10 @@ impl MediaServerNotifier {
             .await
     }
 
-    /// Send typed (`Created` / `Modified` / `Deleted`) incremental updates to primary Emby and
-    /// all enabled `additional_servers`.
-    /// - For `Created` / `Modified`, `.strm` file paths are grouped by parent directory to minimize Emby scans.
-    /// - For `Deleted`, exact mapped `.strm` paths are sent so Emby removes the deleted entries.
+    /// Send typed (`Created` / `Modified` / `Deleted`) incremental updates to primary Emby/Jellyfin
+    /// and all enabled `additional_servers`.
+    /// - For `Created` / `Modified`, `.strm` file paths are grouped by parent directory to minimize scans.
+    /// - For `Deleted`, exact mapped `.strm` paths are sent so the server removes the deleted entries.
     pub async fn notify_emby_updates(
         &self,
         cfg: &EmbyConfig,
@@ -294,7 +599,7 @@ impl MediaServerNotifier {
     }
 
     /// Send both `Created` (grouped by parent directory) and `Deleted` (exact mapped paths)
-    /// updates in a single batch to primary Emby and all enabled `additional_servers`.
+    /// updates in a single batch to primary Emby/Jellyfin and all enabled `additional_servers`.
     pub async fn notify_emby_grouped(
         &self,
         cfg: &EmbyConfig,
@@ -358,29 +663,62 @@ impl MediaServerNotifier {
         target: &EmbyTargetServer,
         updates: &[serde_json::Value],
     ) -> Result<()> {
-        let key = urlencoding::encode(&target.api_key);
-
         if !updates.is_empty() {
-            let url = format!("{}/emby/Library/Media/Updated?api_key={key}", target.base_url);
+            // 60s MediaFolders path-validation cache: skip unmapped paths when MediaFolders fetched cleanly.
+            let mut effective_updates: Vec<serde_json::Value> = updates.to_vec();
+            let (roots_opt, from_cache) = self.get_media_folder_roots(target, false).await;
+            if let Some(roots) = roots_opt {
+                let mut matched = Vec::with_capacity(updates.len());
+                let mut unmatched = Vec::new();
+                for item in updates {
+                    let path_str = item.get("Path").and_then(|v| v.as_str()).unwrap_or("");
+                    if emby_path_matches_library(path_str, &roots) {
+                        matched.push(item.clone());
+                    } else {
+                        unmatched.push(item.clone());
+                    }
+                }
+                // Refresh cache once if any path missed a cached MediaFolders snapshot.
+                if !unmatched.is_empty()
+                    && from_cache
+                    && let (Some(fresh_roots), _) = self.get_media_folder_roots(target, true).await
+                {
+                    let mut still_unmatched = Vec::new();
+                    for item in unmatched {
+                        let path_str = item.get("Path").and_then(|v| v.as_str()).unwrap_or("");
+                        if emby_path_matches_library(path_str, &fresh_roots) {
+                            matched.push(item);
+                        } else {
+                            still_unmatched.push(item);
+                        }
+                    }
+                    unmatched = still_unmatched;
+                }
+                if !unmatched.is_empty() {
+                    debug!(
+                        server = %target.name,
+                        skipped = unmatched.len(),
+                        matched = matched.len(),
+                        "skipping Emby/Jellyfin update notification for unmapped paths outside MediaFolders"
+                    );
+                }
+                if matched.is_empty() {
+                    return Ok(());
+                }
+                effective_updates = matched;
+            }
+
             let mut need_full_refresh_fallback = false;
-            for chunk in updates.chunks(EMBY_UPDATE_CHUNK_SIZE) {
+            for chunk in effective_updates.chunks(EMBY_UPDATE_CHUNK_SIZE) {
+                let payload = serde_json::json!({ "Updates": chunk });
                 let resp = self
-                    .http
-                    .post(&url)
-                    .json(&serde_json::json!({ "Updates": chunk }))
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        HexError::Network(format!(
-                            "emby incremental update failed ({}): {e}",
-                            target.name
-                        ))
-                    })?;
+                    .emby_post_with_fallback(target, "/Library/Media/Updated", Some(&payload))
+                    .await?;
                 if resp.status().is_success() {
                     continue;
                 }
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    // Compatible servers (e.g. Lux) may return 404 for library root updates;
+                    // Compatible servers (e.g. Lux/Jellyfin) may return 404 on /Library/Media/Updated;
                     // fall back to full library refresh once.
                     need_full_refresh_fallback = true;
                     break;
@@ -394,22 +732,16 @@ impl MediaServerNotifier {
             if !need_full_refresh_fallback {
                 info!(
                     server = %target.name,
-                    count = updates.len(),
+                    count = effective_updates.len(),
                     "triggered Emby incremental path refresh"
                 );
                 return Ok(());
             }
         }
 
-        let url = format!("{}/emby/Library/Refresh?api_key={key}", target.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .send()
-            .await
-            .map_err(|e| {
-                HexError::Network(format!("emby refresh failed ({}): {e}", target.name))
-            })?;
+            .emby_post_with_fallback(target, "/Library/Refresh", None)
+            .await?;
         if resp.status().is_success() {
             info!(server = %target.name, "triggered Emby library refresh");
             Ok(())
@@ -839,17 +1171,241 @@ mod tests {
             .await
             .unwrap();
 
-        let p_reqs = primary_reqs.lock().unwrap().clone();
-        let e_reqs = extra_reqs.lock().unwrap().clone();
-        assert_eq!(p_reqs.len(), 1);
-        assert_eq!(e_reqs.len(), 1);
-        for req in [&p_reqs[0], &e_reqs[0]] {
-            assert!(req.contains("/emby/Library/Media/Updated?api_key="));
+        let p_posts: Vec<String> = primary_reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST "))
+            .cloned()
+            .collect();
+        let e_posts: Vec<String> = extra_reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST "))
+            .cloned()
+            .collect();
+        assert_eq!(p_posts.len(), 1);
+        assert_eq!(e_posts.len(), 1);
+        assert!(p_posts[0].to_ascii_lowercase().contains("x-emby-token: primary-key"));
+        assert!(e_posts[0].to_ascii_lowercase().contains("x-emby-token: extra-key"));
+        for req in [&p_posts[0], &e_posts[0]] {
+            assert!(req.contains("POST /emby/Library/Media/Updated "));
+            assert!(!req.contains("api_key="), "must use X-Emby-Token header instead of query param");
             assert!(req.contains("\"/emby/strm/Movies\""));
             assert!(req.contains("\"Created\""));
             assert!(req.contains("\"/emby/strm/Movies/Old.strm\""));
             assert!(req.contains("\"Deleted\""));
         }
+    }
+
+    async fn spawn_custom_media_server<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let reqs_srv = reqs.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let reqs_inner = reqs_srv.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut expected_total: Option<usize> = None;
+                    while let Ok(n) = sock.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none()
+                            && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let header_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                            let content_len = header_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hdr_end + 4 + content_len);
+                        }
+                        if let Some(total) = expected_total
+                            && raw.len() >= total
+                        {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    reqs_inner.lock().unwrap().push(req.clone());
+                    let (status, body) = (handler)(method, path);
+                    let reason = match status {
+                        200 => "OK",
+                        204 => "No Content",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), reqs)
+    }
+
+    #[tokio::test]
+    async fn jellyfin_falls_back_from_emby_prefix_uses_token_header_and_caches_media_folders() {
+        let (jf_url, reqs) = spawn_custom_media_server(|method, path| {
+            // Jellyfin returns 404 for ANY /emby/... path!
+            if path.starts_with("/emby/") {
+                return (404, String::new());
+            }
+            match (method, path) {
+                ("GET", "/Library/VirtualFolders") => (
+                    200,
+                    r#"[{"ItemId":"lib-1","Name":"Movies","Locations":["/media/strm/Movies"]}]"#
+                        .to_owned(),
+                ),
+                ("POST", "/Library/Media/Updated") => (204, String::new()),
+                _ => (404, String::new()),
+            }
+        })
+        .await;
+
+        let cfg = EmbyConfig {
+            url: jf_url,
+            api_key: "jf-secret-token".into(),
+            hexgate_strm_path: "/hexgate/strm".into(),
+            emby_strm_path: "/media/strm".into(),
+            ..Default::default()
+        };
+        let notifier = MediaServerNotifier::new();
+
+        // 1. First notify discovers Jellyfin root prefix and caches MediaFolders for 60s
+        notifier
+            .notify_emby_paths(&cfg, &["/hexgate/strm/Movies/Dune.strm".into()])
+            .await
+            .unwrap();
+
+        {
+            let log = reqs.lock().unwrap();
+            assert!(log.iter().all(|r| !r.contains("api_key=")));
+            assert!(log
+                .iter()
+                .all(|r| r.to_ascii_lowercase().contains("x-emby-token: jf-secret-token")));
+            assert!(log.iter().any(|r| r.starts_with("POST /Library/Media/Updated ")));
+        }
+
+        // 2. Second mapped notify hits BOTH prefix cache and 60s MediaFolders cache (only 1 POST!)
+        let count_before = reqs.lock().unwrap().len();
+        notifier
+            .notify_emby_paths(&cfg, &["/hexgate/strm/Movies/Arrival.strm".into()])
+            .await
+            .unwrap();
+        {
+            let log = reqs.lock().unwrap();
+            let delta = &log[count_before..];
+            assert_eq!(delta.len(), 1, "expected cached prefix + cached MediaFolders -> 1 POST");
+            assert!(delta[0].starts_with("POST /Library/Media/Updated "));
+        }
+
+        // 3. Unmapped path refreshes MediaFolders once and skips sending POST /Library/Media/Updated!
+        let count_before_unmapped = reqs.lock().unwrap().len();
+        notifier
+            .notify_emby_paths(&cfg, &["/other/unmapped/Secret.strm".into()])
+            .await
+            .unwrap();
+        {
+            let log = reqs.lock().unwrap();
+            let delta = &log[count_before_unmapped..];
+            assert_eq!(delta.len(), 1, "expected 1 VirtualFolders refresh and 0 POSTs");
+            assert!(delta[0].starts_with("GET /Library/VirtualFolders "));
+        }
+    }
+
+    #[tokio::test]
+    async fn splits_media_updated_into_100_item_batches_and_falls_back_to_library_refresh_on_404() {
+        // Part 1: 250 mapped paths -> 3 POST batches of 100, 100, 50
+        let (emby_url, emby_reqs) = spawn_custom_media_server(|method, path| match (method, path) {
+            ("GET", "/emby/Library/VirtualFolders") => (
+                200,
+                r#"[{"ItemId":"lib-1","Name":"Movies","Locations":["/media/strm"]}]"#.to_owned(),
+            ),
+            ("POST", "/emby/Library/Media/Updated") => (204, String::new()),
+            _ => (404, String::new()),
+        })
+        .await;
+
+        let cfg = EmbyConfig {
+            url: emby_url,
+            api_key: "batch-key".into(),
+            hexgate_strm_path: "/hexgate/strm".into(),
+            emby_strm_path: "/media/strm".into(),
+            ..Default::default()
+        };
+        let paths: Vec<String> = (0..250)
+            .map(|i| format!("/hexgate/strm/Movies/Film_{i:03}/movie.strm"))
+            .collect();
+        let notifier = MediaServerNotifier::new();
+        notifier.notify_emby_paths(&cfg, &paths).await.unwrap();
+
+        let post_bodies: Vec<serde_json::Value> = emby_reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST /emby/Library/Media/Updated "))
+            .map(|r| {
+                let (_, body) = r.split_once("\r\n\r\n").unwrap();
+                serde_json::from_str::<serde_json::Value>(body).unwrap()
+            })
+            .collect();
+        assert_eq!(post_bodies.len(), 3);
+        assert_eq!(post_bodies[0]["Updates"].as_array().unwrap().len(), 100);
+        assert_eq!(post_bodies[1]["Updates"].as_array().unwrap().len(), 100);
+        assert_eq!(post_bodies[2]["Updates"].as_array().unwrap().len(), 50);
+
+        // Part 2: Lux/Jellyfin returns 404 on /Library/Media/Updated -> falls back to POST /Library/Refresh
+        let (lux_url, lux_reqs) = spawn_custom_media_server(|method, path| match (method, path) {
+            ("GET", "/Library/VirtualFolders") => (
+                200,
+                r#"[{"ItemId":"lux-1","Name":"All","Locations":["/media/strm"]}]"#.to_owned(),
+            ),
+            ("POST", "/Library/Refresh") => (204, String::new()),
+            _ => (404, String::new()),
+        })
+        .await;
+        let lux_cfg = EmbyConfig {
+            url: lux_url,
+            api_key: "lux-key".into(),
+            hexgate_strm_path: "/hexgate/strm".into(),
+            emby_strm_path: "/media/strm".into(),
+            ..Default::default()
+        };
+        notifier
+            .notify_emby_paths(&lux_cfg, &["/hexgate/strm/Movies/Dune.strm".into()])
+            .await
+            .unwrap();
+        let lux_log = lux_reqs.lock().unwrap();
+        assert!(lux_log
+            .iter()
+            .any(|r| r.starts_with("POST /Library/Refresh ")
+                && r.to_ascii_lowercase().contains("x-emby-token: lux-key")
+                && !r.contains("api_key=")));
     }
 
     #[tokio::test]

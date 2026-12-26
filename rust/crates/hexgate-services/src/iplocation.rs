@@ -19,6 +19,9 @@ const MAX_MEM_CACHE_ENTRIES: usize = 4096;
 const DEFAULT_MEM_CACHE_TTL: Duration = Duration::from_secs(3600);
 const DEFAULT_DB_CACHE_TTL_DAYS: i64 = 7;
 const MAX_IP138_BODY_BYTES: usize = 512 * 1024;
+const DEFAULT_TRANSIENT_RETRIES: usize = 2;
+const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(150);
+const REPORT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_HIOFD_API_URL: &str = "https://toola.hiofd.com/router/rest";
 const DEFAULT_IP138_URL_TEMPLATE: &str = "https://www.ipshudi.com/{ip}.htm";
 const HIOFD_SERVICE_ID: &str = "IpQuery";
@@ -97,7 +100,12 @@ pub struct IpLocationService {
     store: Store,
     config: Arc<RwLock<IpLocationConfig>>,
     cache: Arc<DashMap<String, CachedIpLocation>>,
-    http: reqwest::Client,
+    http: Arc<RwLock<reqwest::Client>>,
+    proxy_url: Arc<RwLock<Option<String>>>,
+    cloud_url_override: Arc<RwLock<Option<String>>>,
+    cloud_api_key_override: Arc<RwLock<Option<String>>>,
+    report_cooldown: Arc<DashMap<String, Instant>>,
+    retry_delay: Duration,
     ip138_url_template: Arc<RwLock<String>>,
 }
 
@@ -107,30 +115,64 @@ impl IpLocationService {
     }
 
     pub fn new_with_config(store: Store, config: IpLocationConfig) -> Self {
-        let timeout = Duration::from_secs(if config.timeout_seconds == 0 {
-            10
-        } else {
-            config.timeout_seconds.clamp(2, 60)
-        });
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_default();
+        let proxy = extract_config_str(&config, &["proxy_url", "proxy"]);
+        let http = build_ip_http_client(config.timeout_seconds, proxy.as_deref());
         Self {
             store,
             config: Arc::new(RwLock::new(config)),
             cache: Arc::new(DashMap::new()),
-            http,
+            http: Arc::new(RwLock::new(http)),
+            proxy_url: Arc::new(RwLock::new(proxy)),
+            cloud_url_override: Arc::new(RwLock::new(None)),
+            cloud_api_key_override: Arc::new(RwLock::new(None)),
+            report_cooldown: Arc::new(DashMap::new()),
+            retry_delay: DEFAULT_RETRY_BACKOFF,
             ip138_url_template: Arc::new(RwLock::new(DEFAULT_IP138_URL_TEMPLATE.to_owned())),
         }
     }
 
-    /// Update runtime `IpLocationConfig` and clear in-memory cache so provider changes take effect immediately.
+    /// Update runtime `IpLocationConfig`, rebuild the underlying HTTP client when timeout/proxy
+    /// changes, and clear in-memory caches so changes take effect immediately.
     pub fn update_config(&self, config: IpLocationConfig) {
+        let proxy_from_cfg = extract_config_str(&config, &["proxy_url", "proxy"]);
+        let eff_proxy = if proxy_from_cfg.is_some() {
+            if let Ok(mut pg) = self.proxy_url.write() {
+                *pg = proxy_from_cfg.clone();
+            }
+            proxy_from_cfg
+        } else {
+            self.proxy_url.read().ok().and_then(|g| g.clone())
+        };
+        let rebuilt = build_ip_http_client(config.timeout_seconds, eff_proxy.as_deref());
+        if let Ok(mut hg) = self.http.write() {
+            *hg = rebuilt;
+        }
         if let Ok(mut guard) = self.config.write() {
             *guard = config;
         }
         self.cache.clear();
+        self.report_cooldown.clear();
+    }
+
+    /// Update runtime `IpLocationConfig` together with an explicit proxy override, rebuilding
+    /// the HTTP client cleanly.
+    pub fn update_config_with_proxy(&self, config: IpLocationConfig, proxy_url: Option<&str>) {
+        let clean_proxy = proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Ok(mut pg) = self.proxy_url.write() {
+            *pg = clean_proxy.clone();
+        }
+        let rebuilt = build_ip_http_client(config.timeout_seconds, clean_proxy.as_deref());
+        if let Ok(mut hg) = self.http.write() {
+            *hg = rebuilt;
+        }
+        if let Ok(mut guard) = self.config.write() {
+            *guard = config;
+        }
+        self.cache.clear();
+        self.report_cooldown.clear();
     }
 
     pub fn config(&self) -> IpLocationConfig {
@@ -138,6 +180,76 @@ impl IpLocationService {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Configure an explicit shared cloud IP cache URL (`HEXGATE_CLOUD_URL` override).
+    pub fn with_cloud_url(
+        self,
+        cloud_url: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        let url = cloud_url.into().trim().trim_end_matches('/').to_owned();
+        if let Ok(mut g) = self.cloud_url_override.write() {
+            *g = (!url.is_empty()).then_some(url);
+        }
+        if let Ok(mut g) = self.cloud_api_key_override.write() {
+            *g = api_key
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        self
+    }
+
+    /// Configure transient retry backoff delay (useful for fast deterministic unit tests).
+    pub fn with_retry_delay(mut self, delay: Duration) -> Self {
+        self.retry_delay = delay;
+        self
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| build_ip_http_client(10, None))
+    }
+
+    fn resolve_cloud_config(&self, cfg: &IpLocationConfig) -> Option<(String, Option<String>)> {
+        let url = self
+            .cloud_url_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                extract_config_str(
+                    cfg,
+                    &["cloud_url", "hexgate_cloud_url", "shared_library_url"],
+                )
+            })
+            .or_else(|| {
+                std::env::var("HEXGATE_CLOUD_URL")
+                    .ok()
+                    .map(|s| s.trim().trim_end_matches('/').to_owned())
+                    .filter(|s| !s.is_empty())
+            })?;
+        let clean_url = url.trim().trim_end_matches('/').to_owned();
+        if clean_url.is_empty() {
+            return None;
+        }
+        let api_key = self
+            .cloud_api_key_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                extract_config_str(cfg, &["cloud_api_key", "hexgate_cloud_api_key"])
+            })
+            .or_else(|| {
+                std::env::var("HEXGATE_CLOUD_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        Some((clean_url, api_key))
     }
 
     /// Override upstream endpoints (primarily for deterministic integration tests or self-hosted mirrors).
@@ -306,6 +418,20 @@ impl IpLocationService {
             return Ok(info);
         }
 
+        // Optional shared cloud IP cache lookup (`HEXGATE_CLOUD_URL`) BEFORE upstream providers.
+        if let Some((ref cloud_url, ref cloud_key)) = self.resolve_cloud_config(&cfg)
+            && let Ok(cloud_info) = self
+                .fetch_cloud_cache(cloud_url, cloud_key.as_deref(), &ip)
+                .await
+            && !cloud_info.formatted.trim().is_empty()
+            && cloud_info.formatted.trim() != "未知位置"
+        {
+            self.persist_cache_row(&ip, &cloud_info, &cfg, now_utc, true)
+                .await;
+            self.insert_mem_cache(ip, cloud_info.clone(), mem_ttl);
+            return Ok(cloud_info);
+        }
+
         // Provider chain:
         // - When `use_geocache` or `iphiofd_enabled` or `provider == iphiofd/hiofd`:
         //   try `iphiofd` first, fall back to `ip138`.
@@ -332,41 +458,10 @@ impl IpLocationService {
         // NEVER cache lookup failures in SQLite or memory.
         match remote {
             Ok(info) => {
-                let now_iso = now_utc.to_rfc3339();
-                let exp_iso =
-                    (now_utc + ChronoDuration::days(self.db_cache_ttl_days(&cfg))).to_rfc3339();
-                let _ = sqlx::query(
-                    r#"INSERT INTO ip_location_cache
-                       (ip, provider, location, district, street, isp, latitude, longitude,
-                        formatted, expires_at, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(ip) DO UPDATE SET
-                         provider = excluded.provider,
-                         location = excluded.location,
-                         district = excluded.district,
-                         street = excluded.street,
-                         isp = excluded.isp,
-                         latitude = excluded.latitude,
-                         longitude = excluded.longitude,
-                         formatted = excluded.formatted,
-                         expires_at = excluded.expires_at,
-                         updated_at = excluded.updated_at"#,
-                )
-                .bind(&ip)
-                .bind(&info.provider)
-                .bind(&info.location)
-                .bind(&info.district)
-                .bind(&info.street)
-                .bind(&info.isp)
-                .bind(info.latitude)
-                .bind(info.longitude)
-                .bind(&info.formatted)
-                .bind(&exp_iso)
-                .bind(&now_iso)
-                .bind(&now_iso)
-                .execute(self.store.pool())
-                .await;
+                self.persist_cache_row(&ip, &info, &cfg, now_utc, false)
+                    .await;
                 self.insert_mem_cache(ip, info.clone(), mem_ttl);
+                self.spawn_cloud_report(&cfg, info.clone());
                 Ok(info)
             }
             Err(_) => Ok(IpLocationInfo {
@@ -377,6 +472,215 @@ impl IpLocationService {
                 ..Default::default()
             }),
         }
+    }
+
+    async fn persist_cache_row(
+        &self,
+        ip: &str,
+        info: &IpLocationInfo,
+        cfg: &IpLocationConfig,
+        now_utc: chrono::DateTime<Utc>,
+        uploaded: bool,
+    ) {
+        let now_iso = now_utc.to_rfc3339();
+        let uploaded_at: Option<String> = uploaded.then(|| now_iso.clone());
+        let exp_iso =
+            (now_utc + ChronoDuration::days(self.db_cache_ttl_days(cfg))).to_rfc3339();
+        let _ = sqlx::query(
+            r#"INSERT INTO ip_location_cache
+               (ip, provider, location, district, street, isp, latitude, longitude,
+                formatted, uploaded_at, expires_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(ip) DO UPDATE SET
+                 provider = excluded.provider,
+                 location = excluded.location,
+                 district = excluded.district,
+                 street = excluded.street,
+                 isp = excluded.isp,
+                 latitude = excluded.latitude,
+                 longitude = excluded.longitude,
+                 formatted = excluded.formatted,
+                 uploaded_at = COALESCE(excluded.uploaded_at, ip_location_cache.uploaded_at),
+                 expires_at = excluded.expires_at,
+                 updated_at = excluded.updated_at"#,
+        )
+        .bind(ip)
+        .bind(&info.provider)
+        .bind(&info.location)
+        .bind(&info.district)
+        .bind(&info.street)
+        .bind(&info.isp)
+        .bind(info.latitude)
+        .bind(info.longitude)
+        .bind(&info.formatted)
+        .bind(&uploaded_at)
+        .bind(&exp_iso)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(self.store.pool())
+        .await;
+    }
+
+    /// Look up IP from optional shared cloud cache (`GET {cloud_url}/api/ip/lookup?ip=...`).
+    pub async fn fetch_cloud_cache(
+        &self,
+        cloud_url: &str,
+        api_key: Option<&str>,
+        ip: &str,
+    ) -> Result<IpLocationInfo> {
+        let url = format!(
+            "{}/api/ip/lookup?ip={}",
+            cloud_url.trim_end_matches('/'),
+            urlencoding::encode(ip)
+        );
+        let resp = self
+            .send_with_transient_retry(|| {
+                let mut req = self.http_client().get(&url);
+                if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+                    req = req.header("X-API-Key", k);
+                }
+                req
+            })
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("cloud ip cache HTTP {}", resp.status()),
+            });
+        }
+        let data: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("cloud ip cache decode failed: {e}")))?;
+        if !data.get("found").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(HexError::NotFound("cloud ip cache miss".into()));
+        }
+        let location = json_val_str(data.get("location"));
+        let district = json_val_str(data.get("district"));
+        let street = json_val_str(data.get("street"));
+        let isp = json_val_str(data.get("isp"));
+        let latitude = data
+            .get("latitude")
+            .and_then(|v| v.as_f64().or_else(|| parse_optional_f64(&json_val_str(Some(v)))));
+        let longitude = data
+            .get("longitude")
+            .and_then(|v| v.as_f64().or_else(|| parse_optional_f64(&json_val_str(Some(v)))));
+        let resolved_ip = json_val_str(data.get("ip"));
+        let formatted = format_go_location(&location, &district, &street, &isp);
+        Ok(IpLocationInfo {
+            provider: "cloud".into(),
+            ip: if resolved_ip.is_empty() {
+                ip.to_owned()
+            } else {
+                resolved_ip
+            },
+            location,
+            district,
+            street,
+            isp,
+            latitude,
+            longitude,
+            formatted,
+            queried_at: Utc::now().to_rfc3339(),
+        })
+    }
+
+    fn spawn_cloud_report(&self, cfg: &IpLocationConfig, info: IpLocationInfo) {
+        if info.ip.is_empty() || info.provider == "none" || info.provider == "cloud" {
+            return;
+        }
+        let Some((cloud_url, api_key)) = self.resolve_cloud_config(cfg) else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(prev) = self.report_cooldown.get(&info.ip)
+            && now.saturating_duration_since(*prev) < REPORT_COOLDOWN
+        {
+            return;
+        }
+        if self.report_cooldown.len() >= MAX_MEM_CACHE_ENTRIES {
+            self.report_cooldown
+                .retain(|_, ts| now.saturating_duration_since(*ts) < REPORT_COOLDOWN);
+            if self.report_cooldown.len() >= MAX_MEM_CACHE_ENTRIES {
+                self.report_cooldown.clear();
+            }
+        }
+        self.report_cooldown.insert(info.ip.clone(), now);
+
+        let http = self.http_client();
+        let store = self.store.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let endpoint = format!("{}/api/ip/report", cloud_url.trim_end_matches('/'));
+                let payload = serde_json::json!({
+                    "ip": info.ip,
+                    "location": info.location,
+                    "district": info.district,
+                    "street": info.street,
+                    "isp": info.isp,
+                    "latitude": info.latitude,
+                    "longitude": info.longitude,
+                    "provider": "Hexgate",
+                    "hexgate_version": "Hexgate",
+                });
+                let mut req = http
+                    .post(&endpoint)
+                    .header("Content-Type", "application/json")
+                    .json(&payload);
+                if let Some(ref k) = api_key {
+                    req = req.header("X-API-Key", k);
+                }
+                if let Ok(resp) = req.send().await
+                    && resp.status().is_success()
+                {
+                    let now_iso = Utc::now().to_rfc3339();
+                    let _ = sqlx::query(
+                        "UPDATE ip_location_cache SET uploaded_at = ?, updated_at = ? WHERE ip = ?",
+                    )
+                    .bind(&now_iso)
+                    .bind(&now_iso)
+                    .bind(&info.ip)
+                    .execute(store.pool())
+                    .await;
+                }
+            });
+        }
+    }
+
+    /// Execute an HTTP request with up to 2 transient retries (3 total attempts) and short backoff
+    /// on network/timeout errors or 5xx/429 server responses.
+    async fn send_with_transient_retry<F>(&self, mut build: F) -> Result<reqwest::Response>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        let mut last_err: Option<HexError> = None;
+        for attempt in 0..=DEFAULT_TRANSIENT_RETRIES {
+            match build().send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if (status.is_server_error() || status.as_u16() == 429)
+                        && attempt < DEFAULT_TRANSIENT_RETRIES
+                    {
+                        last_err = Some(HexError::Upstream {
+                            code: status.as_u16() as i64,
+                            message: format!("transient HTTP {status}"),
+                        });
+                    } else {
+                        return Ok(resp);
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(HexError::Network(format!("ip location request failed: {e}")));
+                    if attempt >= DEFAULT_TRANSIENT_RETRIES {
+                        break;
+                    }
+                }
+            }
+            if !self.retry_delay.is_zero() {
+                tokio::time::sleep(self.retry_delay * (attempt as u32 + 1)).await;
+            }
+        }
+        Err(last_err.unwrap_or_else(|| HexError::Network("ip location request failed".into())))
     }
 
     pub async fn lookup(&self, raw_ip: &str) -> Result<IpLocation> {
@@ -410,24 +714,25 @@ impl IpLocationService {
             "{api_base}?method={HIOFD_SERVICE_ID}&r={}",
             Utc::now().timestamp_millis()
         );
-        let mut req = self
-            .http
-            .post(&req_url)
-            .header("Content-Type", "application/json; charset=UTF-8")
-            .header("Referer", "https://tool.hiofd.com/ip/")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-            )
-            .json(&payload);
-        if !cfg.iphiofd_token.trim().is_empty() {
-            req = req.header("X-API-Key", cfg.iphiofd_token.trim());
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("iphiofd request failed: {e}")))?;
+        let token = cfg.iphiofd_token.trim().to_owned();
+        let resp = self
+            .send_with_transient_retry(|| {
+                let mut req = self
+                    .http_client()
+                    .post(&req_url)
+                    .header("Content-Type", "application/json; charset=UTF-8")
+                    .header("Referer", "https://tool.hiofd.com/ip/")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+                    )
+                    .json(&payload);
+                if !token.is_empty() {
+                    req = req.header("X-API-Key", &token);
+                }
+                req
+            })
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -500,16 +805,16 @@ impl IpLocationService {
             .unwrap_or_else(|_| DEFAULT_IP138_URL_TEMPLATE.to_owned());
         let url = tpl.replace("{ip}", ip);
         let resp = self
-            .http
-            .get(&url)
-            .header("DNT", "1")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_14_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
-            )
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("ip138 request failed: {e}")))?;
+            .send_with_transient_retry(|| {
+                self.http_client()
+                    .get(&url)
+                    .header("DNT", "1")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_14_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36",
+                    )
+            })
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -540,6 +845,37 @@ impl IpLocationService {
             queried_at: Utc::now().to_rfc3339(),
         })
     }
+}
+
+fn build_ip_http_client(timeout_seconds: u64, proxy_url: Option<&str>) -> reqwest::Client {
+    let timeout = Duration::from_secs(if timeout_seconds == 0 {
+        10
+    } else {
+        timeout_seconds.clamp(2, 60)
+    });
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if let Some(proxy_str) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(proxy) = reqwest::Proxy::all(proxy_str)
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build().unwrap_or_default()
+}
+
+fn extract_config_str(cfg: &IpLocationConfig, keys: &[&str]) -> Option<String> {
+    let extra = serde_json::to_value(&cfg.extra).ok()?;
+    let obj = extra.as_object()?;
+    for &k in keys {
+        if let Some(s) = obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
 }
 
 /// Build Go-identical `iphiofd` security fields `(k, t, x, r)`:

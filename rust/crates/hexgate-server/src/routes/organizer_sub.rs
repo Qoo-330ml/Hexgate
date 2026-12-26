@@ -1,11 +1,12 @@
 //! Organizer, direct target planning, local organizer, episode plans, media pipelines,
 //! TMDB/Douban media discovery, link inspection/transfer, subscriptions, rules & sources.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path as StdPath, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -14,6 +15,7 @@ use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::future::join_all;
 use hexgate_core::config::{OrganizerTaskConfig, PluginInstanceConfig, DEFAULT_TRANSFER_INBOX_DIR};
 use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
 use hexgate_db::{
@@ -29,25 +31,29 @@ use hexgate_organizer::{
     LocalOrganizerOptions, ManualReorganizeRequest, OrganizeRunOptions, OrganizerEngine,
     TmdbDiscoverItem,
 };
+use hexgate_services::{BrowseQuery, HexPoolGatewayClient};
 use hexgate_sources::{
     extract_magnet_info_hash, parse_torrent_metadata, AnimeRssConfig, AnimeRssSource, AnimeSite,
-    PtSource, PtSourceConfig, SearchQuery, TorrentMetadata,
+    Dian115Source, PtSource, PtSourceConfig, SearchQuery, SourceItem, SourcePayload,
+    TorrentMetadata,
 };
 use hexgate_strm::{resolve_strm_output_path, StrmRunOptions};
 use hexgate_subscription::{
     decode_rule_set_row, evaluate_rule_set_for_media, evaluate_upgrade, extract_115_share_code,
     inspect_resource_links, load_pinned_shares, load_smart_memory, load_wanted_selection_state,
-    match_prepared_identity, parse_candidate, pick_rule_set, prepare_media_identity,
-    save_pinned_shares, save_smart_memory_optimistic, smart_eligible, watchable,
-    CandidateEvalOptions, CandidateIdentityInput, CandidateInput, DeliveryDispatchRecordInput,
-    EpisodeCap, MediaIdentity, MediaIdentityMeta, PinnedShare, PinnedShareWatcher,
-    PostDeliveryOrchestrator, QualityPreference, ShareFileEntry, ShareListFetchStatus,
-    ShareListFetcher, ShareTransferBackend, ShareTransferOutcome, ShareTransferRequest,
-    SmartMemoryView, SmartPolicy, UnitEvalAction, DEFAULT_DELIVERY_ORDER,
+    match_prepared_identity, normalize_title, parse_candidate, pick_rule_set,
+    prepare_media_identity, save_pinned_shares, save_smart_memory_optimistic, smart_eligible,
+    watchable, CandidateEvalOptions, CandidateIdentityInput, CandidateInput,
+    DeliveryDispatchRecordInput, EpisodeCap, MediaIdentity, MediaIdentityMeta, ParsedCandidate,
+    PinnedShare, PinnedShareWatcher, PostDeliveryOrchestrator, PreparedMediaIdentity,
+    QualityPreference, ShareFileEntry, ShareListFetchStatus, ShareListFetcher,
+    ShareTransferBackend, ShareTransferOutcome, ShareTransferRequest, SmartMemoryView, SmartPolicy,
+    UnitEvalAction, DEFAULT_DELIVERY_ORDER,
 };
 use hexgate_upload::TaskKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::auth::AdminAuth;
@@ -79,6 +85,14 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/organizer/local/run", post(run_local_organizer))
         .route("/api/organizer/tmdb/search", get(organizer_tmdb_search))
+        .route(
+            "/api/organizer/records/batch-review",
+            post(batch_review_organizer_records),
+        )
+        .route(
+            "/api/organizer/records/{id}/approve",
+            post(approve_organizer_record),
+        )
         .route(
             "/api/organizer/records/{id}/reorganize",
             post(reorganize_record),
@@ -255,6 +269,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/subscriptions/{id}/search-now",
             post(search_subscription_now),
+        )
+        .route(
+            "/api/subscriptions/{id}/grab-now",
+            post(grab_subscription_now),
         )
         .route("/api/subscriptions/{id}/pause", post(pause_subscription))
         .route("/api/subscriptions/{id}/resume", post(resume_subscription))
@@ -1380,6 +1398,7 @@ fn build_organizer_engine(state: &AppState) -> OrganizerEngine {
     let cfg = state.config_snapshot();
     let mut engine = OrganizerEngine::new(state.store.clone(), state.events.clone(), cfg.organizer)
         .with_policies(cfg.movie, cfg.tv)
+        .with_shared_inbox_cache(state.organizer_inbox_cache.clone())
         .with_douban_client(state.shared_douban_client());
     if let Some(tmdb) = state.shared_tmdb_client() {
         engine = engine.with_tmdb_client(tmdb);
@@ -1810,16 +1829,15 @@ async fn remove_old_strm_files_for_path(
     removed
 }
 
-async fn reorganize_record(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Json(req): Json<ReorganizeReq>,
-) -> Response {
+async fn reorganize_record_inner(
+    state: &AppState,
+    id: i64,
+    req: ReorganizeReq,
+) -> std::result::Result<Value, (StatusCode, String)> {
     let orig = match state.store.get_organizer_record(id).await {
         Ok(Some(r)) => r,
-        Ok(None) => return api_err(StatusCode::NOT_FOUND, "整理记录不存在"),
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(None) => return Err((StatusCode::NOT_FOUND, "整理记录不存在".into())),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
 
     let cfg = state.config_snapshot();
@@ -1884,13 +1902,13 @@ async fn reorganize_record(
                 ..Default::default()
             }
         });
-        let local_org = build_local_organizer(&state);
+        let local_org = build_local_organizer(state);
         match local_org
             .reorganize_local_record(id, &local_task, &cfg.movie, &cfg.tv, &manual_req)
             .await
         {
             Ok(r) => (r, None),
-            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+            Err(e) => return Err((StatusCode::BAD_REQUEST, e.to_string())),
         }
     } else {
         let Some(driver) = state
@@ -1904,18 +1922,18 @@ async fn reorganize_record(
             })
             .or_else(|| state.drivers.default_115())
         else {
-            return api_err(
+            return Err((
                 StatusCode::NOT_FOUND,
                 format!("storage not found: {storage_name}"),
-            );
+            ));
         };
-        let engine = build_organizer_engine(&state);
+        let engine = build_organizer_engine(state);
         match engine
             .reorganize_record_with_request(driver.clone(), id, &manual_req)
             .await
         {
             Ok(r) => (r, Some(driver)),
-            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+            Err(e) => return Err((StatusCode::BAD_REQUEST, e.to_string())),
         }
     };
 
@@ -1951,7 +1969,7 @@ async fn reorganize_record(
 
     // 2. Delete old .strm file(s) corresponding to old_path & clean stale caches
     let removed_strm_paths = if !old_path.is_empty() && old_path != new_path {
-        remove_old_strm_files_for_path(&state, &cfg, &storage_name, &old_path).await
+        remove_old_strm_files_for_path(state, &cfg, &storage_name, &old_path).await
     } else {
         Vec::new()
     };
@@ -2102,7 +2120,7 @@ async fn reorganize_record(
         })),
     );
 
-    api_ok(json!({
+    Ok(json!({
         "ok": true,
         "message": "重新整理完成",
         "target_path": result.new_path,
@@ -2110,6 +2128,341 @@ async fn reorganize_record(
         "added_strm_paths": added_strm_paths,
         "result": result,
         "record": updated_record,
+    }))
+}
+
+async fn reorganize_record(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<ReorganizeReq>,
+) -> Response {
+    match reorganize_record_inner(&state, id, req).await {
+        Ok(val) => api_ok(val),
+        Err((status, msg)) => api_err(status, msg),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ApproveRecordReq {
+    #[serde(default)]
+    storage: String,
+}
+
+async fn approve_organizer_record_inner(
+    state: &AppState,
+    id: i64,
+    storage: &str,
+) -> std::result::Result<Value, (StatusCode, String)> {
+    let orig = match state.store.get_organizer_record(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, "整理记录不存在".into())),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    };
+
+    if matches!(orig.status.trim(), "success" | "succeeded") {
+        return Ok(json!({
+            "ok": true,
+            "approved": true,
+            "already_approved": true,
+            "target_path": orig.current_path,
+            "record": orig,
+        }));
+    }
+
+    let parsed = parse_media_filename(&orig.original_name);
+    let media_type = if !orig.media_type.trim().is_empty() {
+        orig.media_type.trim().to_ascii_lowercase()
+    } else if parsed.season.is_some() || parsed.episode.is_some() {
+        "tv".to_owned()
+    } else {
+        "movie".to_owned()
+    };
+    let title = if !orig.tmdb_title.trim().is_empty() {
+        orig.tmdb_title.trim().to_owned()
+    } else if !parsed.title.trim().is_empty() {
+        parsed.title.trim().to_owned()
+    } else {
+        StdPath::new(&orig.original_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&orig.original_name)
+            .to_owned()
+    };
+    let season = if orig.season > 0 {
+        Some(orig.season as i32)
+    } else {
+        parsed.season
+    };
+    let episode = if orig.episode > 0 {
+        Some(orig.episode as i32)
+    } else {
+        parsed.episode
+    };
+
+    let req = ReorganizeReq {
+        storage: storage.trim().to_owned(),
+        media_type,
+        tmdb_id: orig.tmdb_id,
+        corrected_title: title,
+        season,
+        episode,
+    };
+
+    let mut payload = reorganize_record_inner(state, id, req).await?;
+    let _ = state
+        .store
+        .upsert_organizer_record_meta(id, "approved", "", 0)
+        .await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("approved".into(), json!(true));
+        obj.insert("message".into(), json!("已按原识别结果通过并完成整理"));
+    }
+    Ok(payload)
+}
+
+async fn approve_organizer_record(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> Response {
+    let req: ApproveRecordReq = if body.is_empty() {
+        ApproveRecordReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("无效请求体: {e}")),
+        }
+    };
+    match approve_organizer_record_inner(&state, id, &req.storage).await {
+        Ok(val) => api_ok(val),
+        Err((status, msg)) => api_err(status, msg),
+    }
+}
+
+#[derive(Deserialize)]
+struct BatchReviewReq {
+    #[serde(alias = "ids")]
+    record_ids: Vec<i64>,
+    /// `"approve"` | `"dismiss"` | `"reject"` | `"skip"` | `"delete"`
+    action: String,
+    #[serde(default)]
+    storage: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn batch_review_organizer_records(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<BatchReviewReq>,
+) -> Response {
+    if req.record_ids.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "record_ids 不能为空");
+    }
+    let action = req.action.trim().to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "approve" | "dismiss" | "reject" | "skip" | "delete"
+    ) {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("不支持的批量复核动作: {}", req.action),
+        );
+    }
+
+    let mut seen = HashSet::new();
+    let unique_ids: Vec<i64> = req
+        .record_ids
+        .into_iter()
+        .filter(|&id| id > 0 && seen.insert(id))
+        .collect();
+    if unique_ids.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "未提供有效的整理记录 ID");
+    }
+
+    let now_iso = Utc::now().to_rfc3339();
+    let mut results: Vec<Value> = Vec::with_capacity(unique_ids.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for id in &unique_ids {
+        match action.as_str() {
+            "approve" => match approve_organizer_record_inner(&state, *id, &req.storage).await {
+                Ok(val) => {
+                    succeeded += 1;
+                    results.push(json!({
+                        "id": id,
+                        "ok": true,
+                        "status": "success",
+                        "target_path": val.get("target_path").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Err((_code, err)) => {
+                    failed += 1;
+                    results.push(json!({
+                        "id": id,
+                        "ok": false,
+                        "error": err,
+                    }));
+                }
+            },
+            "dismiss" | "reject" | "skip" => {
+                let target_status = if action == "reject" {
+                    "rejected"
+                } else {
+                    "skipped"
+                };
+                let msg = if !req.reason.trim().is_empty() {
+                    req.reason.trim().to_owned()
+                } else if action == "reject" {
+                    "人工批量驳回".to_owned()
+                } else {
+                    "人工批量忽略".to_owned()
+                };
+                match state.store.get_organizer_record(*id).await {
+                    Ok(Some(rec)) => {
+                        match sqlx::query(
+                            "UPDATE organizer_records SET status = ?, message = ?, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(target_status)
+                        .bind(&msg)
+                        .bind(&now_iso)
+                        .bind(*id)
+                        .execute(state.store.pool())
+                        .await
+                        {
+                            Ok(_) => {
+                                let _ = state
+                                    .store
+                                    .upsert_organizer_record_meta(*id, target_status, "", 0)
+                                    .await;
+                                if rec.pipeline_job_id > 0
+                                    && let Ok(Some(job)) = state
+                                        .store
+                                        .get_media_pipeline_job(rec.pipeline_job_id)
+                                        .await
+                                    && job.status == "needs_review"
+                                {
+                                    let _ = state
+                                        .store
+                                        .update_media_pipeline_job_state(
+                                            job.id,
+                                            "cancelled",
+                                            "cancelled",
+                                            &msg,
+                                            false,
+                                        )
+                                        .await;
+                                }
+                                succeeded += 1;
+                                results.push(json!({
+                                    "id": id,
+                                    "ok": true,
+                                    "status": target_status,
+                                }));
+                            }
+                            Err(e) => {
+                                failed += 1;
+                                results.push(json!({
+                                    "id": id,
+                                    "ok": false,
+                                    "error": e.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        failed += 1;
+                        results.push(json!({
+                            "id": id,
+                            "ok": false,
+                            "error": "整理记录不存在",
+                        }));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        results.push(json!({
+                            "id": id,
+                            "ok": false,
+                            "error": e.to_string(),
+                        }));
+                    }
+                }
+            }
+            "delete" => {
+                let _ = sqlx::query("DELETE FROM organizer_record_metas WHERE record_id = ?")
+                    .bind(*id)
+                    .execute(state.store.pool())
+                    .await;
+                match sqlx::query("DELETE FROM organizer_records WHERE id = ?")
+                    .bind(*id)
+                    .execute(state.store.pool())
+                    .await
+                {
+                    Ok(res) if res.rows_affected() > 0 => {
+                        succeeded += 1;
+                        results.push(json!({
+                            "id": id,
+                            "ok": true,
+                            "status": "deleted",
+                        }));
+                    }
+                    Ok(_) => {
+                        failed += 1;
+                        results.push(json!({
+                            "id": id,
+                            "ok": false,
+                            "error": "整理记录不存在",
+                        }));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        results.push(json!({
+                            "id": id,
+                            "ok": false,
+                            "error": e.to_string(),
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    state.emit_topic_event(
+        "downloads",
+        json!({
+            "action": "organizer_batch_review",
+            "review_action": action,
+            "total": unique_ids.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+        }),
+    );
+    state.emit_system_log(
+        if failed == 0 { "info" } else { "warn" },
+        "organizer",
+        format!(
+            "整理复核批量操作「{action}」完成：成功 {succeeded}，失败 {failed}"
+        ),
+        Some(json!({
+            "action": "organizer.batch_review",
+            "review_action": action,
+            "total": unique_ids.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+        })),
+    );
+
+    api_ok(json!({
+        "ok": failed == 0,
+        "action": action,
+        "total": unique_ids.len(),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
     }))
 }
 
@@ -3765,6 +4118,108 @@ async fn create_link_submit_pipeline_job(
         .ok()
 }
 
+/// Detect whether a link or identifier is a locked `dian115` / MADREEL resource reference
+/// requiring lazy unlock via `Dian115Source::resolve_share_link` / `unlock_resource`.
+fn is_locked_dian115_reference(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("dian115:")
+        || low.starts_with("madreel:")
+        || low.starts_with("share:")
+        || low.starts_with("resource:")
+    {
+        return true;
+    }
+    if let Ok(u) = reqwest::Url::parse(trimmed)
+        && let Some(host) = u.host_str().map(str::to_ascii_lowercase)
+    {
+        let is_dian115_host = host.contains("dian115") || host.contains("madreel");
+        if is_dian115_host {
+            let p = u.path();
+            return p.starts_with("/s/")
+                || p.starts_with("/r/")
+                || p.starts_with("/resource/")
+                || p.starts_with("/resources/");
+        }
+    }
+    false
+}
+
+/// Extract the first `dian115:...` or `dian115.com` / `madreel` link token from freeform text.
+fn extract_dian115_reference(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_locked_dian115_reference(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    for tok in trimmed.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']'));
+        if is_locked_dian115_reference(cleaned) {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+/// Build a `Dian115Source` from configured plugin instances and lazily unwrap a locked
+/// `dian115` / MADREEL resource reference into a real 115 share, magnet, or ED2K link.
+async fn try_lazy_unlock_dian115(
+    state: &AppState,
+    raw_ref: &str,
+    source_instance_id: &str,
+    external_id: &str,
+    allow_paid_override: Option<bool>,
+) -> hexgate_core::Result<Option<SourcePayload>> {
+    let target_ref = if is_locked_dian115_reference(raw_ref) {
+        raw_ref.trim().to_owned()
+    } else if raw_ref.trim().is_empty() && is_locked_dian115_reference(external_id) {
+        external_id.trim().to_owned()
+    } else {
+        return Ok(None);
+    };
+
+    let cfg = state.config_snapshot();
+    let sid = source_instance_id.trim();
+    let inst = if !sid.is_empty() {
+        cfg.plugins.instances.iter().find(|i| {
+            i.enabled
+                && matches!(
+                    i.plugin_type.trim().to_ascii_lowercase().as_str(),
+                    "dian115" | "nullbr"
+                )
+                && (i.id.eq_ignore_ascii_case(sid) || i.name.eq_ignore_ascii_case(sid))
+        })
+    } else {
+        None
+    }
+    .or_else(|| {
+        cfg.plugins.instances.iter().find(|i| {
+            i.enabled
+                && matches!(
+                    i.plugin_type.trim().to_ascii_lowercase().as_str(),
+                    "dian115" | "nullbr"
+                )
+        })
+    });
+
+    let Some(inst) = inst else {
+        return Err(HexError::Config(
+            "未配置并启用颠影 (dian115) 资源源插件，无法解锁该链接".into(),
+        ));
+    };
+
+    let proxy = (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.as_str());
+    let state_dir = state.data_dir().join("plugins").join("state");
+    let dian115 = Dian115Source::from_plugin_instance(inst, proxy, Some(state_dir))?;
+    let payload = match allow_paid_override {
+        Some(allow_paid) => dian115.resolve_share_link(&target_ref, allow_paid).await?,
+        None => dian115.unlock_resource(&target_ref).await?,
+    };
+    Ok(Some(payload))
+}
+
 async fn submit_links(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -3778,11 +4233,55 @@ async fn submit_links(
     let cfg = state.config_snapshot();
     let hint = resolve_effective_media_hint(&req);
     let (selected_file_ids, selected_file_indices) = extract_selected_file_ids_and_indices(&req);
-    let raw_text = if !req.receive_code.trim().is_empty() && !trimmed_input.contains("password=") {
-        format!("{trimmed_input} 访问码: {}", req.receive_code.trim())
+
+    // Lazy-unlock locked `dian115:` / MADREEL links before link inspection & dispatch (Audit 9.7)
+    let mut unlocked_url = String::new();
+    let mut unlocked_code = String::new();
+    let mut unlock_cost_points: i32 = 0;
+    let mut already_unlocked = false;
+    let effective_input = if let Some(dian_ref) = extract_dian115_reference(trimmed_input) {
+        match try_lazy_unlock_dian115(&state, &dian_ref, "", "", Some(true)).await {
+            Ok(Some(payload)) => {
+                let real_link = if !payload.url.trim().is_empty() {
+                    payload.url.trim().to_owned()
+                } else {
+                    payload.magnet.trim().to_owned()
+                };
+                if real_link.is_empty() {
+                    return api_err(
+                        StatusCode::BAD_GATEWAY,
+                        "颠影资源解锁成功但未返回有效链接",
+                    );
+                }
+                unlocked_url = real_link.clone();
+                unlocked_code = payload.receive_code.trim().to_owned();
+                unlock_cost_points = payload.cost_points;
+                already_unlocked = payload.already_unlocked;
+                real_link
+            }
+            Ok(None) => trimmed_input.to_owned(),
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("颠影链接按需解锁失败: {e}"),
+                );
+            }
+        }
     } else {
         trimmed_input.to_owned()
     };
+
+    let effective_receive_code = if !req.receive_code.trim().is_empty() {
+        req.receive_code.trim().to_owned()
+    } else {
+        unlocked_code
+    };
+    let raw_text =
+        if !effective_receive_code.is_empty() && !effective_input.contains("password=") {
+            format!("{effective_input} 访问码: {effective_receive_code}")
+        } else {
+            effective_input.clone()
+        };
 
     let links = inspect_resource_links(&raw_text);
     let effective_target = {
@@ -3793,7 +4292,7 @@ async fn submit_links(
             "share_transfer".to_owned()
         } else if links.iter().any(|l| l.kind == "ed2k") {
             "cloud_offline".to_owned()
-        } else if extract_first_http_url(trimmed_input).is_some()
+        } else if extract_first_http_url(&effective_input).is_some()
             && !state.downloaders.is_empty()
         {
             "downloader".to_owned()
@@ -3887,8 +4386,8 @@ async fn submit_links(
                 .iter()
                 .find(|l| l.kind == "magnet")
                 .map(|l| l.url.clone())
-                .or_else(|| extract_first_http_url(trimmed_input))
-                .unwrap_or_else(|| trimmed_input.to_owned());
+                .or_else(|| extract_first_http_url(&effective_input))
+                .unwrap_or_else(|| effective_input.clone());
             if dl_url.to_ascii_lowercase().starts_with("ed2k://") {
                 return api_err(StatusCode::BAD_REQUEST, "BT 下载器不支持 ED2K 链接");
             }
@@ -4244,6 +4743,9 @@ async fn submit_links(
         "pipeline_job_id": pipeline_job_id,
         "subscription_id": created_sub_id,
         "plan_key": plan_key,
+        "unlocked_url": unlocked_url,
+        "cost_points": unlock_cost_points,
+        "already_unlocked": already_unlocked,
         "warning": sub_warning,
         "message": dispatch_msg,
     }))
@@ -4379,140 +4881,1257 @@ async fn get_source_search_meta(_auth: AdminAuth, State(state): State<AppState>)
     }))
 }
 
-#[derive(Deserialize, Default)]
+const ACTIVE_SEARCH_DEFAULT_LIMIT: usize = 30;
+const ACTIVE_SEARCH_MAX_LIMIT: usize = 100;
+const ACTIVE_SEARCH_PER_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const ACTIVE_SEARCH_SUBTITLE_NOISE_MARKERS: &[&str] = &[
+    "简介", "剧情", "评分", "主演", "演员", "导演", "编剧", "语言", "地区", "制片国家", "类型",
+    "首播", "上映", "又名", "豆瓣", "imdb", "tmdb",
+];
+
+#[derive(Deserialize, Default, Clone)]
 struct ActiveSourceSearchReq {
     #[serde(default, alias = "keyword", alias = "q")]
     query: String,
     #[serde(default)]
+    original_title: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
     source_ids: Vec<String>,
+    #[serde(default)]
+    include_hexpool: Option<bool>,
+    #[serde(default)]
+    include_unmatched: bool,
     #[serde(default)]
     tmdb_id: Option<i64>,
     #[serde(default)]
     imdb_id: Option<String>,
+    #[serde(default)]
+    douban_id: Option<String>,
     #[serde(default, alias = "media_type")]
     kind: String,
+    #[serde(default)]
+    year: Option<i32>,
     #[serde(default)]
     season: Option<i32>,
     #[serde(default)]
     episode: Option<i32>,
+    #[serde(default)]
+    limit_per_source: Option<usize>,
+}
+
+fn contains_cjk_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+        )
+    })
+}
+
+fn contains_latin_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn normalize_spaced_words(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_space = true;
+    for mut ch in raw.chars() {
+        let code = ch as u32;
+        if (0xFF01..=0xFF5E).contains(&code)
+            && let Some(ascii) = char::from_u32(code - 0xFEE0)
+        {
+            ch = ascii;
+        } else if code == 0x3000 {
+            ch = ' ';
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn extract_subtitle_header(subtitle: &str, plugin_type: &str) -> String {
+    let mut s = subtitle.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if plugin_type.eq_ignore_ascii_case("pt") {
+        return s.to_owned();
+    }
+    if let Some(pos) = s.find(['\r', '\n']) {
+        s = s[..pos].trim();
+    }
+    let lower = s.to_ascii_lowercase();
+    let mut cut = s.len();
+    for marker in ACTIVE_SEARCH_SUBTITLE_NOISE_MARKERS {
+        if let Some(pos) = lower.find(marker)
+            && pos < cut
+        {
+            cut = pos;
+        }
+    }
+    let trimmed = s[..cut].trim();
+    if trimmed.chars().count() > 80 {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+struct PreparedSearchAlias {
+    norm: String,
+    char_len: usize,
+    is_cjk: bool,
+    spaced_query: String,
+}
+
+struct PreparedActiveSearch {
+    req: ActiveSourceSearchReq,
+    aliases: Vec<PreparedSearchAlias>,
+    has_cjk_query: bool,
+    has_latin_query: bool,
+    prepared_media: Option<PreparedMediaIdentity>,
+}
+
+fn prepare_active_search(req: ActiveSourceSearchReq) -> PreparedActiveSearch {
+    let mut raw_aliases: Vec<String> = Vec::new();
+    let mut seen_norm: HashSet<String> = HashSet::new();
+    let mut push_alias = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = normalize_title(trimmed);
+        if !norm.is_empty() && seen_norm.insert(norm) {
+            raw_aliases.push(trimmed.to_owned());
+        }
+    };
+    push_alias(&req.query);
+    push_alias(&req.original_title);
+    for al in &req.aliases {
+        push_alias(al);
+    }
+
+    let mut has_cjk_query = false;
+    let mut has_latin_query = false;
+    let mut aliases = Vec::with_capacity(raw_aliases.len());
+    for al in &raw_aliases {
+        if contains_cjk_chars(al) {
+            has_cjk_query = true;
+        }
+        if contains_latin_chars(al) {
+            has_latin_query = true;
+        }
+        let norm = normalize_title(al);
+        let is_cjk = contains_cjk_chars(&norm);
+        let spaced_query = if !is_cjk {
+            let w = normalize_spaced_words(al);
+            if w.is_empty() {
+                String::new()
+            } else {
+                format!(" {w} ")
+            }
+        } else {
+            String::new()
+        };
+        aliases.push(PreparedSearchAlias {
+            char_len: norm.chars().count(),
+            norm,
+            is_cjk,
+            spaced_query,
+        });
+    }
+
+    let prepared_media = if !aliases.is_empty() {
+        Some(prepare_media_identity(MediaIdentity {
+            kind: req.kind.clone(),
+            tmdb_id: req.tmdb_id.unwrap_or(0),
+            imdb_id: req.imdb_id.clone().unwrap_or_default().trim().to_owned(),
+            douban_id: req.douban_id.clone().unwrap_or_default().trim().to_owned(),
+            title: req.query.clone(),
+            original_title: req.original_title.trim().to_owned(),
+            aliases: req.aliases.clone(),
+            year: req.year.unwrap_or(0),
+            ..Default::default()
+        }))
+    } else {
+        None
+    };
+
+    PreparedActiveSearch {
+        req,
+        aliases,
+        has_cjk_query,
+        has_latin_query,
+        prepared_media,
+    }
+}
+
+fn prepared_text_matches_alias(
+    text_norm: &str,
+    text_spaced: &str,
+    al: &PreparedSearchAlias,
+) -> bool {
+    if al.char_len < 2 {
+        return false;
+    }
+    if al.is_cjk {
+        return !text_norm.is_empty() && text_norm.contains(&al.norm);
+    }
+    if !al.spaced_query.is_empty()
+        && !text_spaced.is_empty()
+        && text_spaced.contains(&al.spaced_query)
+    {
+        return true;
+    }
+    al.char_len >= 4 && !text_norm.is_empty() && text_norm.contains(&al.norm)
+}
+
+fn normalize_active_source_kind(raw: &SourceItem, plugin_type: &str) -> String {
+    let kind = raw.source_kind.trim().to_ascii_lowercase();
+    let dl_lower = raw.download_url.trim().to_ascii_lowercase();
+    let prov_lower = raw.provider.trim().to_ascii_lowercase();
+    if plugin_type.eq_ignore_ascii_case("hexpool") || matches!(kind.as_str(), "hexpool" | "hexpool_rapid") {
+        return "hexpool".into();
+    }
+    match kind.as_str() {
+        "cloud_share" => return "cloud_share".into(),
+        "torrent" | "pt" => return "torrent".into(),
+        "ed2k" => return "ed2k".into(),
+        "magnet" => {
+            if dl_lower.starts_with("ed2k://")
+                || prov_lower == "ed2k"
+                || (!raw.ed2k.trim().is_empty() && !dl_lower.starts_with("magnet:?"))
+            {
+                return "ed2k".into();
+            }
+            return "magnet".into();
+        }
+        _ => {}
+    }
+    if dl_lower.starts_with("ed2k://") || !raw.ed2k.trim().is_empty() {
+        return "ed2k".into();
+    }
+    if dl_lower.starts_with("magnet:?") {
+        return "magnet".into();
+    }
+    if extract_115_share_code(&raw.download_url).is_some()
+        || is_locked_dian115_reference(&raw.download_url)
+    {
+        return "cloud_share".into();
+    }
+    "torrent".into()
+}
+
+fn is_115_share_source(kind: &str, provider: &str, download_url: &str, external_id: &str) -> bool {
+    if kind != "cloud_share" {
+        return false;
+    }
+    let p = provider.trim().to_ascii_lowercase();
+    p == "115"
+        || p == "p115"
+        || p == "dian115"
+        || extract_115_share_code(download_url).is_some()
+        || is_locked_dian115_reference(download_url)
+        || external_id.trim().starts_with("dian115:")
+}
+
+fn normalize_url_for_dedup(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(u) = reqwest::Url::parse(trimmed) {
+        let host = u.host_str().unwrap_or("");
+        let path = u.path().trim_end_matches('/');
+        return format!("{host}{path}").to_ascii_lowercase();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn sha256_short_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex::encode(&digest[..12])
+}
+
+fn compute_active_search_fingerprint(
+    source_kind: &str,
+    provider: &str,
+    sha1: &str,
+    raw: &SourceItem,
+) -> String {
+    match source_kind {
+        "hexpool" => {
+            let s = sha1.trim().to_ascii_lowercase();
+            if !s.is_empty() {
+                return format!("hexpool:{s}");
+            }
+        }
+        "cloud_share" => {
+            if let Some(sc) = extract_115_share_code(&raw.download_url) {
+                return format!("share:115:{}", sc.to_ascii_lowercase());
+            }
+            let norm = normalize_url_for_dedup(&raw.download_url);
+            if !norm.is_empty() {
+                return format!("share:{}:{norm}", provider.to_ascii_lowercase());
+            }
+            if !raw.external_id.trim().is_empty() {
+                return format!(
+                    "unlock:{}:{}",
+                    provider.to_ascii_lowercase(),
+                    raw.external_id.trim()
+                );
+            }
+        }
+        "ed2k" => {
+            let u = if !raw.ed2k.trim().is_empty() {
+                raw.ed2k.trim()
+            } else {
+                raw.download_url.trim()
+            };
+            if !u.is_empty() {
+                return format!("ed2k:{}", sha256_short_hex(&u.to_ascii_lowercase()));
+            }
+            if !raw.external_id.trim().is_empty() {
+                return format!("unlock:ed2k:{}", raw.external_id.trim());
+            }
+        }
+        "magnet" | "torrent" => {
+            let mut ih = raw.info_hash.trim().to_ascii_lowercase();
+            if ih.is_empty()
+                && raw
+                    .download_url
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("magnet:?")
+            {
+                ih = extract_magnet_info_hash(&raw.download_url)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+            }
+            if !ih.is_empty() {
+                return format!("bt:{ih}");
+            }
+            if !raw.external_id.trim().is_empty() {
+                return format!(
+                    "src:{}:{}",
+                    provider.to_ascii_lowercase(),
+                    raw.external_id.trim()
+                );
+            }
+        }
+        _ => {}
+    }
+    let key = format!(
+        "{}|{}|{}|{}|{}",
+        source_kind,
+        provider.trim(),
+        raw.title.trim(),
+        strip_sensitive_query_params(&raw.download_url),
+        strip_sensitive_query_params(&raw.detail_url),
+    )
+    .to_ascii_lowercase();
+    format!("hash:{}", sha256_short_hex(&key))
+}
+
+fn evaluate_active_search_relevance(
+    pq: &PreparedActiveSearch,
+    plugin_type: &str,
+    source_kind: &str,
+    raw: &SourceItem,
+    cand: &CandidateIdentityInput,
+    parsed: &ParsedCandidate,
+) -> (bool, i32) {
+    if source_kind == "hexpool" {
+        return (true, 100);
+    }
+    let req = &pq.req;
+    let cat = raw.category.trim().to_ascii_lowercase();
+    let req_kind = req.kind.trim().to_ascii_lowercase();
+    if req_kind == "movie" && cat == "tv" {
+        return (false, 0);
+    }
+    if req_kind == "tv" && cat == "movie" {
+        return (false, 0);
+    }
+
+    // Exact external ID checks
+    if let Some(want_tmdb) = req.tmdb_id.filter(|&id| id > 0)
+        && raw.tmdb_id > 0
+    {
+        if want_tmdb == raw.tmdb_id {
+            if req_kind == "movie"
+                && cat != "movie"
+                && (parsed.season > 0 || !parsed.episodes.is_empty() || parsed.is_season_pack)
+            {
+                return (false, 0);
+            }
+            return (true, 100);
+        }
+        return (false, 0);
+    }
+    if let Some(ref want_imdb) = req.imdb_id
+        && !want_imdb.trim().is_empty()
+        && !raw.imdb_id.trim().is_empty()
+    {
+        if want_imdb.trim().eq_ignore_ascii_case(raw.imdb_id.trim()) {
+            return (true, 98);
+        }
+        return (false, 0);
+    }
+    if let Some(ref want_douban) = req.douban_id
+        && !want_douban.trim().is_empty()
+        && !raw.douban_id.trim().is_empty()
+    {
+        if want_douban.trim() == raw.douban_id.trim() {
+            return (true, 96);
+        }
+        return (false, 0);
+    }
+
+    if pq.aliases.is_empty() {
+        return (true, 70);
+    }
+
+    // Tier 1: strict Level-1 identity match
+    if let Some(ref prepared) = pq.prepared_media {
+        let m = match_prepared_identity(prepared, cand, parsed);
+        if m.matched {
+            let score = ((m.confidence * 100.0) + 0.5).clamp(72.0, 99.0) as i32;
+            return (true, score);
+        }
+    }
+
+    // Year sanity guard for unverified candidates
+    if let Some(want_year) = req.year.filter(|&y| y > 0)
+        && parsed.year > 0
+    {
+        if req_kind == "movie" && (parsed.year - want_year).abs() > 2 {
+            return (false, 0);
+        }
+        if req_kind == "tv" && parsed.year < want_year - 1 {
+            return (false, 0);
+        }
+    }
+
+    // Tier 2: contiguous alias presence in title or short non-synopsis subtitle header
+    let sub_header = extract_subtitle_header(&raw.subtitle, plugin_type);
+    let title_norm = normalize_title(&raw.title);
+    let title_words = normalize_spaced_words(&raw.title);
+    let title_spaced = if title_words.is_empty() {
+        String::new()
+    } else {
+        format!(" {title_words} ")
+    };
+    let sub_norm = if sub_header.is_empty() {
+        String::new()
+    } else {
+        normalize_title(&sub_header)
+    };
+    let sub_spaced = if sub_header.is_empty() {
+        String::new()
+    } else {
+        let w = normalize_spaced_words(&sub_header);
+        if w.is_empty() {
+            String::new()
+        } else {
+            format!(" {w} ")
+        }
+    };
+    for al in &pq.aliases {
+        if prepared_text_matches_alias(&title_norm, &title_spaced, al) {
+            return (true, 65);
+        }
+        if !sub_header.is_empty() && prepared_text_matches_alias(&sub_norm, &sub_spaced, al) {
+            return (true, 60);
+        }
+    }
+
+    // Tier 3: cross-script tolerance for non-TG sources (CJK-only query -> pure Latin release title)
+    if !plugin_type.eq_ignore_ascii_case("tg")
+        && pq.has_cjk_query
+        && !pq.has_latin_query
+        && !contains_cjk_chars(&raw.title)
+        && !contains_cjk_chars(&sub_header)
+    {
+        return (true, 45);
+    }
+
+    (false, 0)
+}
+
+#[derive(Clone)]
+struct ActiveSearchMergedItem {
+    fingerprint: String,
+    source_instance_id: String,
+    source_name: String,
+    plugin_type: String,
+    source_names: Vec<String>,
+    external_id: String,
+    source_kind: String,
+    provider: String,
+    category: String,
+    title: String,
+    subtitle: String,
+    detail_url: String,
+    download_url: String,
+    payload_token: String,
+    receive_code: String,
+    sha1: String,
+    ed2k: String,
+    info_hash: String,
+    tmdb_id: i64,
+    size_bytes: i64,
+    seeders: Option<i32>,
+    leechers: Option<i32>,
+    published_at: i64,
+    download_factor: Option<f64>,
+    hit_and_run: Option<bool>,
+    online_holders: i64,
+    requires_unlock: bool,
+    unlock_cost: i32,
+    unlocked: bool,
+    relevance_score: i32,
+    resolution: String,
+    parsed_json: Value,
+    actions: Vec<&'static str>,
+}
+
+fn active_search_relevance_tier(score: i32) -> i32 {
+    if score >= 70 {
+        0
+    } else if score >= 55 {
+        1
+    } else if score >= 30 {
+        2
+    } else {
+        3
+    }
+}
+
+fn active_search_kind_rank(item: &ActiveSearchMergedItem) -> i32 {
+    match item.source_kind.as_str() {
+        "hexpool" => 0,
+        "cloud_share" => {
+            if item.provider.eq_ignore_ascii_case("115")
+                || item.provider.eq_ignore_ascii_case("dian115")
+            {
+                1
+            } else {
+                4
+            }
+        }
+        "torrent" => 2,
+        "magnet" | "ed2k" => 3,
+        _ => 5,
+    }
+}
+
+fn active_search_resolution_rank(res: &str) -> i32 {
+    match res.trim().to_ascii_lowercase().as_str() {
+        "2160p" | "4k" => 4,
+        "1080p" => 3,
+        "720p" => 2,
+        "480p" => 1,
+        _ => 0,
+    }
+}
+
+fn build_parsed_meta_json(title: &str, parsed: &ParsedCandidate) -> (String, Value) {
+    let fn_parsed = parse_media_filename(title);
+    let resolution = if !parsed.resolution.trim().is_empty() {
+        parsed.resolution.clone()
+    } else {
+        fn_parsed.resolution.clone()
+    };
+    let source_tier = if !parsed.source_tier.trim().is_empty() {
+        parsed.source_tier.clone()
+    } else {
+        fn_parsed.source.clone()
+    };
+    let video_codec = if !parsed.video_codec.trim().is_empty() {
+        parsed.video_codec.clone()
+    } else {
+        fn_parsed.video_codec.clone()
+    };
+    let hdr_formats: Vec<String> = if !parsed.hdr_formats.is_empty() {
+        parsed.hdr_formats.clone()
+    } else if !fn_parsed.hdr_formats.is_empty() {
+        fn_parsed.hdr_formats.clone()
+    } else if !fn_parsed.hdr.trim().is_empty() {
+        vec![fn_parsed.hdr.clone()]
+    } else {
+        Vec::new()
+    };
+    let audio_languages: Vec<String> = if !parsed.audio_languages.is_empty() {
+        parsed.audio_languages.clone()
+    } else {
+        fn_parsed.audio_languages.clone()
+    };
+    let subtitle_languages: Vec<String> = if !parsed.subtitle_languages.is_empty() {
+        parsed.subtitle_languages.clone()
+    } else if !fn_parsed.subtitles.is_empty() {
+        fn_parsed.subtitles.clone()
+    } else if fn_parsed.has_chinese_sub {
+        vec!["zh".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let release_group = if !parsed.release_group.trim().is_empty() {
+        parsed.release_group.clone()
+    } else {
+        fn_parsed.release_group.clone()
+    };
+    let season = if parsed.season > 0 {
+        parsed.season
+    } else {
+        fn_parsed.season.unwrap_or(0)
+    };
+    let episodes: Vec<i32> = if !parsed.episodes.is_empty() {
+        parsed.episodes.clone()
+    } else if let Some(ep) = fn_parsed.episode {
+        if let Some(ep_end) = fn_parsed.episode_end
+            && ep_end > ep
+        {
+            (ep..=ep_end).collect()
+        } else {
+            vec![ep]
+        }
+    } else {
+        Vec::new()
+    };
+    let episode = episodes.first().copied().unwrap_or(0);
+    let is_season_pack = parsed.is_season_pack || fn_parsed.is_season_pack;
+    let year = if parsed.year > 0 {
+        parsed.year
+    } else {
+        fn_parsed.year.unwrap_or(0)
+    };
+    let audio_codec = if !fn_parsed.audio_codec.trim().is_empty() {
+        fn_parsed.audio_codec.clone()
+    } else {
+        fn_parsed.audio_codecs.first().cloned().unwrap_or_default()
+    };
+
+    let val = json!({
+        "resolution": resolution,
+        "source_tier": source_tier,
+        "video_codec": video_codec,
+        "hdr_formats": hdr_formats,
+        "audio_codec": audio_codec,
+        "audio_languages": audio_languages,
+        "subtitle_languages": subtitle_languages,
+        "release_group": release_group,
+        "season": season,
+        "episode": episode,
+        "episodes": episodes,
+        "is_season_pack": is_season_pack,
+        "year": year,
+    });
+    (resolution, val)
+}
+
+async fn fetch_hexpool_search_hits(
+    state: &AppState,
+    req: &ActiveSourceSearchReq,
+    limit: usize,
+) -> (Vec<(SourceItem, String, i64)>, Vec<String>, Option<String>) {
+    let mut hits: Vec<(SourceItem, String, i64)> = Vec::new();
+    let mut seen_sha1: HashSet<String> = HashSet::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut err_opt: Option<String> = None;
+
+    let q_str = req.query.trim();
+    let want_tmdb = req.tmdb_id.unwrap_or(0);
+    let want_kind = req.kind.trim().to_ascii_lowercase();
+
+    // 1. Local SQLite published HexPool files (`hexpool_published_files`)
+    //    Use normalized title / token matching (handles dots/colons like "Dune.Part.Two" vs "Dune Part Two")
+    //    as well as exact TMDB ID matching.
+    let norm_query = normalize_title(q_str);
+    let query_tokens: Vec<String> = normalize_spaced_words(q_str)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let local_rows = state
+        .store
+        .query_hexpool_published(None, Some("enabled"), 1, 200)
+        .await
+        .map(|(rows, _)| rows)
+        .unwrap_or_default();
+    for row in local_rows {
+        if hits.len() >= limit {
+            break;
+        }
+        if want_tmdb > 0 && row.tmdb_id > 0 && row.tmdb_id != want_tmdb {
+            continue;
+        }
+        if !want_kind.is_empty()
+            && !row.media_type.trim().is_empty()
+            && !row.media_type.trim().eq_ignore_ascii_case(&want_kind)
+        {
+            continue;
+        }
+        let matches_query = (want_tmdb > 0 && row.tmdb_id == want_tmdb)
+            || norm_query.is_empty()
+            || {
+                let fn_norm = normalize_title(&row.file_name);
+                let title_norm = normalize_title(&row.tmdb_title);
+                let path_norm = normalize_title(&row.file_path);
+                fn_norm.contains(&norm_query)
+                    || title_norm.contains(&norm_query)
+                    || path_norm.contains(&norm_query)
+                    || (!query_tokens.is_empty()
+                        && query_tokens.iter().all(|tok| {
+                            let fn_words = normalize_spaced_words(&row.file_name);
+                            let title_words = normalize_spaced_words(&row.tmdb_title);
+                            fn_words.contains(tok) || title_words.contains(tok)
+                        }))
+            };
+        if !matches_query {
+            continue;
+        }
+        let sha_upper = row.sha1.trim().to_ascii_uppercase();
+        if sha_upper.is_empty() || !seen_sha1.insert(sha_upper.clone()) {
+            continue;
+        }
+        let title = if !row.file_name.trim().is_empty() {
+            row.file_name.clone()
+        } else {
+            row.tmdb_title.clone()
+        };
+        hits.push((
+            SourceItem {
+                external_id: sha_upper.clone(),
+                source_kind: "hexpool".into(),
+                provider: "hexpool".into(),
+                category: row.media_type.clone(),
+                title,
+                subtitle: row.tmdb_title.clone(),
+                tmdb_id: row.tmdb_id,
+                season: row.season as i32,
+                episode: row.episode as i32,
+                size_bytes: row.file_size,
+                ..Default::default()
+            },
+            sha_upper,
+            1,
+        ));
+    }
+
+    // 2. Remote HexPool federation gateway when pool_url & node_token are configured
+    let hp_cfg = state.config.read().hexpool.clone();
+    if hp_cfg.enabled
+        && !hp_cfg.pool_url.trim().is_empty()
+        && !hp_cfg.node_token.trim().is_empty()
+    {
+        let gw = HexPoolGatewayClient::from_config(&hp_cfg);
+        let bq = BrowseQuery {
+            q: q_str.to_owned(),
+            tmdb_id: want_tmdb,
+            media_type: want_kind,
+            online_only: true,
+            page: 1,
+            page_size: limit as i64,
+        };
+        match gw.browse_remote(&bq).await {
+            Ok(resp) => {
+                for r in resp.items {
+                    let sha_upper = r.sha1.trim().to_ascii_uppercase();
+                    if sha_upper.is_empty() || !seen_sha1.insert(sha_upper.clone()) {
+                        continue;
+                    }
+                    hits.push((
+                        SourceItem {
+                            external_id: sha_upper.clone(),
+                            source_kind: "hexpool".into(),
+                            provider: "hexpool".into(),
+                            category: r.media_type.clone(),
+                            title: if !r.file_name.trim().is_empty() {
+                                r.file_name.clone()
+                            } else {
+                                r.tmdb_title.clone()
+                            },
+                            subtitle: r.tmdb_title.clone(),
+                            tmdb_id: r.tmdb_id,
+                            season: r.season as i32,
+                            episode: r.episode as i32,
+                            size_bytes: r.file_size,
+                            ..Default::default()
+                        },
+                        sha_upper,
+                        r.online_holders_count.max(1),
+                    ));
+                }
+            }
+            Err(e) => {
+                if hits.is_empty() {
+                    err_opt = Some(e.to_string());
+                } else {
+                    warnings.push(format!("HexPool 网关查询失败（已保留本地命中）: {e}"));
+                }
+            }
+        }
+    }
+
+    (hits, warnings, err_opt)
 }
 
 async fn search_sources(
     _auth: AdminAuth,
     State(state): State<AppState>,
-    Json(req): Json<ActiveSourceSearchReq>,
+    Json(mut req): Json<ActiveSourceSearchReq>,
 ) -> Response {
+    req.query = req.query.trim().to_owned();
+    req.kind = req.kind.trim().to_ascii_lowercase();
+    if !matches!(req.kind.as_str(), "movie" | "tv") {
+        req.kind.clear();
+    }
+    let limit = req
+        .limit_per_source
+        .unwrap_or(ACTIVE_SEARCH_DEFAULT_LIMIT)
+        .clamp(1, ACTIVE_SEARCH_MAX_LIMIT);
+
     let selected: HashSet<String> = req
         .source_ids
         .iter()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+
+    let cfg = state.config_snapshot();
+    let source_order_rank: HashMap<String, usize> = cfg
+        .subscription
+        .source_order
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.trim().to_ascii_lowercase(), idx))
+        .collect();
+
     let query = SearchQuery {
-        keyword: req.query.trim().to_owned(),
+        keyword: req.query.clone(),
         tmdb_id: req.tmdb_id.filter(|&id| id > 0),
-        imdb_id: req.imdb_id.filter(|s| !s.trim().is_empty()),
-        media_type: req.kind.trim().to_owned(),
+        imdb_id: req.imdb_id.clone().filter(|s| !s.trim().is_empty()),
+        media_type: req.kind.clone(),
         season: req.season.filter(|&s| s > 0),
         episode: req.episode.filter(|&e| e > 0),
     };
 
-    let sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = state
+    let mut source_tasks: Vec<(String, String, Arc<dyn hexgate_sources::ResourceSource>)> = state
         .sources
         .iter()
         .filter(|e| selected.is_empty() || selected.contains(e.key()))
-        .map(|e| (e.key().clone(), e.value().clone()))
+        .map(|e| {
+            let id = e.key().clone();
+            let display_name = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.name.trim().to_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| id.clone());
+            (id, display_name, e.value().clone())
+        })
         .collect();
 
-    let mut items = Vec::new();
-    let mut source_stats = Vec::new();
-    for (id, src) in sources {
-        let start = std::time::Instant::now();
-        let plugin_type = src.kind();
-        match src.search_rich(&query).await {
-            Ok(resp) => {
-                let count = resp.items.len();
-                let latency_ms = start.elapsed().as_millis() as i64;
-                for it in resp.items {
-                    let is_pt = is_pt_source_or_url(plugin_type, &it.source_kind, &it.download_url);
-                    let actions = if it.source_kind == "cloud_share"
-                        || it.download_url.contains("115.com/s/")
-                        || it.download_url.contains("115cdn.com/s/")
-                        || it.download_url.contains("anxia.com/s/")
-                    {
-                        vec!["share_transfer", "share_preview", "copy_link"]
-                    } else if is_pt || it.source_kind == "pt" || it.source_kind == "torrent" {
-                        vec!["downloader_submit"]
-                    } else {
-                        vec!["cloud_offline", "downloader_submit", "copy_link"]
-                    };
-                    let fp = hexgate_sources::make_fingerprint(plugin_type, &it.download_url);
-                    let (client_dl_url, payload_token) = sanitize_client_download_url(
-                        &state,
-                        plugin_type,
-                        &it.source_kind,
-                        &it.download_url,
-                    );
-                    let safe_detail_url = strip_sensitive_query_params(&it.detail_url);
-                    items.push(json!({
-                        "fingerprint": fp,
-                        "source_instance_id": id,
-                        "source_name": id,
-                        "plugin_type": plugin_type,
-                        "source_names": [id],
-                        "external_id": it.external_id,
-                        "source_kind": it.source_kind,
-                        "provider": it.provider,
-                        "category": it.category,
-                        "title": it.title,
-                        "subtitle": it.subtitle,
-                        "detail_url": safe_detail_url,
-                        "download_url": client_dl_url,
-                        "payload_token": payload_token,
-                        "receive_code": it.receive_code,
-                        "ed2k": it.ed2k,
-                        "info_hash": it.info_hash,
-                        "tmdb_id": it.tmdb_id,
-                        "size_bytes": it.size_bytes,
-                        "seeders": it.seeders,
-                        "leechers": it.leechers,
-                        "published_at": it.published_at,
-                        "download_factor": it.download_factor,
-                        "hit_and_run": it.hit_and_run,
-                        "requires_unlock": it.requires_unlock,
-                        "unlock_cost": it.unlock_cost,
-                        "unlocked": it.unlocked,
-                        "actions": actions,
-                    }));
-                }
-                source_stats.push(json!({
-                    "source_id": id,
-                    "source_name": id,
-                    "plugin_type": plugin_type,
-                    "count": count,
-                    "latency_ms": latency_ms,
-                    "warnings": resp.warnings,
-                }));
-            }
-            Err(e) => {
-                source_stats.push(json!({
-                    "source_id": id,
-                    "source_name": id,
-                    "plugin_type": plugin_type,
-                    "count": 0,
-                    "latency_ms": start.elapsed().as_millis() as i64,
-                    "error": e.to_string(),
-                }));
-            }
-        }
+    if !source_order_rank.is_empty() && source_tasks.len() > 1 {
+        let fallback = source_order_rank.len() + 1;
+        source_tasks.sort_by_key(|(id, _, _)| {
+            source_order_rank
+                .get(&id.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(fallback)
+        });
     }
 
+    let include_hexpool = match req.include_hexpool {
+        Some(flag) => flag,
+        None => {
+            cfg.hexpool.enabled && (selected.is_empty() || selected.contains("hexpool"))
+        }
+    };
+
+    struct FanOutcome {
+        source_id: String,
+        source_name: String,
+        plugin_type: String,
+        items: Vec<(SourceItem, String, i64)>, // (item, sha1, online_holders)
+        warnings: Vec<String>,
+        error: Option<String>,
+        latency_ms: i64,
+    }
+
+    // Fan-out all source queries + optional HexPool search IN PARALLEL with per-source timeout!
+    let mut futures_vec: Vec<Pin<Box<dyn Future<Output = FanOutcome> + Send>>> =
+        Vec::with_capacity(source_tasks.len() + usize::from(include_hexpool));
+
+    for (id, display_name, src) in source_tasks {
+        let q_clone = query.clone();
+        futures_vec.push(Box::pin(async move {
+            let started = Instant::now();
+            let plugin_type = src.kind().to_owned();
+            match tokio::time::timeout(
+                ACTIVE_SEARCH_PER_SOURCE_TIMEOUT,
+                src.search_rich(&q_clone),
+            )
+            .await
+            {
+                Ok(Ok(mut resp)) => {
+                    resp.items.truncate(limit);
+                    let items = resp
+                        .items
+                        .into_iter()
+                        .map(|it| (it, String::new(), 0))
+                        .collect();
+                    FanOutcome {
+                        source_id: id,
+                        source_name: display_name,
+                        plugin_type,
+                        items,
+                        warnings: resp.warnings,
+                        error: None,
+                        latency_ms: started.elapsed().as_millis() as i64,
+                    }
+                }
+                Ok(Err(e)) => FanOutcome {
+                    source_id: id,
+                    source_name: display_name,
+                    plugin_type,
+                    items: Vec::new(),
+                    warnings: Vec::new(),
+                    error: Some(e.to_string()),
+                    latency_ms: started.elapsed().as_millis() as i64,
+                },
+                Err(_) => FanOutcome {
+                    source_id: id,
+                    source_name: display_name,
+                    plugin_type,
+                    items: Vec::new(),
+                    warnings: Vec::new(),
+                    error: Some("搜索超时 (30s)".into()),
+                    latency_ms: started.elapsed().as_millis() as i64,
+                },
+            }
+        }));
+    }
+
+    if include_hexpool {
+        let st_hp = state.clone();
+        let req_hp = req.clone();
+        futures_vec.push(Box::pin(async move {
+            let started = Instant::now();
+            match tokio::time::timeout(
+                ACTIVE_SEARCH_PER_SOURCE_TIMEOUT,
+                fetch_hexpool_search_hits(&st_hp, &req_hp, limit),
+            )
+            .await
+            {
+                Ok((items, warnings, error)) => FanOutcome {
+                    source_id: "hexpool".into(),
+                    source_name: "HexPool 协作".into(),
+                    plugin_type: "hexpool".into(),
+                    items,
+                    warnings,
+                    error,
+                    latency_ms: started.elapsed().as_millis() as i64,
+                },
+                Err(_) => FanOutcome {
+                    source_id: "hexpool".into(),
+                    source_name: "HexPool 协作".into(),
+                    plugin_type: "hexpool".into(),
+                    items: Vec::new(),
+                    warnings: Vec::new(),
+                    error: Some("HexPool 搜索超时 (30s)".into()),
+                    latency_ms: started.elapsed().as_millis() as i64,
+                },
+            }
+        }));
+    }
+
+    let outcomes = join_all(futures_vec).await;
+    let prepared_query = prepare_active_search(req.clone());
+
+    let mut merged: Vec<ActiveSearchMergedItem> = Vec::new();
+    let mut by_fp: HashMap<String, usize> = HashMap::new();
+    let mut source_stats: Vec<Value> = Vec::with_capacity(outcomes.len());
+    let mut raw_kept = 0usize;
+    let mut filtered_total = 0usize;
+
+    for out in outcomes {
+        let mut kept_for_source = 0usize;
+        let mut filtered_for_source = 0usize;
+
+        for (raw, sha1, online_holders) in out.items {
+            let kind = normalize_active_source_kind(&raw, &out.plugin_type);
+            let mut provider = raw.provider.trim().to_owned();
+            if provider.is_empty() {
+                provider = out.plugin_type.clone();
+            }
+            if kind == "cloud_share"
+                && is_115_share_source(&kind, &provider, &raw.download_url, &raw.external_id)
+            {
+                provider = "115".to_owned();
+            }
+
+            let fp = compute_active_search_fingerprint(&kind, &provider, &sha1, &raw);
+            let cand_in = CandidateIdentityInput {
+                fingerprint: fp.clone(),
+                source_kind: kind.clone(),
+                provider: provider.clone(),
+                category: raw.category.clone(),
+                title: raw.title.clone(),
+                subtitle: raw.subtitle.clone(),
+                imdb_id: raw.imdb_id.clone(),
+                douban_id: raw.douban_id.clone(),
+                tmdb_id: raw.tmdb_id,
+                season_hint: raw.season,
+                episode_hint: raw.episode,
+                size_bytes: raw.size_bytes,
+                seeders: raw.seeders,
+                download_factor: raw.download_factor,
+                hit_and_run: raw.hit_and_run,
+                files_hint: raw.files_hint.clone(),
+                download_url: raw.download_url.clone(),
+                ed2k: raw.ed2k.clone(),
+                ..Default::default()
+            };
+            let parsed_cand = parse_candidate(&cand_in);
+            let (relevant, mut rel_score) = evaluate_active_search_relevance(
+                &prepared_query,
+                &out.plugin_type,
+                &kind,
+                &raw,
+                &cand_in,
+                &parsed_cand,
+            );
+            if !relevant {
+                filtered_for_source += 1;
+                filtered_total += 1;
+                if !prepared_query.req.include_unmatched {
+                    continue;
+                }
+                rel_score = 10;
+            }
+
+            kept_for_source += 1;
+            raw_kept += 1;
+
+            let (resolution, parsed_json) = build_parsed_meta_json(&raw.title, &parsed_cand);
+            let is_pt = is_pt_source_or_url(&out.plugin_type, &kind, &raw.download_url);
+            let (client_dl_url, payload_token) = if kind == "hexpool" {
+                (String::new(), String::new())
+            } else {
+                sanitize_client_download_url(&state, &out.plugin_type, &kind, &raw.download_url)
+            };
+            let safe_detail_url = strip_sensitive_query_params(&raw.detail_url);
+
+            let actions: Vec<&'static str> = match kind.as_str() {
+                "hexpool" => vec!["hexpool_receive"],
+                "cloud_share" => {
+                    if is_115_share_source(&kind, &provider, &raw.download_url, &raw.external_id) {
+                        if raw.requires_unlock && raw.download_url.trim().is_empty() {
+                            vec!["share_transfer", "share_preview"]
+                        } else {
+                            vec!["share_transfer", "share_preview", "copy_link"]
+                        }
+                    } else {
+                        vec!["copy_link"]
+                    }
+                }
+                "ed2k" => vec!["cloud_offline", "copy_link"],
+                "magnet" => vec!["downloader_submit", "cloud_offline", "copy_link"],
+                "torrent" => {
+                    if is_pt {
+                        vec!["downloader_submit"]
+                    } else if !raw.info_hash.trim().is_empty() {
+                        vec!["downloader_submit", "cloud_offline"]
+                    } else {
+                        vec!["downloader_submit"]
+                    }
+                }
+                _ => vec!["copy_link"],
+            };
+
+            let item = ActiveSearchMergedItem {
+                fingerprint: fp.clone(),
+                source_instance_id: out.source_id.clone(),
+                source_name: out.source_name.clone(),
+                plugin_type: out.plugin_type.clone(),
+                source_names: vec![out.source_name.clone()],
+                external_id: raw.external_id.trim().to_owned(),
+                source_kind: kind,
+                provider,
+                category: raw.category.trim().to_owned(),
+                title: raw.title.trim().to_owned(),
+                subtitle: raw.subtitle.trim().to_owned(),
+                detail_url: safe_detail_url,
+                download_url: client_dl_url,
+                payload_token,
+                receive_code: raw.receive_code.trim().to_owned(),
+                sha1,
+                ed2k: raw.ed2k.trim().to_owned(),
+                info_hash: raw.info_hash.trim().to_owned(),
+                tmdb_id: raw.tmdb_id,
+                size_bytes: raw.size_bytes,
+                seeders: raw.seeders,
+                leechers: raw.leechers,
+                published_at: raw.published_at,
+                download_factor: raw.download_factor,
+                hit_and_run: raw.hit_and_run,
+                online_holders,
+                requires_unlock: raw.requires_unlock && raw.download_url.trim().is_empty(),
+                unlock_cost: if raw.requires_unlock && !raw.unlocked {
+                    raw.unlock_cost
+                } else {
+                    0
+                },
+                unlocked: raw.unlocked,
+                relevance_score: rel_score,
+                resolution,
+                parsed_json,
+                actions,
+            };
+
+            if let Some(&existing_idx) = by_fp.get(&fp) {
+                let dst = &mut merged[existing_idx];
+                if !dst.source_names.iter().any(|n| n == &item.source_name) {
+                    dst.source_names.push(item.source_name);
+                }
+                if dst.receive_code.is_empty() && !item.receive_code.is_empty() {
+                    dst.receive_code = item.receive_code;
+                }
+                if dst.size_bytes == 0 && item.size_bytes > 0 {
+                    dst.size_bytes = item.size_bytes;
+                }
+                if dst.detail_url.is_empty() && !item.detail_url.is_empty() {
+                    dst.detail_url = item.detail_url;
+                }
+                if dst.subtitle.is_empty() && !item.subtitle.is_empty() {
+                    dst.subtitle = item.subtitle;
+                }
+                if let Some(inc_s) = item.seeders {
+                    dst.seeders = Some(dst.seeders.map_or(inc_s, |cur| cur.max(inc_s)));
+                }
+                if item.published_at > dst.published_at {
+                    dst.published_at = item.published_at;
+                }
+                if item.relevance_score > dst.relevance_score {
+                    dst.relevance_score = item.relevance_score;
+                }
+                if item.online_holders > dst.online_holders {
+                    dst.online_holders = item.online_holders;
+                }
+            } else {
+                by_fp.insert(fp, merged.len());
+                merged.push(item);
+            }
+        }
+
+        source_stats.push(json!({
+            "source_id": out.source_id,
+            "source_name": out.source_name,
+            "plugin_type": out.plugin_type,
+            "count": kept_for_source,
+            "filtered_count": filtered_for_source,
+            "latency_ms": out.latency_ms,
+            "error": out.error,
+            "warnings": out.warnings,
+        }));
+    }
+
+    let has_order = !source_order_rank.is_empty();
+    let order_fallback = source_order_rank.len() + 1;
+    merged.sort_by(|a, b| {
+        let ta = active_search_relevance_tier(a.relevance_score);
+        let tb = active_search_relevance_tier(b.relevance_score);
+        ta.cmp(&tb)
+            .then_with(|| {
+                if has_order {
+                    let oa = source_order_rank
+                        .get(&a.source_instance_id.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(order_fallback);
+                    let ob = source_order_rank
+                        .get(&b.source_instance_id.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(order_fallback);
+                    oa.cmp(&ob)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| active_search_kind_rank(a).cmp(&active_search_kind_rank(b)))
+            .then_with(|| {
+                active_search_resolution_rank(&b.resolution)
+                    .cmp(&active_search_resolution_rank(&a.resolution))
+            })
+            .then_with(|| {
+                let ca = if a.requires_unlock { a.unlock_cost } else { 0 };
+                let cb = if b.requires_unlock { b.unlock_cost } else { 0 };
+                ca.cmp(&cb)
+            })
+            .then_with(|| b.seeders.unwrap_or(0).cmp(&a.seeders.unwrap_or(0)))
+            .then_with(|| b.published_at.cmp(&a.published_at))
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+    });
+
+    let deduplicated = raw_kept.saturating_sub(merged.len());
+    let items_json: Vec<Value> = merged
+        .into_iter()
+        .map(|it| {
+            json!({
+                "fingerprint": it.fingerprint,
+                "source_instance_id": it.source_instance_id,
+                "source_name": it.source_name,
+                "plugin_type": it.plugin_type,
+                "source_names": it.source_names,
+                "external_id": it.external_id,
+                "source_kind": it.source_kind,
+                "provider": it.provider,
+                "category": it.category,
+                "title": it.title,
+                "subtitle": it.subtitle,
+                "detail_url": it.detail_url,
+                "download_url": it.download_url,
+                "payload_token": it.payload_token,
+                "receive_code": it.receive_code,
+                "sha1": it.sha1,
+                "ed2k": it.ed2k,
+                "info_hash": it.info_hash,
+                "tmdb_id": it.tmdb_id,
+                "size_bytes": it.size_bytes,
+                "seeders": it.seeders,
+                "leechers": it.leechers,
+                "published_at": it.published_at,
+                "download_factor": it.download_factor,
+                "hit_and_run": it.hit_and_run,
+                "online_holders": it.online_holders,
+                "requires_unlock": it.requires_unlock,
+                "unlock_cost": it.unlock_cost,
+                "unlocked": it.unlocked,
+                "relevance_score": it.relevance_score,
+                "parsed": it.parsed_json,
+                "actions": it.actions,
+            })
+        })
+        .collect();
+
     api_ok(json!({
-        "count": items.len(),
-        "total": items.len(),
-        "deduplicated": 0,
-        "filtered_count": 0,
-        "items": items,
+        "count": items_json.len(),
+        "total": items_json.len(),
+        "deduplicated": deduplicated,
+        "filtered_count": filtered_total,
+        "items": items_json,
         "source_stats": source_stats,
     }))
 }
@@ -4659,6 +6278,10 @@ struct SharePreviewReq {
     #[serde(default)]
     receive_code: String,
     #[serde(default)]
+    source_instance_id: String,
+    #[serde(default)]
+    external_id: String,
+    #[serde(default)]
     payload_token: String,
 }
 
@@ -4667,10 +6290,42 @@ async fn preview_source_share(
     State(state): State<AppState>,
     Json(req): Json<SharePreviewReq>,
 ) -> Response {
-    let resolved_url = match redeem_download_url_token(&state, &req.share_url, &req.payload_token) {
-        Ok(u) => u,
-        Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
-    };
+    let mut resolved_url =
+        match redeem_download_url_token(&state, &req.share_url, &req.payload_token) {
+            Ok(u) => u,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+        };
+    let mut unlocked_code = String::new();
+    let mut cost_points = 0i32;
+    let mut already_unlocked = false;
+
+    if is_locked_dian115_reference(&resolved_url)
+        || (resolved_url.trim().is_empty() && is_locked_dian115_reference(&req.external_id))
+    {
+        match try_lazy_unlock_dian115(
+            &state,
+            &resolved_url,
+            &req.source_instance_id,
+            &req.external_id,
+            Some(true),
+        )
+        .await
+        {
+            Ok(Some(payload)) => {
+                resolved_url = if !payload.url.trim().is_empty() {
+                    payload.url
+                } else {
+                    payload.magnet
+                };
+                unlocked_code = payload.receive_code;
+                cost_points = payload.cost_points;
+                already_unlocked = payload.already_unlocked;
+            }
+            Ok(None) => {}
+            Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        }
+    }
+
     let share_url = resolved_url.trim();
     if share_url.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "分享链接不能为空");
@@ -4681,6 +6336,8 @@ async fn preview_source_share(
     };
     let pwd = if !req.receive_code.trim().is_empty() {
         req.receive_code.trim().to_owned()
+    } else if !unlocked_code.trim().is_empty() {
+        unlocked_code.trim().to_owned()
     } else {
         link.receive_code.clone()
     };
@@ -4723,6 +6380,8 @@ async fn preview_source_share(
                 "files": files,
                 "share_url": share_url,
                 "receive_code": pwd,
+                "cost_points": cost_points,
+                "already_unlocked": already_unlocked,
             }))
         }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -4816,7 +6475,7 @@ async fn dispatch_source_item(
     Json(req): Json<SourceDispatchReq>,
 ) -> Response {
     let cfg = state.config_snapshot();
-    let resolved_url = match redeem_download_url_token(
+    let mut resolved_url = match redeem_download_url_token(
         &state,
         &req.item.download_url,
         &req.item.payload_token,
@@ -4824,6 +6483,31 @@ async fn dispatch_source_item(
         Ok(u) => u,
         Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
     };
+    let mut unlocked_code = String::new();
+    if is_locked_dian115_reference(&resolved_url)
+        || (resolved_url.trim().is_empty() && is_locked_dian115_reference(&req.item.external_id))
+    {
+        match try_lazy_unlock_dian115(
+            &state,
+            &resolved_url,
+            &req.item.source_instance_id,
+            &req.item.external_id,
+            Some(true),
+        )
+        .await
+        {
+            Ok(Some(payload)) => {
+                resolved_url = if !payload.url.trim().is_empty() {
+                    payload.url
+                } else {
+                    payload.magnet
+                };
+                unlocked_code = payload.receive_code;
+            }
+            Ok(None) => {}
+            Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("颠影解锁失败: {e}")),
+        }
+    }
     let effective_save_path = resolve_effective_inbox_path(&cfg, &req.save_path);
 
     match req.action.trim().to_ascii_lowercase().as_str() {
@@ -4834,6 +6518,8 @@ async fn dispatch_source_item(
             };
             let pwd = if !req.item.receive_code.trim().is_empty() {
                 req.item.receive_code.trim().to_owned()
+            } else if !unlocked_code.trim().is_empty() {
+                unlocked_code.trim().to_owned()
             } else {
                 link.receive_code.clone()
             };
@@ -6066,13 +7752,131 @@ async fn resume_subscription(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct DeleteSubscriptionQuery {
+    #[serde(default)]
+    delete_torrents: bool,
+    #[serde(default)]
+    delete_files: bool,
+}
+
 async fn delete_subscription(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(q): Query<DeleteSubscriptionQuery>,
 ) -> Response {
+    let now_iso = Utc::now().to_rfc3339();
+    let mut cancelled_attempts = 0usize;
+    let mut cancelled_pipelines = 0usize;
+    let mut deleted_torrents = 0usize;
+
+    // 1. Inspect pending/active attempts & optionally remove downloader torrents
+    let attempts = state
+        .store
+        .list_subscription_attempts(id, 500)
+        .await
+        .unwrap_or_default();
+    let mut hashes_by_dl: HashMap<String, Vec<String>> = HashMap::new();
+    for mut att in attempts {
+        let is_terminal = matches!(
+            att.status.trim().to_ascii_lowercase().as_str(),
+            "completed" | "succeeded" | "failed" | "cancelled" | "superseded" | "retained"
+        );
+        if !is_terminal {
+            att.status = "cancelled".into();
+            att.failure_reason = "订阅已删除".into();
+            let _ = state.store.save_subscription_attempt(&att).await;
+            let _ = state.store.release_episode_claims_by_attempt(att.id).await;
+            cancelled_attempts += 1;
+        }
+        if q.delete_torrents
+            && !att.downloader_id.trim().is_empty()
+            && !att.info_hash.trim().is_empty()
+        {
+            hashes_by_dl
+                .entry(att.downloader_id.trim().to_owned())
+                .or_default()
+                .push(att.info_hash.trim().to_owned());
+        }
+    }
+    if q.delete_torrents {
+        for (dl_id, hashes) in hashes_by_dl {
+            if let Some(dl) = state.downloaders.get(&dl_id).map(|e| e.value().clone())
+                && dl.delete(&hashes, q.delete_files).await.is_ok()
+            {
+                deleted_torrents += hashes.len();
+            }
+        }
+    }
+
+    // 2. Cancel all non-terminal media_pipeline_jobs linked to this subscription
+    let active_jobs = state
+        .store
+        .list_active_media_pipelines_by_subscription(id)
+        .await
+        .unwrap_or_default();
+    for job in active_jobs {
+        if state
+            .store
+            .update_media_pipeline_job_state(job.id, "cancelled", "cancelled", "订阅已删除", false)
+            .await
+            .is_ok()
+        {
+            cancelled_pipelines += 1;
+        }
+        let _ = state
+            .store
+            .fail_share_transfer_snapshots_by_pipeline(job.id)
+            .await;
+    }
+    // Also catch any non-terminal pipeline jobs that weren't in `list_active_media_pipelines_by_subscription`
+    if let Ok(res) = sqlx::query(
+        "UPDATE media_pipeline_jobs
+         SET stage = 'cancelled', status = 'cancelled', error_message = '订阅已删除', updated_at = ?
+         WHERE subscription_id = ? AND status NOT IN ('succeeded', 'done', 'cancelled', 'failed')",
+    )
+    .bind(&now_iso)
+    .bind(id)
+    .execute(state.store.pool())
+    .await
+    {
+        cancelled_pipelines += res.rows_affected() as usize;
+    }
+
+    // 3. Explicitly release episode claims & per-subscription smart memory preference
+    let released_claims = state
+        .store
+        .release_episode_claims_by_subscription(id)
+        .await
+        .unwrap_or(0);
+    let _ = state
+        .store
+        .delete_user_preference("sub_smart_memory", &id.to_string())
+        .await;
+
     match state.subscription.delete_subscription(id).await {
-        Ok(n) => api_ok(json!({ "ok": true, "deleted": n })),
+        Ok(n) => {
+            state.emit_topic_event(
+                "subscriptions",
+                json!({
+                    "action": "deleted",
+                    "subscription_id": id,
+                    "cancelled_attempts": cancelled_attempts,
+                    "cancelled_pipelines": cancelled_pipelines,
+                    "released_claims": released_claims,
+                    "deleted_torrents": deleted_torrents,
+                }),
+            );
+            api_ok(json!({
+                "ok": true,
+                "deleted": n,
+                "cancelled_attempts": cancelled_attempts,
+                "cancelled_pipelines": cancelled_pipelines,
+                "released_claims": released_claims,
+                "deleted_torrents": deleted_torrents,
+            }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6743,55 +8547,481 @@ async fn ingest_subscription_candidates(
     }
 }
 
+fn parse_subscription_source_ids(raw_json: &str) -> HashSet<String> {
+    serde_json::from_str::<Vec<String>>(raw_json)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn source_allowed_for_sub(allowed: &HashSet<String>, source_id: &str) -> bool {
+    allowed.is_empty() || allowed.contains(&source_id.trim().to_ascii_lowercase())
+}
+
+fn source_item_to_candidate_row(src_id: &str, it: &SourceItem) -> hexgate_db::ResourceCandidateRow {
+    let fp = hexgate_sources::make_fingerprint(
+        if it.provider.is_empty() {
+            src_id
+        } else {
+            &it.provider
+        },
+        if !it.download_url.is_empty() {
+            &it.download_url
+        } else if !it.external_id.is_empty() {
+            &it.external_id
+        } else {
+            &it.title
+        },
+    );
+    hexgate_db::ResourceCandidateRow {
+        fingerprint: fp,
+        source_instance_id: src_id.to_owned(),
+        source_kind: if it.source_kind.is_empty() {
+            "cloud_share".into()
+        } else {
+            it.source_kind.clone()
+        },
+        provider: it.provider.clone(),
+        category: it.category.clone(),
+        external_id: it.external_id.clone(),
+        title: it.title.clone(),
+        subtitle: it.subtitle.clone(),
+        detail_url: it.detail_url.clone(),
+        download_url: it.download_url.clone(),
+        receive_code: it.receive_code.clone(),
+        ed2k: it.ed2k.clone(),
+        info_hash: it.info_hash.clone(),
+        imdb_id: it.imdb_id.clone(),
+        douban_id: it.douban_id.clone(),
+        tmdb_id: it.tmdb_id,
+        size_bytes: it.size_bytes,
+        seeders: it.seeders.map(i64::from),
+        leechers: it.leechers.map(i64::from),
+        download_factor: it.download_factor,
+        hit_and_run: it.hit_and_run,
+        requires_unlock: it.requires_unlock,
+        unlock_cost: i64::from(it.unlock_cost),
+        ..Default::default()
+    }
+}
+
 async fn get_subscription_feed_demand(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let sources: Vec<Value> = state
+    let cfg = state.config_snapshot();
+    let subs = state.store.list_subscriptions().await.unwrap_or_default();
+
+    let mut active_movies: Vec<Value> = Vec::new();
+    let mut active_tv: Vec<Value> = Vec::new();
+    let mut total_wanted_count = 0usize;
+    let mut total_active_subscriptions = 0usize;
+
+    // Per-source demand accumulators: source_id_lower -> (wanted_count, sub_ids, titles)
+    struct SourceDemandAcc {
+        wanted_count: usize,
+        sub_ids: HashSet<i64>,
+        titles: Vec<String>,
+    }
+    let all_sources: Vec<(String, String, String)> = state
         .sources
         .iter()
         .map(|e| {
+            let id = e.key().clone();
+            let name = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.name.trim().to_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| id.clone());
+            (id, name, e.value().kind().to_owned())
+        })
+        .collect();
+
+    let mut demand_by_source: HashMap<String, SourceDemandAcc> = all_sources
+        .iter()
+        .map(|(id, _, _)| {
+            (
+                id.to_ascii_lowercase(),
+                SourceDemandAcc {
+                    wanted_count: 0,
+                    sub_ids: HashSet::new(),
+                    titles: Vec::new(),
+                },
+            )
+        })
+        .collect();
+
+    for sub in subs {
+        if !sub.status.trim().eq_ignore_ascii_case("active") {
+            continue;
+        }
+        let Some(media) = state
+            .store
+            .get_media_item(sub.media_item_id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        let wanted_rows = state.store.list_wanted_items(sub.id).await.unwrap_or_default();
+        let open_wanted: Vec<_> = wanted_rows
+            .into_iter()
+            .filter(|w| w.in_scope && w.status.trim().eq_ignore_ascii_case("wanted"))
+            .collect();
+        let sub_wanted = open_wanted.len();
+        total_active_subscriptions += 1;
+        total_wanted_count += sub_wanted;
+
+        if media.kind.trim().eq_ignore_ascii_case("movie") {
+            active_movies.push(json!({
+                "subscription_id": sub.id,
+                "media_item_id": media.id,
+                "tmdb_id": media.tmdb_id,
+                "title": media.title,
+                "year": media.year,
+                "wanted_count": sub_wanted,
+            }));
+        } else {
+            let mut needed_seasons: BTreeSet<i64> = BTreeSet::new();
+            let mut needed_episodes: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+            for w in &open_wanted {
+                if w.season_number > 0 {
+                    needed_seasons.insert(w.season_number);
+                }
+                if w.episode_number > 0 {
+                    needed_episodes
+                        .entry(w.season_number)
+                        .or_default()
+                        .push(w.episode_number);
+                }
+            }
+            for eps in needed_episodes.values_mut() {
+                eps.sort_unstable();
+                eps.dedup();
+            }
+            active_tv.push(json!({
+                "subscription_id": sub.id,
+                "media_item_id": media.id,
+                "tmdb_id": media.tmdb_id,
+                "title": media.title,
+                "year": media.year,
+                "wanted_count": sub_wanted,
+                "needed_seasons": needed_seasons.into_iter().collect::<Vec<_>>(),
+                "needed_episodes": needed_episodes,
+            }));
+        }
+
+        if sub_wanted > 0 {
+            let allowed = parse_subscription_source_ids(&sub.source_ids_json);
+            for (src_id, _, _) in &all_sources {
+                if source_allowed_for_sub(&allowed, src_id)
+                    && let Some(acc) = demand_by_source.get_mut(&src_id.to_ascii_lowercase())
+                {
+                    acc.wanted_count += sub_wanted;
+                    if acc.sub_ids.insert(sub.id) && acc.titles.len() < 20 {
+                        acc.titles.push(media.title.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let sources: Vec<Value> = all_sources
+        .into_iter()
+        .map(|(id, name, plugin_type)| {
+            let acc = demand_by_source.remove(&id.to_ascii_lowercase());
+            let (wanted_count, sub_count, titles) = acc
+                .map(|a| (a.wanted_count, a.sub_ids.len(), a.titles))
+                .unwrap_or_default();
+            let has_demand = wanted_count > 0;
+            let demand_reason = if has_demand {
+                format!("{sub_count} 个活跃订阅待抓 {wanted_count} 单元")
+            } else {
+                "idle".to_owned()
+            };
             json!({
-                "source_id": e.key(),
-                "plugin_type": e.value().kind(),
-                "active": true,
-                "demand_reason": "enabled",
+                "source_id": id,
+                "source_name": name,
+                "plugin_type": plugin_type,
+                "active": has_demand,
+                "has_demand": has_demand,
+                "wanted_count": wanted_count,
+                "subscription_count": sub_count,
+                "titles": titles,
+                "demand_reason": demand_reason,
             })
         })
         .collect();
-    api_ok(json!({ "sources": sources }))
+
+    api_ok(json!({
+        "total_active_subscriptions": total_active_subscriptions,
+        "total_wanted_count": total_wanted_count,
+        "active_movies": active_movies,
+        "active_tv": active_tv,
+        "sources": sources,
+    }))
 }
 
-async fn poll_subscription_feeds(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+#[derive(Deserialize, Default)]
+struct PollFeedsQuery {
+    #[serde(default)]
+    demand_only: String,
+    #[serde(default)]
+    force: String,
+}
+
+async fn poll_sources_and_match_active_subscriptions(
+    state: &AppState,
+    sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)>,
+    demand_only: bool,
+) -> Value {
+    let subs = state.store.list_subscriptions().await.unwrap_or_default();
+    let mut active_subs: Vec<(hexgate_db::SubscriptionRow, MediaItemRow, HashSet<String>)> =
+        Vec::new();
+    for sub in subs {
+        if !sub.status.trim().eq_ignore_ascii_case("active") {
+            continue;
+        }
+        let wanted = state.store.list_wanted_items(sub.id).await.unwrap_or_default();
+        if !wanted
+            .iter()
+            .any(|w| w.in_scope && w.status.trim().eq_ignore_ascii_case("wanted"))
+        {
+            continue;
+        }
+        if let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await {
+            let allowed = parse_subscription_source_ids(&sub.source_ids_json);
+            active_subs.push((sub, media, allowed));
+        }
+    }
+
+    let filtered_sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = if demand_only {
+        sources
+            .into_iter()
+            .filter(|(id, _)| {
+                active_subs
+                    .iter()
+                    .any(|(_, _, allowed)| source_allowed_for_sub(allowed, id))
+            })
+            .collect()
+    } else {
+        sources
+    };
+
+    let futs = filtered_sources.into_iter().map(|(id, src)| async move {
+        let kind = src.kind().to_owned();
+        let res = tokio::time::timeout(Duration::from_secs(25), src.fetch_feed(0, 50)).await;
+        (id, kind, res)
+    });
+    let feed_results = join_all(futs).await;
+
+    let mut polled_sources = 0usize;
+    let mut fetched_items = 0usize;
+    let mut ingested_items = 0usize;
+    let mut candidates_by_source: Vec<(String, Vec<CandidateInput>)> = Vec::new();
+    let mut source_results: Vec<Value> = Vec::new();
+
+    for (src_id, src_kind, res) in feed_results {
+        match res {
+            Ok(Ok(resp)) => {
+                polled_sources += 1;
+                let count = resp.items.len();
+                fetched_items += count;
+                if !resp.items.is_empty() {
+                    let rows: Vec<_> = resp
+                        .items
+                        .iter()
+                        .map(|it| source_item_to_candidate_row(&src_id, it))
+                        .collect();
+                    if let Ok(saved) = state.store.upsert_resource_candidates_batch(&rows).await {
+                        ingested_items += saved.len();
+                    }
+                    let cands: Vec<CandidateInput> = resp
+                        .items
+                        .into_iter()
+                        .map(|it| it.into_candidate_input(&src_kind))
+                        .collect();
+                    candidates_by_source.push((src_id.clone(), cands));
+                }
+                source_results.push(json!({
+                    "source_id": src_id,
+                    "plugin_type": src_kind,
+                    "ok": true,
+                    "fetched": count,
+                    "warnings": resp.warnings,
+                }));
+            }
+            Ok(Err(e)) => {
+                source_results.push(json!({
+                    "source_id": src_id,
+                    "plugin_type": src_kind,
+                    "ok": false,
+                    "fetched": 0,
+                    "error": e.to_string(),
+                }));
+            }
+            Err(_) => {
+                source_results.push(json!({
+                    "source_id": src_id,
+                    "plugin_type": src_kind,
+                    "ok": false,
+                    "fetched": 0,
+                    "error": "拉取源订阅超时 (25s)",
+                }));
+            }
+        }
+    }
+
+    let pref = QualityPreference::default();
+    let mut matched_subscriptions = 0usize;
+    let mut dispatched_units = 0usize;
+    let mut dispatch_errors: Vec<String> = Vec::new();
+
+    for (sub, media, allowed) in active_subs {
+        let mut sub_cands: Vec<CandidateInput> = Vec::new();
+        for (src_id, cands) in &candidates_by_source {
+            if source_allowed_for_sub(&allowed, src_id) {
+                sub_cands.extend(cands.iter().cloned());
+            }
+        }
+        if sub_cands.is_empty() {
+            continue;
+        }
+        match execute_subscription_dispatch(state, sub.id, media.tmdb_id, &sub_cands, &pref).await {
+            Ok(outcome) => {
+                if !outcome.best_candidates.is_empty() || outcome.delivered_count > 0 {
+                    matched_subscriptions += 1;
+                }
+                dispatched_units += outcome.delivered_count;
+            }
+            Err(e) => {
+                dispatch_errors.push(format!("sub#{}: {e}", sub.id));
+            }
+        }
+    }
+
+    json!({
+        "ok": true,
+        "polled_sources": polled_sources,
+        "fetched_items": fetched_items,
+        "ingested_items": ingested_items,
+        "matched_subscriptions": matched_subscriptions,
+        "dispatched_units": dispatched_units,
+        "source_results": source_results,
+        "errors": dispatch_errors,
+    })
+}
+
+async fn poll_subscription_feeds(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<PollFeedsQuery>,
+) -> Response {
+    let demand_only = matches!(
+        q.demand_only.trim().to_ascii_lowercase().as_str(),
+        "1" | "true"
+    ) || matches!(q.force.trim().to_ascii_lowercase().as_str(), "0" | "false");
+
+    // Non-PT sources only (`poll-pt` handles PT sources / RSS feeds)
     let sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = state
         .sources
         .iter()
+        .filter(|e| !matches!(e.value().kind().to_ascii_lowercase().as_str(), "pt" | "torznab"))
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let mut fetched = 0usize;
-    let mut polled = 0usize;
-    for (_id, src) in sources {
-        if let Ok(resp) = src.fetch_feed(0, 50).await {
-            polled += 1;
-            fetched += resp.items.len();
-        }
-    }
-    api_ok(json!({ "ok": true, "polled_sources": polled, "fetched_items": fetched }))
+
+    let summary = poll_sources_and_match_active_subscriptions(&state, sources, demand_only).await;
+    state.emit_topic_event("subscriptions", json!({ "action": "feeds_polled" }));
+    api_ok(summary)
 }
 
 async fn poll_subscription_pt(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let active = state
+    let Ok(_guard) = state.pt_rss_lock.try_lock() else {
+        return api_err(StatusCode::CONFLICT, "PT 巡检正在执行中，请稍候");
+    };
+
+    let pt_sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = state
+        .sources
+        .iter()
+        .filter(|e| matches!(e.value().kind().to_ascii_lowercase().as_str(), "pt" | "torznab"))
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+
+    let mut summary = poll_sources_and_match_active_subscriptions(&state, pt_sources, false).await;
+    let active_pt_attempts = state
+        .store
+        .list_active_attempts_by_method(Some("pt_upload"))
+        .await
+        .unwrap_or_default();
+    let legacy_pt_attempts = state
         .store
         .list_active_attempts_by_method(Some("pt"))
         .await
         .unwrap_or_default();
-    api_ok(json!({ "ok": true, "checked_attempts": active.len() }))
+    let checked_attempts = active_pt_attempts.len() + legacy_pt_attempts.len();
+
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("checked_attempts".into(), json!(checked_attempts));
+    }
+    state.emit_topic_event("subscriptions", json!({ "action": "pt_polled" }));
+    api_ok(summary)
 }
 
 async fn poll_subscription_organizing(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let (jobs, _) = state
+    let cfg = state.config_snapshot();
+    let orchestrator = PostDeliveryOrchestrator::new(state.store.clone(), cfg.subscription.clone());
+    let wash_backend = crate::scheduler::ServerWashCleanupBackend {
+        state: state.clone(),
+    };
+    let report = match orchestrator
+        .poll_organizing_wanted(&wash_backend, Utc::now())
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let (pending_jobs, _) = state
         .store
-        .query_media_pipeline_jobs(Some("pending"), None, 50, 0)
+        .query_media_pipeline_jobs(Some("pending"), None, 100, 0)
         .await
         .unwrap_or_default();
-    api_ok(json!({ "ok": true, "pending_pipelines": jobs.len() }))
+    let (running_jobs, _) = state
+        .store
+        .query_media_pipeline_jobs(Some("running"), None, 100, 0)
+        .await
+        .unwrap_or_default();
+    let (queued_jobs, _) = state
+        .store
+        .query_media_pipeline_jobs(Some("queued"), None, 100, 0)
+        .await
+        .unwrap_or_default();
+
+    let active_pipelines = pending_jobs.len() + running_jobs.len() + queued_jobs.len();
+    if report.fulfilled > 0 || report.wash_deletions_enqueued > 0 || report.wash_reverted > 0 {
+        state.emit_topic_event(
+            "subscriptions",
+            json!({
+                "action": "organizing_polled",
+                "fulfilled": report.fulfilled,
+                "checked": report.checked,
+            }),
+        );
+    }
+
+    api_ok(json!({
+        "ok": true,
+        "checked": report.checked,
+        "fulfilled": report.fulfilled,
+        "wash_deletions_enqueued": report.wash_deletions_enqueued,
+        "wash_reverted": report.wash_reverted,
+        "pending_pipelines": pending_jobs.len(),
+        "active_pipelines": active_pipelines,
+        "report": report,
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -7000,13 +9230,30 @@ async fn refresh_subscription_metadata(_auth: AdminAuth, State(state): State<App
     api_ok(json!({ "refreshed": refreshed, "warning": "" }))
 }
 
-async fn search_subscription_now(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Response {
-    let Some(sub) = state.store.get_subscription(id).await.ok().flatten() else {
-        return api_err(StatusCode::NOT_FOUND, "subscription not found");
+#[derive(Deserialize, Default)]
+struct GrabSubscriptionReq {
+    #[serde(default)]
+    wanted_id: Option<i64>,
+    #[serde(default)]
+    season: Option<i32>,
+    #[serde(default)]
+    episode: Option<i32>,
+    #[serde(default)]
+    candidate_id: Option<i64>,
+    #[serde(default)]
+    source_ids: Vec<String>,
+}
+
+async fn run_targeted_subscription_grab(
+    state: &AppState,
+    sub_id: i64,
+    season_hint: Option<i32>,
+    episode_hint: Option<i32>,
+    candidate_id: Option<i64>,
+    override_source_ids: &[String],
+) -> std::result::Result<Value, (StatusCode, String)> {
+    let Some(sub) = state.store.get_subscription(sub_id).await.ok().flatten() else {
+        return Err((StatusCode::NOT_FOUND, "subscription not found".into()));
     };
     let Some(media) = state
         .store
@@ -7015,52 +9262,207 @@ async fn search_subscription_now(
         .ok()
         .flatten()
     else {
-        return api_err(StatusCode::NOT_FOUND, "media item not found");
+        return Err((StatusCode::NOT_FOUND, "media item not found".into()));
     };
 
-    let query = SearchQuery {
-        keyword: media.title.clone(),
-        tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
-        imdb_id: (!media.imdb_id.is_empty()).then(|| media.imdb_id.clone()),
-        media_type: media.kind.clone(),
-        season: None,
-        episode: None,
-    };
+    let mut candidates: Vec<CandidateInput> = Vec::new();
+    let mut queried_sources = 0usize;
 
-    let sources: Vec<Arc<dyn hexgate_sources::ResourceSource>> =
-        state.sources.iter().map(|e| e.value().clone()).collect();
-    let mut candidates = Vec::new();
-    for src in &sources {
-        if let Ok(items) = src.search(&query).await {
-            candidates.extend(items);
+    // 1. Include explicit stored candidate_id or stored resource_candidates for this TMDB ID
+    if let Some(cid) = candidate_id.filter(|&c| c > 0)
+        && let Ok(Some(row)) = sqlx::query_as::<_, hexgate_db::ResourceCandidateRow>(
+            "SELECT * FROM resource_candidates WHERE id = ? LIMIT 1",
+        )
+        .bind(cid)
+        .fetch_optional(state.store.pool())
+        .await
+    {
+        candidates.push(CandidateInput {
+            fingerprint: row.fingerprint,
+            source_kind: row.source_kind,
+            title: row.title,
+            download_url: row.download_url,
+            receive_code: row.receive_code,
+            size_bytes: row.size_bytes,
+            seeders: row.seeders.map(|s| s as i32),
+            hit_and_run: row.hit_and_run,
+            download_factor: row.download_factor,
+        });
+    }
+
+    // 2. Parallel targeted search across eligible enabled sources (unless a specific candidate_id was given)
+    if candidates.is_empty() {
+        let allowed = if !override_source_ids.is_empty() {
+            override_source_ids
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<_>>()
+        } else {
+            parse_subscription_source_ids(&sub.source_ids_json)
+        };
+
+        let query = SearchQuery {
+            keyword: media.title.clone(),
+            tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
+            imdb_id: (!media.imdb_id.is_empty()).then(|| media.imdb_id.clone()),
+            media_type: media.kind.clone(),
+            season: season_hint.filter(|&s| s > 0),
+            episode: episode_hint.filter(|&e| e > 0),
+        };
+
+        let sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = state
+            .sources
+            .iter()
+            .filter(|e| source_allowed_for_sub(&allowed, e.key()))
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        queried_sources = sources.len();
+
+        let search_futs = sources.into_iter().map(|(_id, src)| {
+            let q = query.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(25), src.search(&q))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .unwrap_or_default()
+            }
+        });
+        for found in join_all(search_futs).await {
+            candidates.extend(found);
+        }
+
+        // Also pull stored resource_candidates matching this TMDB ID if live search returned none
+        if candidates.is_empty()
+            && media.tmdb_id > 0
+            && let Ok(stored) = state
+                .store
+                .list_resource_candidates(None, None, Some(media.tmdb_id), 50)
+                .await
+        {
+            for row in stored {
+                candidates.push(CandidateInput {
+                    fingerprint: row.fingerprint,
+                    source_kind: row.source_kind,
+                    title: row.title,
+                    download_url: row.download_url,
+                    receive_code: row.receive_code,
+                    size_bytes: row.size_bytes,
+                    seeders: row.seeders.map(|s| s as i32),
+                    hit_and_run: row.hit_and_run,
+                    download_factor: row.download_factor,
+                });
+            }
         }
     }
 
     let pref = QualityPreference::default();
-    match execute_subscription_dispatch(&state, id, media.tmdb_id, &candidates, &pref).await {
-        Ok(outcome) => api_ok(json!({
-            "subscription_id": id,
+    let fetched_items = candidates.len();
+    match execute_subscription_dispatch(state, sub_id, media.tmdb_id, &candidates, &pref).await {
+        Ok(outcome) => Ok(json!({
+            "ok": true,
+            "subscription_id": sub_id,
             "title": media.title,
-            "queried_sources": sources.len(),
-            "fetched_items": candidates.len(),
+            "queried_sources": queried_sources,
+            "fetched_items": fetched_items,
             "matched_items": outcome.best_candidates.len(),
             "dispatched_units": outcome.delivered_count,
+            "delivered_count": outcome.delivered_count,
+            "failed_count": outcome.failed_count,
             "outcome": outcome,
         })),
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
     }
+}
+
+async fn search_subscription_now(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match run_targeted_subscription_grab(&state, id, None, None, None, &[]).await {
+        Ok(val) => api_ok(val),
+        Err((st, msg)) => api_err(st, msg),
+    }
+}
+
+async fn grab_subscription_now(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> Response {
+    let req: GrabSubscriptionReq = if body.is_empty() {
+        GrabSubscriptionReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("无效请求体: {e}")),
+        }
+    };
+
+    let mut season_hint = req.season;
+    let mut episode_hint = req.episode;
+    if let Some(wid) = req.wanted_id.filter(|&w| w > 0)
+        && let Ok(Some(w)) = state.store.get_wanted_item(wid).await
+        && w.subscription_id == id
+    {
+        if season_hint.is_none() && w.season_number > 0 {
+            season_hint = Some(w.season_number as i32);
+        }
+        if episode_hint.is_none() && w.episode_number > 0 {
+            episode_hint = Some(w.episode_number as i32);
+        }
+        let _ = sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'wanted', updated_at = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(wid)
+        .execute(state.store.pool())
+        .await;
+    }
+
+    match run_targeted_subscription_grab(
+        &state,
+        id,
+        season_hint,
+        episode_hint,
+        req.candidate_id,
+        &req.source_ids,
+    )
+    .await
+    {
+        Ok(val) => api_ok(val),
+        Err((st, msg)) => api_err(st, msg),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct GrabWantedReq {
+    #[serde(default)]
+    candidate_id: Option<i64>,
 }
 
 async fn grab_wanted_now(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path((sub_id, wanted_id)): Path<(i64, i64)>,
+    body: Bytes,
 ) -> Response {
+    let req: GrabWantedReq = if body.is_empty() {
+        GrabWantedReq::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
     let Some(wanted) = state.store.get_wanted_item(wanted_id).await.ok().flatten() else {
         return api_err(StatusCode::NOT_FOUND, "wanted item not found");
     };
     if wanted.subscription_id != sub_id {
-        return api_err(StatusCode::BAD_REQUEST, "wanted item does not belong to subscription");
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "wanted item does not belong to subscription",
+        );
     }
     let _ = sqlx::query(
         "UPDATE subscription_wanted_items SET status = 'wanted', updated_at = ? WHERE id = ?",
@@ -7069,12 +9471,28 @@ async fn grab_wanted_now(
     .bind(wanted_id)
     .execute(state.store.pool())
     .await;
-    api_ok(json!({
-        "ok": true,
-        "subscription_id": sub_id,
-        "wanted_id": wanted_id,
-        "message": "已加入抓取队列",
-    }))
+
+    let season_hint = (wanted.season_number > 0).then_some(wanted.season_number as i32);
+    let episode_hint = (wanted.episode_number > 0).then_some(wanted.episode_number as i32);
+    match run_targeted_subscription_grab(
+        &state,
+        sub_id,
+        season_hint,
+        episode_hint,
+        req.candidate_id,
+        &[],
+    )
+    .await
+    {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("wanted_id".into(), json!(wanted_id));
+                obj.insert("message".into(), json!("已执行即时抓源与分发"));
+            }
+            api_ok(val)
+        }
+        Err((st, msg)) => api_err(st, msg),
+    }
 }
 
 async fn reselect_wanted_now(
@@ -7382,7 +9800,48 @@ pub(crate) async fn execute_subscription_dispatch(
                 continue;
             }
         };
-        let url = redeemed_url.trim();
+
+        // Lazy-unlock locked `dian115:` / MADREEL candidates before inspecting & dispatching (Audit 9.7)
+        let (effective_url, unlocked_receive_code) =
+            if is_locked_dian115_reference(&redeemed_url) {
+                match try_lazy_unlock_dian115(state, &redeemed_url, "", "", None).await {
+                    Ok(Some(payload)) => {
+                        let real = if !payload.url.trim().is_empty() {
+                            payload.url
+                        } else {
+                            payload.magnet
+                        };
+                        if real.trim().is_empty() {
+                            planned.push((
+                                decision,
+                                scored,
+                                PlannedDelivery::ImmediateErr {
+                                    method: "dian115_unlock".into(),
+                                    err: "颠影资源解锁成功但未返回有效链接".into(),
+                                },
+                            ));
+                            continue;
+                        }
+                        (real, payload.receive_code)
+                    }
+                    Ok(None) => (redeemed_url, String::new()),
+                    Err(e) => {
+                        planned.push((
+                            decision,
+                            scored,
+                            PlannedDelivery::ImmediateErr {
+                                method: "dian115_unlock".into(),
+                                err: format!("颠影资源解锁失败: {e}"),
+                            },
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                (redeemed_url, String::new())
+            };
+
+        let url = effective_url.trim();
         let inspected = inspect_resource_links(url);
         let share_link = inspected.iter().find(|l| l.kind == "115_share");
 
@@ -7390,6 +9849,8 @@ pub(crate) async fn execute_subscription_dispatch(
             needs_dir_id = true;
             let pwd = if !link.receive_code.is_empty() {
                 link.receive_code.clone()
+            } else if !unlocked_receive_code.trim().is_empty() {
+                unlocked_receive_code.trim().to_owned()
             } else {
                 scored.input.receive_code.trim().to_owned()
             };
@@ -8954,5 +11415,575 @@ mod tests {
         .await;
         assert_eq!(st_w, StatusCode::OK, "wres={wres}");
         assert_eq!(wres["ok"], true);
+    }
+
+    struct MockFeedAndSearchSource {
+        id: String,
+        kind: String,
+        delay_ms: u64,
+        items: Vec<SourceItem>,
+    }
+
+    #[async_trait]
+    impl ResourceSource for MockFeedAndSearchSource {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> &str {
+            &self.kind
+        }
+        async fn search(&self, _query: &SearchQuery) -> HexResult<Vec<CandidateInput>> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            Ok(self
+                .items
+                .iter()
+                .cloned()
+                .map(|it| it.into_candidate_input(&self.kind))
+                .collect())
+        }
+        async fn search_rich(&self, _query: &SearchQuery) -> HexResult<SourceItemsResponse> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            Ok(SourceItemsResponse {
+                items: self.items.clone(),
+                warnings: Vec::new(),
+            })
+        }
+        async fn fetch_feed(
+            &self,
+            _since_unix: i64,
+            _limit: usize,
+        ) -> HexResult<SourceItemsResponse> {
+            Ok(SourceItemsResponse {
+                items: self.items.clone(),
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    struct MockDeletingDownloader {
+        id: String,
+        deleted_hashes: StdMutex<Vec<(Vec<String>, bool)>>,
+    }
+
+    #[async_trait]
+    impl hexgate_sources::DownloaderClient for MockDeletingDownloader {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> &str {
+            "qbittorrent"
+        }
+        async fn list_tasks(&self) -> HexResult<Vec<hexgate_sources::DownloaderTask>> {
+            Ok(Vec::new())
+        }
+        async fn add_url(
+            &self,
+            _url: &str,
+            _save_path: Option<&str>,
+            _category: Option<&str>,
+        ) -> HexResult<()> {
+            Ok(())
+        }
+        async fn pause(&self, _hashes: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn resume(&self, _hashes: &[String]) -> HexResult<()> {
+            Ok(())
+        }
+        async fn delete(&self, hashes: &[String], delete_files: bool) -> HexResult<()> {
+            self.deleted_hashes
+                .lock()
+                .unwrap()
+                .push((hashes.to_vec(), delete_files));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_source_search_merges_hexpool_dedups_parses_tags_and_redacts_pt_passkey() {
+        let (_dir, state, app, tok) = setup().await;
+        state.config.write().hexpool.enabled = true;
+
+        // Seed a local HexPool published file matching "Dune"
+        state
+            .store
+            .upsert_hexpool_published_file(&hexgate_db::HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115".into(),
+                sha1: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
+                file_size: 8_000_000_000,
+                file_name: "Dune.Part.Two.2024.2160p.WEB-DL.DV.HEVC-HDS.mkv".into(),
+                file_path: "/Movies/Dune.Part.Two.2024.2160p.WEB-DL.DV.HEVC-HDS.mkv".into(),
+                pick_code: "pc_dune_hp".into(),
+                media_type: "movie".into(),
+                tmdb_id: 693134,
+                tmdb_title: "Dune: Part Two".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "2160p".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "strm".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let shared_115 = "https://115cdn.com/s/sw_dup_99?password=abcd";
+        state.sources.insert(
+            "pansou-1".into(),
+            Arc::new(MockFeedAndSearchSource {
+                id: "pansou-1".into(),
+                kind: "pansou".into(),
+                delay_ms: 80,
+                items: vec![
+                    SourceItem {
+                        external_id: "ps-1".into(),
+                        source_kind: "cloud_share".into(),
+                        provider: "115".into(),
+                        title: "Dune.Part.Two.2024.2160p.WEB-DL.HDR10.H265-Framestor.mkv".into(),
+                        download_url: shared_115.into(),
+                        receive_code: "abcd".into(),
+                        size_bytes: 9_000_000_000,
+                        ..Default::default()
+                    },
+                    SourceItem {
+                        external_id: "ps-unrelated".into(),
+                        source_kind: "cloud_share".into(),
+                        provider: "115".into(),
+                        title: "Completely.Unrelated.Documentary.2019.1080p.mkv".into(),
+                        download_url: "https://115cdn.com/s/sw_noise?password=1111".into(),
+                        ..Default::default()
+                    },
+                ],
+            }),
+        );
+        state.sources.insert(
+            "tg-1".into(),
+            Arc::new(MockFeedAndSearchSource {
+                id: "tg-1".into(),
+                kind: "tg".into(),
+                delay_ms: 80,
+                items: vec![SourceItem {
+                    external_id: "tg-dup".into(),
+                    source_kind: "cloud_share".into(),
+                    provider: "115".into(),
+                    title: "Dune.Part.Two.2024.2160p.WEB-DL.HDR10.H265-Framestor.mkv".into(),
+                    download_url: shared_115.into(),
+                    receive_code: "abcd".into(),
+                    ..Default::default()
+                }],
+            }),
+        );
+        state.sources.insert("pt-1".into(), Arc::new(MockPtSource));
+
+        let started = Instant::now();
+        let (st, res) = call_api(
+            &app,
+            "POST",
+            "/api/sources/search",
+            &tok,
+            Some(json!({
+                "query": "Dune Part Two",
+                "year": 2024,
+                "kind": "movie"
+            })),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(st, StatusCode::OK, "res={res}");
+        // Two 80ms sources executed in parallel must finish well below 155ms (sequential would be >= 160ms)
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "parallel search took too long: {elapsed:?}"
+        );
+
+        // PT passkey strictly redacted
+        let raw_text = res.to_string();
+        assert!(!raw_text.contains("SUPERSECRET"));
+        assert!(!raw_text.contains("DETAILSECRET"));
+        assert!(!raw_text.contains("passkey="));
+
+        // Noise item filtered out, duplicate 115 share merged across pansou-1 & tg-1
+        assert_eq!(res["filtered_count"], 1, "unrelated item must be filtered");
+        assert_eq!(res["deduplicated"], 1, "duplicate 115 share must merge");
+
+        let items = res["items"].as_array().unwrap();
+        // Expect 3 merged items: HexPool hit + deduped 115 share + PT hit
+        assert_eq!(items.len(), 3, "items={items:?}");
+        // HexPool ranks first
+        assert_eq!(items[0]["source_kind"], "hexpool");
+        assert_eq!(items[0]["parsed"]["resolution"], "2160p");
+        assert!(items[0]["parsed"]["video_codec"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_uppercase()
+            .contains("HEVC")
+            || items[0]["parsed"]["video_codec"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_uppercase()
+                .contains("265"));
+
+        let share_item = items
+            .iter()
+            .find(|i| i["source_kind"] == "cloud_share")
+            .unwrap();
+        assert_eq!(share_item["source_names"].as_array().unwrap().len(), 2);
+        assert_eq!(share_item["parsed"]["resolution"], "2160p");
+        assert!(!share_item["parsed"]["release_group"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscription_feed_demand_poll_feeds_grab_now_and_delete_cleanup() {
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(MockShareDriver::new(false));
+        state.drivers.register("115", drv);
+
+        let dl = Arc::new(MockDeletingDownloader {
+            id: "qb-main".into(),
+            deleted_hashes: StdMutex::new(Vec::new()),
+        });
+        state.downloaders.insert("qb-main".into(), dl.clone());
+
+        // Add an active non-PT feed/search source
+        state.sources.insert(
+            "pansou-feed".into(),
+            Arc::new(MockFeedAndSearchSource {
+                id: "pansou-feed".into(),
+                kind: "pansou".into(),
+                delay_ms: 0,
+                items: vec![SourceItem {
+                    external_id: "sev-s01e01".into(),
+                    source_kind: "cloud_share".into(),
+                    provider: "115".into(),
+                    title: "Severance.S01E01.2160p.WEB-DL.HEVC.mkv".into(),
+                    download_url: "https://115cdn.com/s/sw_sev_e01?password=abcd".into(),
+                    receive_code: "abcd".into(),
+                    size_bytes: 3_000_000_000,
+                    ..Default::default()
+                }],
+            }),
+        );
+
+        // Create TV subscription with 2 wanted episodes (S01E01, S01E02)
+        let (st_c, created) = call_api(
+            &app,
+            "POST",
+            "/api/subscriptions",
+            &tok,
+            Some(json!({
+                "media": {
+                    "id": 0,
+                    "kind": "tv",
+                    "tmdb_id": 95396,
+                    "imdb_id": "",
+                    "douban_id": "",
+                    "title": "Severance",
+                    "original_title": "Severance",
+                    "year": 2022,
+                    "status": "Returning Series",
+                    "release_date": "2022-02-18",
+                    "poster_path": "",
+                    "backdrop_path": "",
+                    "created_at": "",
+                    "updated_at": ""
+                },
+                "seasons_episodes": [[1, 2]],
+                "target_storage_id": "115"
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK, "created={created}");
+        let sub_id = created["id"].as_i64().unwrap();
+
+        // 1. GET /api/subscriptions/feed-demand computes real active demand
+        let (st_dem, dem) = call_api(
+            &app,
+            "GET",
+            "/api/subscriptions/feed-demand",
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_dem, StatusCode::OK, "dem={dem}");
+        assert_eq!(dem["total_active_subscriptions"], 1);
+        assert_eq!(dem["total_wanted_count"], 2);
+        assert_eq!(dem["active_tv"][0]["title"], "Severance");
+        assert_eq!(dem["active_tv"][0]["needed_seasons"], json!([1]));
+        assert_eq!(dem["sources"][0]["has_demand"], true);
+        assert_eq!(dem["sources"][0]["wanted_count"], 2);
+
+        // 2. POST /api/subscriptions/poll-feeds polls non-PT source & dispatches S01E01
+        let (st_pf, pf) = call_api(
+            &app,
+            "POST",
+            "/api/subscriptions/poll-feeds",
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_pf, StatusCode::OK, "pf={pf}");
+        assert_eq!(pf["polled_sources"], 1);
+        assert_eq!(pf["fetched_items"], 1);
+        assert_eq!(pf["matched_subscriptions"], 1);
+        assert_eq!(pf["dispatched_units"], 1);
+
+        // 3. POST /api/subscriptions/{id}/grab-now grabs S01E02 immediately
+        state.sources.insert(
+            "pansou-feed".into(),
+            Arc::new(MockFeedAndSearchSource {
+                id: "pansou-feed".into(),
+                kind: "pansou".into(),
+                delay_ms: 0,
+                items: vec![SourceItem {
+                    external_id: "sev-s01e02".into(),
+                    source_kind: "cloud_share".into(),
+                    provider: "115".into(),
+                    title: "Severance.S01E02.2160p.WEB-DL.HEVC.mkv".into(),
+                    download_url: "https://115cdn.com/s/sw_sev_e02?password=wxyz".into(),
+                    receive_code: "wxyz".into(),
+                    size_bytes: 3_000_000_000,
+                    ..Default::default()
+                }],
+            }),
+        );
+        let (st_grab, grab) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/grab-now"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_grab, StatusCode::OK, "grab={grab}");
+        assert_eq!(grab["dispatched_units"], 1);
+
+        // Seed an active PT attempt + non-terminal pipeline job to verify DELETE cleanup
+        state
+            .store
+            .create_subscription_attempt(&hexgate_db::SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                downloader_id: "qb-main".into(),
+                info_hash: "deadbeef1234567890".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let pipe_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: "sub-del-test".into(),
+                identity_mode: "locked".into(),
+                origin: "subscription".into(),
+                subscription_id: sub_id,
+                media_request_id: 0,
+                media_type: "tv".into(),
+                tmdb_id: 95396,
+                canonical_title: "Severance".into(),
+                original_title: "Severance".into(),
+                media_year: 2022,
+                season_number: Some(1),
+                start_episode_number: 1,
+                total_episode_count: 2,
+                organizer_task_index: 0,
+                strm_task_indexes_json: "[]".into(),
+                auto_organize: true,
+                auto_generate_strm: true,
+                overwrite_existing: false,
+                snapshot_id: 0,
+                stage: "organize".into(),
+                status: "pending".into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // 4. DELETE /api/subscriptions/{id}?delete_torrents=true cleans attempts, pipelines, claims & torrents
+        let (st_del, del) = call_api(
+            &app,
+            "DELETE",
+            &format!("/api/subscriptions/{sub_id}?delete_torrents=true"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK, "del={del}");
+        assert_eq!(del["deleted"], 1);
+        assert!(del["cancelled_attempts"].as_u64().unwrap() >= 1);
+        assert!(del["cancelled_pipelines"].as_u64().unwrap() >= 1);
+        assert_eq!(del["deleted_torrents"], 1);
+
+        let job_after = state
+            .store
+            .get_media_pipeline_job(pipe_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_after.status, "cancelled");
+        assert_eq!(dl.deleted_hashes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn organizer_approve_as_is_and_batch_review_handle_needs_review_records() {
+        let (dir, state, app, tok) = setup().await;
+        let movies = dir.path().join("movies");
+        let dest = dir.path().join("library");
+        std::fs::create_dir_all(&movies).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let file_a = movies.join("Dune.2021.1080p.mkv");
+        let file_b = movies.join("Inception.2010.1080p.mkv");
+        let file_c = movies.join("Noise.Sample.2020.mkv");
+        std::fs::write(&file_a, vec![0u8; 64]).unwrap();
+        std::fs::write(&file_b, vec![0u8; 64]).unwrap();
+        std::fs::write(&file_c, vec![0u8; 64]).unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.tasks = vec![OrganizerTaskConfig {
+                name: "local-review".into(),
+                enabled: true,
+                task_type: "local".into(),
+                local_mode: "move".into(),
+                source_path: movies.to_string_lossy().into_owned(),
+                movie_dest_path: dest.to_string_lossy().into_owned(),
+                tv_dest_path: dest.to_string_lossy().into_owned(),
+                ..Default::default()
+            }];
+        }
+
+        let mk_rec = |name: &str, path: &StdPath, tmdb_id: i64, title: &str, year: i64| {
+            OrganizerRecordRow {
+                id: 0,
+                pipeline_job_id: 0,
+                task_index: 0,
+                task_name: "local-review".into(),
+                media_type: "movie".into(),
+                status: "needs_review".into(),
+                original_name: name.into(),
+                original_path: path.to_string_lossy().into_owned(),
+                current_path: path.to_string_lossy().into_owned(),
+                remote_file_id: String::new(),
+                pick_code: String::new(),
+                sha1: String::new(),
+                file_size: 64,
+                target_name: String::new(),
+                target_path: String::new(),
+                tmdb_id,
+                tmdb_title: title.into(),
+                tmdb_year: year,
+                season: 0,
+                episode: 0,
+                quality: String::new(),
+                source: String::new(),
+                video_codec: String::new(),
+                message: "low confidence".into(),
+                manual_override: false,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        };
+
+        let id_a = state
+            .store
+            .insert_organizer_record(&mk_rec("Dune.2021.1080p.mkv", &file_a, 438631, "Dune", 2021))
+            .await
+            .unwrap();
+        let id_b = state
+            .store
+            .insert_organizer_record(&mk_rec(
+                "Inception.2010.1080p.mkv",
+                &file_b,
+                27205,
+                "Inception",
+                2010,
+            ))
+            .await
+            .unwrap();
+        let id_c = state
+            .store
+            .insert_organizer_record(&mk_rec("Noise.Sample.2020.mkv", &file_c, 0, "", 0))
+            .await
+            .unwrap();
+
+        // 1. One-click approve as-is on record A
+        let (st_app, app_res) = call_api(
+            &app,
+            "POST",
+            &format!("/api/organizer/records/{id_a}/approve"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_app, StatusCode::OK, "app_res={app_res}");
+        assert_eq!(app_res["approved"], true);
+        let moved_a = app_res["target_path"].as_str().unwrap();
+        assert!(StdPath::new(moved_a).exists());
+        assert!(!file_a.exists());
+
+        // 2. Batch review: approve record B
+        let (st_ba, ba_res) = call_api(
+            &app,
+            "POST",
+            "/api/organizer/records/batch-review",
+            &tok,
+            Some(json!({
+                "record_ids": [id_b],
+                "action": "approve"
+            })),
+        )
+        .await;
+        assert_eq!(st_ba, StatusCode::OK, "ba_res={ba_res}");
+        assert_eq!(ba_res["succeeded"], 1);
+        assert_eq!(ba_res["failed"], 0);
+        assert!(!file_b.exists());
+
+        // 3. Batch review: dismiss record C
+        let (st_bd, bd_res) = call_api(
+            &app,
+            "POST",
+            "/api/organizer/records/batch-review",
+            &tok,
+            Some(json!({
+                "record_ids": [id_c],
+                "action": "dismiss",
+                "reason": "样片无需整理"
+            })),
+        )
+        .await;
+        assert_eq!(st_bd, StatusCode::OK, "bd_res={bd_res}");
+        assert_eq!(bd_res["succeeded"], 1);
+        let rec_c = state.store.get_organizer_record(id_c).await.unwrap().unwrap();
+        assert_eq!(rec_c.status, "skipped");
+        assert_eq!(rec_c.message, "样片无需整理");
+    }
+
+    #[test]
+    fn dian115_reference_detection_matches_canonical_and_madreel_links() {
+        assert!(is_locked_dian115_reference("dian115:5566:7788"));
+        assert!(is_locked_dian115_reference("https://m.dian115.com/s/12345"));
+        assert!(is_locked_dian115_reference("https://dian115.com/r/abcXYZ"));
+        assert!(is_locked_dian115_reference("https://madreel.example.com/resource/999"));
+        assert!(!is_locked_dian115_reference("https://115cdn.com/s/sw12345?password=abcd"));
+        assert!(!is_locked_dian115_reference("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     }
 }

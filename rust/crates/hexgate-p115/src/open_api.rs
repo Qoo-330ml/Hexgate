@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::debug::{Debug115Event, is_debug_115_enabled, record_debug_115_event};
+
 pub const DEFAULT_OPEN_CLIENT_ID: &str = "100195135";
 pub const OPEN_API_BASE: &str = "https://proapi.115.com";
 pub const OPEN_PASSPORT_BASE: &str = "https://passportapi.115.com";
@@ -66,6 +68,76 @@ pub struct OpenTokenBundle {
     pub expires_in: i64,
 }
 
+/// Snapshot emitted to `Open115TokenRefreshHook` whenever OAuth2 token refresh succeeds
+/// so callers (e.g. `hexgate-server`) persist rotated tokens back to `config.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Open115TokenSnapshot {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: i64,
+}
+
+/// Callback invoked whenever `Open115Client::refresh_access_token` rotates tokens.
+pub type Open115TokenRefreshHook = Arc<dyn Fn(&Open115TokenSnapshot) + Send + Sync>;
+
+/// Typed QR status poll response matching Go `p115open` status endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Open115QrStatus {
+    pub status_code: i32,
+    /// `"waiting"` | `"scanned"` | `"confirmed"` | `"expired"` | `"canceled"`
+    pub status: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub raw: Value,
+}
+
+/// Typed QR device-code exchange response matching Go `account115open.go` (`open115QRCodeStatus` / `open115QRCodeResult`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Open115QrResult {
+    /// `"success"` | `"pending"` | `"expired"` | `"canceled"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_in: i64,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub open_id: String,
+}
+
+/// Full 115 Open Platform account profile matching Go `account115open.go` (`openAccountInfoData`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Open115AccountInfo {
+    pub user_id: String,
+    pub user_name: String,
+    #[serde(default)]
+    pub face: String,
+    #[serde(default)]
+    pub level_name: String,
+    #[serde(default)]
+    pub expire: i64,
+    pub total_size: u64,
+    pub used_size: u64,
+    pub free_size: u64,
+    pub token_refreshed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_in: i64,
+    #[serde(default)]
+    pub token_obtained_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 struct TokenState {
     access_token: String,
@@ -73,6 +145,7 @@ struct TokenState {
     expires_in: i64,
     obtained_at: i64,
     last_refresh_at: Option<Instant>,
+    token_refreshed: bool,
 }
 
 /// Generate a 64-byte URL-safe base64 PKCE `code_verifier` matching Go `p115open`.
@@ -103,11 +176,13 @@ pub fn is_open_token_expired_code(code: i64) -> bool {
 pub struct Open115Client {
     http: reqwest::Client,
     client_id: String,
+    account_name: String,
     api_base: String,
     auth_base: String,
     qrcode_base: String,
     tokens: Arc<RwLock<TokenState>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    token_refresh_hook: Arc<RwLock<Option<Open115TokenRefreshHook>>>,
 }
 
 impl Open115Client {
@@ -119,6 +194,7 @@ impl Open115Client {
         Ok(Self {
             http,
             client_id: DEFAULT_OPEN_CLIENT_ID.to_owned(),
+            account_name: String::new(),
             api_base: OPEN_API_BASE.to_owned(),
             auth_base: OPEN_PASSPORT_BASE.to_owned(),
             qrcode_base: OPEN_QRCODE_BASE.to_owned(),
@@ -128,9 +204,89 @@ impl Open115Client {
                 expires_in: 0,
                 obtained_at: 0,
                 last_refresh_at: None,
+                token_refreshed: false,
             })),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            token_refresh_hook: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn with_account_name(mut self, account_name: impl Into<String>) -> Self {
+        self.account_name = account_name.into().trim().to_owned();
+        self
+    }
+
+    pub fn with_expiry(self, expires_in: i64, token_obtained_at: i64) -> Self {
+        {
+            let mut t = self.tokens.write();
+            if expires_in > 0 {
+                t.expires_in = expires_in;
+            }
+            if token_obtained_at > 0 {
+                t.obtained_at = token_obtained_at;
+            }
+        }
+        self
+    }
+
+    /// Register a callback invoked whenever OAuth2 token refresh succeeds (builder form).
+    pub fn with_token_refresh_hook(self, hook: Open115TokenRefreshHook) -> Self {
+        *self.token_refresh_hook.write() = Some(hook);
+        self
+    }
+
+    /// Set or clear the callback invoked whenever OAuth2 token refresh succeeds.
+    pub fn set_token_refresh_hook(&self, hook: Option<Open115TokenRefreshHook>) {
+        *self.token_refresh_hook.write() = hook;
+    }
+
+    pub fn token_snapshot(&self) -> Open115TokenSnapshot {
+        let t = self.tokens.read();
+        let expires_at = if t.obtained_at > 0 && t.expires_in > 0 {
+            t.obtained_at.saturating_add(t.expires_in)
+        } else {
+            0
+        };
+        Open115TokenSnapshot {
+            access_token: t.access_token.clone(),
+            refresh_token: t.refresh_token.clone(),
+            expires_at,
+        }
+    }
+
+    pub fn token_refreshed(&self) -> bool {
+        self.tokens.read().token_refreshed
+    }
+
+    fn debug_account_label(&self) -> &str {
+        if !self.account_name.is_empty() {
+            &self.account_name
+        } else {
+            &self.client_id
+        }
+    }
+
+    fn trace_open_http(
+        &self,
+        method: &str,
+        endpoint: &str,
+        status: u16,
+        started: Instant,
+        ok: bool,
+        detail: impl Into<String>,
+    ) {
+        if is_debug_115_enabled() {
+            record_debug_115_event(Debug115Event::new(
+                "open_api",
+                self.debug_account_label(),
+                method,
+                endpoint,
+                status,
+                started.elapsed().as_millis() as u64,
+                ok,
+                detail,
+            ));
+        }
     }
 
     pub fn with_client_id(mut self, client_id: impl Into<String>) -> Self {
@@ -178,6 +334,7 @@ impl Open115Client {
         let verifier = generate_code_verifier();
         let challenge = derive_code_challenge(&verifier);
         let url = format!("{}/open/authDeviceCode", self.auth_base);
+        let started = Instant::now();
         let resp = self
             .http
             .post(&url)
@@ -189,14 +346,26 @@ impl Open115Client {
             ])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(|e| {
+                self.trace_open_http("POST", "/open/authDeviceCode", 0, started, false, e.to_string());
+                HexError::Network(e.to_string())
+            })?;
         let status = resp.status().as_u16();
         let body = resp
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
         let json = parse_open_json(status, &body)?;
-        check_open_ok(&json)?;
+        let res = check_open_ok(&json);
+        self.trace_open_http(
+            "POST",
+            "/open/authDeviceCode",
+            status,
+            started,
+            res.is_ok(),
+            if let Err(ref e) = res { e.to_string() } else { "ok".into() },
+        );
+        res?;
         let data = json.get("data").unwrap_or(&json);
         Ok(OpenDeviceCodeSession {
             uid: json_str(data.get("uid")),
@@ -216,19 +385,68 @@ impl Open115Client {
             time,
             urlencoding::encode(sign),
         );
+        let started = Instant::now();
         let resp = self
             .http
             .get(&url)
             .header(USER_AGENT, DEFAULT_OPEN_UA)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(|e| {
+                self.trace_open_http("GET", "/get/status/{uid}", 0, started, false, e.to_string());
+                HexError::Network(e.to_string())
+            })?;
         let status = resp.status().as_u16();
         let body = resp
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        parse_open_json(status, &body)
+        let parsed = parse_open_json(status, &body);
+        self.trace_open_http(
+            "GET",
+            "/get/status/{uid}",
+            status,
+            started,
+            parsed.is_ok(),
+            match &parsed {
+                Ok(_) => "ok".into(),
+                Err(e) => e.to_string(),
+            },
+        );
+        parsed
+    }
+
+    /// Typed QR scan status poll helper matching Go `p115open` status codes.
+    pub async fn poll_qrcode_status(
+        &self,
+        uid: &str,
+        time: i64,
+        sign: &str,
+    ) -> Result<Open115QrStatus> {
+        let json = self.qrcode_status(uid, time, sign).await?;
+        let data = json.get("data").unwrap_or(&json);
+        let status_code = data
+            .get("status")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0) as i32;
+        let status_label = match status_code {
+            1 => "scanned",
+            2 => "confirmed",
+            -1 => "expired",
+            -2 => "canceled",
+            _ => "waiting",
+        };
+        let message = json_str(
+            data.get("msg")
+                .or_else(|| json.get("message"))
+                .or_else(|| json.get("msg")),
+        );
+        Ok(Open115QrStatus {
+            status_code,
+            status: status_label.to_owned(),
+            message,
+            raw: json,
+        })
     }
 
     /// Exchange confirmed device code + PKCE `code_verifier` for OAuth2 tokens (`POST /open/deviceCodeToToken`).
@@ -237,7 +455,32 @@ impl Open115Client {
         uid: &str,
         code_verifier: &str,
     ) -> Result<OpenTokenBundle> {
+        let res = self.qrcode_result(uid, code_verifier).await?;
+        if res.status != "success" || res.access_token.is_empty() {
+            let msg = if res.message.is_empty() {
+                "115 open deviceCodeToToken returned empty access_token".to_owned()
+            } else {
+                res.message
+            };
+            return Err(HexError::Auth(msg));
+        }
+        Ok(OpenTokenBundle {
+            access_token: res.access_token,
+            refresh_token: res.refresh_token,
+            expires_in: res.expires_in,
+        })
+    }
+
+    /// Poll/redeem QR device-code login result (`POST /open/deviceCodeToToken`) matching Go
+    /// `account115open.go` (`open115QRCodeStatus` & `open115QRCodeResult`), returning structured
+    /// `status: "success" | "pending" | "expired" | "canceled"` + `access_token`/`refresh_token`/`expires_in`/`open_id`.
+    pub async fn qrcode_result(
+        &self,
+        uid: &str,
+        code_verifier: &str,
+    ) -> Result<Open115QrResult> {
         let url = format!("{}/open/deviceCodeToToken", self.auth_base);
+        let started = Instant::now();
         let resp = self
             .http
             .post(&url)
@@ -245,14 +488,112 @@ impl Open115Client {
             .form(&[("uid", uid), ("code_verifier", code_verifier)])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(|e| {
+                self.trace_open_http("POST", "/open/deviceCodeToToken", 0, started, false, e.to_string());
+                HexError::Network(e.to_string())
+            })?;
         let status = resp.status().as_u16();
         let body = resp
             .bytes()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
         let json = parse_open_json(status, &body)?;
-        check_open_ok(&json)?;
+        let data = json.get("data").unwrap_or(&json);
+        let access_token = json_str(data.get("access_token"));
+        let refresh_token = json_str(data.get("refresh_token"));
+        let expires_in = data.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+        let open_id = json_str(data.get("open_id").or_else(|| data.get("openid")));
+        let msg = json_str(json.get("message").or_else(|| json.get("error")).or_else(|| json.get("msg")));
+        let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
+
+        if !access_token.is_empty() {
+            let now = chrono::Utc::now().timestamp();
+            let expires_at = if expires_in > 0 {
+                now.saturating_add(expires_in)
+            } else {
+                0
+            };
+            {
+                let mut guard = self.tokens.write();
+                guard.access_token = access_token.clone();
+                if !refresh_token.is_empty() {
+                    guard.refresh_token = refresh_token.clone();
+                }
+                guard.expires_in = expires_in;
+                guard.obtained_at = now;
+            }
+            self.trace_open_http("POST", "/open/deviceCodeToToken", status, started, true, "status=success");
+            return Ok(Open115QrResult {
+                status: "success".to_owned(),
+                message: if msg.is_empty() { "success".to_owned() } else { msg },
+                access_token,
+                refresh_token,
+                expires_in,
+                expires_at,
+                open_id,
+            });
+        }
+
+        // Distinguish expired/canceled vs pending confirmation (Go account115open.go contract).
+        let qr_status = if msg.contains("过期") || msg.to_ascii_lowercase().contains("expired") || code == 40140116 {
+            "expired"
+        } else if msg.contains("取消") || msg.to_ascii_lowercase().contains("cancel") || code == 40140117 {
+            "canceled"
+        } else {
+            "pending"
+        };
+        self.trace_open_http(
+            "POST",
+            "/open/deviceCodeToToken",
+            status,
+            started,
+            true,
+            format!("status={qr_status} code={code}"),
+        );
+        Ok(Open115QrResult {
+            status: qr_status.to_owned(),
+            message: msg,
+            ..Default::default()
+        })
+    }
+
+    /// Exchange browser OAuth2 authorization `code` for tokens (`POST /open/authCodeToToken`),
+    /// matching Go `account115open.go` (`open115Callback`).
+    pub async fn exchange_oauth_code(
+        &self,
+        client_secret: &str,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<OpenTokenBundle> {
+        let url = format!("{}/open/authCodeToToken", self.auth_base);
+        let started = Instant::now();
+        let resp = self
+            .http
+            .post(&url)
+            .header(USER_AGENT, DEFAULT_OPEN_UA)
+            .form(&[
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", client_secret),
+                ("code", code),
+                ("redirect_uri", redirect_uri),
+                ("grant_type", "authorization_code"),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                self.trace_open_http("POST", "/open/authCodeToToken", 0, started, false, e.to_string());
+                HexError::Network(e.to_string())
+            })?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let json = parse_open_json(status, &body)?;
+        if let Err(err) = check_open_ok(&json) {
+            self.trace_open_http("POST", "/open/authCodeToToken", status, started, false, err.to_string());
+            return Err(err);
+        }
         let data = json.get("data").unwrap_or(&json);
         let bundle = OpenTokenBundle {
             access_token: json_str(data.get("access_token")),
@@ -260,19 +601,25 @@ impl Open115Client {
             expires_in: data.get("expires_in").and_then(Value::as_i64).unwrap_or(0),
         };
         if bundle.access_token.is_empty() {
-            return Err(HexError::Auth("115 open deviceCodeToToken returned empty access_token".into()));
+            return Err(HexError::Auth("115 open authCodeToToken returned empty access_token".into()));
         }
-        let mut guard = self.tokens.write();
-        guard.access_token = bundle.access_token.clone();
-        if !bundle.refresh_token.is_empty() {
-            guard.refresh_token = bundle.refresh_token.clone();
+        let now = chrono::Utc::now().timestamp();
+        {
+            let mut guard = self.tokens.write();
+            guard.access_token = bundle.access_token.clone();
+            if !bundle.refresh_token.is_empty() {
+                guard.refresh_token = bundle.refresh_token.clone();
+            }
+            guard.expires_in = bundle.expires_in;
+            guard.obtained_at = now;
         }
-        guard.expires_in = bundle.expires_in;
-        guard.obtained_at = chrono::Utc::now().timestamp();
+        self.trace_open_http("POST", "/open/authCodeToToken", status, started, true, "oauth_ok");
         Ok(bundle)
     }
 
     /// Refresh OAuth2 access token (`POST /open/refreshToken`), serialized with a 30s cooldown gate.
+    /// Invokes the registered `token_refresh_hook` on every successful rotation so callers can persist
+    /// the new tokens to `config.yaml`.
     pub async fn refresh_access_token(&self) -> Result<(String, String)> {
         let _guard = self.refresh_lock.lock().await;
         let (rt, last_ref) = {
@@ -288,6 +635,7 @@ impl Open115Client {
             return Err(HexError::Auth("115 open refresh_token is empty".into()));
         }
         let url = format!("{}/open/refreshToken", self.auth_base);
+        let started = Instant::now();
         let resp = self
             .http
             .post(&url)
@@ -298,7 +646,10 @@ impl Open115Client {
             ])
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(|e| {
+                self.trace_open_http("POST", "/open/refreshToken", 0, started, false, e.to_string());
+                HexError::Network(e.to_string())
+            })?;
         let status = resp.status().as_u16();
         let body = resp
             .bytes()
@@ -313,16 +664,49 @@ impl Open115Client {
         };
         let expires_in = data.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
         if access.is_empty() {
+            self.trace_open_http(
+                "POST",
+                "/open/refreshToken",
+                status,
+                started,
+                false,
+                "empty access_token in refresh response",
+            );
             return Err(HexError::Auth(format!(
                 "115 open token refresh failed: {json}"
             )));
         }
-        let mut t = self.tokens.write();
-        t.access_token = access.clone();
-        t.refresh_token = refresh.clone();
-        t.expires_in = expires_in;
-        t.obtained_at = chrono::Utc::now().timestamp();
-        t.last_refresh_at = Some(Instant::now());
+        let now = chrono::Utc::now().timestamp();
+        let expires_at = if expires_in > 0 {
+            now.saturating_add(expires_in)
+        } else {
+            0
+        };
+        {
+            let mut t = self.tokens.write();
+            t.access_token = access.clone();
+            t.refresh_token = refresh.clone();
+            t.expires_in = expires_in;
+            t.obtained_at = now;
+            t.last_refresh_at = Some(Instant::now());
+            t.token_refreshed = true;
+        }
+        self.trace_open_http(
+            "POST",
+            "/open/refreshToken",
+            status,
+            started,
+            true,
+            format!("token_rotated expires_in={expires_in}"),
+        );
+        if let Some(hook) = self.token_refresh_hook.read().clone() {
+            let snap = Open115TokenSnapshot {
+                access_token: access.clone(),
+                refresh_token: refresh.clone(),
+                expires_at,
+            };
+            hook(&snap);
+        }
         Ok((access, refresh))
     }
 
@@ -363,6 +747,7 @@ impl Open115Client {
         self.maybe_proactive_refresh().await;
         let url = format!("{}{path}", self.api_base);
         for attempt in 0..2 {
+            let started = Instant::now();
             let resp = self
                 .http
                 .get(&url)
@@ -370,14 +755,31 @@ impl Open115Client {
                 .query(query)
                 .send()
                 .await
-                .map_err(|e| HexError::Network(e.to_string()))?;
+                .map_err(|e| {
+                    self.trace_open_http("GET", path, 0, started, false, e.to_string());
+                    HexError::Network(e.to_string())
+                })?;
             let status = resp.status().as_u16();
             let body = resp
                 .bytes()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let json = parse_open_json(status, &body)?;
+            let json = match parse_open_json(status, &body) {
+                Ok(j) => j,
+                Err(err) => {
+                    self.trace_open_http("GET", path, status, started, false, err.to_string());
+                    return Err(err);
+                }
+            };
             let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
+            self.trace_open_http(
+                "GET",
+                path,
+                status,
+                started,
+                code == 0,
+                format!("attempt={} code={code}", attempt + 1),
+            );
             if attempt == 0 && is_open_token_expired_code(code) {
                 self.refresh_access_token().await?;
                 continue;
@@ -397,6 +799,7 @@ impl Open115Client {
         let url = format!("{}{path}", self.api_base);
         let (body_bytes, content_type) = build_multipart_form_bytes(fields);
         for attempt in 0..2 {
+            let started = Instant::now();
             let mut headers = self.bearer_headers(user_agent)?;
             headers.insert(
                 CONTENT_TYPE,
@@ -410,14 +813,31 @@ impl Open115Client {
                 .body(body_bytes.clone())
                 .send()
                 .await
-                .map_err(|e| HexError::Network(e.to_string()))?;
+                .map_err(|e| {
+                    self.trace_open_http("POST", path, 0, started, false, e.to_string());
+                    HexError::Network(e.to_string())
+                })?;
             let status = resp.status().as_u16();
             let resp_body = resp
                 .bytes()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let json = parse_open_json(status, &resp_body)?;
+            let json = match parse_open_json(status, &resp_body) {
+                Ok(j) => j,
+                Err(err) => {
+                    self.trace_open_http("POST", path, status, started, false, err.to_string());
+                    return Err(err);
+                }
+            };
             let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
+            self.trace_open_http(
+                "POST",
+                path,
+                status,
+                started,
+                code == 0,
+                format!("attempt={} code={code}", attempt + 1),
+            );
             if attempt == 0 && is_open_token_expired_code(code) {
                 self.refresh_access_token().await?;
                 continue;
@@ -427,7 +847,9 @@ impl Open115Client {
         Err(HexError::Auth("115 open token expired after retry".into()))
     }
 
-    pub async fn user_info(&self) -> Result<OpenUserInfo> {
+    /// Fetch full 115 Open Platform account profile matching Go `account115open.go` (`open115AccountInfo`),
+    /// including VIP level/expiry, face URL, storage usage, and rotated token snapshot fields.
+    pub async fn get_user_info(&self) -> Result<Open115AccountInfo> {
         let json = self.authed_get_json("/open/user/info", &[]).await?;
         check_open_ok(&json)?;
         let data = json.get("data").unwrap_or(&json);
@@ -443,13 +865,54 @@ impl Open115Client {
             .pointer("/rt_space_info/all_remain/size")
             .and_then(Value::as_u64)
             .unwrap_or_else(|| total.saturating_sub(used));
-        Ok(OpenUserInfo {
+        let face = json_str(
+            data.get("user_face_l")
+                .or_else(|| data.get("user_face_m"))
+                .or_else(|| data.get("user_face_s"))
+                .or_else(|| data.get("face")),
+        );
+        let level_name = json_str(
+            data.pointer("/vip_info/level_name")
+                .or_else(|| data.get("level_name")),
+        );
+        let expire = data
+            .pointer("/vip_info/expire")
+            .or_else(|| data.get("expire"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        let t = self.tokens.read();
+        let expires_at = if t.obtained_at > 0 && t.expires_in > 0 {
+            t.obtained_at.saturating_add(t.expires_in)
+        } else {
+            0
+        };
+        Ok(Open115AccountInfo {
             user_id: json_str(data.get("user_id")),
             user_name: json_str(data.get("user_name")),
+            face,
+            level_name,
+            expire,
+            total_size: total,
+            used_size: used,
+            free_size: free,
+            token_refreshed: t.token_refreshed,
+            access_token: t.access_token.clone(),
+            refresh_token: t.refresh_token.clone(),
+            expires_in: t.expires_in,
+            token_obtained_at: t.obtained_at,
+            expires_at,
+        })
+    }
+
+    pub async fn user_info(&self) -> Result<OpenUserInfo> {
+        let full = self.get_user_info().await?;
+        Ok(OpenUserInfo {
+            user_id: full.user_id,
+            user_name: full.user_name,
             space: SpaceInfo {
-                total_bytes: total,
-                used_bytes: used,
-                free_bytes: free,
+                total_bytes: full.total_size,
+                used_bytes: full.used_size,
+                free_bytes: full.free_size,
             },
         })
     }
@@ -937,5 +1400,128 @@ mod tests {
 
         let vp_err = client.video_play("pc1").await.unwrap_err();
         assert!(matches!(vp_err, HexError::Upstream { code: 990001, .. }));
+    }
+
+    #[tokio::test]
+    async fn token_refresh_hook_qrcode_result_and_get_user_info_match_go_contract() {
+        use axum::Form;
+        use parking_lot::Mutex;
+
+        let qr_calls = Arc::new(AtomicUsize::new(0));
+        let qc = qr_calls.clone();
+
+        let app = Router::new()
+            .route(
+                "/open/refreshToken",
+                post(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "access_token": "rot_at_2",
+                            "refresh_token": "rot_rt_2",
+                            "expires_in": 7200
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open/user/info",
+                get(|| async {
+                    Json(json!({
+                        "state": true,
+                        "code": 0,
+                        "data": {
+                            "user_id": 888999,
+                            "user_name": "OpenTester",
+                            "user_face_l": "https://img.115.com/face.jpg",
+                            "vip_info": { "level_name": "超级VIP", "expire": 1900000000 },
+                            "rt_space_info": {
+                                "all_total": { "size": 5000 },
+                                "all_use": { "size": 1200 },
+                                "all_remain": { "size": 3800 }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open/deviceCodeToToken",
+                post(move |Form(_form): Form<HashMap<String, String>>| {
+                    let qc = qc.clone();
+                    async move {
+                        let n = qc.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({
+                                "state": false,
+                                "code": 40140119,
+                                "message": "waiting for scan confirmation"
+                            }))
+                        } else {
+                            Json(json!({
+                                "state": true,
+                                "code": 0,
+                                "data": {
+                                    "access_token": "qr_at",
+                                    "refresh_token": "qr_rt",
+                                    "expires_in": 3600,
+                                    "open_id": "oid_123"
+                                }
+                            }))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let rotated: Arc<Mutex<Vec<Open115TokenSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let rot_c = rotated.clone();
+        let base = format!("http://{addr}");
+        let client = Open115Client::new("old_at", "old_rt")
+            .unwrap()
+            .with_base_urls(&base, &base, &base)
+            .with_token_refresh_hook(Arc::new(move |snap| {
+                rot_c.lock().push(snap.clone());
+            }));
+
+        let (at, rt) = client.refresh_access_token().await.unwrap();
+        assert_eq!(at, "rot_at_2");
+        assert_eq!(rt, "rot_rt_2");
+        assert!(client.token_refreshed());
+        {
+            let snaps = rotated.lock();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!(snaps[0].access_token, "rot_at_2");
+            assert_eq!(snaps[0].refresh_token, "rot_rt_2");
+            assert!(snaps[0].expires_at > chrono::Utc::now().timestamp());
+        }
+
+        let acc = client.get_user_info().await.unwrap();
+        assert_eq!(acc.user_id, "888999");
+        assert_eq!(acc.user_name, "OpenTester");
+        assert_eq!(acc.face, "https://img.115.com/face.jpg");
+        assert_eq!(acc.level_name, "超级VIP");
+        assert_eq!(acc.expire, 1900000000);
+        assert_eq!(acc.total_size, 5000);
+        assert_eq!(acc.used_size, 1200);
+        assert_eq!(acc.free_size, 3800);
+        assert!(acc.token_refreshed);
+        assert_eq!(acc.access_token, "rot_at_2");
+
+        // QR result polling: first pending, second success with open_id + tokens
+        let pending = client.qrcode_result("uid1", "ver1").await.unwrap();
+        assert_eq!(pending.status, "pending");
+        assert!(pending.access_token.is_empty());
+
+        let confirmed = client.qrcode_result("uid1", "ver1").await.unwrap();
+        assert_eq!(confirmed.status, "success");
+        assert_eq!(confirmed.access_token, "qr_at");
+        assert_eq!(confirmed.refresh_token, "qr_rt");
+        assert_eq!(confirmed.open_id, "oid_123");
     }
 }

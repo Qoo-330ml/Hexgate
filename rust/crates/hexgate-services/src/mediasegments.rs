@@ -13,7 +13,7 @@
 //!   401/403 -> `auth` (30m); 429 -> `rate_limit` (max(10m, Retry-After) <= 60m);
 //!   transient >= 3 failures -> 2m / 5m / 15m / 30m; never shortens a longer open window.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::FromRow;
 
-use crate::emby_client::EmbyHttpClient;
+use crate::emby_client::{
+    parse_i64_safe, provider_id_ignore_case, EmbyHttpClient, EmbyItemDetail,
+};
 
 pub const TICKS_PER_MILLISECOND: i64 = 10_000;
 pub const SYNTHETIC_CREDITS_DURATION_MS: i64 = 60_000;
@@ -60,6 +62,8 @@ const RATE_LIMIT_MAX_WINDOW_SECS: i64 = 60 * 60;
 const HEALTHY_SUCCESS_PERSIST_WINDOW_SECS: i64 = 30;
 const MAX_SEGMENT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const BACKFILL_MAX_ATTEMPTS: i64 = 5;
+const SEGMENT_L1_CACHE_TTL: Duration = Duration::from_secs(300);
+const SEGMENT_L1_CACHE_MAX_ENTRIES: usize = 8192;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SegmentLookupQuery {
@@ -268,6 +272,14 @@ pub struct BackfillRunOutcome {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedExternalIds {
+    pub imdb_id: String,
+    pub tmdb_id: i64,
+    pub tvdb_id: i64,
+    pub from_parent_series: bool,
+}
+
 #[derive(Debug, Clone)]
 struct CircuitState {
     open_until: Option<Instant>,
@@ -280,6 +292,7 @@ pub struct MediaSegmentsService {
     config: Arc<RwLock<MediaSegmentsConfig>>,
     emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
     circuits: Arc<DashMap<String, CircuitState>>,
+    segment_cache: Arc<DashMap<String, (Vec<MediaSegmentRow>, Instant)>>,
 }
 
 impl MediaSegmentsService {
@@ -291,6 +304,7 @@ impl MediaSegmentsService {
             config: Arc::new(RwLock::new(MediaSegmentsConfig::default())),
             emby_cfg: Arc::new(RwLock::new(None)),
             circuits: Arc::new(DashMap::new()),
+            segment_cache: Arc::new(DashMap::new()),
         }
     }
 
@@ -353,9 +367,158 @@ impl MediaSegmentsService {
         EmbyHttpClient::from_config(&cfg)
     }
 
+    fn l1_get(&self, item_id: &str) -> Option<Vec<MediaSegmentRow>> {
+        let key = item_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.segment_cache.get(key) {
+            if entry.1.elapsed() < SEGMENT_L1_CACHE_TTL {
+                return Some(entry.0.clone());
+            }
+            drop(entry);
+            self.segment_cache.remove(key);
+        }
+        None
+    }
+
+    fn l1_put(&self, item_id: String, rows: Vec<MediaSegmentRow>) {
+        let key = item_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        if self.segment_cache.len() >= SEGMENT_L1_CACHE_MAX_ENTRIES {
+            self.segment_cache
+                .retain(|_, (_, ts)| ts.elapsed() < SEGMENT_L1_CACHE_TTL);
+            if self.segment_cache.len() >= SEGMENT_L1_CACHE_MAX_ENTRIES {
+                let to_drop: Vec<String> = self
+                    .segment_cache
+                    .iter()
+                    .take(SEGMENT_L1_CACHE_MAX_ENTRIES / 4)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.segment_cache.remove(&k);
+                }
+            }
+        }
+        self.segment_cache
+            .insert(key.to_owned(), (rows, Instant::now()));
+    }
+
+    pub fn invalidate_item_cache(&self, item_id: &str) {
+        let key = item_id.trim();
+        if !key.is_empty() {
+            self.segment_cache.remove(key);
+        }
+    }
+
+    pub fn clear_segment_cache(&self) {
+        self.segment_cache.clear();
+    }
+
+    /// Batch-fetch media segments for multiple Emby `item_ids`:
+    /// - Serves L1 in-memory TTL cache hits without hitting SQLite.
+    /// - Queries all misses in a SINGLE batched call via `Store::list_media_segments_for_items`,
+    ///   eliminating N+1 SQL queries in the Emby proxy.
+    pub async fn get_segments_batch(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, Vec<MediaSegmentRow>>> {
+        let mut out: HashMap<String, Vec<MediaSegmentRow>> = HashMap::new();
+        let mut misses: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for raw in item_ids {
+            let id = raw.trim();
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                continue;
+            }
+            if let Some(hit) = self.l1_get(id) {
+                if !hit.is_empty() {
+                    out.insert(id.to_owned(), hit);
+                }
+            } else {
+                misses.push(id.to_owned());
+            }
+        }
+
+        if !misses.is_empty() {
+            let mut fetched = self.store.list_media_segments_for_items(&misses).await?;
+            for id in misses {
+                let rows = fetched.remove(&id).unwrap_or_default();
+                self.l1_put(id.clone(), rows.clone());
+                if !rows.is_empty() {
+                    out.insert(id, rows);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Resolve episode external IDs (`imdb_id`, `tmdb_id`, `tvdb_id`), falling back to fetching
+    /// the parent Series `get_item_detail(&series_id)` via `EmbyHttpClient` whenever an episode
+    /// lacks direct `Imdb` or `Tmdb` in its own `ProviderIds`.
+    pub async fn resolve_episode_external_ids(
+        &self,
+        item: &EmbyItemDetail,
+    ) -> Result<ResolvedExternalIds> {
+        let mut imdb_id = normalize_imdb_id(&provider_id_ignore_case(&item.provider_ids, "Imdb"));
+        let mut tmdb_id = parse_i64_safe(&provider_id_ignore_case(&item.provider_ids, "Tmdb"));
+        let mut tvdb_id = parse_i64_safe(&provider_id_ignore_case(&item.provider_ids, "Tvdb"));
+        let mut from_parent_series = false;
+
+        let series_id = item.series_id.trim();
+        if (imdb_id.is_empty() || tmdb_id <= 0)
+            && !series_id.is_empty()
+            && let Some(emby) = self.emby_client()
+            && let Some(series) = emby.get_item_detail(series_id).await?
+        {
+            let parent_imdb =
+                normalize_imdb_id(&provider_id_ignore_case(&series.provider_ids, "Imdb"));
+            if imdb_id.is_empty() && !parent_imdb.is_empty() {
+                imdb_id = parent_imdb;
+                from_parent_series = true;
+            }
+            let parent_tmdb =
+                parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tmdb"));
+            if tmdb_id <= 0 && parent_tmdb > 0 {
+                tmdb_id = parent_tmdb;
+                from_parent_series = true;
+            }
+            let parent_tvdb =
+                parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tvdb"));
+            if tvdb_id <= 0 && parent_tvdb > 0 {
+                tvdb_id = parent_tvdb;
+                from_parent_series = true;
+            }
+        }
+
+        Ok(ResolvedExternalIds {
+            imdb_id,
+            tmdb_id,
+            tvdb_id,
+            from_parent_series,
+        })
+    }
+
+    async fn load_item_segments_cached(&self, item_id: &str) -> Result<Vec<MediaSegmentRow>> {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(hit) = self.l1_get(id) {
+            return Ok(hit);
+        }
+        let rows = self.store.get_media_segments(id).await?;
+        self.l1_put(id.to_owned(), rows.clone());
+        Ok(rows)
+    }
+
     /// Return cached DB segments or fetch from season manual marks / IntroDB / TheIntroDB v4.
     pub async fn get_or_fetch(&self, query: &SegmentLookupQuery) -> Result<Vec<MediaSegmentRow>> {
-        let existing = self.store.get_media_segments(&query.item_id).await?;
+        let existing = self.load_item_segments_cached(&query.item_id).await?;
         let ok_existing: Vec<MediaSegmentRow> = existing
             .iter()
             .filter(|r| r.status == STATUS_OK && r.end_ms > r.start_ms)
@@ -420,6 +583,7 @@ impl MediaSegmentsService {
                 updated_at: now_iso,
             };
             self.store.upsert_media_segment(&row).await?;
+            self.invalidate_item_cache(&query.item_id);
             return Ok(vec![row]);
         }
 
@@ -427,8 +591,7 @@ impl MediaSegmentsService {
         let (saved, _) = self.persist_fetch_result(&meta, &fetch_res).await?;
         if saved {
             return Ok(self
-                .store
-                .get_media_segments(&query.item_id)
+                .load_item_segments_cached(&query.item_id)
                 .await?
                 .into_iter()
                 .filter(|r| r.status == STATUS_OK)
@@ -489,9 +652,9 @@ impl MediaSegmentsService {
             has_manual = true;
         }
 
-        // 2. Local DB segments
+        // 2. Local DB segments (served through bounded L1 TTL cache)
         if !meta.item_id.trim().is_empty() {
-            let rows = self.store.get_media_segments(&meta.item_id).await?;
+            let rows = self.load_item_segments_cached(&meta.item_id).await?;
             if !rows.is_empty() {
                 has_local_any_row = true;
                 for row in rows {
@@ -737,6 +900,7 @@ impl MediaSegmentsService {
                 })
                 .collect();
             self.store.replace_item_media_segments(item_id, &rows).await?;
+            self.invalidate_item_cache(item_id);
             return Ok((true, false));
         }
 
@@ -764,6 +928,7 @@ impl MediaSegmentsService {
                 updated_at: now_iso,
             };
             self.store.upsert_media_segment(&sentinel).await?;
+            self.invalidate_item_cache(item_id);
             return Ok((false, true));
         }
 
@@ -963,20 +1128,10 @@ impl MediaSegmentsService {
         {
             return Ok(());
         }
-        let now_iso = now.to_rfc3339();
         self.store
-            .upsert_segment_circuit_state(&SegmentSourceCircuitStateRow {
-                source: src,
-                category: String::new(),
-                consecutive_failures: 0,
-                open_until: None,
-                last_error: String::new(),
-                last_status_code: 200,
-                last_failure_at: None,
-                last_success_at: Some(now_iso.clone()),
-                updated_at: now_iso,
-            })
-            .await
+            .record_segment_source_circuit_outcome_with_meta(&src, true, 1, 1, "", 200, "")
+            .await?;
+        Ok(())
     }
 
     pub async fn record_circuit_failure(
@@ -989,64 +1144,61 @@ impl MediaSegmentsService {
     ) -> Result<SegmentSourceCircuitStateRow> {
         let src = source.trim().to_ascii_lowercase();
         let prev = self.store.get_segment_circuit_state(&src).await?;
-        let failures = prev.as_ref().map_or(1, |p| p.consecutive_failures + 1);
-        let last_success_at = prev.as_ref().and_then(|p| p.last_success_at.clone());
+        let est_failures = prev.as_ref().map_or(1, |p| p.consecutive_failures.max(0) + 1);
 
-        let mut category = classify_circuit_category(status_code).to_owned();
-        let mut open_until_dt: Option<DateTime<Utc>> = match category.as_str() {
-            CIRCUIT_CATEGORY_AUTH => Some(now + ChronoDuration::seconds(AUTH_OPEN_WINDOW_SECS)),
+        let raw_category = classify_circuit_category(status_code);
+        let (max_failures, cooldown_secs) = match raw_category {
+            CIRCUIT_CATEGORY_AUTH => (1, AUTH_OPEN_WINDOW_SECS),
             CIRCUIT_CATEGORY_RATE_LIMIT => {
                 let win = retry_after
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(RATE_LIMIT_DEFAULT_WINDOW_SECS)
                     .clamp(RATE_LIMIT_DEFAULT_WINDOW_SECS, RATE_LIMIT_MAX_WINDOW_SECS);
-                Some(now + ChronoDuration::seconds(win))
+                (1, win)
             }
-            _ => {
-                if failures >= TRANSIENT_FAILURE_THRESHOLD {
-                    Some(now + ChronoDuration::seconds(transient_backoff_secs(failures)))
-                } else {
-                    None
-                }
-            }
+            _ => (
+                TRANSIENT_FAILURE_THRESHOLD,
+                transient_backoff_secs(est_failures),
+            ),
         };
 
-        // Never shorten an existing longer open window (e.g. a concurrent transient error
-        // must never downgrade an active 30m `auth` or 10m `rate_limit` circuit).
-        if let Some(ref p) = prev
-            && let Some(ref prev_open) = p.open_until
-            && let Some(prev_dt) = parse_compat_timestamp(prev_open)
-            && prev_dt > now
-            && open_until_dt.is_none_or(|cand| prev_dt > cand)
-        {
-            open_until_dt = Some(prev_dt);
-            if !p.category.is_empty() && category == CIRCUIT_CATEGORY_TRANSIENT {
-                category = p.category.clone();
-            }
-        }
-
-        let now_iso = now.to_rfc3339();
-        let row = SegmentSourceCircuitStateRow {
-            source: src.clone(),
-            category,
-            consecutive_failures: failures,
-            open_until: open_until_dt.map(|d| d.to_rfc3339()),
-            last_error: err_msg.trim().chars().take(500).collect(),
-            last_status_code: status_code,
-            last_failure_at: Some(now_iso.clone()),
-            last_success_at,
-            updated_at: now_iso,
+        // Preserve an active higher-severity category (auth/rate_limit) if an existing open window
+        // is still active and this error is transient.
+        let preserve_prev_category = raw_category == CIRCUIT_CATEGORY_TRANSIENT
+            && prev.as_ref().is_some_and(|p| {
+                !p.category.is_empty()
+                    && p.open_until
+                        .as_deref()
+                        .and_then(parse_compat_timestamp)
+                        .is_some_and(|dt| dt > now)
+            });
+        let category_arg = if preserve_prev_category {
+            ""
+        } else {
+            raw_category
         };
-        self.store.upsert_segment_circuit_state(&row).await?;
 
-        let mem_open = open_until_dt.and_then(|dt| {
-            let secs = (dt - now).num_seconds();
-            if secs > 0 {
-                Some(Instant::now() + Duration::from_secs(secs as u64))
-            } else {
-                None
-            }
-        });
+        let row = self
+            .store
+            .record_segment_source_circuit_outcome_with_meta(
+                &src,
+                false,
+                cooldown_secs,
+                max_failures,
+                category_arg,
+                status_code,
+                err_msg,
+            )
+            .await?;
+
+        let mem_open = row
+            .open_until
+            .as_deref()
+            .and_then(parse_compat_timestamp)
+            .and_then(|dt| {
+                let secs = (dt - Utc::now()).num_seconds();
+                (secs > 0).then(|| Instant::now() + Duration::from_secs(secs as u64))
+            });
         self.circuits.insert(
             src,
             CircuitState {
@@ -1081,7 +1233,34 @@ impl MediaSegmentsService {
                 "segment end_ms must exceed start_ms (open-ended -1 is forbidden)".into(),
             ));
         }
-        self.store.upsert_media_segment(&normalized).await
+        self.store.upsert_media_segment(&normalized).await?;
+        self.invalidate_item_cache(&normalized.item_id);
+        Ok(())
+    }
+
+    /// Replace all manual segment marks for an item and invalidate its L1 cache entry.
+    pub async fn save_manual_marks(&self, item_id: &str, rows: &[MediaSegmentRow]) -> Result<()> {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return Err(HexError::InvalidInput("item_id is required".into()));
+        }
+        let mut normalized = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut r = row.clone();
+            r.item_id = id.to_owned();
+            if !r.segment_type.trim().is_empty() {
+                r.segment_type = normalize_segment_type(&r.segment_type);
+            }
+            if r.start_ms < 0 || r.end_ms <= r.start_ms {
+                return Err(HexError::InvalidInput(
+                    "segment end_ms must exceed start_ms (open-ended -1 is forbidden)".into(),
+                ));
+            }
+            normalized.push(r);
+        }
+        self.store.replace_item_media_segments(id, &normalized).await?;
+        self.invalidate_item_cache(id);
+        Ok(())
     }
 
     pub async fn list_segments(&self, limit: i64) -> Result<Vec<MediaSegmentRow>> {
@@ -1262,6 +1441,7 @@ impl MediaSegmentsService {
         self.store
             .replace_item_media_segments(item_id, &[sentinel])
             .await?;
+        self.invalidate_item_cache(item_id);
         Ok(BackfillRunOutcome {
             item_id: item_id.to_owned(),
             status: "done".into(),
@@ -1277,7 +1457,12 @@ impl MediaSegmentsService {
             .execute(self.store.pool())
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
+        self.invalidate_item_cache(item_id);
         Ok(res.rows_affected())
+    }
+
+    pub async fn delete_item_segments(&self, item_id: &str) -> Result<u64> {
+        self.clear_item_segments(item_id).await
     }
 
     pub async fn list_season_intro_marks(&self) -> Result<Vec<SeasonIntroMarkRow>> {
@@ -1322,6 +1507,7 @@ impl MediaSegmentsService {
         .fetch_one(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+        self.clear_segment_cache();
         Ok(id)
     }
 
@@ -1331,6 +1517,7 @@ impl MediaSegmentsService {
             .execute(self.store.pool())
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
+        self.clear_segment_cache();
         Ok(res.rows_affected())
     }
 

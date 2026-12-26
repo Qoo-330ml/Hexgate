@@ -5,15 +5,18 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use hexgate_core::path_utils::normalize_cloud_path;
+use hexgate_core::pickcode::pick_code_to_id_string;
 use hexgate_core::vfs::{DownloadInfo, VfsFile};
 use hexgate_core::{HexError, Result};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use reqwest::header::{COOKIE, RANGE, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
 use tokio::sync::broadcast;
 
 use crate::coplay::clean_115_path;
+use crate::guest_cleanup::{GuestFileLedger, GuestFileRecord};
 use crate::pool::{
     DirectCacheEntry, compute_safe_cache_ttl, extract_cdn_host, hash_user_agent,
     key_matches_pickcode, normalize_pickcode_filter,
@@ -169,6 +172,7 @@ pub struct InstantTransferManager {
     target_dir: Arc<Mutex<String>>,
     default_cache_ttl: Duration,
     playback_lease_ttl: Duration,
+    guest_ledger: Arc<RwLock<Option<GuestFileLedger>>>,
 }
 
 impl Default for InstantTransferManager {
@@ -197,7 +201,23 @@ impl InstantTransferManager {
             target_dir: Arc::new(Mutex::new(target_dir)),
             default_cache_ttl: default_cache_ttl.max(Duration::from_secs(30)),
             playback_lease_ttl: Duration::from_secs(8),
+            guest_ledger: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attach a local `guest_files.json` ledger (builder form) so every rapid-transferred guest
+    /// file is recorded for zero-listing cleanup.
+    pub fn with_guest_ledger(self, ledger: GuestFileLedger) -> Self {
+        *self.guest_ledger.write() = Some(ledger);
+        self
+    }
+
+    pub fn set_guest_ledger(&self, ledger: Option<GuestFileLedger>) {
+        *self.guest_ledger.write() = ledger;
+    }
+
+    pub fn guest_ledger(&self) -> Option<GuestFileLedger> {
+        self.guest_ledger.read().clone()
     }
 
     pub fn update_routing(&self, table: GuestRoutingTable) {
@@ -848,6 +868,49 @@ impl InstantTransferManager {
             }
         };
 
+        // Record transferred guest file in local guest_files.json ledger for zero-listing cleanup.
+        if let Some(ledger) = self.guest_ledger() {
+            let derived_fid = if !created.id.trim().is_empty() {
+                created.id.trim().to_owned()
+            } else if !created.pick_code.trim().is_empty() {
+                pick_code_to_id_string(&created.pick_code)
+                    .unwrap_or_else(|| created.pick_code.trim().to_owned())
+            } else {
+                String::new()
+            };
+            if !derived_fid.is_empty() {
+                let now_ts = Utc::now().timestamp();
+                let parent_path = normalize_cloud_path(target_dir);
+                let full_path = normalize_cloud_path(&format!("{target_dir}/{filename}"));
+                let driver_key = if !guest.account_key.trim().is_empty() {
+                    guest.account_key.trim().to_owned()
+                } else {
+                    guest.name.trim().to_owned()
+                };
+                let rec = GuestFileRecord {
+                    driver_name: driver_key,
+                    parent_path,
+                    path: full_path,
+                    file_id: derived_fid,
+                    parent_id: opts.target_dir_id.clone(),
+                    name: filename.to_owned(),
+                    is_dir: false,
+                    size: source_file.size,
+                    modified_at: now_ts,
+                    pick_code: created.pick_code.clone(),
+                    sha1: source_file.sha1.clone(),
+                    updated_at: now_ts,
+                };
+                if let Err(err) = ledger.record_and_save(rec) {
+                    tracing::warn!(
+                        guest = %guest.name,
+                        error = %err,
+                        "failed to persist guest_files.json ledger entry"
+                    );
+                }
+            }
+        }
+
         let target_ref = if !created.pick_code.is_empty() {
             created.pick_code.clone()
         } else {
@@ -1188,5 +1251,41 @@ mod tests {
         let removed = mgr.evict_by_pickcode("pc:pc_src_1");
         assert!(removed >= 1);
         assert!(mgr.list_cached_direct_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn records_transferred_guest_files_into_local_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join("guest_files.json");
+        let ledger = GuestFileLedger::load(&ledger_path).unwrap();
+        let mgr = InstantTransferManager::default().with_guest_ledger(ledger.clone());
+        let adapter = MockInstantAdapter {
+            get_info_calls: AtomicUsize::new(0),
+            range_challenges: AtomicUsize::new(0),
+            rapid_calls: AtomicUsize::new(0),
+            fail_guest: None,
+        };
+        let guests = vec![GuestAccountSpec {
+            name: "guest_ok".into(),
+            account_key: "uid:7777".into(),
+            vip_expire_at: None,
+            enabled: true,
+        }];
+
+        let res = mgr
+            .resolve_redirect(&adapter, "main", &guests, "/Movies/Demo.mkv", "", "Infuse", false)
+            .await
+            .unwrap();
+        assert_eq!(res.account_name, "guest_ok");
+
+        let persisted = GuestFileLedger::load(&ledger_path).unwrap();
+        let items = persisted.list_for_account(
+            &["uid:7777"],
+            &[format!("/{DEFAULT_INSTANT_TARGET_DIR}")],
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "Episode01.mkv");
+        assert_eq!(items[0].size, 4096);
+        assert_eq!(items[0].pick_code, "pc_guest_ok");
     }
 }

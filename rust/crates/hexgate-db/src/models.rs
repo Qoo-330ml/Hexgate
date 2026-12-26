@@ -479,6 +479,28 @@ pub struct FileRow {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct RemoteDirCacheRow {
+    pub id: i64,
+    pub driver_name: String,
+    pub driver_type: String,
+    pub path: String,
+    pub folder_id: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct RemoteFolderCacheRow {
+    pub id: i64,
+    pub driver_name: String,
+    pub driver_type: String,
+    pub parent_path: String,
+    pub path: String,
+    pub folder_id: String,
+    pub name: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 pub struct RemoteFileDirCacheRow {
     pub id: i64,
     pub driver_name: String,

@@ -13,8 +13,8 @@ use crate::baseline::{
     ObservedFile,
 };
 use crate::generator::{
-    effective_cache_driver_name, vfs_file_to_remote_cache_row, StrmGenerator, StrmRunOptions,
-    StrmRunReport,
+    effective_cache_driver_name, vfs_file_to_remote_cache_row, StrmGeneratedEntry, StrmGenerator,
+    StrmRunOptions, StrmRunReport,
 };
 
 const INCREMENTAL_PAGE_LIMIT: usize = 500;
@@ -45,6 +45,45 @@ pub struct IncrementalReport {
     pub triggered_full_fallback: bool,
     pub incremental_applied: usize,
     pub strm_reports: Vec<StrmRunReport>,
+    #[serde(default)]
+    pub added_entries: Vec<StrmGeneratedEntry>,
+    #[serde(default)]
+    pub removed_paths: Vec<String>,
+}
+
+/// Alias for [`IncrementalReport`] for caller ergonomics.
+pub type IncrementalStrmReport = IncrementalReport;
+
+fn record_incremental_added_entry(report: &mut StrmRunReport, entry: StrmGeneratedEntry) {
+    report.removed_paths.retain(|p| p != &entry.strm_path);
+    report.added_entries.retain(|e| e.strm_path != entry.strm_path);
+    report.added_entries.push(entry);
+}
+
+fn record_incremental_removed_path(report: &mut StrmRunReport, strm_path: String) {
+    report.added_entries.retain(|e| e.strm_path != strm_path);
+    if !report.removed_paths.contains(&strm_path) {
+        report.removed_paths.push(strm_path);
+    }
+}
+
+fn build_generated_entry(
+    strm_path: String,
+    vf: &VfsFile,
+    driver_name: &str,
+    task: &StrmTaskConfig,
+) -> StrmGeneratedEntry {
+    StrmGeneratedEntry {
+        strm_path,
+        remote_path: vf.path.clone(),
+        pick_code: vf.pick_code.clone(),
+        file_id: vf.id.clone(),
+        file_name: vf.name.clone(),
+        file_size: vf.size,
+        sha1: vf.sha1.clone(),
+        driver_name: driver_name.to_owned(),
+        media_type: task.media_type.trim().to_owned(),
+    }
 }
 
 /// Returns `true` if a 115 `/behavior/detail` `event_type` represents a file/directory mutation
@@ -621,16 +660,33 @@ impl IncrementalSyncer {
                                     task_report.remote_files_cached += 1;
                                 }
                                 if is_media {
+                                    let sys_host = self.generator.system_host();
                                     match self
                                         .generator
-                                        .apply_single_file(global_cfg, task, &vf, effective_gen)
+                                        .apply_single_file_with_path(
+                                            global_cfg,
+                                            task,
+                                            &vf,
+                                            effective_gen,
+                                            &sys_host,
+                                            0,
+                                        )
                                         .await
                                     {
-                                        Ok(true) => {
+                                        Ok(Some(out_path)) => {
                                             task_report.strm_written += 1;
                                             report.incremental_applied += 1;
+                                            record_incremental_added_entry(
+                                                &mut task_report,
+                                                build_generated_entry(
+                                                    out_path.to_string_lossy().into_owned(),
+                                                    &vf,
+                                                    &cache_driver_name,
+                                                    task,
+                                                ),
+                                            );
                                         }
-                                        Ok(false) => task_report.strm_unchanged += 1,
+                                        Ok(None) => task_report.strm_unchanged += 1,
                                         Err(e) => {
                                             task_report
                                                 .errors
@@ -700,14 +756,17 @@ impl IncrementalSyncer {
                                     .delete_remote_file_by_path(&cache_driver_name, &old.path)
                                     .await;
                                 if old.is_media {
-                                    if self
+                                    if let Ok(Some(removed_path)) = self
                                         .generator
-                                        .remove_single_file(task, &old.path)
+                                        .remove_single_file_with_path(global_cfg, task, &old.path)
                                         .await
-                                        .unwrap_or(false)
                                     {
                                         task_report.orphans_deleted += 1;
                                         report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            &mut task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
                                     }
                                 } else if task.download_metadata
                                     && matches_ext_set(&old.name, &meta_exts)
@@ -751,14 +810,30 @@ impl IncrementalSyncer {
                                         task_report.remote_files_cached += 1;
                                     }
                                     if is_media {
-                                        if self
+                                        let sys_host = self.generator.system_host();
+                                        if let Ok(Some(out_path)) = self
                                             .generator
-                                            .apply_single_file(global_cfg, task, &vf, effective_gen)
+                                            .apply_single_file_with_path(
+                                                global_cfg,
+                                                task,
+                                                &vf,
+                                                effective_gen,
+                                                &sys_host,
+                                                0,
+                                            )
                                             .await
-                                            .unwrap_or(false)
                                         {
                                             task_report.strm_written += 1;
                                             report.incremental_applied += 1;
+                                            record_incremental_added_entry(
+                                                &mut task_report,
+                                                build_generated_entry(
+                                                    out_path.to_string_lossy().into_owned(),
+                                                    &vf,
+                                                    &cache_driver_name,
+                                                    task,
+                                                ),
+                                            );
                                         }
                                         let obs = ObservedFile {
                                             file_id: ev.file_id.clone(),
@@ -838,14 +913,30 @@ impl IncrementalSyncer {
                                     task_report.remote_files_cached += 1;
                                 }
                                 if is_media {
-                                    if self
+                                    let sys_host = self.generator.system_host();
+                                    if let Ok(Some(out_path)) = self
                                         .generator
-                                        .apply_single_file(global_cfg, task, &vf, effective_gen)
+                                        .apply_single_file_with_path(
+                                            global_cfg,
+                                            task,
+                                            &vf,
+                                            effective_gen,
+                                            &sys_host,
+                                            0,
+                                        )
                                         .await
-                                        .unwrap_or(false)
                                     {
                                         task_report.strm_written += 1;
                                         report.incremental_applied += 1;
+                                        record_incremental_added_entry(
+                                            &mut task_report,
+                                            build_generated_entry(
+                                                out_path.to_string_lossy().into_owned(),
+                                                &vf,
+                                                &cache_driver_name,
+                                                task,
+                                            ),
+                                        );
                                     }
                                     let obs = ObservedFile {
                                         file_id: ev.file_id.clone(),
@@ -905,14 +996,17 @@ impl IncrementalSyncer {
                                     .delete_remote_file_by_path(&cache_driver_name, &old.path)
                                     .await;
                                 if old.is_media {
-                                    if self
+                                    if let Ok(Some(removed_path)) = self
                                         .generator
-                                        .remove_single_file(task, &old.path)
+                                        .remove_single_file_with_path(global_cfg, task, &old.path)
                                         .await
-                                        .unwrap_or(false)
                                     {
                                         task_report.orphans_deleted += 1;
                                         report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            &mut task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
                                     }
                                 } else if task.download_metadata
                                     && matches_ext_set(&old.name, &meta_exts)
@@ -958,14 +1052,30 @@ impl IncrementalSyncer {
                                         task_report.remote_files_cached += 1;
                                     }
                                     if is_media {
-                                        if self
+                                        let sys_host = self.generator.system_host();
+                                        if let Ok(Some(out_path)) = self
                                             .generator
-                                            .apply_single_file(global_cfg, task, &vf, effective_gen)
+                                            .apply_single_file_with_path(
+                                                global_cfg,
+                                                task,
+                                                &vf,
+                                                effective_gen,
+                                                &sys_host,
+                                                0,
+                                            )
                                             .await
-                                            .unwrap_or(false)
                                         {
                                             task_report.strm_written += 1;
                                             report.incremental_applied += 1;
+                                            record_incremental_added_entry(
+                                                &mut task_report,
+                                                build_generated_entry(
+                                                    out_path.to_string_lossy().into_owned(),
+                                                    &vf,
+                                                    &cache_driver_name,
+                                                    task,
+                                                ),
+                                            );
                                         }
                                         let obs = ObservedFile {
                                             file_id: ev.file_id.clone(),
@@ -1022,14 +1132,17 @@ impl IncrementalSyncer {
                                     .delete_remote_file_by_path(&cache_driver_name, &old.path)
                                     .await;
                                 if old.is_media {
-                                    if self
+                                    if let Ok(Some(removed_path)) = self
                                         .generator
-                                        .remove_single_file(task, &old.path)
+                                        .remove_single_file_with_path(global_cfg, task, &old.path)
                                         .await
-                                        .unwrap_or(false)
                                     {
                                         task_report.orphans_deleted += 1;
                                         report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            &mut task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
                                     }
                                 } else if task.download_metadata
                                     && matches_ext_set(&old.name, &meta_exts)
@@ -1049,14 +1162,21 @@ impl IncrementalSyncer {
                                     .delete_remote_file_by_path(&cache_driver_name, &full_path)
                                     .await;
                                 if matches_ext_set(&ev.file_name, &strm_exts) {
-                                    if self
+                                    if let Ok(Some(removed_path)) = self
                                         .generator
-                                        .remove_single_file(task, &full_path)
+                                        .remove_single_file_with_path(
+                                            global_cfg,
+                                            task,
+                                            &full_path,
+                                        )
                                         .await
-                                        .unwrap_or(false)
                                     {
                                         task_report.orphans_deleted += 1;
                                         report.incremental_applied += 1;
+                                        record_incremental_removed_path(
+                                            &mut task_report,
+                                            removed_path.to_string_lossy().into_owned(),
+                                        );
                                     }
                                     snap.files.retain(|x| x.path != full_path);
                                     snap_dirty = true;
@@ -1101,6 +1221,12 @@ impl IncrementalSyncer {
                         || task_report.orphans_deleted > 0
                         || task_report.metadata_downloaded > 0
                     {
+                        report
+                            .added_entries
+                            .extend(task_report.added_entries.iter().cloned());
+                        report
+                            .removed_paths
+                            .extend(task_report.removed_paths.iter().cloned());
                         report.strm_reports.push(task_report);
                     }
                 }
@@ -1127,7 +1253,11 @@ impl IncrementalSyncer {
                     )
                     .await
                 {
-                    Ok(r) => report.strm_reports.push(r),
+                    Ok(r) => {
+                        report.added_entries.extend(r.added_entries.iter().cloned());
+                        report.removed_paths.extend(r.removed_paths.iter().cloned());
+                        report.strm_reports.push(r);
+                    }
                     Err(e) => {
                         let rollback_ids: Vec<String> = unprocessed_relevant
                             .iter()
@@ -1766,5 +1896,31 @@ mod tests {
             .await
             .unwrap();
         assert!(strm_content.starts_with("http://192.168.1.99:2083/strm/api/302?"));
+
+        // IncrementalReport and inner StrmRunReport both carry accurate added_entries & removed_paths
+        assert_eq!(rep.added_entries.len(), 1);
+        assert_eq!(rep.added_entries[0].file_id, "fid_inc_1");
+        assert_eq!(rep.added_entries[0].file_name, "Arrival (2016).mkv");
+        assert_eq!(rep.added_entries[0].remote_path, "/Movies/Arrival (2016).mkv");
+        assert_eq!(rep.added_entries[0].pick_code, "pc_arr");
+        assert_eq!(rep.added_entries[0].sha1, "112233");
+        assert_eq!(rep.added_entries[0].driver_name, "acct1");
+        assert!(rep.added_entries[0]
+            .strm_path
+            .ends_with("Arrival (2016).strm"));
+        assert!(rep
+            .removed_paths
+            .iter()
+            .any(|p| p.ends_with("Demo.strm")));
+        assert!(rep
+            .removed_paths
+            .iter()
+            .any(|p| p.ends_with("Arrival.strm")));
+        assert!(!rep
+            .removed_paths
+            .iter()
+            .any(|p| p.ends_with("Arrival (2016).strm")));
+        assert_eq!(rep.strm_reports[0].added_entries, rep.added_entries);
+        assert_eq!(rep.strm_reports[0].removed_paths, rep.removed_paths);
     }
 }

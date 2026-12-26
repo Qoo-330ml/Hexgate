@@ -316,7 +316,10 @@ pub use bencode::{
     extract_magnet_info_hash, normalize_info_hash, parse_torrent_metadata, BencodeValue,
     ProbeTorrentFile, TorrentFileInfo, TorrentMetadata,
 };
-pub use dian115::{Dian115Config, Dian115Source};
+pub use dian115::{
+    dian115_scheduled_actions, Dian115Config, Dian115ScheduledActionSpec, Dian115Source,
+    DIAN115_DAILY_SIGNIN_CRON,
+};
 pub use downloaders::{
     detect_path_mapping, AddTorrentOptions, DownloaderClient, DownloaderFile, DownloaderLimits,
     DownloaderPathCandidate, DownloaderPathDetectResult, DownloaderPeer, DownloaderQueueAction,
@@ -326,8 +329,9 @@ pub use downloaders::{
 };
 pub use pansou::{PanSouConfig, PanSouSource};
 pub use pt::{
-    CustomPtAdapterDef, PtCheckinResult, PtKeepaliveEngine, PtKeepaliveResult,
-    PtSiteKeepaliveSnapshot, PtSource, PtSourceConfig, PtTorznabSource,
+    fetch_pt_rss_feed, parse_pt_rss_xml, CustomPtAdapterDef, PtCheckinResult, PtKeepaliveEngine,
+    PtKeepaliveResult, PtRssDiscoverResult, PtRssFeedItem, PtSiteKeepaliveSnapshot, PtSource,
+    PtSourceConfig, PtTorznabSource,
 };
 pub use ptadapter::{
     AdapterCredentials, AdapterDownloadResult, AdapterItem, AdapterPackage, AdapterPreviewResult,
@@ -335,4 +339,7 @@ pub use ptadapter::{
 };
 pub use ptcatalog::SitePreset;
 pub use tg::{extract_cloud_and_magnet_links, TgChannelConfig, TgChannelSource};
-pub use tg_index::{TgChannelCursor, TgFeedRingBuffer, TgHistoryIndex, TgHistoryStats};
+pub use tg_index::{
+    preset_channel_groups, TgChannelCursor, TgCursorUpdate, TgFeedRingBuffer, TgHistoryIndex,
+    TgHistorySearchOptions, TgHistoryStats, TgIndexStore,
+};

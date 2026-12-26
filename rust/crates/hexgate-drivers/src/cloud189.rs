@@ -21,8 +21,9 @@ use tokio::io::AsyncReadExt;
 
 use crate::util::{
     TtlMap, build_http_client, extra_map_json, format_http_date, json_param_bool, json_param_str,
-    load_json_state, parse_flexible_datetime, query_escape, random_u64_below, random_uuid_v4,
-    resolve_plugin_access_token, resolve_plugin_root_path, save_json_state, state_key_hash,
+    load_json_state_migrating, parse_flexible_datetime, query_escape, random_u64_below,
+    random_uuid_v4, resolve_driver_state_paths, resolve_plugin_access_token,
+    resolve_plugin_root_path, save_json_state,
     stream_file_range_body, unwrap_auth_params, validate_entry_name,
 };
 
@@ -406,30 +407,20 @@ impl Cloud189Driver {
             refresh_token: cfg.refresh_token.trim().to_owned(),
         };
 
-        let state_path = cfg.state_path.or_else(|| {
-            let dir = cfg.state_dir.or_else(|| {
-                std::env::var("HEXGATE_PLUGIN_STATE_DIR")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-            })?;
-            let key = if !cfg.id.trim().is_empty() {
-                cfg.id.trim()
-            } else if !cfg.name.trim().is_empty() {
-                cfg.name.trim()
-            } else if !tokens.refresh_token.is_empty() {
-                tokens.refresh_token.as_str()
-            } else {
-                tokens.access_token.as_str()
-            };
-            Some(
-                dir.join("cloud189")
-                    .join(format!("{}.json", state_key_hash(key))),
-            )
-        });
+        let key = if !cfg.id.trim().is_empty() {
+            cfg.id.trim()
+        } else if !cfg.name.trim().is_empty() {
+            cfg.name.trim()
+        } else if !tokens.refresh_token.is_empty() {
+            tokens.refresh_token.as_str()
+        } else {
+            tokens.access_token.as_str()
+        };
+        let state_paths = resolve_driver_state_paths(cfg.state_path, cfg.state_dir, "cloud189", key);
+        let state_path = state_paths.as_ref().map(|p| p.primary.clone());
 
-        if let Some(ref sp) = state_path
-            && let Some(saved) = load_json_state::<Cloud189TokenState>(sp)
+        if let Some(ref sp) = state_paths
+            && let Some(saved) = load_json_state_migrating::<Cloud189TokenState>(sp)
         {
             if tokens.refresh_token.is_empty() && !saved.refresh_token.is_empty() {
                 tokens.refresh_token = saved.refresh_token;

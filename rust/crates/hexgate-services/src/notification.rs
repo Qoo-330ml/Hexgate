@@ -70,6 +70,70 @@ pub struct RichNotificationMessage {
     pub link: String,
 }
 
+/// Structured rich card notification payload for `NotificationService::send_rich_notification`.
+/// Supports WeCom `news`图文 card format (when `image_url` is set), Telegram photo/caption or
+/// HTML link, Bark `icon`/`url`, and Webhook JSON with `image_url`/`detail_url`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RichNotificationPayload {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "body")]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+    #[serde(default)]
+    pub markdown: bool,
+}
+
+impl RichNotificationPayload {
+    pub fn new(title: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            content: content.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_image_url(mut self, url: impl Into<String>) -> Self {
+        let u = url.into().trim().to_owned();
+        self.image_url = (!u.is_empty()).then_some(u);
+        self
+    }
+
+    pub fn with_detail_url(mut self, url: impl Into<String>) -> Self {
+        let u = url.into().trim().to_owned();
+        self.detail_url = (!u.is_empty()).then_some(u);
+        self
+    }
+
+    pub fn with_event_type(mut self, event: impl Into<String>) -> Self {
+        let e = event.into().trim().to_owned();
+        self.event_type = (!e.is_empty()).then_some(e);
+        self
+    }
+
+    pub fn with_markdown(mut self, markdown: bool) -> Self {
+        self.markdown = markdown;
+        self
+    }
+}
+
+impl From<&RichNotificationPayload> for RichNotificationMessage {
+    fn from(p: &RichNotificationPayload) -> Self {
+        Self {
+            title: p.title.clone(),
+            content: p.content.clone(),
+            image: p.image_url.clone().unwrap_or_default(),
+            icon: p.image_url.clone().unwrap_or_default(),
+            link: p.detail_url.clone().unwrap_or_default(),
+        }
+    }
+}
+
 /// Request payload for `POST /api/notification/test` supporting both `content` and legacy `body`,
 /// plus optional `image`, `icon`, and `link`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -122,7 +186,10 @@ pub struct NotificationService {
     throttle: Arc<DashMap<String, Instant>>,
     wecom_tokens: Arc<DashMap<String, CachedWeComToken>>,
     store: Arc<RwLock<Option<Store>>>,
+    channels: Arc<RwLock<Vec<NotificationChannel>>>,
+    go_config: Arc<RwLock<Option<GoNotificationConfig>>>,
     serverchan_host_override: Arc<RwLock<Option<String>>>,
+    telegram_api_base_override: Arc<RwLock<Option<String>>>,
 }
 
 impl Default for NotificationService {
@@ -142,7 +209,10 @@ impl NotificationService {
             throttle: Arc::new(DashMap::new()),
             wecom_tokens: Arc::new(DashMap::new()),
             store: Arc::new(RwLock::new(None)),
+            channels: Arc::new(RwLock::new(Vec::new())),
+            go_config: Arc::new(RwLock::new(None)),
             serverchan_host_override: Arc::new(RwLock::new(None)),
+            telegram_api_base_override: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -153,12 +223,50 @@ impl NotificationService {
         self
     }
 
+    pub fn with_channels(self, channels: Vec<NotificationChannel>) -> Self {
+        self.set_channels(channels);
+        self
+    }
+
+    pub fn set_channels(&self, channels: Vec<NotificationChannel>) {
+        if let Ok(mut g) = self.channels.write() {
+            *g = channels;
+        }
+    }
+
+    pub fn with_go_config(self, cfg: GoNotificationConfig) -> Self {
+        self.set_go_config(cfg);
+        self
+    }
+
+    pub fn set_go_config(&self, cfg: GoNotificationConfig) {
+        if let Ok(mut g) = self.go_config.write() {
+            *g = Some(cfg);
+        }
+    }
+
     /// Override ServerChan³ base URL (e.g. `http://127.0.0.1:PORT`) for local integration tests.
     pub fn with_serverchan_base_override(self, base: impl Into<String>) -> Self {
         if let Ok(mut g) = self.serverchan_host_override.write() {
             *g = Some(base.into().trim().trim_end_matches('/').to_owned());
         }
         self
+    }
+
+    /// Override Telegram Bot API base URL (e.g. `http://127.0.0.1:PORT`) for local integration tests.
+    pub fn with_telegram_base_override(self, base: impl Into<String>) -> Self {
+        if let Ok(mut g) = self.telegram_api_base_override.write() {
+            *g = Some(base.into().trim().trim_end_matches('/').to_owned());
+        }
+        self
+    }
+
+    fn telegram_api_base(&self) -> String {
+        self.telegram_api_base_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "https://api.telegram.org".to_owned())
     }
 
     /// Bounded in-memory anomaly suppression check (capped at 4096 keys).
@@ -233,7 +341,7 @@ impl NotificationService {
 
         match channel {
             NotificationChannel::Telegram { bot_token, chat_id } => {
-                let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
+                let url = format!("{}/bot{bot_token}/sendMessage", self.telegram_api_base());
                 self.post_json(&url, &json!({ "chat_id": chat_id, "text": text }))
                     .await?;
             }
@@ -291,6 +399,247 @@ impl NotificationService {
             }
         }
         Ok(true)
+    }
+
+    /// Send a rich card notification to a specific [`NotificationChannel`]:
+    /// - **WeCom**: sends `news` 图文 card when `image_url` is set, `markdown` when `markdown=true`,
+    ///   else `text`.
+    /// - **Telegram**: sends `sendPhoto` with caption when `image_url` is set, else `sendMessage`
+    ///   with HTML title/content and `<a href="...">` detail link.
+    /// - **Bark**: includes `icon`/`image` and `url` fields.
+    /// - **Webhook**: sends rich JSON including `image_url`, `detail_url`, `event_type`, `markdown`.
+    /// - **DingTalk / ServerChan**: renders Markdown image & link blocks.
+    pub async fn send_rich_to_channel(
+        &self,
+        channel: &NotificationChannel,
+        payload: &RichNotificationPayload,
+    ) -> Result<bool> {
+        let safe_title = redact_sensitive_share_secrets(payload.title.trim());
+        let safe_content = redact_sensitive_share_secrets(payload.content.trim());
+        let image_url = payload
+            .image_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let detail_url = payload
+            .detail_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let event_type = payload
+            .event_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match channel {
+            NotificationChannel::WeCom { webhook_url } => {
+                let body = if let Some(img) = image_url {
+                    let article_url = detail_url.unwrap_or(img);
+                    json!({
+                        "msgtype": "news",
+                        "news": {
+                            "articles": [{
+                                "title": safe_title,
+                                "description": safe_content,
+                                "url": article_url,
+                                "picurl": img,
+                            }]
+                        }
+                    })
+                } else if payload.markdown {
+                    let mut md = format!("**{safe_title}**\n{safe_content}");
+                    if let Some(link) = detail_url {
+                        md.push_str(&format!("\n[查看详情]({link})"));
+                    }
+                    json!({
+                        "msgtype": "markdown",
+                        "markdown": { "content": md }
+                    })
+                } else {
+                    let mut text = format!("{safe_title}\n{safe_content}");
+                    if let Some(link) = detail_url {
+                        text.push_str(&format!("\n{link}"));
+                    }
+                    json!({
+                        "msgtype": "text",
+                        "text": { "content": text }
+                    })
+                };
+                self.post_json(webhook_url.trim(), &body).await?;
+            }
+            NotificationChannel::Telegram { bot_token, chat_id } => {
+                let tg_base = self.telegram_api_base();
+                let mut html_body = format!(
+                    "<b>{}</b>\n{}",
+                    html_escape(&safe_title),
+                    html_escape(&safe_content)
+                );
+                if let Some(link) = detail_url {
+                    html_body.push_str(&format!(
+                        "\n<a href=\"{}\">查看详情</a>",
+                        html_escape(link)
+                    ));
+                }
+                if let Some(img) = image_url {
+                    let url = format!("{tg_base}/bot{bot_token}/sendPhoto");
+                    let caption: String = html_body.chars().take(1024).collect();
+                    self.post_json(
+                        &url,
+                        &json!({
+                            "chat_id": chat_id,
+                            "photo": img,
+                            "caption": caption,
+                            "parse_mode": "HTML",
+                        }),
+                    )
+                    .await?;
+                } else {
+                    let url = format!("{tg_base}/bot{bot_token}/sendMessage");
+                    self.post_json(
+                        &url,
+                        &json!({
+                            "chat_id": chat_id,
+                            "text": html_body,
+                            "parse_mode": "HTML",
+                        }),
+                    )
+                    .await?;
+                }
+            }
+            NotificationChannel::Bark { endpoint } => {
+                let mut body = serde_json::Map::new();
+                body.insert("title".into(), json!(safe_title));
+                body.insert("body".into(), json!(safe_content));
+                body.insert("group".into(), json!("Hexgate"));
+                if let Some(img) = image_url {
+                    body.insert("icon".into(), json!(img));
+                    body.insert("image".into(), json!(img));
+                }
+                if let Some(link) = detail_url {
+                    body.insert("url".into(), json!(link));
+                }
+                self.post_json(endpoint.trim(), &serde_json::Value::Object(body))
+                    .await?;
+            }
+            NotificationChannel::ServerChan { send_key } => {
+                let url = self.resolve_legacy_serverchan_url(send_key);
+                let mut desp = safe_content;
+                if let Some(img) = image_url {
+                    desp.push_str(&format!("\n\n![]({img})"));
+                }
+                if let Some(link) = detail_url {
+                    desp.push_str(&format!("\n\n[查看详情]({link})"));
+                }
+                self.post_json(&url, &json!({ "title": safe_title, "desp": desp }))
+                    .await?;
+            }
+            NotificationChannel::DingTalk { webhook_url } => {
+                let body = if payload.markdown || image_url.is_some() || detail_url.is_some() {
+                    let mut md = format!("### {safe_title}\n\n{safe_content}");
+                    if let Some(img) = image_url {
+                        md.push_str(&format!("\n\n![cover]({img})"));
+                    }
+                    if let Some(link) = detail_url {
+                        md.push_str(&format!("\n\n[查看详情]({link})"));
+                    }
+                    json!({
+                        "msgtype": "markdown",
+                        "markdown": { "title": safe_title, "text": md }
+                    })
+                } else {
+                    json!({
+                        "msgtype": "text",
+                        "text": { "content": format!("{safe_title}\n{safe_content}") }
+                    })
+                };
+                self.post_json(webhook_url.trim(), &body).await?;
+            }
+            NotificationChannel::Webhook { url, secret } => {
+                let body = json!({
+                    "source": "hexgate",
+                    "title": safe_title,
+                    "content": safe_content,
+                    "body": safe_content,
+                    "image_url": image_url.unwrap_or(""),
+                    "detail_url": detail_url.unwrap_or(""),
+                    "image": image_url.unwrap_or(""),
+                    "link": detail_url.unwrap_or(""),
+                    "event_type": event_type.unwrap_or(""),
+                    "markdown": payload.markdown,
+                    "timestamp": Utc::now().to_rfc3339(),
+                });
+                let mut req = self
+                    .http
+                    .post(url.trim())
+                    .header("User-Agent", "Hexgate")
+                    .json(&body);
+                if let Some(s) = secret.as_deref().filter(|s| !s.is_empty()) {
+                    req = req.header("X-Hexgate-Secret", s);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| HexError::Network(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(HexError::Upstream {
+                        code: resp.status().as_u16() as i64,
+                        message: "rich webhook notification failed".into(),
+                    });
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Dispatch a [`RichNotificationPayload`] across all channels and/or `GoNotificationConfig`
+    /// attached to this `NotificationService`.
+    pub async fn send_rich_notification(&self, payload: &RichNotificationPayload) -> Result<usize> {
+        let channels = self
+            .channels
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let go_cfg = self.go_config.read().ok().and_then(|g| g.clone());
+
+        let mut sent = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+
+        for ch in &channels {
+            match self.send_rich_to_channel(ch, payload).await {
+                Ok(true) => sent += 1,
+                Ok(false) => {}
+                Err(e) => errs.push(e.to_string()),
+            }
+        }
+
+        if let Some(ref cfg) = go_cfg
+            && cfg.enabled
+        {
+            match self.send_rich_with_go_config(cfg, payload).await {
+                Ok(n) => sent += n,
+                Err(e) => errs.push(e.to_string()),
+            }
+        }
+
+        if !errs.is_empty() && sent == 0 {
+            return Err(HexError::Upstream {
+                code: 0,
+                message: errs.join("; "),
+            });
+        }
+        Ok(sent)
+    }
+
+    /// Dispatch a [`RichNotificationPayload`] using an explicit `GoNotificationConfig`.
+    pub async fn send_rich_with_go_config(
+        &self,
+        cfg: &GoNotificationConfig,
+        payload: &RichNotificationPayload,
+    ) -> Result<usize> {
+        let rich_msg = RichNotificationMessage::from(payload);
+        self.send_go_config(cfg, payload.event_type.as_deref(), &rich_msg)
+            .await
     }
 
     /// Dispatch a notification using full Go `GoNotificationConfig` with `events` whitelist filter,
@@ -442,6 +791,9 @@ impl NotificationService {
         if !safe.icon.is_empty() {
             payload.insert("icon".into(), json!(safe.icon));
         }
+        if !safe.link.is_empty() {
+            payload.insert("url".into(), json!(safe.link));
+        }
         self.post_json(endpoint, &serde_json::Value::Object(payload))
             .await
     }
@@ -467,8 +819,10 @@ impl NotificationService {
             "content": safe.content,
             "body": safe.content,
             "image": safe.image,
+            "image_url": safe.image,
             "icon": safe.icon,
             "link": safe.link,
+            "detail_url": safe.link,
             "timestamp": timestamp,
         });
         self.post_json(endpoint, &payload).await

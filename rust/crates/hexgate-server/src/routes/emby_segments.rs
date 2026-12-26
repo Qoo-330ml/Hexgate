@@ -18,19 +18,20 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::config::{normalize_monitor_risk_action, ClientControlRule, EmbyConfig};
-use hexgate_core::{normalize_cloud_path, HexError};
+use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig};
 use hexgate_db::{
     EmbyPlaybackSessionQuery, EmbyRiskEventQuery, EmbyShadowEpisodeRow, MediaSegmentQuery,
     MediaSegmentRow, PendingDeletionRow, PlaybackStatEvent,
 };
 use hexgate_p115::PlaybackRouteContext;
 use hexgate_services::emby_client::{
-    extract_provider_ids, parse_i64_safe, provider_id_ignore_case,
+    extract_provider_ids, parse_i64_safe, provider_id_ignore_case, EmbyItemDetail,
 };
 use hexgate_services::{
-    format_episode_display_title, join_emby_endpoint, ActivePlaybackSession, EmbyHttpClient,
-    EmbyUser, MediaSegmentBackfillWorker, NotificationMessage, RichNotificationMessage, RiskAlert,
-    SeasonIntroMarkRow, SegmentItemMeta, SegmentLookupQuery,
+    format_episode_display_title, is_notification_event_enabled, join_emby_endpoint,
+    normalize_imdb_id, ActivePlaybackSession, EmbyHttpClient, EmbyUser,
+    MediaSegmentBackfillWorker, RichNotificationPayload, RiskAlert, SeasonIntroMarkRow,
+    SegmentItemMeta, SegmentLookupQuery,
 };
 use hexgate_subscription::StoreEmbyShadowLookup;
 use parking_lot::Mutex;
@@ -42,6 +43,7 @@ use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::auth::{extract_client_ip, AdminAuth};
 use crate::routes::{api_err, verify_webhook_or_admin};
@@ -51,6 +53,14 @@ static SHADOW_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 static NEXT_PREHEAT_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
 static SELF_HEAL_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
 static WEBHOOK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+static ARRIVAL_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static RISK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+const ARRIVAL_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
+const RISK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
+const PLAYBACK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(7200);
+const MAX_NOTIFY_DEDUPE_ENTRIES: usize = 4096;
+const EMBY_SHADOW_MOVIE_IMDB_USER_KEY: &str = "__emby_shadow_movie_imdb__";
 
 fn next_preheat_dedupe() -> &'static DashMap<String, Instant> {
     NEXT_PREHEAT_DEDUPE.get_or_init(DashMap::new)
@@ -64,6 +74,14 @@ fn webhook_notify_dedupe() -> &'static Mutex<HashMap<String, (String, Instant)>>
     WEBHOOK_NOTIFY_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn arrival_notify_dedupe() -> &'static Mutex<HashMap<String, Instant>> {
+    ARRIVAL_NOTIFY_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn risk_notify_dedupe() -> &'static Mutex<HashMap<String, Instant>> {
+    RISK_NOTIFY_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         // Public Emby webhook (P0-11) & invites (P0-02)
@@ -73,7 +91,7 @@ pub fn routes() -> Router<AppState> {
             "/api/public/emby-invites/{token}/register",
             post(register_public_invite),
         )
-        // Emby Ops: Libraries, Fanart, Avatars, Posters & Shadow Library Sync
+        // Emby Ops: Libraries, Fanart, Avatars, Posters, Stats, Watch Calendar & Shadow Sync
         .route("/api/emby/libraries", get(list_emby_libraries))
         .route("/api/emby/fanart", get(serve_emby_fanart))
         .route("/api/emby/user-avatar/{user_id}", get(proxy_emby_user_avatar))
@@ -81,6 +99,11 @@ pub fn routes() -> Router<AppState> {
             "/api/emby/monitor/poster/{item_id}",
             get(proxy_emby_item_poster),
         )
+        .route("/api/emby/poster/{item_id}", get(proxy_emby_item_poster))
+        .route("/api/emby/image/{item_id}", get(proxy_emby_item_poster))
+        .route("/api/emby/stats", get(emby_stats))
+        .route("/api/emby/watch-calendar", get(emby_watch_calendar))
+        .route("/api/emby/watch_calendar", get(emby_watch_calendar))
         .route("/api/emby/shadow/sync", post(trigger_emby_shadow_sync))
         .route("/api/emby/shadow/status", get(emby_shadow_status))
         // Monitor, Risk, Playback Sessions & Client Candidates
@@ -143,15 +166,18 @@ pub fn routes() -> Router<AppState> {
             "/api/users/emby/{user_id}/ip-threshold",
             put(set_emby_user_ip_threshold),
         )
-        // Media Segments, Config, Recheck, Circuit Breakers & Season Intro Marks
+        // Media Segments, Batch Lookup, Config, Recheck, Circuit Breakers & Season Intro Marks
         .route(
             "/api/emby/segments",
             get(emby_segments_get).post(emby_segments_save),
         )
+        .route("/api/emby/segments/batch", post(emby_segments_batch))
+        .route("/api/segments/batch", post(emby_segments_batch))
         .route("/api/emby/segments/status", get(emby_segments_status))
         .route("/api/emby/segments/config", put(emby_segments_config_put))
         .route("/api/emby/segments/items", get(emby_segments_items))
         .route("/api/emby/segments/recheck", post(emby_segments_recheck))
+        .route("/api/segments/recheck", post(emby_segments_recheck))
         .route("/api/emby/segments/circuits", get(emby_segments_circuits))
         .route(
             "/api/emby/segments/circuit/{source}/reset",
@@ -162,9 +188,14 @@ pub fn routes() -> Router<AppState> {
             get(list_season_marks).post(upsert_season_mark),
         )
         .route(
+            "/api/segments/marks",
+            get(list_season_marks).post(upsert_season_mark),
+        )
+        .route(
             "/api/emby/segments/marks/{id}",
             delete(delete_season_mark),
         )
+        .route("/api/segments/marks/{id}", delete(delete_season_mark))
 }
 
 // =============================================================================
@@ -272,51 +303,98 @@ async fn effective_ip_threshold(state: &AppState, user_id: &str) -> usize {
         .max(1)
 }
 
-/// Enforce configured Emby monitor risk action (`audit` | `stop_session` | `disable_user`)
-/// when monitor auto-enforcement was not already run by `EmbyMonitorService`, and send alert notifications.
-async fn enforce_risk_action_and_notify(
+/// Resolve the effective action label matching `EmbyMonitorService`'s exact Go policy
+/// without re-executing `stop_session` or `disable_user` (enforcement already happens once
+/// inside `EmbyMonitorService::record_playback_all` when `emby_monitor.enabled` is true).
+fn effective_risk_action_label(cfg: &HexgateConfig, risk_type: &str) -> &'static str {
+    if !cfg.emby_monitor.enabled {
+        return "audit";
+    }
+    match risk_type.trim().to_ascii_lowercase().as_str() {
+        "client_control" => {
+            normalize_monitor_risk_action(&cfg.emby_monitor.client_control.risk_action, "audit")
+        }
+        "concurrent_stream" => {
+            normalize_monitor_risk_action(&cfg.emby_monitor.concurrent_stream.risk_action, "audit")
+        }
+        _ => cfg.emby_monitor.normalized_risk_action(),
+    }
+}
+
+fn should_send_risk_notification(dedupe_key: &str) -> bool {
+    if dedupe_key.is_empty() {
+        return true;
+    }
+    let now = Instant::now();
+    let mut guard = risk_notify_dedupe().lock();
+    guard.retain(|_, exp| *exp > now);
+    if guard.get(dedupe_key).is_some_and(|exp| *exp > now) {
+        return false;
+    }
+    if guard.len() >= MAX_NOTIFY_DEDUPE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(dedupe_key.to_owned(), now + RISK_NOTIFY_DEDUPE_TTL);
+    true
+}
+
+/// Dispatch a rich risk alert notification via `NotificationService::send_rich_notification`,
+/// honoring `is_notification_event_enabled` and avoiding duplicate risk action execution
+/// (`EmbyMonitorService::record_playback_all` already executes the configured Go action once).
+async fn notify_risk_alert(
     state: &AppState,
     session: &ActivePlaybackSession,
     alert: &RiskAlert,
 ) {
-    let (emby_cfg, mon_enabled, action) = {
-        let cfg = state.config.read();
-        (
-            cfg.emby.clone(),
-            cfg.emby_monitor.enabled,
-            normalize_monitor_risk_action(&cfg.emby_monitor.action, "audit").to_owned(),
-        )
-    };
-    if !mon_enabled
-        && let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
-    {
-        match action.as_str() {
-            "stop_session" => {
-                if let Err(e) = client.stop_session_verified(&session.session_id).await {
-                    warn!(session_id = %session.session_id, error = %e, "failed to kick Emby session on risk alert");
-                }
-            }
-            "disable_user" => {
-                if let Err(e) = state
-                    .services
-                    .monitor
-                    .set_user_disabled(&alert.user_id, true)
-                    .await
-                {
-                    warn!(user_id = %alert.user_id, error = %e, "failed to ban Emby user on risk alert");
-                }
-            }
-            _ => {}
-        }
+    let cfg = state.config.read().clone();
+    if !is_notification_event_enabled(&cfg.notification, "risk") {
+        return;
+    }
+    let dedupe_key = format!("emby_risk:{}:{}", alert.user_id, alert.risk_type);
+    if !should_send_risk_notification(&dedupe_key) {
+        return;
     }
 
-    let msg = NotificationMessage {
-        title: format!("Emby 风控告警：{} ({})", alert.user_name, alert.risk_type),
-        body: format!("{}（策略：{}）", alert.detail, action),
-        throttle_key: Some(format!("emby_risk:{}:{}", alert.user_id, alert.risk_type)),
-        throttle_secs: 300,
+    let action = effective_risk_action_label(&cfg, &alert.risk_type);
+    let user_label = if !alert.user_name.trim().is_empty() {
+        alert.user_name.trim()
+    } else {
+        alert.user_id.trim()
     };
-    let _ = state.notify_configured_channels(&msg).await;
+    let mut lines = vec![
+        format!("策略：{}", action),
+        format!("详情：{}", alert.detail),
+    ];
+    if !session.item_name.trim().is_empty() {
+        lines.push(format!("媒体：{}", session.item_name.trim()));
+    }
+    let device_parts: Vec<&str> = [session.client_name.trim(), session.device_name.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !device_parts.is_empty() {
+        lines.push(format!("设备：{}", device_parts.join(" / ")));
+    }
+    if !session.client_ip.trim().is_empty() {
+        lines.push(format!("IP：{}", session.client_ip.trim()));
+    }
+
+    let mut payload = RichNotificationPayload::new(
+        format!("Emby 风控告警：{user_label} ({})", alert.risk_type),
+        lines.join("\n"),
+    )
+    .with_event_type("risk");
+
+    if !session.item_id.trim().is_empty()
+        && let Some(poster) = emby_poster_proxy_public_url(&cfg, &session.item_id)
+    {
+        payload = payload.with_image_url(poster);
+    }
+
+    let notifications = state.services.notifications.clone();
+    tokio::spawn(async move {
+        let _ = notifications.send_rich_notification(&payload).await;
+    });
 }
 
 /// Backward-compatible Emby `/Sessions` single-pass poller (delegates to Stage 2E `EmbyMonitorService`).
@@ -445,7 +523,7 @@ fn normalize_emby_event_name(raw: &str) -> String {
         || compact.contains("playbackunpaused")
         || compact.contains("playbackresume")
     {
-        "playback.unpause".into()
+        "playback.resume".into()
     } else if compact.contains("playbackstop")
         || compact.contains("playbackstopped")
         || compact == "playbackend"
@@ -480,6 +558,18 @@ fn is_library_new_event(ev: &str) -> bool {
     matches!(ev, "library.new" | "library.scan" | "item.added")
 }
 
+fn is_playback_event(ev: &str) -> bool {
+    matches!(
+        ev,
+        "playback.start"
+            | "playback.pause"
+            | "playback.resume"
+            | "playback.unpause"
+            | "playback.stop"
+            | "playback.progress"
+    )
+}
+
 fn emby_event_allowed(configured: &[String], event_name: &str) -> bool {
     if event_name.is_empty() {
         return false;
@@ -487,13 +577,278 @@ fn emby_event_allowed(configured: &[String], event_name: &str) -> bool {
     if configured.is_empty() {
         return matches!(
             event_name,
-            "playback.start" | "playback.stop" | "library.new" | "library.deleted"
+            "playback.start"
+                | "playback.pause"
+                | "playback.resume"
+                | "playback.stop"
+                | "library.new"
+                | "library.deleted"
         );
     }
     configured.iter().any(|allowed| {
         let a = normalize_emby_event_name(allowed);
-        a == "*" || a == "all" || a == event_name
+        a == "*"
+            || a == "all"
+            || a == event_name
+            || (a == "playback.progress"
+                && matches!(event_name, "playback.pause" | "playback.resume"))
     })
+}
+
+fn normalize_emby_playback_notify_event(event_name: &str, val: &Value) -> String {
+    if event_name != "playback.progress" {
+        return event_name.to_owned();
+    }
+    let is_paused = val
+        .pointer("/Session/PlayState/IsPaused")
+        .or_else(|| val.pointer("/PlayState/IsPaused"))
+        .or_else(|| val.get("IsPaused"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_paused {
+        "playback.pause".into()
+    } else {
+        "playback.resume".into()
+    }
+}
+
+fn playback_behavior_label(event_name: &str) -> &'static str {
+    match event_name {
+        "playback.start" | "playback.resume" | "playback.unpause" => "play",
+        "playback.pause" => "pause",
+        "playback.stop" => "stop",
+        _ => "",
+    }
+}
+
+fn extract_management_port(listen_addr: &str) -> u16 {
+    let trimmed = listen_addr.trim();
+    if let Some((_, p)) = trimmed.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+        && port > 0
+    {
+        return port;
+    }
+    if let Ok(port) = trimmed.parse::<u16>()
+        && port > 0
+    {
+        return port;
+    }
+    2084
+}
+
+fn hexgate_public_base_url(cfg: &HexgateConfig) -> Option<String> {
+    let raw = if !cfg.system.public_host.trim().is_empty() {
+        cfg.system.public_host.trim()
+    } else {
+        cfg.system.host.trim()
+    };
+    let clean = raw.trim_end_matches('/');
+    if clean.is_empty() || clean.contains("请填写") {
+        return None;
+    }
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        return Some(clean.to_owned());
+    }
+    // Check if host already includes an explicit port (e.g. "example.com:2084" or "[::1]:2084")
+    let has_port = if clean.starts_with('[') {
+        clean.contains("]:")
+    } else {
+        clean.matches(':').count() == 1
+    };
+    if has_port {
+        Some(format!("http://{clean}"))
+    } else {
+        let port = extract_management_port(&cfg.server.listen_addr);
+        if clean.contains(':') {
+            Some(format!("http://[{clean}]:{port}"))
+        } else {
+            Some(format!("http://{clean}:{port}"))
+        }
+    }
+}
+
+fn emby_poster_proxy_public_url(cfg: &HexgateConfig, item_id: &str) -> Option<String> {
+    let base = hexgate_public_base_url(cfg)?;
+    let iid = item_id.trim();
+    if iid.is_empty() {
+        return None;
+    }
+    Some(format!("{base}/api/emby/poster/{}", urlencoding::encode(iid)))
+}
+
+fn rewrite_emby_image_url_to_public_proxy(cfg: &HexgateConfig, raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    if let Ok(emby_base) = Url::parse(cfg.emby.url.trim().trim_end_matches('/'))
+        && emby_base.scheme().eq_ignore_ascii_case(parsed.scheme())
+        && emby_base
+            .host_str()
+            .zip(parsed.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && emby_base.port_or_known_default() == parsed.port_or_known_default()
+    {
+        let segs: Vec<&str> = parsed.path().trim_matches('/').split('/').collect();
+        for i in 0..segs.len().saturating_sub(2) {
+            if segs[i].eq_ignore_ascii_case("items") && segs[i + 2].eq_ignore_ascii_case("images") {
+                let decoded = urlencoding::decode(segs[i + 1])
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| segs[i + 1].to_owned());
+                if !decoded.trim().is_empty()
+                    && let Some(proxied) = emby_poster_proxy_public_url(cfg, decoded.trim())
+                {
+                    return Some(proxied);
+                }
+            }
+        }
+    }
+    Some(raw_url.trim().to_owned())
+}
+
+fn webhook_poster_item_id(
+    val: &Value,
+    item_type: &str,
+    item_id: &str,
+    series_id: &str,
+) -> String {
+    let parent_thumb = first_nested_str(
+        val,
+        &[
+            "/Item/ParentThumbItemId",
+            "/Item/ParentThumbItemID",
+            "/NowPlayingItem/ParentThumbItemId",
+            "/Session/NowPlayingItem/ParentThumbItemId",
+            "/ParentThumbItemId",
+        ],
+    );
+    let parent_id = first_nested_str(
+        val,
+        &[
+            "/Item/ParentId",
+            "/Item/ParentID",
+            "/NowPlayingItem/ParentId",
+            "/Session/NowPlayingItem/ParentId",
+            "/ParentId",
+        ],
+    );
+    if item_type.eq_ignore_ascii_case("episode") {
+        for cand in [series_id, parent_thumb.as_str(), parent_id.as_str(), item_id] {
+            if !cand.trim().is_empty() {
+                return cand.trim().to_owned();
+            }
+        }
+    }
+    for cand in [item_id, series_id, parent_thumb.as_str(), parent_id.as_str()] {
+        if !cand.trim().is_empty() {
+            return cand.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+fn find_nearest_fanart_url(state: &AppState, cfg: &HexgateConfig, media_path: &str) -> Option<String> {
+    let base = hexgate_public_base_url(cfg)?;
+    let trimmed = media_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut current = PathBuf::from(trimmed);
+    if current.is_file()
+        || current
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+    {
+        current = current.parent()?.to_path_buf();
+    }
+    for _ in 0..4 {
+        if !is_path_within_strm_dirs(state, &current) {
+            break;
+        }
+        let cand = current.join("fanart.jpg");
+        if cand.is_file() && is_path_within_strm_dirs(state, &cand) {
+            let p = cand.canonicalize().unwrap_or(cand);
+            return Some(format!(
+                "{base}/api/emby/fanart?path={}",
+                urlencoding::encode(&p.to_string_lossy())
+            ));
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    None
+}
+
+fn build_webhook_poster_url(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    val: &Value,
+    item_type: &str,
+    item_id: &str,
+    series_id: &str,
+    hexgate_path: &str,
+) -> Option<String> {
+    let payload_img = first_nested_str(
+        val,
+        &[
+            "/BackdropImageUrl",
+            "/PrimaryImageUrl",
+            "/ImageUrl",
+            "/Item/BackdropImageUrl",
+            "/Item/PrimaryImageUrl",
+            "/Item/ImageUrl",
+        ],
+    );
+    if !payload_img.is_empty()
+        && let Some(url) = rewrite_emby_image_url_to_public_proxy(cfg, &payload_img)
+    {
+        return Some(url);
+    }
+    if let Some(fanart) = find_nearest_fanart_url(state, cfg, hexgate_path) {
+        return Some(fanart);
+    }
+    let poster_id = webhook_poster_item_id(val, item_type, item_id, series_id);
+    if !poster_id.is_empty() {
+        return emby_poster_proxy_public_url(cfg, &poster_id);
+    }
+    None
+}
+
+fn truncate_overview(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn playback_method_label_zh(method: &str) -> &str {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "directplay" => "直接播放",
+        "directstream" => "直接串流",
+        "transcode" => "转码",
+        _ => method.trim(),
+    }
+}
+
+fn format_playback_progress_bar(pct: f64) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 10.0).round() as usize).min(10);
+    let empty = 10 - filled;
+    format!("{}{} {:.1}%", "█".repeat(filled), "░".repeat(empty), clamped)
 }
 
 fn emby_path_to_hexgate(cfg: &EmbyConfig, emby_path: &str) -> String {
@@ -741,21 +1096,43 @@ fn extract_segment_meta_from_webhook(val: &Value) -> Option<SegmentItemMeta> {
 }
 
 fn should_send_webhook_notification(event_name: &str, dedupe_key: &str) -> bool {
-    if !event_name.starts_with("playback.") || dedupe_key.is_empty() {
+    if dedupe_key.is_empty() {
         return true;
     }
     let now = Instant::now();
+    if is_library_new_event(event_name) {
+        let mut guard = arrival_notify_dedupe().lock();
+        guard.retain(|_, exp| *exp > now);
+        if guard.get(dedupe_key).is_some_and(|exp| *exp > now) {
+            return false;
+        }
+        if guard.len() >= MAX_NOTIFY_DEDUPE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(dedupe_key.to_owned(), now + ARRIVAL_NOTIFY_DEDUPE_TTL);
+        return true;
+    }
+    if !is_playback_event(event_name) {
+        return true;
+    }
+    let behavior = playback_behavior_label(event_name);
+    if behavior.is_empty() {
+        return true;
+    }
     let mut guard = webhook_notify_dedupe().lock();
     guard.retain(|_, (_, exp)| *exp > now);
-    if let Some((prev_ev, exp)) = guard.get_mut(dedupe_key)
-        && prev_ev == event_name
+    if let Some((prev_behavior, exp)) = guard.get_mut(dedupe_key)
+        && prev_behavior == behavior
     {
-        *exp = now + Duration::from_secs(7200);
+        *exp = now + PLAYBACK_NOTIFY_DEDUPE_TTL;
         return false;
+    }
+    if guard.len() >= MAX_NOTIFY_DEDUPE_ENTRIES {
+        guard.clear();
     }
     guard.insert(
         dedupe_key.to_owned(),
-        (event_name.to_owned(), now + Duration::from_secs(7200)),
+        (behavior.to_owned(), now + PLAYBACK_NOTIFY_DEDUPE_TTL),
     );
     true
 }
@@ -1334,6 +1711,8 @@ async fn emby_webhook_event(
         || val.get("Item").is_some()
         || val.get("NowPlayingItem").is_some()
         || val.get("NotificationType").is_some()
+        || val.get("NotificationUsername").is_some()
+        || val.get("ClientName").is_some()
         || val.get("ItemId").is_some()
         || val.get("ItemType").is_some()
         || val.get("UserId").is_some();
@@ -1438,6 +1817,37 @@ async fn emby_webhook_event(
             "/Session/NowPlayingItem/IndexNumber",
             "/EpisodeNumber",
             "/IndexNumber",
+        ],
+    );
+    let overview = first_nested_str(
+        &val,
+        &[
+            "/Item/Overview",
+            "/NowPlayingItem/Overview",
+            "/Session/NowPlayingItem/Overview",
+            "/Overview",
+            "/overview",
+        ],
+    );
+    let production_year = first_nested_i64(
+        &val,
+        &[
+            "/Item/ProductionYear",
+            "/NowPlayingItem/ProductionYear",
+            "/Session/NowPlayingItem/ProductionYear",
+            "/ProductionYear",
+            "/Year",
+            "/year",
+        ],
+    );
+    let container = first_nested_str(
+        &val,
+        &[
+            "/Item/Container",
+            "/NowPlayingItem/Container",
+            "/Session/NowPlayingItem/Container",
+            "/MediaSource/Container",
+            "/Container",
         ],
     );
     let client_ip = first_nested_str(
@@ -1588,7 +1998,7 @@ async fn emby_webhook_event(
         && (is_library_new_event(&event_name)
             || event_name == "playback.start"
             || event_name == "playback.progress")
-        && let Some(meta) = extract_segment_meta_from_webhook(&val)
+        && let Some(mut meta) = extract_segment_meta_from_webhook(&val)
     {
         let worker = MediaSegmentBackfillWorker::new(state.services.segments.clone());
         let priority = if event_name == "playback.start" { 10 } else { 5 };
@@ -1599,7 +2009,14 @@ async fn emby_webhook_event(
         };
         if worker.enqueue(&meta, reason, priority, false).await.is_ok() {
             segment_enqueued = true;
+            let bg_state = state.clone();
+            let reason_owned = reason.to_owned();
             tokio::spawn(async move {
+                if (meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0)
+                    && enrich_segment_meta_with_parent_ids(&bg_state, &mut meta).await
+                {
+                    let _ = worker.enqueue(&meta, &reason_owned, priority, false).await;
+                }
                 let _ = worker.drain_once(2).await;
             });
         }
@@ -1702,73 +2119,184 @@ async fn emby_webhook_event(
     }
 
     // -------------------------------------------------------------------------
-    // Linkage 6: Rich Notification Push (Sanitized)
+    // Linkage 6: Rich Notification Push (Sanitized, Deduplicated, Event-Filtered)
     // -------------------------------------------------------------------------
-    if emby_cfg.event_notify_enabled && emby_event_allowed(&emby_cfg.event_notify_events, &event_name)
+    let notify_event_name = normalize_emby_playback_notify_event(&event_name, &val);
+    let notify_event_type = if is_library_new_event(&notify_event_name) {
+        "media_arrival"
+    } else if is_playback_event(&notify_event_name) {
+        "playback"
+    } else {
+        "emby"
+    };
+    if emby_cfg.event_notify_enabled
+        && emby_event_allowed(&emby_cfg.event_notify_events, &notify_event_name)
+        && is_notification_event_enabled(&cfg_snapshot.notification, notify_event_type)
     {
-        let dedupe_key = format!("{user_id}|{item_id}|{session_id}");
-        if should_send_webhook_notification(&event_name, &dedupe_key) {
-            let media_title = if !series_name.is_empty() && !item_name.is_empty() {
+        let hexgate_notify_path = emby_path_to_hexgate(&emby_cfg, &emby_path);
+        let dedupe_key = if is_library_new_event(&notify_event_name) {
+            if !item_id.is_empty() {
+                format!("arrival:id:{item_id}")
+            } else {
+                format!(
+                    "arrival:meta:{series_name}|{season_number}|{episode_number}|{item_name}|{emby_path}"
+                )
+            }
+        } else {
+            let user_key = if !user_id.is_empty() {
+                user_id.as_str()
+            } else {
+                user_name.as_str()
+            };
+            let item_key = if !item_id.is_empty() {
+                item_id.as_str()
+            } else if !item_name.is_empty() {
+                item_name.as_str()
+            } else {
+                emby_path.as_str()
+            };
+            format!("playback|{user_key}|{item_key}|{session_id}|{device_name}")
+        };
+        if should_send_webhook_notification(&notify_event_name, &dedupe_key) {
+            let mut media_title = if !series_name.is_empty()
+                && (season_number > 0 || episode_number > 0 || !item_name.is_empty())
+            {
                 format_episode_display_title(&series_name, &item_name, season_number, episode_number)
             } else if !item_name.is_empty() {
                 item_name.clone()
+            } else if !hexgate_notify_path.is_empty() {
+                hexgate_notify_path.clone()
             } else {
                 "未知媒体".into()
             };
+            if production_year > 0 {
+                let year_tag = format!("({production_year})");
+                if !media_title.contains(&year_tag) {
+                    media_title = format!("{media_title} {year_tag}");
+                }
+            }
             let who = if !user_name.is_empty() {
                 user_name.clone()
             } else {
                 user_id.clone()
             };
-            let (title, content) = match event_name.as_str() {
-                "playback.start" => (
-                    format!("Emby 开始播放：{media_title}"),
-                    format!(
-                        "用户：{who}\n客户端：{client_name} / {device_name}\nIP：{client_ip}"
-                    ),
-                ),
-                "playback.stop" => (
-                    format!("Emby 停止播放：{media_title}"),
-                    format!(
-                        "用户：{who}\n进度：{progress_pct:.1}%\n客户端：{client_name} / {device_name}"
-                    ),
-                ),
-                "library.new" => (
-                    format!("Emby 新媒体入库：{media_title}"),
-                    format!("已触发影子库同步与片头片尾补全：{media_title}"),
-                ),
-                ev if is_delete_event(ev) => (
-                    format!("Emby 媒体删除：{media_title}"),
-                    format!("事件：{ev}\n媒体：{media_title}"),
-                ),
+            let device_label = {
+                let parts: Vec<&str> = [client_name.as_str(), device_name.as_str()]
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                parts.join(" / ")
+            };
+            let (title, content) = match notify_event_name.as_str() {
+                "playback.start" | "playback.pause" | "playback.resume" | "playback.unpause"
+                | "playback.stop" => {
+                    let action_zh = match notify_event_name.as_str() {
+                        "playback.start" => "开始播放",
+                        "playback.pause" => "暂停播放",
+                        "playback.resume" | "playback.unpause" => "恢复播放",
+                        "playback.stop" => "停止播放",
+                        _ => "播放",
+                    };
+                    let t = if !who.is_empty() {
+                        format!("{who} {action_zh} {media_title}")
+                    } else {
+                        format!("Emby {action_zh}：{media_title}")
+                    };
+                    let mut lines = Vec::new();
+                    if runtime_ticks > 0 || position_ticks > 0 {
+                        lines.push(format_playback_progress_bar(progress_pct));
+                    }
+                    let method_zh = playback_method_label_zh(&play_method);
+                    if !container.is_empty() && !method_zh.is_empty() {
+                        lines.push(format!("{} · {method_zh}", container.to_ascii_uppercase()));
+                    } else if !method_zh.is_empty() {
+                        lines.push(format!("方式：{method_zh}"));
+                    }
+                    if !device_label.is_empty() {
+                        lines.push(format!("设备：{device_label}"));
+                    }
+                    if !client_ip.is_empty() {
+                        lines.push(format!("IP：{client_ip}"));
+                    }
+                    if !overview.is_empty() {
+                        lines.push(format!("简介：{}", truncate_overview(&overview, 160)));
+                    }
+                    if lines.is_empty() {
+                        lines.push(format!("媒体：{media_title}"));
+                    }
+                    (t, lines.join("\n"))
+                }
+                "library.new" | "item.added" => {
+                    let is_ep = item_type.eq_ignore_ascii_case("episode")
+                        || (!series_name.is_empty() && episode_number > 0);
+                    let is_movie = item_type.eq_ignore_ascii_case("movie");
+                    let t = if is_ep {
+                        format!("新剧集入库：{media_title}")
+                    } else if is_movie {
+                        format!("新电影入库：{media_title}")
+                    } else {
+                        format!("Emby 新媒体入库：{media_title}")
+                    };
+                    let mut lines = Vec::new();
+                    if is_ep {
+                        lines.push(format!("剧集：{series_name}"));
+                        if season_number > 0 || episode_number > 0 {
+                            let ep_label = if !item_name.is_empty() && item_name != series_name {
+                                format!("S{season_number:02}E{episode_number:02} · {item_name}")
+                            } else {
+                                format!("S{season_number:02}E{episode_number:02}")
+                            };
+                            lines.push(format!("分集：{ep_label}"));
+                        }
+                    } else if !item_type.is_empty() {
+                        lines.push(format!("类型：{item_type}"));
+                    }
+                    if production_year > 0 {
+                        lines.push(format!("年份：{production_year}"));
+                    }
+                    if !overview.is_empty() {
+                        lines.push(format!("简介：{}", truncate_overview(&overview, 160)));
+                    }
+                    if !hexgate_notify_path.is_empty() {
+                        lines.push(format!("路径：{hexgate_notify_path}"));
+                    }
+                    if lines.is_empty() {
+                        lines.push(format!("新媒体已入库：{media_title}"));
+                    }
+                    (t, lines.join("\n"))
+                }
+                ev if is_delete_event(ev) => {
+                    let mut lines = vec![format!("事件：{ev}"), format!("媒体：{media_title}")];
+                    if !hexgate_notify_path.is_empty() {
+                        lines.push(format!("路径：{hexgate_notify_path}"));
+                    }
+                    (format!("Emby 媒体删除：{media_title}"), lines.join("\n"))
+                }
                 other => (
                     format!("Emby 事件 ({other})：{media_title}"),
                     format!("用户：{who}\n媒体：{media_title}"),
                 ),
             };
-            let bg_state = state.clone();
-            let ev_cat = event_name.clone();
+
+            let poster_url = build_webhook_poster_url(
+                &state,
+                &cfg_snapshot,
+                &val,
+                &item_type,
+                &item_id,
+                &series_id,
+                &hexgate_notify_path,
+            );
+            let mut rich_payload = RichNotificationPayload::new(title, content)
+                .with_event_type(notify_event_type);
+            if let Some(img) = poster_url {
+                rich_payload = rich_payload.with_image_url(img);
+            }
+
+            let notifications = state.services.notifications.clone();
             tokio::spawn(async move {
-                let go_cfg = bg_state.config.read().notification.clone();
-                if go_cfg.enabled {
-                    let rich = RichNotificationMessage {
-                        title: title.clone(),
-                        content: content.clone(),
-                        ..Default::default()
-                    };
-                    let _ = bg_state
-                        .services
-                        .notifications
-                        .send_go_config(&go_cfg, Some(&ev_cat), &rich)
-                        .await;
-                }
-                let legacy = NotificationMessage {
-                    title,
-                    body: content,
-                    throttle_key: Some(format!("emby_webhook:{ev_cat}:{dedupe_key}")),
-                    throttle_secs: 60,
-                };
-                let _ = bg_state.notify_configured_channels(&legacy).await;
+                let _ = notifications.send_rich_notification(&rich_payload).await;
             });
             notified = true;
         }
@@ -2182,7 +2710,7 @@ async fn emby_webhook_event(
             }
             let primary_alert = alerts.first().cloned();
             for a in &alerts {
-                enforce_risk_action_and_notify(&state, &session, a).await;
+                notify_risk_alert(&state, &session, a).await;
             }
             state.emit_topic_event(
                 "playback",
@@ -2212,27 +2740,12 @@ async fn emby_webhook_event(
 // =============================================================================
 
 async fn list_emby_libraries(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let (base, api_key) = {
-        let cfg = state.config.read();
-        (cfg.emby.url.clone(), cfg.emby.api_key.clone())
-    };
-    if base.trim().is_empty() || api_key.trim().is_empty() {
+    let emby_cfg = state.config.read().emby.clone();
+    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
         return api_err(StatusCode::BAD_REQUEST, "Emby 未配置");
-    }
-    let http = emby_http_client();
-    let resp = match http
-        .get(emby_endpoint(&base, "/Library/MediaFolders"))
-        .header("X-Emby-Token", api_key.trim())
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            return api_err(
-                StatusCode::BAD_GATEWAY,
-                format!("获取 Emby 媒体库失败: HTTP {}", r.status()),
-            );
-        }
+    };
+    let folders = match client.get_media_folders().await {
+        Ok(f) => f,
         Err(e) => {
             return api_err(
                 StatusCode::BAD_GATEWAY,
@@ -2240,40 +2753,19 @@ async fn list_emby_libraries(_auth: AdminAuth, State(state): State<AppState>) ->
             );
         }
     };
-    let val: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("Emby 媒体库响应解析失败: {e}")),
-    };
-    let items: Vec<Value> = val
-        .get("Items")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|it| {
-                    let id = it.get("Id").and_then(Value::as_str)?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let name = it.get("Name").and_then(Value::as_str).unwrap_or("").trim();
-                    let path = it
-                        .get("Path")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let collection_type = it
-                        .get("CollectionType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    Some(json!({
-                        "id": id,
-                        "name": name,
-                        "path": path,
-                        "collection_type": collection_type,
-                    }))
-                })
-                .collect()
+    let items: Vec<Value> = folders
+        .into_iter()
+        .filter(|f| !f.id.trim().is_empty())
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "name": f.name,
+                "path": f.path,
+                "paths": f.paths,
+                "collection_type": f.collection_type,
+            })
         })
-        .unwrap_or_default();
+        .collect();
     Json(json!({ "items": items })).into_response()
 }
 
@@ -2565,6 +3057,8 @@ struct ShadowSyncParityResult {
     skipped_no_tmdb: usize,
     series_count: usize,
     episodes_upserted: usize,
+    movies_upserted: usize,
+    path_cache_updated: usize,
     synced_at: String,
 }
 
@@ -2577,140 +3071,266 @@ struct RawShadowEpisodeItem {
     index_number: i64,
     index_number_end: i64,
     path: String,
+    media_source_paths: Vec<String>,
     provider_ids: HashMap<String, String>,
     date_created: Option<String>,
     date_last_saved: Option<String>,
 }
 
-/// Fetch Emby TV episodes for shadow sync with Go-parity single-season handling:
-/// - Omitted / `null` `ParentIndexNumber` defaults to season `1` (NEVER dropped!).
-/// - Explicit `ParentIndexNumber <= 0` (Specials) is skipped.
-async fn fetch_emby_shadow_episodes_raw(
+#[derive(Debug, Clone)]
+struct RawShadowMovieItem {
+    id: String,
+    name: String,
+    path: String,
+    media_source_paths: Vec<String>,
+    provider_ids: HashMap<String, String>,
+    date_created: Option<String>,
+    date_last_saved: Option<String>,
+}
+
+fn normalize_emby_iso_opt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    hexgate_db::parse_compat_timestamp(trimmed)
+        .map(|dt| dt.to_rfc3339())
+        .or_else(|| Some(trimmed.to_owned()))
+}
+
+fn extract_media_source_paths(item: &Value) -> Vec<String> {
+    item.get("MediaSources")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ms| ms.get("Path").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parsed_target_to_path_cache_value(parsed: &ParsedStrmTarget) -> Option<String> {
+    let storage = if parsed.storage.trim().is_empty() {
+        "115"
+    } else {
+        parsed.storage.trim()
+    };
+    if let Some(ref pc) = parsed.pick_code
+        && !pc.trim().is_empty()
+    {
+        return Some(format!("pc:{storage}:{}", pc.trim()));
+    }
+    if let Some(ref cp) = parsed.cloud_path
+        && !cp.trim().is_empty()
+    {
+        return Some(format!("path:{storage}:{}", normalize_cloud_path(cp)));
+    }
+    None
+}
+
+async fn resolve_shadow_item_path_cache_value(
+    state: &AppState,
     emby_cfg: &EmbyConfig,
+    item_path: &str,
+    media_source_paths: &[String],
+) -> Option<String> {
+    for candidate in media_source_paths
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(item_path))
+    {
+        let raw = candidate.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        // Direct cloud/302 URL or prefixed cache string (`pc:`, `path:`, `pickcode:`)
+        if (raw.starts_with("http://")
+            || raw.starts_with("https://")
+            || raw.starts_with("/strm/api/302")
+            || raw.starts_with("/d/")
+            || raw.starts_with("pc:")
+            || raw.starts_with("path:")
+            || raw.starts_with("pickcode:"))
+            && let Some(parsed) = parse_cached_emby_source(raw)
+            && let Some(val) = parsed_target_to_path_cache_value(&parsed)
+        {
+            return Some(val);
+        }
+        // Local `.strm` file inside configured STRM dirs: read target URL and convert to `pc:`/`path:`
+        let hexgate_path = emby_path_to_hexgate(emby_cfg, raw);
+        let path_buf = PathBuf::from(&hexgate_path);
+        let is_strm = path_buf
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
+        if is_strm
+            && is_path_within_strm_dirs(state, &path_buf)
+            && path_buf.is_file()
+            && let Ok(content) = tokio::fs::read_to_string(&path_buf).await
+            && let Some(parsed) = parse_strm_cloud_target(&content)
+            && let Some(val) = parsed_target_to_path_cache_value(&parsed)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_shadow_episode_value(it: &Value) -> Option<RawShadowEpisodeItem> {
+    let id = it
+        .get("Id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let index_number = it
+        .get("IndexNumber")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if id.is_empty() || index_number <= 0 {
+        return None;
+    }
+    // Single-season TV shows where Emby/Jellyfin omits `ParentIndexNumber` (None/null) default to
+    // season 1; explicit `<= 0` (Specials) is skipped.
+    let season_number = match it.get("ParentIndexNumber") {
+        None | Some(Value::Null) => 1,
+        Some(v) => match v.as_i64() {
+            Some(s) if s > 0 => s,
+            Some(_) => return None,
+            None => 1,
+        },
+    };
+    Some(RawShadowEpisodeItem {
+        id,
+        series_id: it
+            .get("SeriesId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        series_name: it
+            .get("SeriesName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        season_number,
+        index_number,
+        index_number_end: it
+            .get("IndexNumberEnd")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        path: it
+            .get("Path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        media_source_paths: extract_media_source_paths(it),
+        provider_ids: extract_provider_ids(it),
+        date_created: normalize_emby_iso_opt(it.get("DateCreated").and_then(Value::as_str)),
+        date_last_saved: normalize_emby_iso_opt(it.get("DateLastSaved").and_then(Value::as_str)),
+    })
+}
+
+/// Fetch Emby/Jellyfin TV episodes using `EmbyHttpClient::get_items_paged` (60s `long_http`,
+/// Jellyfin-safe prefix fallback, `X-Emby-Token` header auth, Go-parity single-season handling).
+async fn fetch_emby_shadow_episodes_paged(
+    client: &EmbyHttpClient,
+    parent_id: Option<&str>,
     min_date_last_saved: Option<&str>,
 ) -> Result<Vec<RawShadowEpisodeItem>, String> {
-    let base = emby_cfg.url.trim().trim_end_matches('/');
-    let api_key = emby_cfg.api_key.trim();
-    if base.is_empty() || api_key.is_empty() {
-        return Err("Emby 未配置".into());
-    }
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| emby_http_client());
-
     let mut out = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut start_index = 0usize;
     let limit = 500usize;
-    let base_lower = base.to_ascii_lowercase();
+    const FIELDS: &str = "ProviderIds,Path,DateCreated,DateLastSaved,MediaSources";
 
     loop {
-        let mut path = format!(
-            "/Items?Recursive=true&IncludeItemTypes=Episode&Fields=ProviderIds,Path,DateCreated,DateLastSaved&SortBy=SeriesName,ParentIndexNumber,IndexNumber,DateCreated&SortOrder=Ascending,Ascending,Ascending,Ascending&StartIndex={start_index}&Limit={limit}"
-        );
-        if let Some(since) = min_date_last_saved.filter(|s| !s.trim().is_empty()) {
-            path.push_str("&MinDateLastSaved=");
-            path.push_str(&urlencoding::encode(since));
-        }
-        let primary_url = join_emby_endpoint(base, &path);
-        let mut resp = http
-            .get(&primary_url)
-            .header("X-Emby-Token", api_key)
-            .send()
+        let (items, total) = client
+            .get_items_paged(
+                "Episode",
+                parent_id,
+                FIELDS,
+                start_index,
+                limit,
+                min_date_last_saved,
+            )
             .await
             .map_err(|e| format!("拉取 Emby 分集失败: {e}"))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND && !base_lower.ends_with("/emby") {
-            let fb_url = format!("{base}/emby{path}");
-            if let Ok(fb_resp) = http.get(&fb_url).header("X-Emby-Token", api_key).send().await {
-                resp = fb_resp;
+        let batch_len = items.len();
+        for it in &items {
+            if let Some(ep) = parse_shadow_episode_value(it)
+                && seen_ids.insert(ep.id.clone())
+            {
+                out.push(ep);
             }
         }
-        if !resp.status().is_success() {
-            return Err(format!("拉取 Emby 分集失败: HTTP {}", resp.status()));
+        start_index += batch_len;
+        if batch_len < limit || (total > 0 && start_index >= total) {
+            break;
         }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析 Emby 分集响应失败: {e}"))?;
-        let items = body
-            .get("Items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let batch_len = items.len();
+    }
+    Ok(out)
+}
 
-        for it in items {
+/// Fetch Emby/Jellyfin movies using `EmbyHttpClient::get_items_paged` (60s `long_http`,
+/// Jellyfin-safe prefix fallback) so subscription movie dedupe & `seven_days_added` stay complete.
+async fn fetch_emby_shadow_movies_paged(
+    client: &EmbyHttpClient,
+    min_date_last_saved: Option<&str>,
+) -> Result<Vec<RawShadowMovieItem>, String> {
+    let mut out = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut start_index = 0usize;
+    let limit = 500usize;
+    const FIELDS: &str = "ProviderIds,Path,DateCreated,DateLastSaved,MediaSources";
+
+    loop {
+        let (items, total) = client
+            .get_items_paged(
+                "Movie",
+                None,
+                FIELDS,
+                start_index,
+                limit,
+                min_date_last_saved,
+            )
+            .await
+            .map_err(|e| format!("拉取 Emby 电影失败: {e}"))?;
+        let batch_len = items.len();
+        for it in &items {
             let id = it
                 .get("Id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            let index_number = it
-                .get("IndexNumber")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if id.is_empty() || index_number <= 0 {
+            if id.is_empty() || !seen_ids.insert(id.clone()) {
                 continue;
             }
-            // Single-season TV shows where Emby omits `ParentIndexNumber` (None/null) default to
-            // season 1; explicit `<= 0` (Specials) is skipped.
-            let season_number = match it.get("ParentIndexNumber") {
-                None | Some(Value::Null) => 1,
-                Some(v) => match v.as_i64() {
-                    Some(s) if s > 0 => s,
-                    Some(_) => continue,
-                    None => 1,
-                },
-            };
-            if !seen_ids.insert(id.clone()) {
-                continue;
-            }
-            out.push(RawShadowEpisodeItem {
+            out.push(RawShadowMovieItem {
                 id,
-                series_id: it
-                    .get("SeriesId")
+                name: it
+                    .get("Name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_owned(),
-                series_name: it
-                    .get("SeriesName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned(),
-                season_number,
-                index_number,
-                index_number_end: it
-                    .get("IndexNumberEnd")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
                 path: it
                     .get("Path")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_owned(),
-                provider_ids: extract_provider_ids(&it),
-                date_created: it
-                    .get("DateCreated")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty()),
-                date_last_saved: it
-                    .get("DateLastSaved")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty()),
+                media_source_paths: extract_media_source_paths(it),
+                provider_ids: extract_provider_ids(it),
+                date_created: normalize_emby_iso_opt(it.get("DateCreated").and_then(Value::as_str)),
+                date_last_saved: normalize_emby_iso_opt(
+                    it.get("DateLastSaved").and_then(Value::as_str),
+                ),
             });
         }
-
-        let total = body
-            .get("TotalRecordCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
         start_index += batch_len;
         if batch_len < limit || (total > 0 && start_index >= total) {
             break;
@@ -2756,23 +3376,54 @@ async fn sync_emby_shadow_episodes_parity(
         }
     }
 
-    let series_list = client
-        .list_series(None)
-        .await
-        .map_err(|e| format!("拉取 Emby 剧集列表失败: {e}"))?;
-    let series_count = series_list.len();
-    let mut series_tmdb: HashMap<String, (i64, String)> =
-        HashMap::with_capacity(series_list.len());
-    for s in &series_list {
-        let tmdb = parse_i64_safe(&provider_id_ignore_case(&s.provider_ids, "Tmdb"));
-        if !s.id.trim().is_empty() {
-            series_tmdb.insert(s.id.trim().to_owned(), (tmdb, s.name.clone()));
+    let mut series_tmdb: HashMap<String, (i64, String)> = HashMap::new();
+    let series_count: usize;
+    let mut episodes: Vec<RawShadowEpisodeItem>;
+
+    if effective_full {
+        let series_list = client
+            .list_series(None)
+            .await
+            .map_err(|e| format!("拉取 Emby 剧集列表失败: {e}"))?;
+        series_count = series_list.len();
+        for s in &series_list {
+            let tmdb = parse_i64_safe(&provider_id_ignore_case(&s.provider_ids, "Tmdb"));
+            if !s.id.trim().is_empty() {
+                series_tmdb.insert(s.id.trim().to_owned(), (tmdb, s.name.clone()));
+            }
+        }
+        episodes = fetch_emby_shadow_episodes_paged(&client, None, None).await?;
+    } else {
+        episodes =
+            fetch_emby_shadow_episodes_paged(&client, None, min_date_saved.as_deref()).await?;
+        let updated_series = client
+            .list_series(min_date_saved.as_deref())
+            .await
+            .map_err(|e| format!("拉取 Emby 近期变更剧集失败: {e}"))?;
+        series_count = updated_series.len();
+        let mut seen_ep_ids: HashSet<String> = episodes.iter().map(|e| e.id.clone()).collect();
+        for s in &updated_series {
+            let sid = s.id.trim();
+            if sid.is_empty() {
+                continue;
+            }
+            let tmdb = parse_i64_safe(&provider_id_ignore_case(&s.provider_ids, "Tmdb"));
+            series_tmdb.insert(sid.to_owned(), (tmdb, s.name.clone()));
+            if tmdb > 0 {
+                let series_eps = fetch_emby_shadow_episodes_paged(&client, Some(sid), None).await?;
+                for ep in series_eps {
+                    if seen_ep_ids.insert(ep.id.clone()) {
+                        episodes.push(ep);
+                    }
+                }
+            }
         }
     }
 
-    let episodes = fetch_emby_shadow_episodes_raw(&emby_cfg, min_date_saved.as_deref()).await?;
+    // Also fetch Movies (full or incremental) via Jellyfin-safe `get_items_paged`
+    let movies = fetch_emby_shadow_movies_paged(&client, min_date_saved.as_deref()).await?;
 
-    // Batch-resolve TMDB IDs for any series_id missing from the initial Series list
+    // Batch-resolve TMDB IDs for any series_id missing from the Series map
     let mut missing_series_ids: Vec<String> = Vec::new();
     let mut missing_seen: HashSet<String> = HashSet::new();
     for ep in &episodes {
@@ -2800,10 +3451,28 @@ async fn sync_emby_shadow_episodes_parity(
 
     let mut total_scanned = 0usize;
     let mut skipped_no_tmdb = 0usize;
+    let mut path_cache_updated = 0usize;
     let mut deduped_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
-    let mut batch: Vec<EmbyShadowEpisodeRow> = Vec::with_capacity(episodes.len());
+    let mut batch: Vec<EmbyShadowEpisodeRow> = Vec::with_capacity(episodes.len() + movies.len());
 
+    // Process TV Episodes
     for ep in episodes {
+        if let Some(cache_val) = resolve_shadow_item_path_cache_value(
+            state,
+            &emby_cfg,
+            &ep.path,
+            &ep.media_source_paths,
+        )
+        .await
+            && state
+                .store
+                .upsert_emby_path_cache(&ep.id, &cache_val)
+                .await
+                .is_ok()
+        {
+            path_cache_updated += 1;
+        }
+
         let ep_start = ep.index_number;
         let ep_end = ep
             .index_number_end
@@ -2857,6 +3526,71 @@ async fn sync_emby_shadow_episodes_parity(
         }
     }
 
+    // Process Movies (season_number = 0, episode_number = 0 for StoreEmbyShadowLookup movie dedupe)
+    let mut movies_synced = 0usize;
+    for mv in movies {
+        if let Some(cache_val) = resolve_shadow_item_path_cache_value(
+            state,
+            &emby_cfg,
+            &mv.path,
+            &mv.media_source_paths,
+        )
+        .await
+            && state
+                .store
+                .upsert_emby_path_cache(&mv.id, &cache_val)
+                .await
+                .is_ok()
+        {
+            path_cache_updated += 1;
+        }
+
+        total_scanned += 1;
+        let movie_tmdb = parse_i64_safe(&provider_id_ignore_case(&mv.provider_ids, "Tmdb"));
+        let movie_imdb = normalize_imdb_id(&provider_id_ignore_case(&mv.provider_ids, "Imdb"));
+        if movie_tmdb <= 0 && movie_imdb.is_empty() {
+            skipped_no_tmdb += 1;
+            continue;
+        }
+        movies_synced += 1;
+        if !movie_imdb.is_empty() {
+            let payload = json!({
+                "item_id": mv.id,
+                "tmdb_id": movie_tmdb,
+                "path": mv.path,
+            })
+            .to_string();
+            let _ = state
+                .store
+                .put_user_preference(EMBY_SHADOW_MOVIE_IMDB_USER_KEY, &movie_imdb, &payload)
+                .await;
+        }
+        if movie_tmdb > 0 {
+            let row = EmbyShadowEpisodeRow {
+                id: 0,
+                item_id: mv.id.clone(),
+                series_id: movie_imdb,
+                series_name: mv.name.clone(),
+                tmdb_id: movie_tmdb,
+                season_number: 0,
+                episode_number: 0,
+                path: mv.path.clone(),
+                emby_date_created: mv.date_created.clone(),
+                emby_date_last_saved: mv.date_last_saved.clone(),
+                seen_at: sync_started_iso.clone(),
+                created_at: sync_started_iso.clone(),
+                updated_at: sync_started_iso.clone(),
+            };
+            let key = (movie_tmdb, 0, 0);
+            if let Some(&idx) = deduped_map.get(&key) {
+                batch[idx] = row;
+            } else {
+                deduped_map.insert(key, batch.len());
+                batch.push(row);
+            }
+        }
+    }
+
     let existing_keys: HashSet<(i64, i64, i64)> = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT tmdb_id, season_number, episode_number FROM emby_shadow_episodes",
     )
@@ -2870,9 +3604,9 @@ async fn sync_emby_shadow_episodes_parity(
         .filter(|r| !existing_keys.contains(&(r.tmdb_id, r.season_number, r.episode_number)))
         .count();
 
-    let mut episodes_upserted = 0usize;
+    let mut total_upserted = 0usize;
     for chunk in batch.chunks(500) {
-        episodes_upserted += state
+        total_upserted += state
             .store
             .upsert_emby_shadow_episodes_batch(chunk)
             .await
@@ -2901,9 +3635,275 @@ async fn sync_emby_shadow_episodes_parity(
         full: effective_full,
         skipped_no_tmdb,
         series_count,
-        episodes_upserted,
+        episodes_upserted: total_upserted,
+        movies_upserted: movies_synced,
+        path_cache_updated,
         synced_at: sync_started_iso,
     })
+}
+
+// =============================================================================
+// Emby Stats (`seven_days_added` via `emby_date_created`) & Real `watch_calendar`
+// =============================================================================
+
+#[derive(Default)]
+struct CachedRemoteEmbyStats {
+    key: String,
+    available: bool,
+    movies: i64,
+    series: i64,
+    users: i64,
+    expires_at: Option<Instant>,
+}
+
+static REMOTE_EMBY_STATS_CACHE: OnceLock<Mutex<CachedRemoteEmbyStats>> = OnceLock::new();
+const REMOTE_EMBY_STATS_TTL: Duration = Duration::from_secs(45);
+const REMOTE_EMBY_STATS_FAIL_TTL: Duration = Duration::from_secs(30);
+
+/// Count shadow library items added within the past 7 days strictly using `emby_date_created`
+/// (falling back to `created_at` ONLY when `emby_date_created` is NULL or empty).
+pub(crate) async fn compute_seven_days_added(state: &AppState) -> i64 {
+    let cutoff = Utc::now() - ChronoDuration::days(7);
+    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT emby_date_created, created_at FROM emby_shadow_episodes",
+    )
+    .fetch_all(state.store.pool())
+    .await
+    .unwrap_or_default();
+
+    let mut count = 0i64;
+    for (emby_created, created_at) in rows {
+        let effective = emby_created
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| created_at.trim());
+        if let Some(dt) = hexgate_db::parse_compat_timestamp(effective)
+            && dt >= cutoff
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+async fn fetch_remote_emby_stats_jellyfin_safe(
+    emby_cfg: &EmbyConfig,
+    force_refresh: bool,
+) -> (bool, i64, i64, i64) {
+    let Some(client) = EmbyHttpClient::from_config(emby_cfg) else {
+        return (false, 0, 0, 0);
+    };
+    let cache_key = format!("{}\0{}", emby_cfg.url.trim(), emby_cfg.api_key.trim());
+    let cache = REMOTE_EMBY_STATS_CACHE.get_or_init(|| Mutex::new(CachedRemoteEmbyStats::default()));
+    if !force_refresh {
+        let guard = cache.lock();
+        if guard.key == cache_key && guard.expires_at.is_some_and(|exp| Instant::now() < exp) {
+            return (guard.available, guard.movies, guard.series, guard.users);
+        }
+    }
+
+    let base = emby_cfg.url.trim().trim_end_matches('/');
+    let token = emby_cfg.api_key.trim();
+    let http = emby_http_client();
+    let counts_fut = async {
+        let primary = join_emby_endpoint(base, "/Items/Counts");
+        let mut resp = http
+            .get(&primary)
+            .header("X-Emby-Token", token)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            && !base.to_ascii_lowercase().ends_with("/emby")
+        {
+            let fb = format!("{base}/emby/Items/Counts");
+            resp = http
+                .get(&fb)
+                .header("X-Emby-Token", token)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+                .ok()?;
+        }
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    };
+
+    let (counts_opt, users_res) = tokio::join!(counts_fut, client.list_users());
+
+    let mut available = false;
+    let mut movies = 0i64;
+    let mut series = 0i64;
+    let mut users = 0i64;
+    let mut counts_ok = false;
+    let mut users_ok = false;
+
+    if let Some(v) = counts_opt {
+        movies = v.get("MovieCount").and_then(Value::as_i64).unwrap_or(0);
+        series = v.get("SeriesCount").and_then(Value::as_i64).unwrap_or(0);
+        available = true;
+        counts_ok = true;
+    }
+    if let Ok(list) = users_res {
+        users = list.len() as i64;
+        available = true;
+        users_ok = true;
+    }
+
+    let ttl = if counts_ok && users_ok {
+        REMOTE_EMBY_STATS_TTL
+    } else {
+        REMOTE_EMBY_STATS_FAIL_TTL
+    };
+    *cache.lock() = CachedRemoteEmbyStats {
+        key: cache_key,
+        available,
+        movies,
+        series,
+        users,
+        expires_at: Some(Instant::now() + ttl),
+    };
+    (available, movies, series, users)
+}
+
+/// Build real `watch_calendar` events from `emby_playback_sessions` (Audit 6.12).
+pub(crate) async fn build_watch_calendar_data(
+    state: &AppState,
+    days: i64,
+    from_override: Option<String>,
+    to_override: Option<String>,
+    user_filter: Option<String>,
+    limit: i64,
+) -> (Vec<Value>, i64) {
+    let from = from_override.or_else(|| {
+        let clamped_days = days.clamp(1, 365);
+        Some((Utc::now() - ChronoDuration::days(clamped_days)).to_rfc3339())
+    });
+    let q = EmbyPlaybackSessionQuery {
+        user: user_filter,
+        from,
+        to: to_override,
+        active_only: false,
+        page: Some(1),
+        page_size: Some(limit.clamp(1, 500)),
+        ..Default::default()
+    };
+    match state.store.query_playback_sessions(&q).await {
+        Ok((rows, total)) => {
+            let events: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    let date = hexgate_db::parse_compat_timestamp(&r.started_at)
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| r.started_at.chars().take(10).collect());
+                    let poster_url = if !r.item_id.trim().is_empty() {
+                        format!("/api/emby/poster/{}", urlencoding::encode(r.item_id.trim()))
+                    } else {
+                        String::new()
+                    };
+                    json!({
+                        "id": r.id,
+                        "session_id": r.session_id,
+                        "date": date,
+                        "started_at": r.started_at,
+                        "ended_at": r.ended_at,
+                        "duration_seconds": r.duration_seconds,
+                        "progress_percent": r.last_progress_percent,
+                        "user_id": r.emby_user_id,
+                        "user_name": r.emby_user_name,
+                        "item_id": r.item_id,
+                        "title": r.media,
+                        "media": r.media,
+                        "client": r.client,
+                        "device": r.device,
+                        "ip": r.ip,
+                        "poster_url": poster_url,
+                    })
+                })
+                .collect();
+            (events, total)
+        }
+        Err(_) => (Vec::new(), 0),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EmbyStatsQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+async fn emby_stats(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<EmbyStatsQuery>,
+) -> Response {
+    let emby_cfg = state.config.read().emby.clone();
+    let force_refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (available, movies, series, users) =
+        fetch_remote_emby_stats_jellyfin_safe(&emby_cfg, force_refresh).await;
+    let seven_days_added = compute_seven_days_added(&state).await;
+    let days = q.days.unwrap_or(30).clamp(1, 365);
+    let (events, total_events) =
+        build_watch_calendar_data(&state, days, None, None, None, 200).await;
+
+    Json(json!({
+        "available": available,
+        "movies": movies,
+        "series": series,
+        "users": users,
+        "seven_days_added": seven_days_added,
+        "watch_calendar": {
+            "calendar": {
+                "events": &events,
+            },
+            "events": &events,
+            "total": total_events,
+        },
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct WatchCalendarQuery {
+    #[serde(default)]
+    days: Option<i64>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn emby_watch_calendar(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<WatchCalendarQuery>,
+) -> Response {
+    let days = q.days.unwrap_or(30).clamp(1, 365);
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let (events, total) =
+        build_watch_calendar_data(&state, days, q.from, q.to, q.user, limit).await;
+    Json(json!({
+        "calendar": {
+            "events": &events,
+        },
+        "events": &events,
+        "total": total,
+    }))
+    .into_response()
 }
 
 async fn reconcile_active_subscriptions_with_shadow(state: AppState) {
@@ -3014,6 +4014,8 @@ async fn trigger_emby_shadow_sync(
                 "full": sync_res.full,
                 "series_count": sync_res.series_count,
                 "episodes_upserted": sync_res.episodes_upserted,
+                "movies_upserted": sync_res.movies_upserted,
+                "path_cache_updated": sync_res.path_cache_updated,
                 "stale_deleted": sync_res.stale,
                 "synced_at": &sync_res.synced_at,
                 "total_episodes": total_episodes,
@@ -3021,6 +4023,8 @@ async fn trigger_emby_shadow_sync(
                     "full": sync_res.full,
                     "series_count": sync_res.series_count,
                     "episodes_upserted": sync_res.episodes_upserted,
+                    "movies_upserted": sync_res.movies_upserted,
+                    "path_cache_updated": sync_res.path_cache_updated,
                     "stale_deleted": sync_res.stale,
                     "synced_at": &sync_res.synced_at,
                 },
@@ -4155,15 +5159,192 @@ async fn create_user_group(
     }
 }
 
+fn prune_group_id_from_yaml_value(val: &mut serde_yaml_ng::Value, group_id: &str) -> bool {
+    match val {
+        serde_yaml_ng::Value::Sequence(seq) => {
+            let before = seq.len();
+            seq.retain(|item| match item {
+                serde_yaml_ng::Value::String(s) => s.trim() != group_id,
+                serde_yaml_ng::Value::Mapping(map) => {
+                    let matches_id = ["id", "group_id", "emby_group_id"]
+                        .iter()
+                        .any(|k| {
+                            map.get(serde_yaml_ng::Value::String((*k).to_owned()))
+                                .and_then(serde_yaml_ng::Value::as_str)
+                                .is_some_and(|s| s.trim() == group_id)
+                        });
+                    !matches_id
+                }
+                _ => true,
+            });
+            seq.len() != before
+        }
+        serde_yaml_ng::Value::Mapping(map) => {
+            let keys_to_remove: Vec<serde_yaml_ng::Value> = map
+                .keys()
+                .filter(|k| k.as_str().is_some_and(|s| s.trim() == group_id))
+                .cloned()
+                .collect();
+            let mut changed = !keys_to_remove.is_empty();
+            for k in keys_to_remove {
+                map.remove(&k);
+            }
+            for (_, v) in map.iter_mut() {
+                if prune_group_id_from_yaml_value(v, group_id) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn prune_group_id_from_extra_map(
+    extra: &mut std::collections::BTreeMap<String, serde_yaml_ng::Value>,
+    group_id: &str,
+) -> bool {
+    const GROUP_EXTRA_KEYS: &[&str] = &[
+        "emby_group_bindings",
+        "guest_route_group_rules",
+        "direct_main_emby_groups",
+        "bound_emby_groups",
+        "public_pool_groups",
+        "group_fallback_policies",
+    ];
+    let mut changed = false;
+    for key in GROUP_EXTRA_KEYS {
+        if let Some(val) = extra.get_mut(*key)
+            && prune_group_id_from_yaml_value(val, group_id)
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Remove all references to a deleted Emby user group ID from `HexgateConfig` (`config.yaml`):
+/// `direct_main_emby_groups`, `group_fallback_policies`, `guest_cookies`/`main_cookies`
+/// (`bound_emby_groups`, `public_pool_groups`), and any legacy `extra` maps
+/// (`emby_group_bindings`, `guest_route_group_rules`, etc.).
+fn prune_group_references_from_config(cfg: &mut HexgateConfig, group_id: &str) -> bool {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+
+    let before_direct = cfg.cookies.direct_main_emby_groups.len();
+    cfg.cookies
+        .direct_main_emby_groups
+        .retain(|g| g.id.trim() != gid);
+    if cfg.cookies.direct_main_emby_groups.len() != before_direct {
+        changed = true;
+    }
+
+    let policy_keys: Vec<String> = cfg
+        .cookies
+        .group_fallback_policies
+        .keys()
+        .filter(|k| k.trim() == gid)
+        .cloned()
+        .collect();
+    for k in policy_keys {
+        cfg.cookies.group_fallback_policies.remove(&k);
+        changed = true;
+    }
+
+    for acc in cfg
+        .cookies
+        .guest_cookies
+        .iter_mut()
+        .chain(cfg.cookies.main_cookies.iter_mut())
+    {
+        let b1 = acc.bound_emby_groups.len();
+        acc.bound_emby_groups.retain(|g| g.id.trim() != gid);
+        if acc.bound_emby_groups.len() != b1 {
+            changed = true;
+        }
+        let b2 = acc.public_pool_groups.len();
+        acc.public_pool_groups.retain(|g| g.id.trim() != gid);
+        if acc.public_pool_groups.len() != b2 {
+            changed = true;
+        }
+        if prune_group_id_from_extra_map(&mut acc.extra, gid) {
+            changed = true;
+        }
+    }
+
+    if prune_group_id_from_extra_map(&mut cfg.cookies.extra, gid) {
+        changed = true;
+    }
+    if prune_group_id_from_extra_map(&mut cfg.emby.extra, gid) {
+        changed = true;
+    }
+    for inst in &mut cfg.plugins.instances {
+        if prune_group_id_from_extra_map(&mut inst.host_policy.extra, gid) {
+            changed = true;
+        }
+        if prune_group_id_from_extra_map(&mut inst.extra, gid) {
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 async fn delete_user_group(
     _auth: AdminAuth,
     State(state): State<AppState>,
     AxumPath(group_id): AxumPath<String>,
 ) -> Response {
-    match state.services.monitor.delete_group(&group_id).await {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少用户组 ID");
+    }
+    let group_label = state
+        .services
+        .monitor
+        .list_groups()
+        .await
+        .ok()
+        .and_then(|gs| gs.into_iter().find(|g| g.id == gid))
+        .map(|g| g.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| gid.to_owned());
+
+    match state.services.monitor.delete_group(gid).await {
         Ok(n) => {
-            state.emit_topic_event("emby", json!({ "group_deleted": group_id }));
-            Json(json!({ "deleted": n })).into_response()
+            let mut next_cfg = state.config.read().clone();
+            let config_pruned = prune_group_references_from_config(&mut next_cfg, gid);
+            if config_pruned {
+                if let Err(e) = state.persist_config(None, next_cfg) {
+                    warn!(group_id = %gid, error = %e, "failed to persist config after pruning deleted group");
+                    let _ = state.sync_runtime_from_config();
+                }
+            } else if let Err(e) = state.sync_runtime_from_config() {
+                warn!(group_id = %gid, error = %e, "failed to sync pool115 after deleting group");
+            }
+
+            state.emit_system_log(
+                "info",
+                "emby",
+                format!("已删除 Emby 用户组「{group_label}」并同步路由池"),
+                Some(json!({
+                    "action": "emby.group.delete",
+                    "group_id": gid,
+                    "deleted": n,
+                    "config_pruned": config_pruned,
+                })),
+            );
+            state.emit_topic_event("emby", json!({ "group_deleted": gid }));
+            Json(json!({
+                "ok": true,
+                "deleted": n,
+                "config_pruned": config_pruned,
+                "message": "用户组已删除",
+            }))
+            .into_response()
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -4207,38 +5388,132 @@ async fn remove_group_member(
     }
 }
 
-/// Enable or disable all members of a group via Stage 2E `set_group_disabled`, which
-/// synchronously updates Emby `POST /Users/{id}/Policy` (`IsDisabled`) AND local SQLite!
+/// Enable or disable all members of a group, synchronously updating Emby
+/// `POST /Users/{id}/Policy` (`IsDisabled`) AND local SQLite per member,
+/// and returning accurate `success_count` and `fail_count` (Audit 6.5).
 async fn set_group_disabled(
     _auth: AdminAuth,
     State(state): State<AppState>,
     AxumPath(group_id): AxumPath<String>,
     Json(req): Json<DisabledReq>,
 ) -> Response {
-    match state
-        .services
-        .monitor
-        .set_group_disabled(&group_id, req.disabled)
-        .await
-    {
-        Ok(n) => {
-            state.emit_system_log(
-                "info",
-                "emby",
-                format!(
-                    "已批量{}用户组 {group_id} 下的 {n} 个 Emby 账号",
-                    if req.disabled { "停用" } else { "启用" }
-                ),
-                Some(json!({ "group_id": group_id, "disabled": req.disabled, "updated": n })),
-            );
-            state.emit_topic_event(
-                "emby",
-                json!({ "group_id": group_id, "disabled": req.disabled }),
-            );
-            Json(json!({ "ok": true, "updated": n, "disabled": req.disabled })).into_response()
-        }
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少用户组 ID");
     }
+
+    let members: Vec<String> = match sqlx::query_as::<_, (String,)>(
+        "SELECT user_id FROM emby_user_group_members WHERE group_id = ? ORDER BY created_at ASC",
+    )
+    .bind(gid)
+    .fetch_all(state.store.pool())
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(u,)| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
+            .collect(),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    if members.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "用户组没有成员");
+    }
+
+    let emby_cfg = state.config.read().emby.clone();
+    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
+    let now_iso = Utc::now().to_rfc3339();
+
+    let mut success_count: usize = 0;
+    let mut fail_count: usize = 0;
+    let mut failed_user_ids: Vec<String> = Vec::new();
+
+    for uid in &members {
+        if let Some(ref client) = emby_client
+            && let Err(err) = client.set_user_disabled(uid, req.disabled).await
+        {
+            warn!(
+                user_id = %uid,
+                group_id = %gid,
+                error = %err,
+                "failed to sync Emby Policy IsDisabled for group member"
+            );
+            fail_count += 1;
+            failed_user_ids.push(uid.clone());
+            continue;
+        }
+
+        if let Err(e) = ensure_local_emby_user_row(&state, uid).await {
+            warn!(user_id = %uid, group_id = %gid, error = %e, "failed to ensure local user row during group toggle");
+            fail_count += 1;
+            failed_user_ids.push(uid.clone());
+            continue;
+        }
+
+        let db_res = sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = ?, updated_at = ? WHERE emby_user_id = ?",
+        )
+        .bind(!req.disabled)
+        .bind(&now_iso)
+        .bind(uid)
+        .execute(state.store.pool())
+        .await;
+
+        match db_res {
+            Ok(_) => {
+                if !req.disabled {
+                    let _ = sqlx::query("DELETE FROM emby_user_ban_states WHERE emby_user_id = ?")
+                        .bind(uid)
+                        .execute(state.store.pool())
+                        .await;
+                }
+                success_count += 1;
+            }
+            Err(e) => {
+                warn!(user_id = %uid, group_id = %gid, error = %e, "failed to update local enabled flag for group member");
+                fail_count += 1;
+                failed_user_ids.push(uid.clone());
+            }
+        }
+    }
+
+    let action_zh = if req.disabled { "停用" } else { "启用" };
+    state.emit_system_log(
+        "info",
+        "emby",
+        format!(
+            "已批量{action_zh}用户组 {gid}：成功 {success_count} 人、失败 {fail_count} 人"
+        ),
+        Some(json!({
+            "group_id": gid,
+            "disabled": req.disabled,
+            "success_count": success_count,
+            "fail_count": fail_count,
+        })),
+    );
+    state.emit_topic_event(
+        "emby",
+        json!({
+            "group_id": gid,
+            "disabled": req.disabled,
+            "success_count": success_count,
+            "fail_count": fail_count,
+        }),
+    );
+
+    Json(json!({
+        "ok": true,
+        "group_id": gid,
+        "disabled": req.disabled,
+        "updated": success_count,
+        "success_count": success_count,
+        "fail_count": fail_count,
+        "total_members": members.len(),
+        "failed_user_ids": failed_user_ids,
+        "message": "用户组状态已更新",
+    }))
+    .into_response()
 }
 
 // =============================================================================
@@ -4612,9 +5887,51 @@ struct RegisterInviteReq {
     password: String,
 }
 
-/// **P0-02 FIX**: Enforce non-empty password (6..=128 chars), provision remote Emby user via
-/// `/Users/New` -> `/Users/{id}/Password` -> `/Users/{id}/Policy` (auto-rollback on any error),
-/// and store PBKDF2 hash in `emby_user_accounts.portal_pass_hash`!
+fn allow_local_test_invite_provisioning(cfg: &EmbyConfig) -> bool {
+    let explicit = cfg
+        .extra
+        .get("allow_local_test_invite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    #[cfg(test)]
+    {
+        if explicit {
+            return true;
+        }
+        let u = cfg.url.trim().to_ascii_lowercase();
+        !u.is_empty()
+            && cfg.api_key.trim().is_empty()
+            && (u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:"))
+    }
+    #[cfg(not(test))]
+    {
+        explicit
+    }
+}
+
+async fn release_claimed_invite_slot(state: &AppState, code: &str) {
+    let now_iso = Utc::now().to_rfc3339();
+    let _ = sqlx::query(
+        r#"UPDATE emby_invites
+           SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END,
+               is_active = 1,
+               updated_at = ?
+           WHERE code = ?"#,
+    )
+    .bind(&now_iso)
+    .bind(code)
+    .execute(state.store.pool())
+    .await;
+}
+
+/// **P0-02 & Audit 6.6 FIX**:
+/// - Enforce non-empty password (6..=128 chars).
+/// - Reject registration with `503 Service Unavailable` when Emby server is not configured.
+/// - Atomically claim an invite use slot (`UPDATE emby_invites SET used_count = used_count + 1
+///   WHERE code = ? AND is_active = 1 AND (max_uses <= 0 OR used_count < max_uses)`) BEFORE
+///   remote Emby provisioning so concurrent registrations can NEVER exceed `max_uses`, and
+///   release the slot + roll back the remote Emby user if any provisioning step fails!
+/// - Persist PBKDF2 password hash in `emby_user_accounts.portal_pass_hash`!
 async fn register_public_invite(
     State(state): State<AppState>,
     OptionalPeerAddr(peer): OptionalPeerAddr,
@@ -4643,6 +5960,15 @@ async fn register_public_invite(
         );
     }
 
+    let emby_cfg = state.config.read().emby.clone();
+    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
+    if emby_client.is_none() && !allow_local_test_invite_provisioning(&emby_cfg) {
+        return api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "管理员尚未配置 Emby 服务器",
+        );
+    }
+
     let inv = match load_full_invite(&state, &token).await {
         Ok(Some(r)) => r,
         Ok(None) => return api_err(StatusCode::NOT_FOUND, "邀请链接无效或不存在"),
@@ -4650,28 +5976,66 @@ async fn register_public_invite(
     };
     let status = compute_invite_status(&inv);
     if status != "active" {
-        return api_err(StatusCode::BAD_REQUEST, format!("邀请链接不可用 ({status})"));
+        return api_err(StatusCode::GONE, format!("邀请链接不可用 ({status})"));
+    }
+
+    // Reject duplicate local username before claiming slot
+    let local_dup: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM emby_user_accounts WHERE LOWER(emby_user_name) = LOWER(?) LIMIT 1",
+    )
+    .bind(username)
+    .fetch_optional(state.store.pool())
+    .await
+    .unwrap_or(None);
+    if local_dup.is_some() {
+        return api_err(StatusCode::CONFLICT, "该用户名已被占用，请更换用户名");
+    }
+
+    if let Some(ref client) = emby_client
+        && let Ok(existing_users) = client.list_users().await
+        && existing_users
+            .iter()
+            .any(|u| u.name.eq_ignore_ascii_case(username))
+    {
+        return api_err(StatusCode::CONFLICT, "该 Emby 用户名已存在，请更换用户名");
+    }
+
+    // Atomically increment `used_count` BEFORE remote provisioning (Audit 6.6)
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339();
+    let claimed = match sqlx::query(
+        r#"UPDATE emby_invites
+           SET used_count = used_count + 1,
+               is_active = CASE WHEN max_uses > 0 AND used_count + 1 >= max_uses THEN 0 ELSE is_active END,
+               used_at = ?,
+               updated_at = ?
+           WHERE code = ?
+             AND is_active = 1
+             AND (max_uses <= 0 OR used_count < max_uses)"#,
+    )
+    .bind(&now_iso)
+    .bind(&now_iso)
+    .bind(&inv.code)
+    .execute(state.store.pool())
+    .await
+    {
+        Ok(r) => r.rows_affected(),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if claimed == 0 {
+        return api_err(StatusCode::GONE, "该邀请链接已用完、过期或已失效");
     }
 
     let enable_all_folders = !inv.library_scope.trim().eq_ignore_ascii_case("selected");
     let allowed_lib_ids = parse_string_vec_json(&inv.allowed_library_ids_json);
     let allowed_lib_names = parse_string_vec_json(&inv.allowed_library_names_json);
-    let emby_cfg = state.config.read().emby.clone();
 
-    let created_remote_id = if let Some(client) = EmbyHttpClient::from_config(&emby_cfg) {
-        // Check duplicate Emby username first
-        if let Ok(existing_users) = client.list_users().await
-            && existing_users
-                .iter()
-                .any(|u| u.name.eq_ignore_ascii_case(username))
-        {
-            return api_err(StatusCode::CONFLICT, "该 Emby 用户名已存在，请更换用户名");
-        }
-
+    let created_remote_id = if let Some(ref client) = emby_client {
         // Step 1 & 2: `/Users/New` + `/Users/{id}/Password` (auto-rolls back on password error)
         let emby_user = match client.create_user(username, password).await {
             Ok(u) => u,
             Err(e) => {
+                release_claimed_invite_slot(&state, &inv.code).await;
                 return api_err(
                     StatusCode::BAD_GATEWAY,
                     format!("创建 Emby 账号失败: {e}"),
@@ -4685,6 +6049,7 @@ async fn register_public_invite(
             .await
         {
             rollback_provisioned_emby_user(&emby_cfg, &emby_user.id).await;
+            release_claimed_invite_slot(&state, &inv.code).await;
             return api_err(
                 StatusCode::BAD_GATEWAY,
                 format!("设置 Emby 媒体库权限失败，已回滚: {e}"),
@@ -4695,67 +6060,106 @@ async fn register_public_invite(
         None
     };
 
-    let account = match state
-        .services
-        .monitor
-        .register_with_invite_and_id(&token, username, created_remote_id.as_deref())
-        .await
-    {
-        Ok(acc) => acc,
-        Err(e) => {
-            if let Some(ref rid) = created_remote_id {
-                rollback_provisioned_emby_user(&emby_cfg, rid).await;
-            }
-            return api_err(StatusCode::BAD_REQUEST, e.to_string());
-        }
-    };
-
-    // Apply explicit account_expiry_date if configured on the invite
+    let emby_user_id = created_remote_id
+        .clone()
+        .unwrap_or_else(|| format!("usr_{}", &Uuid::now_v7().simple().to_string()[..12]));
     let final_expiry = if let Some(ref explicit_exp) = inv.account_expiry_date
         && !explicit_exp.trim().is_empty()
     {
-        let _ = state
-            .services
-            .monitor
-            .set_user_expiry(&account.emby_user_id, Some(explicit_exp.trim()), false)
-            .await;
         Some(explicit_exp.trim().to_owned())
+    } else if inv.account_valid_days > 0 {
+        Some((now + ChronoDuration::days(inv.account_valid_days)).to_rfc3339())
     } else {
-        account.expires_at.clone()
+        None
     };
+
+    let persist_res: Result<(), String> = async {
+        let mut tx = state
+            .store
+            .begin_immediate()
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            r#"INSERT INTO emby_user_accounts
+               (emby_user_id, emby_user_name, display_name, expires_at, inviter_emby_user_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(&emby_user_id)
+        .bind(username)
+        .bind(username)
+        .bind(&final_expiry)
+        .bind(&inv.inviter_emby_user_id)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if !inv.group_id.trim().is_empty() {
+            sqlx::query(
+                "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(inv.group_id.trim())
+            .bind(&emby_user_id)
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+
+        sqlx::query(
+            "UPDATE emby_invites SET invitee_emby_user_id = ?, invitee_emby_user_name = ?, updated_at = ? WHERE code = ?",
+        )
+        .bind(&emby_user_id)
+        .bind(username)
+        .bind(&now_iso)
+        .bind(&inv.code)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = persist_res {
+        if let Some(ref rid) = created_remote_id {
+            rollback_provisioned_emby_user(&emby_cfg, rid).await;
+        }
+        release_claimed_invite_slot(&state, &inv.code).await;
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
 
     // Persist PBKDF2 password hash into `emby_user_accounts.portal_pass_hash` for `/my` portal login
     if let Err(e) = state
         .services
         .economy
-        .set_portal_password(&account.emby_user_id, password)
+        .set_portal_password(&emby_user_id, password)
         .await
     {
-        warn!(user_id = %account.emby_user_id, error = %e, "failed to persist portal_pass_hash");
+        warn!(user_id = %emby_user_id, error = %e, "failed to persist portal_pass_hash");
     }
 
     state.emit_system_log(
         "info",
         "emby",
-        format!(
-            "用户「{username}」通过邀请链接 {} 完成注册",
-            inv.code
-        ),
+        format!("用户「{username}」通过邀请链接 {} 完成注册", inv.code),
         Some(json!({
             "action": "emby.invite.register",
             "invite_code": inv.code,
-            "user_id": account.emby_user_id,
+            "user_id": emby_user_id,
             "client_ip": client_ip,
         })),
     );
-    state.emit_topic_event("emby", json!({ "invite_registered": account.emby_user_id }));
+    state.emit_topic_event("emby", json!({ "invite_registered": emby_user_id }));
 
     Json(json!({
         "message": "Emby 账号注册成功",
-        "user_id": account.emby_user_id,
-        "username": account.emby_user_name,
-        "emby_user_id": account.emby_user_id,
-        "emby_user_name": account.emby_user_name,
+        "user_id": emby_user_id,
+        "username": username,
+        "emby_user_id": emby_user_id,
+        "emby_user_name": username,
         "emby_url": emby_cfg.url,
         "library_scope": if enable_all_folders { "all" } else { "selected" },
         "allowed_library_names": allowed_lib_names,
@@ -4768,10 +6172,121 @@ async fn register_public_invite(
 // Media Segments, Config, Recheck, Circuit Breakers & Season Intro Marks
 // =============================================================================
 
+/// Enrich an episode's `SegmentItemMeta` with parent-series `ProviderIds` via
+/// `MediaSegmentsService::resolve_episode_external_ids` whenever direct IMDb/TMDB IDs are absent.
+async fn enrich_segment_meta_with_parent_ids(
+    state: &AppState,
+    meta: &mut SegmentItemMeta,
+) -> bool {
+    let emby_cfg = state.config.read().emby.clone();
+    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+        return false;
+    };
+    if !emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty() {
+        state.services.segments.update_emby_config(emby_cfg);
+    }
+
+    let detail = if !meta.item_id.trim().is_empty() {
+        match client.get_item_detail(meta.item_id.trim()).await {
+            Ok(Some(d)) => d,
+            _ => {
+                let mut pids = HashMap::new();
+                if !meta.imdb_id.trim().is_empty() {
+                    pids.insert("Imdb".into(), meta.imdb_id.trim().to_owned());
+                }
+                if meta.tmdb_id > 0 {
+                    pids.insert("Tmdb".into(), meta.tmdb_id.to_string());
+                }
+                if meta.tvdb_id > 0 {
+                    pids.insert("Tvdb".into(), meta.tvdb_id.to_string());
+                }
+                EmbyItemDetail {
+                    id: meta.item_id.clone(),
+                    name: meta.episode_name.clone(),
+                    item_type: if meta.item_type.is_empty() {
+                        "Episode".into()
+                    } else {
+                        meta.item_type.clone()
+                    },
+                    series_id: meta.series_id.clone(),
+                    series_name: meta.series_name.clone(),
+                    parent_index_number: meta.season_number,
+                    index_number: meta.episode_number,
+                    provider_ids: pids,
+                    run_time_ticks: meta.run_time_ms.saturating_mul(10_000),
+                    ..Default::default()
+                }
+            }
+        }
+    } else if !meta.series_id.trim().is_empty() {
+        EmbyItemDetail {
+            series_id: meta.series_id.clone(),
+            series_name: meta.series_name.clone(),
+            item_type: "Episode".into(),
+            ..Default::default()
+        }
+    } else {
+        return false;
+    };
+
+    let mut changed = false;
+    if meta.series_id.trim().is_empty() && !detail.series_id.trim().is_empty() {
+        meta.series_id = detail.series_id.trim().to_owned();
+        changed = true;
+    }
+    if meta.series_name.trim().is_empty() && !detail.series_name.trim().is_empty() {
+        meta.series_name = detail.series_name.trim().to_owned();
+        changed = true;
+    }
+    if meta.episode_name.trim().is_empty() && !detail.name.trim().is_empty() {
+        meta.episode_name = detail.name.trim().to_owned();
+        changed = true;
+    }
+    if meta.season_number <= 0 && detail.parent_index_number > 0 {
+        meta.season_number = detail.parent_index_number;
+        changed = true;
+    }
+    if meta.episode_number <= 0 && detail.index_number > 0 {
+        meta.episode_number = detail.index_number;
+        changed = true;
+    }
+    if meta.run_time_ms <= 0 && detail.run_time_ticks > 0 {
+        meta.run_time_ms = detail.run_time_ticks / 10_000;
+        changed = true;
+    }
+
+    if let Ok(resolved) = state
+        .services
+        .segments
+        .resolve_episode_external_ids(&detail)
+        .await
+    {
+        if meta.imdb_id.trim().is_empty() && !resolved.imdb_id.is_empty() {
+            meta.imdb_id = resolved.imdb_id;
+            changed = true;
+        }
+        if meta.tmdb_id <= 0 && resolved.tmdb_id > 0 {
+            meta.tmdb_id = resolved.tmdb_id;
+            changed = true;
+        }
+        if meta.tvdb_id <= 0 && resolved.tvdb_id > 0 {
+            meta.tvdb_id = resolved.tvdb_id;
+            changed = true;
+        }
+    }
+
+    if changed {
+        meta.series_key = meta.canonical_series_key();
+    }
+    changed
+}
+
 #[derive(Deserialize, Default)]
 struct SegmentsGetQuery {
     #[serde(default)]
     item_id: String,
+    #[serde(default)]
+    item_ids: String,
     #[serde(default)]
     series_id: String,
     #[serde(default)]
@@ -4801,6 +6316,24 @@ async fn emby_segments_get(
     State(state): State<AppState>,
     Query(q): Query<SegmentsGetQuery>,
 ) -> Response {
+    if !q.item_ids.trim().is_empty() {
+        let ids: Vec<String> = q
+            .item_ids
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return match state.services.segments.get_segments_batch(&ids).await {
+            Ok(map) => Json(json!({
+                "items": map,
+                "total_items": map.len(),
+                "requested": ids.len(),
+            }))
+            .into_response(),
+            Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    }
+
     if !q.item_id.trim().is_empty() {
         let lookup = SegmentLookupQuery {
             item_id: q.item_id.trim().to_owned(),
@@ -4837,6 +6370,44 @@ async fn emby_segments_get(
             "total": total,
             "limit": limit,
             "offset": offset,
+        }))
+        .into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SegmentsBatchReq {
+    #[serde(default, alias = "ids")]
+    item_ids: Vec<String>,
+}
+
+/// Batch segment lookup (`POST /api/segments/batch` & `POST /api/emby/segments/batch`)
+/// backed by `MediaSegmentsService::get_segments_batch` (L1 TTL cache + chunked SQL batching).
+async fn emby_segments_batch(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<SegmentsBatchReq>,
+) -> Response {
+    let clean_ids: Vec<String> = req
+        .item_ids
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_ids.is_empty() {
+        return Json(json!({
+            "items": {},
+            "total_items": 0,
+            "requested": 0,
+        }))
+        .into_response();
+    }
+    match state.services.segments.get_segments_batch(&clean_ids).await {
+        Ok(map) => Json(json!({
+            "items": map,
+            "total_items": map.len(),
+            "requested": clean_ids.len(),
         }))
         .into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -4932,6 +6503,11 @@ async fn emby_segments_status(_auth: AdminAuth, State(state): State<AppState>) -
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let circuits = build_circuit_views(&state).await;
+    let queue = state
+        .store
+        .list_segment_backfill_queue(30)
+        .await
+        .unwrap_or_default();
     let seg_cfg = state.config.read().emby.media_segments.clone();
     let open_circuits: Vec<String> = circuits
         .iter()
@@ -4941,6 +6517,7 @@ async fn emby_segments_status(_auth: AdminAuth, State(state): State<AppState>) -
     Json(json!({
         "stats": stats,
         "circuits": circuits,
+        "queue": queue,
         "config": segment_config_view(&seg_cfg),
         "total_segments": stats.total_segments,
         "total_season_marks": stats.manual_marks,
@@ -5225,18 +6802,25 @@ async fn emby_segments_recheck(
         .into_response();
     }
 
-    // Single explicit item: run `manual_recheck(&meta)` synchronously and surface upstream error
-    // without touching existing DB marks.
+    // Single explicit item: invalidate L1 cache, resolve missing parent-series ProviderIds,
+    // and run `manual_recheck(&meta)` synchronously without destroying existing DB marks on error.
     if is_explicit && targets.len() == 1 {
-        let meta = &targets[0];
+        let meta = &mut targets[0];
+        state.services.segments.invalidate_item_cache(&meta.item_id);
+        if meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0 {
+            enrich_segment_meta_with_parent_ids(&state, meta).await;
+        }
         return match state.services.segments.manual_recheck(meta).await {
             Ok(outcome) => {
+                state.services.segments.invalidate_item_cache(&meta.item_id);
                 state.emit_topic_event("emby", json!({ "segments_rechecked": 1 }));
                 Json(json!({
                     "ok": true,
                     "rechecked": 1,
                     "enqueued": 1,
                     "item_ids": [&outcome.item_id],
+                    "resolved_imdb_id": &meta.imdb_id,
+                    "resolved_tmdb_id": meta.tmdb_id,
                     "outcome": &outcome,
                     "outcomes": [&outcome],
                     "message": format!("条目 {} 已完成安全重检（保存 {} 段）", outcome.item_id, outcome.saved_segments),
@@ -5247,14 +6831,19 @@ async fn emby_segments_recheck(
         };
     }
 
-    // Small batch (<= 5): execute `manual_recheck` inline so callers see immediate results.
+    // Small batch (<= 5): execute `manual_recheck` inline with L1 invalidation + parent ID resolution.
     if targets.len() <= 5 {
         let mut outcomes = Vec::new();
         let mut errors: Vec<Value> = Vec::new();
         let mut rechecked_ids = Vec::new();
-        for meta in &targets {
+        for meta in &mut targets {
+            state.services.segments.invalidate_item_cache(&meta.item_id);
+            if meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0 {
+                enrich_segment_meta_with_parent_ids(&state, meta).await;
+            }
             match state.services.segments.manual_recheck(meta).await {
                 Ok(outcome) => {
+                    state.services.segments.invalidate_item_cache(&meta.item_id);
                     rechecked_ids.push(outcome.item_id.clone());
                     outcomes.push(outcome);
                 }
@@ -5297,9 +6886,22 @@ async fn emby_segments_recheck(
     let bg_state = state.clone();
     tokio::spawn(async move {
         let mut succeeded = 0usize;
-        for meta in &targets {
-            match bg_state.services.segments.manual_recheck(meta).await {
-                Ok(_) => succeeded += 1,
+        for mut meta in targets {
+            bg_state
+                .services
+                .segments
+                .invalidate_item_cache(&meta.item_id);
+            if meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0 {
+                enrich_segment_meta_with_parent_ids(&bg_state, &mut meta).await;
+            }
+            match bg_state.services.segments.manual_recheck(&meta).await {
+                Ok(_) => {
+                    bg_state
+                        .services
+                        .segments
+                        .invalidate_item_cache(&meta.item_id);
+                    succeeded += 1;
+                }
                 Err(e) => {
                     warn!(item_id = %meta.item_id, error = %e, "background safe segment recheck failed (existing rows preserved)");
                 }
@@ -5358,13 +6960,31 @@ async fn list_season_marks(_auth: AdminAuth, State(state): State<AppState>) -> R
 }
 
 #[derive(Deserialize, Default)]
+struct ManualItemSegmentInput {
+    #[serde(default, alias = "type")]
+    segment_type: String,
+    #[serde(default)]
+    start_ms: i64,
+    #[serde(default)]
+    end_ms: i64,
+}
+
+#[derive(Deserialize, Default)]
 struct UpsertSeasonMarkReq {
     #[serde(default)]
     id: i64,
     #[serde(default)]
+    item_id: String,
+    #[serde(default)]
+    series_id: String,
+    #[serde(default)]
     series_key: String,
     #[serde(default)]
     series_name: String,
+    #[serde(default)]
+    episode_name: String,
+    #[serde(default)]
+    imdb_id: String,
     #[serde(default)]
     tmdb_id: i64,
     #[serde(default = "default_one")]
@@ -5372,9 +6992,19 @@ struct UpsertSeasonMarkReq {
     #[serde(default = "default_one")]
     from_episode: i64,
     #[serde(default)]
+    episode_number: i64,
+    #[serde(default)]
     intro_start_ms: i64,
     #[serde(default)]
     intro_end_ms: i64,
+    #[serde(default)]
+    segment_type: String,
+    #[serde(default)]
+    start_ms: i64,
+    #[serde(default)]
+    end_ms: i64,
+    #[serde(default)]
+    segments: Vec<ManualItemSegmentInput>,
     #[serde(default)]
     note: String,
     #[serde(default)]
@@ -5388,6 +7018,96 @@ async fn upsert_season_mark(
     State(state): State<AppState>,
     Json(req): Json<UpsertSeasonMarkReq>,
 ) -> Response {
+    // Support per-item manual marks (`item_id` + `segments` or `start_ms`/`end_ms`) via
+    // `MediaSegmentsService::save_manual_marks`, resolving parent-series ProviderIds when missing
+    // and invalidating L1 cache immediately (Audit 6.14).
+    let trimmed_item_id = req.item_id.trim();
+    if !trimmed_item_id.is_empty() && (!req.segments.is_empty() || req.end_ms > 0) {
+        let mut meta = SegmentItemMeta {
+            item_id: trimmed_item_id.to_owned(),
+            item_type: "Episode".into(),
+            series_id: req.series_id.trim().to_owned(),
+            series_key: req.series_key.trim().to_owned(),
+            series_name: req.series_name.trim().to_owned(),
+            episode_name: req.episode_name.trim().to_owned(),
+            imdb_id: req.imdb_id.trim().to_owned(),
+            tmdb_id: req.tmdb_id,
+            tvdb_id: 0,
+            season_number: req.season_number.max(0),
+            episode_number: req.episode_number.max(0),
+            run_time_ms: 0,
+        };
+        if meta.imdb_id.is_empty() || meta.tmdb_id <= 0 {
+            enrich_segment_meta_with_parent_ids(&state, &mut meta).await;
+        }
+        let series_key = meta.canonical_series_key();
+        let now_iso = Utc::now().to_rfc3339();
+        let inputs: Vec<ManualItemSegmentInput> = if !req.segments.is_empty() {
+            req.segments
+        } else {
+            vec![ManualItemSegmentInput {
+                segment_type: if req.segment_type.trim().is_empty() {
+                    "intro".into()
+                } else {
+                    req.segment_type.clone()
+                },
+                start_ms: req.start_ms.max(0),
+                end_ms: req.end_ms,
+            }]
+        };
+        let rows: Vec<MediaSegmentRow> = inputs
+            .into_iter()
+            .map(|seg| MediaSegmentRow {
+                id: 0,
+                item_id: trimmed_item_id.to_owned(),
+                segment_type: if seg.segment_type.trim().is_empty() {
+                    "intro".into()
+                } else {
+                    seg.segment_type.trim().to_ascii_lowercase()
+                },
+                series_id: meta.series_id.clone(),
+                series_key: series_key.clone(),
+                series_name: meta.series_name.clone(),
+                episode_name: meta.episode_name.clone(),
+                imdb_id: meta.imdb_id.clone(),
+                tmdb_id: meta.tmdb_id,
+                season_number: meta.season_number,
+                episode_number: meta.episode_number,
+                start_ms: seg.start_ms.max(0),
+                end_ms: seg.end_ms,
+                source: "manual".into(),
+                confidence: 1.0,
+                status: "ok".into(),
+                anomaly_reason: String::new(),
+                checked_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .collect();
+        return match state
+            .services
+            .segments
+            .save_manual_marks(trimmed_item_id, &rows)
+            .await
+        {
+            Ok(()) => {
+                state.services.segments.invalidate_item_cache(trimmed_item_id);
+                state.emit_topic_event("emby", json!({ "segment_marks_saved": trimmed_item_id }));
+                Json(json!({
+                    "ok": true,
+                    "saved": true,
+                    "item_id": trimmed_item_id,
+                    "count": rows.len(),
+                    "imdb_id": meta.imdb_id,
+                    "tmdb_id": meta.tmdb_id,
+                    "message": "手工分集片段已保存",
+                }))
+                .into_response()
+            }
+            Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+    }
+
     if req.season_number <= 0 {
         return api_err(StatusCode::BAD_REQUEST, "季号必须大于 0");
     }
@@ -5396,9 +7116,51 @@ async fn upsert_season_mark(
     if req.intro_end_ms <= intro_start_ms {
         return api_err(StatusCode::BAD_REQUEST, "片头结束时间必须大于开始时间");
     }
+
+    let mut tmdb_id = req.tmdb_id;
     let mut series_key = req.series_key.trim().to_owned();
-    if series_key.is_empty() && req.tmdb_id > 0 {
-        series_key = format!("tmdb:{}", req.tmdb_id);
+    let mut series_name = req.series_name.trim().to_owned();
+    if tmdb_id <= 0
+        && (!trimmed_item_id.is_empty()
+            || !req.series_id.trim().is_empty()
+            || series_key.starts_with("emby:"))
+    {
+        let inferred_series_id = if !req.series_id.trim().is_empty() {
+            req.series_id.trim().to_owned()
+        } else {
+            series_key
+                .strip_prefix("emby:")
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        let mut meta = SegmentItemMeta {
+            item_id: trimmed_item_id.to_owned(),
+            item_type: "Episode".into(),
+            series_id: inferred_series_id,
+            series_key: series_key.clone(),
+            series_name: series_name.clone(),
+            imdb_id: req.imdb_id.trim().to_owned(),
+            tmdb_id,
+            season_number: req.season_number,
+            episode_number: from_episode,
+            ..Default::default()
+        };
+        if enrich_segment_meta_with_parent_ids(&state, &mut meta).await {
+            if tmdb_id <= 0 && meta.tmdb_id > 0 {
+                tmdb_id = meta.tmdb_id;
+            }
+            if series_key.is_empty() {
+                series_key = meta.canonical_series_key();
+            }
+            if series_name.is_empty() && !meta.series_name.is_empty() {
+                series_name = meta.series_name;
+            }
+        }
+    }
+
+    if series_key.is_empty() && tmdb_id > 0 {
+        series_key = format!("tmdb:{tmdb_id}");
     }
     if series_key.is_empty() {
         return api_err(
@@ -5409,8 +7171,8 @@ async fn upsert_season_mark(
     let mut mark = SeasonIntroMarkRow {
         id: req.id,
         series_key,
-        series_name: req.series_name.trim().to_owned(),
-        tmdb_id: req.tmdb_id,
+        series_name,
+        tmdb_id,
         season_number: req.season_number,
         from_episode,
         intro_start_ms,
@@ -5421,6 +7183,7 @@ async fn upsert_season_mark(
     };
     match state.services.segments.upsert_season_intro_mark(&mark).await {
         Ok(id) => {
+            state.services.segments.clear_segment_cache();
             mark.id = id;
             state.emit_topic_event("emby", json!({ "season_mark_saved": id }));
             Json(json!({
@@ -5442,9 +7205,970 @@ async fn delete_season_mark(
 ) -> Response {
     match state.services.segments.delete_season_intro_mark(id).await {
         Ok(deleted) => {
+            state.services.segments.clear_segment_cache();
             state.emit_topic_event("emby", json!({ "season_mark_deleted": id }));
             Json(json!({ "deleted": deleted })).into_response()
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use hexgate_core::config::{BoundEmbyGroup, CookieAccount, WebhookNotificationConfig};
+    use hexgate_db::Database;
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    use crate::routes::build_router;
+
+    async fn setup_test_app() -> (tempfile::TempDir, AppState, Router, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+        let app = build_router(state.clone());
+        let (_, login) = send_json(
+            &app,
+            "POST",
+            "/api/login",
+            None,
+            Some(json!({"username": "admin", "password": "admin123"})),
+        )
+        .await;
+        let token = login["token"].as_str().unwrap().to_owned();
+        (dir, state, app, token)
+    }
+
+    async fn send_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
+        });
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn jellyfin_flat_webhook_rich_notification_poster_url_dedupe_and_event_filter() {
+        let (_dir, state, app, _tok) = setup_test_app().await;
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let notify_signal = Arc::new(tokio::sync::Notify::new());
+        let cap_clone = captured.clone();
+        let sig_clone = notify_signal.clone();
+
+        let hook_router = Router::new().route(
+            "/notify",
+            post(move |Json(payload): Json<Value>| {
+                let cap = cap_clone.clone();
+                let sig = sig_clone.clone();
+                async move {
+                    cap.lock().push(payload);
+                    sig.notify_waiters();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, hook_router).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "jf-hook-key".into();
+            cfg.system.public_host = "https://media.example.com".into();
+            cfg.emby.event_notify_enabled = true;
+            cfg.emby.event_notify_events = vec!["library.new".into(), "playback.start".into()];
+            cfg.notification.enabled = true;
+            cfg.notification.channel_type = "webhook".into();
+            cfg.notification.events = vec!["organizer".into(), "playback".into(), "emby".into()];
+            cfg.notification.webhooks = vec![WebhookNotificationConfig {
+                name: "test-hook".into(),
+                enabled: true,
+                url: format!("http://{hook_addr}/notify"),
+                body: String::new(),
+                extra: Default::default(),
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // 1. Jellyfin flat ItemAdded webhook -> rich media_arrival notification with public poster URL
+        let item_added_body = json!({
+            "NotificationType": "ItemAdded",
+            "ItemId": "jf-ep-1001",
+            "Name": "Good News About Hell",
+            "ItemType": "Episode",
+            "SeriesId": "jf-series-95396",
+            "SeriesName": "Severance",
+            "SeasonNumber": 1,
+            "EpisodeNumber": 1,
+            "Year": 2022,
+            "Overview": "Mark leads a team of office workers whose memories have been surgically divided."
+        });
+        let (st, res1) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=jf-hook-key",
+            None,
+            Some(item_added_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res1["event"], "library.new");
+        assert_eq!(res1["notified"], true);
+
+        // Wait for async rich webhook delivery
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while captured.lock().is_empty() && Instant::now() < deadline {
+            let _ = tokio::time::timeout(Duration::from_millis(50), notify_signal.notified()).await;
+        }
+        assert_eq!(captured.lock().len(), 1);
+        let msg1 = captured.lock()[0].clone();
+        assert!(
+            msg1["title"].as_str().unwrap_or("").contains("Severance S01E01"),
+            "unexpected arrival title: {msg1}"
+        );
+        assert!(
+            msg1["content"].as_str().unwrap_or("").contains("Good News About Hell"),
+            "unexpected arrival content: {msg1}"
+        );
+        assert_eq!(
+            msg1["image_url"].as_str().unwrap_or(""),
+            "https://media.example.com/api/emby/poster/jf-series-95396"
+        );
+
+        // 2. Rapid duplicate ItemAdded for the same ItemId must be deduplicated cleanly
+        let (st, res_dup) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=jf-hook-key",
+            None,
+            Some(item_added_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res_dup["notified"], false);
+
+        // 3. Jellyfin flat PlaybackStart webhook -> rich playback notification + session recorded
+        let pb_body = json!({
+            "NotificationType": "PlaybackStart",
+            "ItemId": "jf-movie-777",
+            "Name": "Dune: Part Two",
+            "ItemType": "Movie",
+            "Year": 2024,
+            "Overview": "Paul Atreides unites with the Fremen.",
+            "UserId": "jf-u-bob",
+            "NotificationUsername": "Bob",
+            "RemoteEndPoint": "203.0.113.10",
+            "ClientName": "Infuse",
+            "DeviceName": "Apple TV",
+            "PlaySessionId": "jf-sess-bob-1",
+            "PlaybackPositionTicks": 1_000_000_000_i64,
+            "RunTimeTicks": 10_000_000_000_i64
+        });
+        let (st, res_pb) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=jf-hook-key",
+            None,
+            Some(pb_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res_pb["event"], "playback.start");
+        assert_eq!(res_pb["notified"], true);
+
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while captured.lock().len() < 2 && Instant::now() < deadline2 {
+            let _ = tokio::time::timeout(Duration::from_millis(50), notify_signal.notified()).await;
+        }
+        assert_eq!(captured.lock().len(), 2);
+        let msg2 = captured.lock()[1].clone();
+        assert!(
+            msg2["title"].as_str().unwrap_or("").contains("Bob")
+                && msg2["title"].as_str().unwrap_or("").contains("Dune: Part Two"),
+            "unexpected playback title: {msg2}"
+        );
+        assert!(
+            msg2["content"].as_str().unwrap_or("").contains("Infuse / Apple TV"),
+            "unexpected playback content: {msg2}"
+        );
+        assert_eq!(
+            msg2["image_url"].as_str().unwrap_or(""),
+            "https://media.example.com/api/emby/poster/jf-movie-777"
+        );
+
+        // 4. Honor `is_notification_event_enabled`: disable organizer/media_arrival -> must NOT send
+        {
+            let mut cfg = state.config.write();
+            cfg.notification.events = vec!["playback".into()];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let (st, res_filtered) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=jf-hook-key",
+            None,
+            Some(json!({
+                "NotificationType": "ItemAdded",
+                "ItemId": "jf-movie-filtered-999",
+                "Name": "Filtered Film",
+                "ItemType": "Movie",
+                "Year": 2025
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res_filtered["notified"], false);
+    }
+
+    #[tokio::test]
+    async fn shadow_sync_movies_path_cache_seven_days_added_and_real_watch_calendar() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let recent_iso = (Utc::now() - ChronoDuration::days(2)).to_rfc3339();
+        let old_iso = (Utc::now() - ChronoDuration::days(40)).to_rfc3339();
+        let recent_clone = recent_iso.clone();
+        let old_clone = old_iso.clone();
+
+        // Mock Jellyfin-style server (root paths without `/emby` prefix!)
+        let mock_jellyfin = Router::new()
+            .route(
+                "/Items",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let recent = recent_clone.clone();
+                    let old = old_clone.clone();
+                    async move {
+                        let types = params.get("IncludeItemTypes").cloned().unwrap_or_default();
+                        if types.eq_ignore_ascii_case("Series") {
+                            Json(json!({
+                                "TotalRecordCount": 1,
+                                "Items": [{
+                                    "Id": "ser-1",
+                                    "Name": "Severance",
+                                    "ProviderIds": { "Tmdb": "95396" }
+                                }]
+                            }))
+                        } else if types.eq_ignore_ascii_case("Episode") {
+                            Json(json!({
+                                "TotalRecordCount": 2,
+                                "Items": [
+                                    {
+                                        "Id": "ep-recent-1",
+                                        "SeriesId": "ser-1",
+                                        "SeriesName": "Severance",
+                                        "IndexNumber": 1,
+                                        "Path": "http://127.0.0.1:2083/strm/api/302?storage=115&pickcode=pcep001",
+                                        "DateCreated": recent,
+                                        "DateLastSaved": recent
+                                    },
+                                    {
+                                        "Id": "ep-old-2",
+                                        "SeriesId": "ser-1",
+                                        "SeriesName": "Severance",
+                                        "ParentIndexNumber": 1,
+                                        "IndexNumber": 2,
+                                        "Path": "/mnt/local/local_video.mkv",
+                                        "DateCreated": old,
+                                        "DateLastSaved": old
+                                    }
+                                ]
+                            }))
+                        } else if types.eq_ignore_ascii_case("Movie") {
+                            Json(json!({
+                                "TotalRecordCount": 2,
+                                "Items": [
+                                    {
+                                        "Id": "mov-recent-1",
+                                        "Name": "Dune: Part Two",
+                                        "ProviderIds": { "Tmdb": "693134", "Imdb": "tt15239678" },
+                                        "Path": "http://127.0.0.1:2083/d/115/Movies/Dune2.mkv",
+                                        "DateCreated": recent,
+                                        "DateLastSaved": recent
+                                    },
+                                    {
+                                        "Id": "mov-old-2",
+                                        "Name": "The Matrix",
+                                        "ProviderIds": { "Tmdb": "603", "Imdb": "tt0133093" },
+                                        "Path": "/mnt/local/Matrix.mkv",
+                                        "DateCreated": old,
+                                        "DateLastSaved": old
+                                    }
+                                ]
+                            }))
+                        } else {
+                            Json(json!({ "TotalRecordCount": 0, "Items": [] }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/Items/Counts",
+                get(|| async { Json(json!({ "MovieCount": 2, "SeriesCount": 1 })) }),
+            )
+            .route(
+                "/Users",
+                get(|| async {
+                    Json(json!([
+                        { "Id": "u1", "Name": "Alice", "Policy": { "IsDisabled": false } }
+                    ]))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_jellyfin).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "jf-key".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // 1. Trigger full shadow sync -> syncs BOTH Episodes and Movies + persists cloud paths to emby_path_cache
+        let (st, sync_res) = send_json(
+            &app,
+            "POST",
+            "/api/emby/shadow/sync",
+            Some(&tok),
+            Some(json!({ "full": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "shadow sync failed: {sync_res}");
+        assert_eq!(sync_res["movies_upserted"], 2);
+        assert_eq!(sync_res["episodes_upserted"], 4); // 2 episodes + 2 movies
+        assert_eq!(sync_res["path_cache_updated"], 2);
+
+        // Verify cloud paths written to `emby_path_cache` and local non-STRM video was NOT written
+        assert_eq!(
+            state
+                .store
+                .get_emby_path_cache("ep-recent-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pc:115:pcep001")
+        );
+        assert_eq!(
+            state
+                .store
+                .get_emby_path_cache("mov-recent-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("path:115:/Movies/Dune2.mkv")
+        );
+        assert!(state
+            .store
+            .get_emby_path_cache("ep-old-2")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Verify StoreEmbyShadowLookup finds synced movies by TMDB ID and IMDb ID
+        use hexgate_subscription::EmbyLibraryLookup as _;
+        let lookup = StoreEmbyShadowLookup::new(state.store.clone());
+        assert!(lookup.movie_in_emby_library(693134).await.unwrap());
+        assert!(lookup
+            .find_movie_in_emby(0, "tt15239678")
+            .await
+            .unwrap()
+            .is_some());
+
+        // 2. Seed a real playback session in `emby_playback_sessions`
+        state
+            .services
+            .monitor
+            .record_playback_all(
+                ActivePlaybackSession {
+                    session_id: "cal-sess-1".into(),
+                    user_id: "u1".into(),
+                    user_name: "Alice".into(),
+                    item_id: "mov-recent-1".into(),
+                    item_name: "Dune: Part Two".into(),
+                    client_ip: "198.51.100.5".into(),
+                    client_name: "Infuse".into(),
+                    device_name: "Apple TV".into(),
+                    progress: 42.5,
+                    ..Default::default()
+                },
+                5,
+            )
+            .await
+            .unwrap();
+
+        // 3. Call GET /api/emby/stats -> `seven_days_added` MUST be 2 (ONLY recent ep + recent movie,
+        //    ignoring the 2 old items even though their local `created_at` is today!)
+        //    AND `watch_calendar` MUST return the real playback event!
+        let (st, stats) = send_json(&app, "GET", "/api/emby/stats?refresh=1", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "stats failed: {stats}");
+        assert_eq!(stats["available"], true);
+        assert_eq!(stats["movies"], 2);
+        assert_eq!(stats["series"], 1);
+        assert_eq!(stats["users"], 1);
+        assert_eq!(
+            stats["seven_days_added"], 2,
+            "seven_days_added must use emby_date_created rather than local sync created_at"
+        );
+        let cal_events = stats["watch_calendar"]["calendar"]["events"]
+            .as_array()
+            .expect("watch_calendar.calendar.events should be array");
+        assert_eq!(cal_events.len(), 1);
+        assert_eq!(cal_events[0]["session_id"], "cal-sess-1");
+        assert_eq!(cal_events[0]["media"], "Dune: Part Two");
+        assert_eq!(cal_events[0]["user_name"], "Alice");
+
+        // Dedicated watch-calendar endpoint also returns real playback events
+        let (st, cal) =
+            send_json(&app, "GET", "/api/emby/watch-calendar?days=7", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cal["calendar"]["events"].as_array().unwrap().len(), 1);
+        assert_eq!(cal["events"][0]["poster_url"], "/api/emby/poster/mov-recent-1");
+    }
+
+    #[tokio::test]
+    async fn group_deletion_prunes_config_and_syncs_pool115_and_group_disabled_counts() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        // 1. Create a user group and attach references across config.yaml & extra maps
+        let (st, grp) = send_json(
+            &app,
+            "POST",
+            "/api/users/emby/groups",
+            Some(&tok),
+            Some(json!({ "name": "VIP" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let gid = grp["id"].as_str().unwrap().to_owned();
+
+        {
+            let mut next = state.config.read().clone();
+            next.cookies.direct_main_emby_groups.push(BoundEmbyGroup {
+                id: gid.clone(),
+                name: "VIP".into(),
+                extra: Default::default(),
+            });
+            next.cookies
+                .group_fallback_policies
+                .insert(gid.clone(), "strict_no_main".into());
+            next.cookies.guest_cookies.push(CookieAccount {
+                name: "guest-vip".into(),
+                enabled: true,
+                cookie: "UID=12345_A1_1; CID=abc; SEID=def".into(),
+                load_balance_enabled: true,
+                public_pool_scope: "groups".into(),
+                public_pool_groups: vec![BoundEmbyGroup {
+                    id: gid.clone(),
+                    name: "VIP".into(),
+                    extra: Default::default(),
+                }],
+                bound_emby_groups: vec![BoundEmbyGroup {
+                    id: gid.clone(),
+                    name: "VIP".into(),
+                    extra: Default::default(),
+                }],
+                ..Default::default()
+            });
+            next.cookies.extra.insert(
+                "emby_group_bindings".into(),
+                serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(gid.clone())]),
+            );
+            let mut rule_map = serde_yaml_ng::Mapping::new();
+            rule_map.insert(
+                serde_yaml_ng::Value::String(gid.clone()),
+                serde_yaml_ng::Value::String("strict".into()),
+            );
+            next.cookies.extra.insert(
+                "guest_route_group_rules".into(),
+                serde_yaml_ng::Value::Mapping(rule_map),
+            );
+            state.persist_config(None, next).unwrap();
+        }
+
+        // Delete the group -> must prune ALL config references & sync pool115!
+        let (st, del_res) = send_json(
+            &app,
+            "DELETE",
+            &format!("/api/users/emby/groups/{gid}"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_res["deleted"], 1);
+        assert_eq!(del_res["config_pruned"], true);
+
+        {
+            let cfg = state.config.read();
+            assert!(cfg.cookies.direct_main_emby_groups.is_empty());
+            assert!(!cfg.cookies.group_fallback_policies.contains_key(&gid));
+            assert!(cfg.cookies.guest_cookies[0].bound_emby_groups.is_empty());
+            assert!(cfg.cookies.guest_cookies[0].public_pool_groups.is_empty());
+            assert_eq!(
+                cfg.cookies
+                    .extra
+                    .get("emby_group_bindings")
+                    .and_then(|v| v.as_sequence())
+                    .map(Vec::len),
+                Some(0)
+            );
+            assert!(cfg
+                .cookies
+                .extra
+                .get("guest_route_group_rules")
+                .and_then(|v| v.as_mapping())
+                .is_some_and(|m| m.is_empty()));
+        }
+
+        // Verify pool115 was synced (no strict_no_main override left for deleted group)
+        let route_plan = state.pool115.plan_playback_route(&PlaybackRouteContext {
+            emby_user_id: "u-check".into(),
+            emby_group_id: gid.clone(),
+            ..Default::default()
+        });
+        assert!(!route_plan.strict_no_main);
+
+        // 2. Whole-group disable returning accurate `success_count` & `fail_count`
+        let mock_emby = Router::new()
+            .route(
+                "/Users/{uid}",
+                get(|AxumPath(uid): AxumPath<String>| async move {
+                    Json(json!({
+                        "Id": uid,
+                        "Name": format!("User-{uid}"),
+                        "Policy": { "IsDisabled": false }
+                    }))
+                }),
+            )
+            .route(
+                "/Users/{uid}/Policy",
+                post(|AxumPath(uid): AxumPath<String>| async move {
+                    if uid == "u-fail" {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-k".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let (_, grp2) = send_json(
+            &app,
+            "POST",
+            "/api/users/emby/groups",
+            Some(&tok),
+            Some(json!({ "name": "BatchGroup" })),
+        )
+        .await;
+        let gid2 = grp2["id"].as_str().unwrap().to_owned();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-ok", "OkUser")
+            .await
+            .unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-fail", "FailUser")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .add_group_member(&gid2, "u-ok")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .add_group_member(&gid2, "u-fail")
+            .await
+            .unwrap();
+
+        let (st, toggle_res) = send_json(
+            &app,
+            "PUT",
+            &format!("/api/users/emby/groups/{gid2}/disabled"),
+            Some(&tok),
+            Some(json!({ "disabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "group toggle failed: {toggle_res}");
+        assert_eq!(toggle_res["success_count"], 1);
+        assert_eq!(toggle_res["fail_count"], 1);
+        assert_eq!(toggle_res["total_members"], 2);
+        assert_eq!(toggle_res["disabled"], true);
+
+        // Verify local SQLite reflected ONLY the successful user
+        assert!(
+            !state
+                .services
+                .monitor
+                .get_user_by_id("u-ok")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            state
+                .services
+                .monitor
+                .get_user_by_id("u-fail")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn invite_requires_emby_503_and_enforces_atomic_max_uses_under_concurrency() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let (st, inv) = send_json(
+            &app,
+            "POST",
+            "/api/emby/invites",
+            Some(&tok),
+            Some(json!({ "max_uses": 2, "valid_hours": 24, "account_valid_days": 30 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let invite_token = inv["invite_token"].as_str().unwrap().to_owned();
+        let invite_code = inv["code"].as_str().unwrap().to_owned();
+
+        // 1. Unconfigured Emby MUST reject public invite registration with 503 Service Unavailable
+        let (st_unconfigured, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/public/emby-invites/{invite_token}/register"),
+            None,
+            Some(json!({ "username": "orphan_user", "password": "Password123!" })),
+        )
+        .await;
+        assert_eq!(st_unconfigured, StatusCode::SERVICE_UNAVAILABLE);
+        let inv_after_503 = load_full_invite(&state, &invite_code)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv_after_503.used_count, 0);
+
+        // 2. Configure mock Emby provisioning server & race 6 concurrent registrations against max_uses=2
+        let created_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_clone = created_counter.clone();
+        let mock_emby = Router::new()
+            .route("/Users", get(|| async { Json(json!([])) }))
+            .route(
+                "/Users/New",
+                post(move |Json(body): Json<Value>| {
+                    let c = counter_clone.clone();
+                    async move {
+                        let idx = c.fetch_add(1, Ordering::SeqCst) + 1;
+                        let name = body["Name"].as_str().unwrap_or("user");
+                        Json(json!({ "Id": format!("emby-new-{idx}"), "Name": name }))
+                    }
+                }),
+            )
+            .route(
+                "/Users/{uid}",
+                get(|AxumPath(uid): AxumPath<String>| async move {
+                    Json(json!({
+                        "Id": uid,
+                        "Name": "newuser",
+                        "Policy": { "IsDisabled": false, "EnableAllFolders": true }
+                    }))
+                }),
+            )
+            .route(
+                "/Users/{uid}/Password",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/Users/{uid}/Policy",
+                post(|| async { StatusCode::NO_CONTENT }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-key".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let app_clone = app.clone();
+            let tok_clone = invite_token.clone();
+            tasks.push(tokio::spawn(async move {
+                let (st, _) = send_json(
+                    &app_clone,
+                    "POST",
+                    &format!("/api/public/emby-invites/{tok_clone}/register"),
+                    None,
+                    Some(json!({
+                        "username": format!("racer_{i}"),
+                        "password": "StrongPassword123!"
+                    })),
+                )
+                .await;
+                st
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut gone_count = 0usize;
+        for t in tasks {
+            match t.await.unwrap() {
+                StatusCode::OK => ok_count += 1,
+                StatusCode::GONE => gone_count += 1,
+                other => panic!("unexpected invite registration status: {other}"),
+            }
+        }
+        assert_eq!(ok_count, 2, "exactly max_uses=2 concurrent registrations may succeed");
+        assert_eq!(gone_count, 4, "remaining 4 concurrent registrations must get 410 Gone");
+        assert_eq!(
+            created_counter.load(Ordering::SeqCst),
+            2,
+            "remote Emby /Users/New must NEVER be called more than max_uses times"
+        );
+
+        let final_inv = load_full_invite(&state, &invite_code)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_inv.used_count, 2);
+        assert!(!final_inv.is_active);
+    }
+
+    #[tokio::test]
+    async fn media_segments_batch_l1_cache_invalidation_and_parent_provider_id_resolution() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        // Mock Emby server where episode lacks IMDb/TMDB, while parent Series owns them;
+        // plus mock IntroDB returning intro segment for resolved IMDb ID.
+        let mock_server = Router::new()
+            .route(
+                "/Items",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let ids = q.get("Ids").cloned().unwrap_or_default();
+                    if ids.contains("ser-parent-99") {
+                        Json(json!({
+                            "Items": [{
+                                "Id": "ser-parent-99",
+                                "Type": "Series",
+                                "Name": "Severance",
+                                "ProviderIds": { "Imdb": "tt11280740", "Tmdb": "95396" }
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "Items": [{
+                                "Id": ids,
+                                "Type": "Episode",
+                                "Name": "Episode One",
+                                "SeriesId": "ser-parent-99",
+                                "SeriesName": "Severance",
+                                "ParentIndexNumber": 2,
+                                "IndexNumber": 1,
+                                "RunTimeTicks": 30_000_000_000_i64,
+                                "ProviderIds": {}
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/segments",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("imdb_id").map(String::as_str) == Some("tt11280740") {
+                        Json(json!({
+                            "intro": { "start_ms": 12000, "end_ms": 88000, "confidence": 0.95 }
+                        }))
+                    } else {
+                        Json(json!({}))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_server).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-seg-key".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.introdb_enabled = true;
+            cfg.emby.media_segments.introdb_base_url = format!("http://{addr}");
+            cfg.emby.media_segments.todb_enabled = false;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // 1. Seed initial segment for ep-b1 and query via POST /api/segments/batch (warms L1 cache)
+        let now_iso = Utc::now().to_rfc3339();
+        state
+            .services
+            .segments
+            .save_manual_segment(&MediaSegmentRow {
+                id: 0,
+                item_id: "ep-b1".into(),
+                segment_type: "intro".into(),
+                series_id: "ser-parent-99".into(),
+                series_key: "emby:ser-parent-99".into(),
+                series_name: "Severance".into(),
+                episode_name: "Ep 1".into(),
+                imdb_id: String::new(),
+                tmdb_id: 0,
+                season_number: 2,
+                episode_number: 1,
+                start_ms: 5_000,
+                end_ms: 45_000,
+                source: "manual".into(),
+                confidence: 1.0,
+                status: "ok".into(),
+                anomaly_reason: String::new(),
+                checked_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            })
+            .await
+            .unwrap();
+
+        let (st, batch1) = send_json(
+            &app,
+            "POST",
+            "/api/segments/batch",
+            Some(&tok),
+            Some(json!({ "item_ids": ["ep-b1", "ep-b2"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(batch1["total_items"], 1);
+        assert_eq!(batch1["items"]["ep-b1"][0]["start_ms"], 5_000);
+
+        // Query param batch lookup on GET /api/emby/segments?item_ids=... also works
+        let (st, batch_get) = send_json(
+            &app,
+            "GET",
+            "/api/emby/segments?item_ids=ep-b1,ep-b2",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(batch_get["items"]["ep-b1"][0]["end_ms"], 45_000);
+
+        // 2. POST /api/segments/marks for ep-b1 (without imdb_id/tmdb_id) -> resolves parent series
+        //    ProviderIds AND invalidates L1 cache so subsequent batch fetch sees new timestamps!
+        let (st, mark_res) = send_json(
+            &app,
+            "POST",
+            "/api/segments/marks",
+            Some(&tok),
+            Some(json!({
+                "item_id": "ep-b1",
+                "series_id": "ser-parent-99",
+                "segments": [
+                    { "segment_type": "intro", "start_ms": 15000, "end_ms": 92000 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "save marks failed: {mark_res}");
+        assert_eq!(mark_res["imdb_id"], "tt11280740");
+        assert_eq!(mark_res["tmdb_id"], 95396);
+
+        let (st, batch2) = send_json(
+            &app,
+            "POST",
+            "/api/segments/batch",
+            Some(&tok),
+            Some(json!({ "item_ids": ["ep-b1"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(batch2["items"]["ep-b1"][0]["start_ms"], 15_000);
+        assert_eq!(batch2["items"]["ep-b1"][0]["end_ms"], 92_000);
+
+        // 3. POST /api/emby/segments/recheck on ep-b2 (lacking direct IMDb/TMDB) -> resolves parent
+        //    Series ProviderIds via `resolve_episode_external_ids`, fetches IntroDB, invalidates L1!
+        let (st, recheck_res) = send_json(
+            &app,
+            "POST",
+            "/api/emby/segments/recheck",
+            Some(&tok),
+            Some(json!({ "item_id": "ep-b2" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "recheck failed: {recheck_res}");
+        assert_eq!(recheck_res["resolved_imdb_id"], "tt11280740");
+        assert_eq!(recheck_res["resolved_tmdb_id"], 95396);
+        assert_eq!(recheck_res["outcome"]["saved_segments"], 1);
+
+        let (st, batch3) = send_json(
+            &app,
+            "POST",
+            "/api/segments/batch",
+            Some(&tok),
+            Some(json!({ "item_ids": ["ep-b2"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(batch3["items"]["ep-b2"][0]["start_ms"], 12_000);
+        assert_eq!(batch3["items"]["ep-b2"][0]["end_ms"], 88_000);
     }
 }

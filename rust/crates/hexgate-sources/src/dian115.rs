@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone as _, Utc};
-use hexgate_core::{HexError, Result};
+use hexgate_core::{HexError, PluginInstanceConfig, Result};
 use hexgate_subscription::CandidateInput;
 use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
 use rand::rngs::OsRng;
@@ -32,6 +32,37 @@ use crate::{
 };
 
 pub const DEFAULT_DIAN115_BASE_URL: &str = "https://m.dian115.com";
+/// Default daily auto-signin cron expression (`08:05` every day, matching Go `sources/dian115`).
+pub const DIAN115_DAILY_SIGNIN_CRON: &str = "5 8 * * *";
+
+/// Declarative scheduled action specification for Dian115 (e.g. `daily_signin` at `08:05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dian115ScheduledActionSpec {
+    pub id: String,
+    pub action_id: String,
+    pub name: String,
+    pub description: String,
+    pub cron: String,
+    pub enable_extra_key: String,
+    pub mode_extra_key: String,
+    pub catchup_after_hour: u8,
+    pub enabled_by_default: bool,
+}
+
+/// Return the standard scheduled actions for Dian115 (`daily_signin` at `08:05` cron `"5 8 * * *"`).
+pub fn dian115_scheduled_actions() -> Vec<Dian115ScheduledActionSpec> {
+    vec![Dian115ScheduledActionSpec {
+        id: "daily_signin".into(),
+        action_id: "checkin".into(),
+        name: "每日自动签到".into(),
+        description: "每日 08:05 自动为颠影账号池执行签到领积分（重启漏签时自动补签）".into(),
+        cron: DIAN115_DAILY_SIGNIN_CRON.into(),
+        enable_extra_key: "auto_signin".into(),
+        mode_extra_key: "signin_mode".into(),
+        catchup_after_hour: 8,
+        enabled_by_default: true,
+    }]
+}
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const RESOURCE_KEY_MASK: [u8; 4] = [55, 161, 92, 233];
@@ -2360,6 +2391,202 @@ impl Default for Dian115Config {
     }
 }
 
+impl Dian115Config {
+    /// Build a `Dian115Config` from a `PluginInstanceConfig`, reading BOTH Go-canonical
+    /// `extra["accounts"]` (string lines OR YAML array of strings/objects) AND legacy
+    /// `extra["accounts_text"]` so multi-account pools are never dropped.
+    pub fn from_plugin_instance(
+        inst: &PluginInstanceConfig,
+        system_proxy: Option<&str>,
+        state_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let yaml_str = |key: &str| -> String {
+            match inst.extra.get(key) {
+                Some(serde_yaml_ng::Value::String(s)) => s.trim().to_owned(),
+                Some(serde_yaml_ng::Value::Number(n)) => n.to_string(),
+                Some(serde_yaml_ng::Value::Bool(b)) => b.to_string(),
+                _ => String::new(),
+            }
+        };
+        let yaml_bool = |key: &str, default: bool| -> bool {
+            match inst.extra.get(key) {
+                Some(serde_yaml_ng::Value::Bool(b)) => *b,
+                Some(serde_yaml_ng::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+                Some(serde_yaml_ng::Value::String(s)) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        default
+                    } else {
+                        t.eq_ignore_ascii_case("true") || t == "1"
+                    }
+                }
+                _ => default,
+            }
+        };
+        let yaml_i64 = |key: &str, default: i64| -> i64 {
+            match inst.extra.get(key) {
+                Some(serde_yaml_ng::Value::Number(n)) => n.as_i64().unwrap_or(default),
+                Some(serde_yaml_ng::Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
+                _ => default,
+            }
+        };
+
+        let mut accounts = Vec::new();
+        let mut seen = HashSet::new();
+        for key in ["accounts", "accounts_text"] {
+            if let Some(val) = inst.extra.get(key) {
+                for spec in parse_yaml_account_value(val)? {
+                    let dk = account_dedup_key(&spec.email, &spec.token);
+                    if seen.insert(dk) {
+                        accounts.push(spec);
+                    }
+                }
+            }
+        }
+
+        let proxy_url = {
+            let p1 = yaml_str("proxy_url");
+            if !p1.is_empty() {
+                p1
+            } else {
+                let p2 = yaml_str("proxy");
+                if !p2.is_empty() {
+                    p2
+                } else {
+                    system_proxy.unwrap_or("").trim().to_owned()
+                }
+            }
+        };
+
+        let token = if !inst.token.trim().is_empty() {
+            inst.token.trim().to_owned()
+        } else {
+            let t = yaml_str("token");
+            if !t.is_empty() {
+                t
+            } else {
+                yaml_str("api_key")
+            }
+        };
+        let email = if !inst.username.trim().is_empty() {
+            inst.username.trim().to_owned()
+        } else {
+            yaml_str("email")
+        };
+        let password = if !inst.password.trim().is_empty() {
+            inst.password.clone()
+        } else {
+            yaml_str("password")
+        };
+        let base_url = if !inst.base_url.trim().is_empty() {
+            inst.base_url.trim().to_owned()
+        } else {
+            let bu = yaml_str("base_url");
+            if bu.is_empty() {
+                default_base_url()
+            } else {
+                bu
+            }
+        };
+
+        Ok(Self {
+            id: if inst.id.trim().is_empty() {
+                "dian115".into()
+            } else {
+                inst.id.trim().to_owned()
+            },
+            base_url,
+            email,
+            password,
+            token,
+            accounts,
+            accounts_text: String::new(),
+            turnstile_solver_url: yaml_str("turnstile_solver_url"),
+            turnstile_solver_key: yaml_str("turnstile_solver_key"),
+            turnstile_timeout_sec: yaml_i64(
+                "turnstile_timeout_sec",
+                default_turnstile_timeout() as i64,
+            )
+            .max(15) as u64,
+            proxy_url,
+            insecure_tls: inst.insecure_tls || yaml_bool("insecure_tls", false),
+            auto_unlock_paid: yaml_bool("auto_unlock_paid", false),
+            max_unlock_cost_per_item: yaml_i64("max_unlock_cost_per_item", default_max_cost() as i64)
+                as i32,
+            daily_point_budget: yaml_i64("daily_point_budget", default_daily_budget() as i64) as i32,
+            min_points_reserve: yaml_i64("min_points_reserve", default_min_reserve() as i64) as i32,
+            daily_unlock_reserve: yaml_i64("daily_unlock_reserve", 0) as i32,
+            include_offline: yaml_bool("include_offline", true),
+            signin_mode: {
+                let m = yaml_str("signin_mode");
+                if m.is_empty() {
+                    default_signin_mode()
+                } else {
+                    m
+                }
+            },
+            max_unlocks_per_min: yaml_i64("max_unlocks_per_min", default_max_unlocks_min() as i64)
+                .clamp(1, HARD_MAX_UNLOCKS_PER_MIN as i64)
+                as usize,
+            state_dir,
+        })
+    }
+}
+
+fn parse_yaml_account_value(val: &serde_yaml_ng::Value) -> Result<Vec<Dian115AccountSpec>> {
+    match val {
+        serde_yaml_ng::Value::Null => Ok(Vec::new()),
+        serde_yaml_ng::Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                parse_extra_account_lines(s)
+            }
+        }
+        serde_yaml_ng::Value::Sequence(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    serde_yaml_ng::Value::String(line) => {
+                        if !line.trim().is_empty() {
+                            out.extend(parse_extra_account_lines(line)?);
+                        }
+                    }
+                    serde_yaml_ng::Value::Mapping(map) => {
+                        let get_s = |k: &str| -> String {
+                            map.get(serde_yaml_ng::Value::String(k.to_owned()))
+                                .and_then(serde_yaml_ng::Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned()
+                        };
+                        let email = get_s("email");
+                        let password = get_s("password");
+                        let token = {
+                            let t = get_s("token");
+                            if !t.is_empty() {
+                                t
+                            } else {
+                                get_s("cookie")
+                            }
+                        };
+                        if !email.is_empty() || !token.is_empty() {
+                            out.push(Dian115AccountSpec {
+                                email,
+                                password,
+                                token,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub struct Dian115Account {
     pub key: String,
     pub label: String,
@@ -2633,6 +2860,22 @@ impl Dian115Source {
             },
             known_shares: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Construct a `Dian115Source` directly from a `PluginInstanceConfig`, reading BOTH
+    /// Go-canonical `extra["accounts"]` and legacy `extra["accounts_text"]`.
+    pub fn from_plugin_instance(
+        inst: &PluginInstanceConfig,
+        system_proxy: Option<&str>,
+        state_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let cfg = Dian115Config::from_plugin_instance(inst, system_proxy, state_dir)?;
+        Self::from_config(cfg)
+    }
+
+    /// Return declarative scheduled action specs (e.g. `daily_signin` at `08:05` cron `"5 8 * * *"`).
+    pub fn scheduled_actions() -> Vec<Dian115ScheduledActionSpec> {
+        dian115_scheduled_actions()
     }
 
     pub fn is_nullbr_fallback(&self) -> bool {
@@ -2935,21 +3178,136 @@ impl Dian115Source {
         )))
     }
 
-    /// Resolve a `dian115:<share_id>:<resource_id>` external ID into a real 115/magnet/ed2k payload.
-    pub async fn fetch_payload(
+    /// Lazily unlock/resolve a Dian115 resource identifier or URL (accepts `dian115:<share_id>:<resource_id>`,
+    /// share URL `/s/<share_id>`, resource URL `/r/<encoded_key>` or `/resource/<id>`, bare numeric ID,
+    /// or an already-direct 115/magnet/ed2k link) using this source's configured `auto_unlock_paid` policy.
+    pub async fn unlock_resource(&self, resource_id_or_url: &str) -> Result<SourcePayload> {
+        self.resolve_share_link(resource_id_or_url, self.auto_unlock_paid)
+            .await
+    }
+
+    /// Lazily resolve/unlock a Dian115 share or resource reference into a playable/transferable
+    /// `SourcePayload` (115 cloud share link, magnet URI, or ed2k link), usable during both
+    /// subscription dispatch and active search detail resolution.
+    pub async fn resolve_share_link(
         &self,
-        external_id: &str,
+        resource_id_or_url: &str,
         allow_paid_unlock: bool,
     ) -> Result<SourcePayload> {
-        let (share_id, resource_id) = parse_external_id(external_id)
-            .ok_or_else(|| HexError::InvalidInput(format!("无效的颠影资源标识: {external_id:?}")))?;
+        let raw = resource_id_or_url.trim();
+        if raw.is_empty() {
+            return Err(HexError::InvalidInput("resource_id_or_url 不能为空".into()));
+        }
+
+        // 1. Direct already-unlocked links pass straight through with zero point cost.
+        let low = raw.to_ascii_lowercase();
+        if low.starts_with("magnet:?") {
+            return Ok(SourcePayload {
+                kind: "magnet".into(),
+                magnet: raw.to_owned(),
+                url: raw.to_owned(),
+                info_hash: extract_magnet_info_hash(raw).unwrap_or_default(),
+                already_unlocked: true,
+                ..Default::default()
+            });
+        }
+        if low.starts_with("ed2k://") || is_direct_115_cloud_url(raw) {
+            return Ok(SourcePayload {
+                kind: "link".into(),
+                url: raw.to_owned(),
+                already_unlocked: true,
+                ..Default::default()
+            });
+        }
+
+        // 2. Canonical `dian115:<share_id>:<resource_id>` external ID.
+        if raw.starts_with("dian115:")
+            && let Some((sid, rid)) = parse_external_id(raw)
+        {
+            return self
+                .unlock_share_payload(sid, rid, allow_paid_unlock)
+                .await;
+        }
+
+        // 3. Explicit `share:<id>` or share URL (`https://m.dian115.com/s/<share_id>`).
+        if let Some(rest) = raw.strip_prefix("share:")
+            && let Ok(sid) = rest.trim().parse::<i64>()
+            && sid > 0
+        {
+            return self.unlock_share_payload(sid, 0, allow_paid_unlock).await;
+        }
+        if let Some(sid) = extract_dian115_share_id_from_url(raw) {
+            return self.unlock_share_payload(sid, 0, allow_paid_unlock).await;
+        }
+
+        // 4. Resource URL (`/r/<encoded_key>` or `/resource/<id>`) or `resource:<id>`.
+        if let Some(rest) = raw.strip_prefix("resource:")
+            && let Ok(rid) = rest.trim().parse::<i64>()
+            && rid > 0
+        {
+            return self
+                .resolve_resource_detail_and_unlock(None, Some(rid), allow_paid_unlock)
+                .await;
+        }
+        if let Some(key) = extract_dian115_resource_key_from_url(raw) {
+            return self
+                .resolve_resource_detail_and_unlock(Some(&key), None, allow_paid_unlock)
+                .await;
+        }
+        if let Some(rid) = extract_dian115_resource_id_from_url(raw) {
+            return self
+                .resolve_resource_detail_and_unlock(None, Some(rid), allow_paid_unlock)
+                .await;
+        }
+
+        // 5. Bare positive numeric ID: prefer known/unlocked share_id, else treat as share_id (or resource_id fallback).
+        if let Ok(num_id) = raw.parse::<i64>()
+            && num_id > 0
+        {
+            let known_share = self.store.get_unlocked(num_id).is_some()
+                || self
+                    .known_shares
+                    .lock()
+                    .map(|m| m.contains_key(&num_id))
+                    .unwrap_or(false);
+            if known_share {
+                return self
+                    .unlock_share_payload(num_id, 0, allow_paid_unlock)
+                    .await;
+            }
+            if let Ok(payload) = self
+                .resolve_resource_detail_and_unlock(None, Some(num_id), allow_paid_unlock)
+                .await
+            {
+                return Ok(payload);
+            }
+            return self
+                .unlock_share_payload(num_id, 0, allow_paid_unlock)
+                .await;
+        }
+
+        Err(HexError::InvalidInput(format!(
+            "无法识别的颠影资源标识或链接: {raw}"
+        )))
+    }
+
+    async fn unlock_share_payload(
+        &self,
+        share_id: i64,
+        resource_id: i64,
+        allow_paid_unlock: bool,
+    ) -> Result<SourcePayload> {
         let (res, _, _) = self
             .unlock_share_with_pool(share_id, resource_id, allow_paid_unlock, false, None)
             .await?;
         let is_magnet = res.url.to_ascii_lowercase().starts_with("magnet:?");
         Ok(SourcePayload {
             kind: if is_magnet { "magnet" } else { "link" }.into(),
-            magnet: if is_magnet { res.url.clone() } else { String::new() },
+            magnet: if is_magnet {
+                res.url.clone()
+            } else {
+                String::new()
+            },
             url: res.url.clone(),
             receive_code: res.receive_code,
             info_hash: if is_magnet {
@@ -2963,9 +3321,100 @@ impl Dian115Source {
         })
     }
 
+    async fn resolve_resource_detail_and_unlock(
+        &self,
+        resource_key: Option<&str>,
+        resource_id: Option<i64>,
+        allow_paid_unlock: bool,
+    ) -> Result<SourcePayload> {
+        let clients = self.read_clients();
+        let cli = &clients
+            .first()
+            .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?
+            .client;
+        let detail = if let Some(key) = resource_key {
+            cli.get_resource_detail_by_key(key).await?
+        } else if let Some(rid) = resource_id {
+            cli.get_resource_detail_by_id(rid).await?
+        } else {
+            return Err(HexError::InvalidInput("缺少颠影资源标识".into()));
+        };
+        let rid = detail.resource.id;
+        self.remember_shares(&detail.shares, rid, false);
+
+        // Pick best share: already-unlocked (or direct URL) first, then free/lowest cost.
+        let mut candidates: Vec<&PortalShare> = detail
+            .shares
+            .iter()
+            .filter(|s| {
+                let is_offline = s.share_kind.eq_ignore_ascii_case("offline")
+                    || !s.offline_type.trim().is_empty();
+                s.id > 0 && (self.include_offline || !is_offline)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Err(HexError::NotFound(format!(
+                "颠影资源 #{rid} 暂无可解锁的分享链接"
+            )));
+        }
+        candidates.sort_by_key(|s| {
+            let direct_or_unlocked = s.is_unlocked
+                || !s.url_115.trim().is_empty()
+                || !s.url.trim().is_empty();
+            (!direct_or_unlocked, s.unlock_cost.max(0), s.id)
+        });
+        let chosen = candidates[0];
+        let direct_url = if !chosen.url_115.trim().is_empty() {
+            chosen.url_115.trim()
+        } else {
+            chosen.url.trim()
+        };
+        let receive_code = if !chosen.receive_code.trim().is_empty() {
+            chosen.receive_code.clone()
+        } else {
+            chosen.share_code.clone()
+        };
+        if !direct_url.is_empty() {
+            let is_magnet = direct_url.to_ascii_lowercase().starts_with("magnet:?");
+            return Ok(SourcePayload {
+                kind: if is_magnet { "magnet" } else { "link" }.into(),
+                magnet: if is_magnet {
+                    direct_url.to_owned()
+                } else {
+                    String::new()
+                },
+                url: direct_url.to_owned(),
+                receive_code,
+                info_hash: if is_magnet {
+                    extract_magnet_info_hash(direct_url).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                cost_points: 0,
+                already_unlocked: true,
+                ..Default::default()
+            });
+        }
+        self.unlock_share_payload(chosen.id, rid, allow_paid_unlock)
+            .await
+    }
+
+    /// Resolve a `dian115:<share_id>:<resource_id>` external ID into a real 115/magnet/ed2k payload.
+    pub async fn fetch_payload(
+        &self,
+        external_id: &str,
+        allow_paid_unlock: bool,
+    ) -> Result<SourcePayload> {
+        let (share_id, resource_id) = parse_external_id(external_id)
+            .ok_or_else(|| HexError::InvalidInput(format!("无效的颠影资源标识: {external_id:?}")))?;
+        self.unlock_share_payload(share_id, resource_id, allow_paid_unlock)
+            .await
+    }
+
     /// Dispatch all 11 standard Dian115 plugin actions:
-    /// `checkin`/`signin`, `account_info`, `entitlements`, `list_big_packages`, `big_package_detail`,
-    /// `list_collections`, `collection_detail`, `unlock_share`, `relogin`, `test_turnstile`, `clear_unlock_cache`.
+    /// `checkin`/`signin`/`daily_signin`, `account_info`, `entitlements`, `list_big_packages`,
+    /// `big_package_detail`, `list_collections`, `collection_detail`, `unlock_share`, `relogin`,
+    /// `test_turnstile`, `clear_unlock_cache`.
     pub async fn execute_action(
         &self,
         action_id: &str,
@@ -2973,7 +3422,7 @@ impl Dian115Source {
     ) -> Result<SourceActionResponse> {
         let act = action_id.trim().to_ascii_lowercase();
         match act.as_str() {
-            "checkin" | "signin" => {
+            "checkin" | "signin" | "daily_signin" => {
                 let mode = params
                     .get("mode")
                     .and_then(Value::as_str)
@@ -3613,6 +4062,75 @@ pub fn parse_external_id(raw: &str) -> Option<(i64, i64)> {
     Some((sid, rid))
 }
 
+fn is_direct_115_cloud_url(raw: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = u.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let is_115_host = host == "115.com"
+        || host.ends_with(".115.com")
+        || host == "115cdn.com"
+        || host.ends_with(".115cdn.com")
+        || host == "anxia.com"
+        || host.ends_with(".anxia.com");
+    is_115_host && u.path().starts_with("/s/")
+}
+
+fn extract_dian115_share_id_from_url(raw: &str) -> Option<i64> {
+    let path = if let Ok(u) = reqwest::Url::parse(raw) {
+        u.path().to_owned()
+    } else if raw.starts_with('/') {
+        raw.split('?').next().unwrap_or(raw).to_owned()
+    } else {
+        return None;
+    };
+    let rest = path.strip_prefix("/s/")?;
+    rest.split('/')
+        .next()?
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+}
+
+fn extract_dian115_resource_key_from_url(raw: &str) -> Option<String> {
+    let path = if let Ok(u) = reqwest::Url::parse(raw) {
+        u.path().to_owned()
+    } else if raw.starts_with('/') {
+        raw.split('?').next().unwrap_or(raw).to_owned()
+    } else {
+        return None;
+    };
+    let rest = path.strip_prefix("/r/")?;
+    let seg = rest.split('/').next()?.trim();
+    if seg.is_empty() {
+        None
+    } else {
+        Some(seg.to_owned())
+    }
+}
+
+fn extract_dian115_resource_id_from_url(raw: &str) -> Option<i64> {
+    let path = if let Ok(u) = reqwest::Url::parse(raw) {
+        u.path().to_owned()
+    } else if raw.starts_with('/') {
+        raw.split('?').next().unwrap_or(raw).to_owned()
+    } else {
+        return None;
+    };
+    let rest = path
+        .strip_prefix("/resource/")
+        .or_else(|| path.strip_prefix("/resources/"))?;
+    rest.split('/')
+        .next()?
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+}
+
 pub fn extract_portal_token(raw: &str) -> String {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -4127,5 +4645,106 @@ mod tests {
         assert!(resp.ok);
         assert_eq!(resp.data.get("points").and_then(Value::as_i64), Some(88));
         assert!(sig_header_seen.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn from_plugin_instance_reads_both_go_accounts_and_legacy_accounts_text_and_exposes_schedule() {
+        // 1. Go canonical string `extra["accounts"]` + legacy `extra["accounts_text"]`
+        let inst: PluginInstanceConfig = serde_yaml_ng::from_str(
+            r#"
+id: dian-multi
+type: dian115
+name: Dian115 Multi
+username: primary@example.com
+password: pw0
+extra:
+  accounts: |
+    a1@example.com|pw1
+    a2@example.com|pw2|tok2
+  accounts_text: |
+    a2@example.com|pw2|tok2
+    a3@example.com|pw3
+"#,
+        )
+        .unwrap();
+        let src = Dian115Source::from_plugin_instance(&inst, None, None).unwrap();
+        // primary + a1 + a2 + a3 = 4 deduplicated accounts!
+        assert_eq!(src.account_count(), 4);
+
+        // 2. YAML array form of `extra["accounts"]` (both mapping and string elements)
+        let inst_arr: PluginInstanceConfig = serde_yaml_ng::from_str(
+            r#"
+id: dian-arr
+type: dian115
+extra:
+  accounts:
+    - email: arr1@example.com
+      password: pw1
+    - "arr2@example.com|pw2|tok2"
+"#,
+        )
+        .unwrap();
+        let src_arr = Dian115Source::from_plugin_instance(&inst_arr, None, None).unwrap();
+        assert_eq!(src_arr.account_count(), 2);
+
+        // 3. Scheduled action spec helper exposes daily_signin at 08:05 ("5 8 * * *")
+        let scheds = Dian115Source::scheduled_actions();
+        assert_eq!(scheds.len(), 1);
+        assert_eq!(scheds[0].id, "daily_signin");
+        assert_eq!(scheds[0].action_id, "checkin");
+        assert_eq!(scheds[0].cron, "5 8 * * *");
+    }
+
+    #[tokio::test]
+    async fn unlock_resource_and_resolve_share_link_handle_direct_links_and_cached_shares() {
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-unlock-test".into(),
+            token: "tok-primary".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Direct 115 share link passes through without spending points
+        let direct = src
+            .unlock_resource("https://115cdn.com/s/sw3direct")
+            .await
+            .unwrap();
+        assert_eq!(direct.kind, "link");
+        assert_eq!(direct.url, "https://115cdn.com/s/sw3direct");
+        assert!(direct.already_unlocked);
+        assert_eq!(direct.cost_points, 0);
+
+        // Direct magnet passes through with extracted info_hash
+        let mag = src
+            .resolve_share_link(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(mag.kind, "magnet");
+        assert_eq!(mag.info_hash, "0123456789abcdef0123456789abcdef01234567");
+
+        // Pre-cached unlocked share resolves from local cache for both external_id and /s/<id> URL!
+        src.store.save_unlocked(UnlockedShareRecord {
+            share_id: 5566,
+            resource_id: 7788,
+            url: "https://115cdn.com/s/sw3cached".into(),
+            receive_code: "abcd".into(),
+            cost_points: 0,
+            unlocked_at: 1_740_000_000,
+            ..Default::default()
+        });
+        let from_ext = src.unlock_resource("dian115:5566:7788").await.unwrap();
+        assert_eq!(from_ext.url, "https://115cdn.com/s/sw3cached");
+        assert_eq!(from_ext.receive_code, "abcd");
+        assert!(from_ext.already_unlocked);
+
+        let from_url = src
+            .resolve_share_link("https://m.dian115.com/s/5566", false)
+            .await
+            .unwrap();
+        assert_eq!(from_url.url, "https://115cdn.com/s/sw3cached");
+        assert_eq!(from_url.receive_code, "abcd");
     }
 }

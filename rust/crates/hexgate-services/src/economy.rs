@@ -450,6 +450,16 @@ pub struct SelfUnbanResult {
     pub emby_synced: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraceAlertUser {
+    pub emby_user_id: String,
+    pub emby_user_name: String,
+    pub grace_days: i64,
+    pub max_grace_days: i64,
+    pub remaining_granules: i64,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GracePassSummary {
     pub date: String,
@@ -460,7 +470,14 @@ pub struct GracePassSummary {
     pub temp_perks_reverted: usize,
     pub errors: usize,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub day25_warnings: Vec<GraceAlertUser>,
+    #[serde(default)]
+    pub day30_banned: Vec<GraceAlertUser>,
 }
+
+pub type GraceRunReport = GracePassSummary;
+pub type GraceAlertHook = Arc<dyn Fn(&GraceRunReport) + Send + Sync>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateUserRedPacketRequest {
@@ -3609,7 +3626,7 @@ impl EconomyService {
                         })
                         .await
                     {
-                        Ok((_, true, _)) => {
+                        Ok((bal_after, true, _)) => {
                             let new_days = grace_days + 1;
                             let started_val = grace_started_at
                                 .filter(|s| !s.trim().is_empty())
@@ -3626,10 +3643,19 @@ impl EconomyService {
                             sum.grace_deducted += 1;
                             if new_days >= cfg.grace_warn_day {
                                 sum.grace_warned += 1;
-                                sum.warnings.push(format!(
+                                let warn_msg = format!(
                                     "用户 {} 宽限扣分已达 {}/{} 天，耗尽后将自动封禁",
                                     uname, new_days, cfg.max_grace_days
-                                ));
+                                );
+                                sum.warnings.push(warn_msg.clone());
+                                sum.day25_warnings.push(GraceAlertUser {
+                                    emby_user_id: uid.clone(),
+                                    emby_user_name: uname.clone(),
+                                    grace_days: new_days,
+                                    max_grace_days: cfg.max_grace_days,
+                                    remaining_granules: bal_after,
+                                    reason: warn_msg,
+                                });
                             }
                             continue;
                         }
@@ -3684,6 +3710,14 @@ impl EconomyService {
                 .await;
                 if upsert_res.is_ok() {
                     sum.auto_banned += 1;
+                    sum.day30_banned.push(GraceAlertUser {
+                        emby_user_id: uid.clone(),
+                        emby_user_name: uname.clone(),
+                        grace_days,
+                        max_grace_days: cfg.max_grace_days,
+                        remaining_granules: balance,
+                        reason: ban_msg,
+                    });
                 } else {
                     sum.errors += 1;
                 }
@@ -3813,6 +3847,7 @@ pub struct GraceWorker {
     service: EconomyService,
     interval: Duration,
     running: Arc<AtomicBool>,
+    alert_hook: Arc<Mutex<Option<GraceAlertHook>>>,
     state: Arc<Mutex<GraceWorkerInner>>,
 }
 
@@ -3835,6 +3870,7 @@ impl GraceWorker {
             service,
             interval,
             running: Arc::new(AtomicBool::new(false)),
+            alert_hook: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(GraceWorkerInner {
                 last_run_at: None,
                 run_count: 0,
@@ -3842,6 +3878,25 @@ impl GraceWorker {
                 stop_tx: None,
                 handle: None,
             })),
+        }
+    }
+
+    /// Attach an admin alert callback invoked whenever a pass emits Day-25 grace warnings
+    /// or Day-30 auto-bans.
+    pub fn with_alert_hook<F>(self, hook: F) -> Self
+    where
+        F: Fn(&GraceRunReport) + Send + Sync + 'static,
+    {
+        self.set_alert_hook(hook);
+        self
+    }
+
+    pub fn set_alert_hook<F>(&self, hook: F)
+    where
+        F: Fn(&GraceRunReport) + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.alert_hook.lock() {
+            *g = Some(Arc::new(hook));
         }
     }
 
@@ -3914,7 +3969,17 @@ impl GraceWorker {
             st.run_count += 1;
             st.last_summary = summary.clone();
         }
+        if !summary.day25_warnings.is_empty() || !summary.day30_banned.is_empty() {
+            let hook = self.alert_hook.lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = hook {
+                cb(&summary);
+            }
+        }
         Ok(summary)
+    }
+
+    pub async fn run_now_report(&self) -> Result<GraceRunReport> {
+        self.run_now().await
     }
 
     pub fn status(&self) -> GraceWorkerStatus {

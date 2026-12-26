@@ -23,8 +23,12 @@ use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS, CACHE_CONTROL, CONTENT_TYPE,
+    ORIGIN, VARY,
+};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -34,7 +38,6 @@ use serde::Serialize;
 use serde_json::json;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
@@ -153,9 +156,81 @@ async fn spa_cache_control_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
+/// Wave 13 CORS middleware matching Go `internal/server/middleware.go`:
+/// - Sandboxed plugin iframe requests (`Origin: null` on `/third-party-tools/plugin/*` or `/api/plugins/*`)
+///   receive `Access-Control-Allow-Origin: null`, `Access-Control-Allow-Credentials: true`, `Vary: Origin`,
+///   and non-wildcard `Access-Control-Allow-Headers` so browser credential rules are strictly respected.
+/// - All other requests receive standard wildcard CORS (`Access-Control-Allow-Origin: *`, never with credentials).
+fn is_sandboxed_plugin_iframe_path(path: &str) -> bool {
+    path.starts_with("/third-party-tools/plugin/") || path.starts_with("/api/plugins/")
+}
+
+async fn cors_middleware(req: Request, next: Next) -> Response {
+    let origin_is_null = req
+        .headers()
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("null"));
+    let path = req.uri().path().to_owned();
+    let is_preflight = *req.method() == Method::OPTIONS;
+    let requested_headers = req
+        .headers()
+        .get(ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let use_opaque_credentials = origin_is_null && is_sandboxed_plugin_iframe_path(&path);
+
+    let mut resp = if is_preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+
+    let hdrs = resp.headers_mut();
+    if use_opaque_credentials {
+        hdrs.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("null"));
+        hdrs.insert(
+            ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        let needs_vary_origin = hdrs
+            .get_all(VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .all(|v| !v.split(',').any(|p| p.trim().eq_ignore_ascii_case("origin")));
+        if needs_vary_origin {
+            hdrs.append(VARY, HeaderValue::from_static("Origin"));
+        }
+        let allow_headers = requested_headers
+            .as_deref()
+            .and_then(|h| HeaderValue::from_str(h).ok())
+            .unwrap_or_else(|| {
+                HeaderValue::from_static("Content-Type, Authorization, X-Requested-With")
+            });
+        hdrs.insert(ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+    } else {
+        hdrs.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        hdrs.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
+        let allow_headers = requested_headers
+            .as_deref()
+            .and_then(|h| HeaderValue::from_str(h).ok())
+            .unwrap_or_else(|| HeaderValue::from_static("*"));
+        hdrs.insert(ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+    }
+    hdrs.insert(
+        ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"),
+    );
+
+    resp
+}
+
 /// P0-08: Wrap `text/event-stream` responses so they terminate immediately when `state.shutdown_tx`
 /// broadcasts `true`, preventing `axum::serve(...).with_graceful_shutdown(...)` from deadlocking on
-/// open SSE connections.
+/// open SSE connections, and ensure `X-Accel-Buffering: no` is always set for reverse proxies.
 async fn shutdown_aware_sse_middleware(
     State(state): State<AppState>,
     req: Request,
@@ -172,7 +247,15 @@ async fn shutdown_aware_sse_middleware(
     }
 
     let shutdown_rx = state.shutdown_rx();
-    let (parts, body) = resp.into_parts();
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    parts
+        .headers
+        .entry(CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-cache, no-transform"));
     let stream = futures_util::stream::unfold(
         (body.into_data_stream(), shutdown_rx),
         |(mut inner, mut rx)| async move {
@@ -289,12 +372,7 @@ pub fn build_playback_router_for_server(
         // Strictly block all management /api/* routes from leaking on the playback port
         .route("/api/{*rest}", any(playback_api_blocked))
         .fallback_service(emby_proxy::emby_proxy_router(target_server_index).with_state(state.clone()))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
+        .layer(middleware::from_fn(cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -367,12 +445,7 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
                 .compress_when(compression_predicate),
         )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
+        .layer(middleware::from_fn(cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

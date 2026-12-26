@@ -35,15 +35,16 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Local, Timelike, Utc};
 use dashmap::DashMap;
 use hexgate_core::{
-    normalize_cloud_path, CronSchedule, DownloaderPathMapping, HexError, HexgateConfig,
-    OrganizerTaskConfig, PluginInstanceConfig, PtCookieSyncConfig, Result, StorageDriver,
-    StrmConfig, StrmTaskConfig, UploadTaskConfig, VfsKind, DEFAULT_TRANSFER_INBOX_DIR,
+    normalize_cloud_path, CookiesConfig, CronSchedule, DownloaderPathMapping, HexError,
+    HexgateConfig, OrganizerTaskConfig, PluginInstanceConfig, PtCookieSyncConfig, Result,
+    StorageDriver, StrmConfig, StrmTaskConfig, UploadTaskConfig, VfsKind,
+    DEFAULT_TRANSFER_INBOX_DIR,
 };
 use hexgate_db::{
     binding_scope_for_strm_task, MediaPipelineJobRow, PendingDeletionRow, ResourceCandidateRow,
@@ -55,14 +56,21 @@ use hexgate_organizer::{
     MEDIA_ERROR_CONTEXT_INVALID, MEDIA_ERROR_EPISODE_PARSE, MEDIA_ERROR_IDENTITY,
     MEDIA_ERROR_TMDB_CONFLICT, MEDIA_ERROR_TYPE_CONFLICT,
 };
-use hexgate_p115::{Driver115, GuestCleanupConfig, GuestCleanupService};
+use hexgate_p115::{
+    Driver115, GuestCleanupAccountReport, GuestCleanupConfig, GuestCleanupReport,
+    GuestCleanupService,
+};
 use hexgate_services::notification::build_coalesced_arrival_messages;
 use hexgate_services::{
-    cookiesync, ArrivalCoalescer, ArrivalItem, HexPoolGatewayClient, HexPoolTunnelClient,
+    cookiesync, ArrivalCoalescer, ArrivalItem, BackfillRunOutcome, EmbyHttpClient, EmbyItemDetail,
+    HexPoolGatewayClient, HexPoolScanReport, HexPoolStmCandidate, HexPoolTunnelClient,
     MediaSegmentBackfillWorker, NotificationMessage, ResourceMetadata, RichNotificationMessage,
+    SegmentItemMeta,
 };
 use hexgate_sources::{
-    AddTorrentOptions, DownloaderClient, PtSource, PtSourceConfig, ResourceSource, SearchQuery,
+    dian115_scheduled_actions, fetch_pt_rss_feed, AddTorrentOptions, Dian115Source,
+    DownloaderClient, PtSource, PtSourceConfig, ResourceSource, SearchQuery, SourceActionResponse,
+    SourceItem,
 };
 use hexgate_strm::{
     load_baseline_snapshot_with_meta, resolve_account_key, resolve_strm_output_path,
@@ -71,21 +79,22 @@ use hexgate_strm::{
 };
 use hexgate_subscription::orchestrator::DEFAULT_STUCK_DELIVERY_MINS;
 use hexgate_subscription::{
-    extract_115_share_code, sync_schedule_obligations, LandingCheckResult, OfflinePoller,
-    OfflineTaskState, OfflineTaskStatus, PartFollowupOptions, PinnedShareWatcher,
+    extract_115_share_code, sync_schedule_obligations, CandidateInput, LandingCheckResult,
+    OfflinePoller, OfflineTaskState, OfflineTaskStatus, PartFollowupOptions, PinnedShareWatcher,
     PipelineJobInspection, PostDeliveryOrchestrator, PtDeliveryBackend, PtStageUploadOutcome,
     PtStageUploadRequest, PtTorrentFile, PtTorrentStatus, QualityPreference, ShareCacheManager,
     ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
     ShareTransferOutcome, ShareTransferRequest, WashCleanupBackend, WashDeletionRequest,
 };
 use hexgate_upload::{TaskKind, UploadRunOptions, UploadWatcherConfig, UploadWatcherController};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::routes::organizer_sub::execute_subscription_dispatch;
-use crate::state::{AppState, SchedulerBridge};
+use crate::state::{AppState, ManualOfflineTrackEntry, SchedulerBridge};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -95,9 +104,17 @@ const CRON_DAILY_SIGNIN: &str = "0 8 * * *";
 const CRON_EMBY_SHADOW_INC: &str = "*/30 * * * *";
 const CRON_EMBY_SHADOW_FULL: &str = "20 4 * * *";
 const CRON_DAILY_CLEANUP: &str = "30 3 * * *";
+const CRON_GUEST_CLEANUP: &str = "@every 5m";
 const CRON_DAILY_PT_KEEPALIVE: &str = "15 9 * * *";
+const CRON_PT_KEEPALIVE_TICK: &str = "@every 30m";
+const CRON_PT_RSS_AUTOFILL: &str = "@every 15m";
 const CRON_DELAYED_DELETIONS: &str = "@every 5m";
-const CRON_HEXPOOL_SYNC: &str = "@every 30m";
+const CRON_SEGMENT_BACKFILL: &str = "@every 1m";
+const STATE_KEY_PLUGIN_SCHEDULER: &str = "plugin_scheduler_state";
+const STATE_KEY_PT_KEEPALIVE: &str = "pt_keepalive_status";
+const STATE_KEY_PT_RSS_AUTOFILL: &str = "pt_rss_autofill_state";
+const STATE_KEY_SOURCE_FEED_POLL: &str = "source_feed_poll_state";
+const MANUAL_OFFLINE_TIMEOUT_SECS: i64 = 6 * 3600;
 const PURGE_BATCH_CHUNK: usize = 50;
 const DOWNLOAD_COMPLETE_HEXGATE_TAG: &str = "Hexgate";
 const DOWNLOAD_COMPLETE_RECENT_WINDOW_SECS: i64 = 15 * 60;
@@ -259,13 +276,19 @@ impl SchedulerBridge for ServerSchedulerBridge {
             "@every {}m",
             cfg.subscription.check_interval_minutes.max(1)
         );
+        let feed_poll_cron = format!(
+            "@every {}m",
+            cfg.subscription.effective_feed_poll_interval_minutes().max(1)
+        );
         let sub_enabled =
             cfg.subscription.enabled && cfg.subscription.effective_scheduler_enabled();
-        let has_pt_site = cfg
-            .plugins
-            .instances
-            .iter()
-            .any(|i| i.enabled && i.plugin_type.trim().eq_ignore_ascii_case("pt"));
+        let has_pt_site = cfg.plugins.instances.iter().any(|i| {
+            i.enabled
+                && matches!(
+                    i.plugin_type.trim().to_ascii_lowercase().as_str(),
+                    "pt" | "torznab"
+                )
+        });
         let cookiecloud_cfg = effective_cookiecloud_config(&cfg);
         let cookiecloud_cron = format!(
             "@every {}m",
@@ -276,9 +299,15 @@ impl SchedulerBridge for ServerSchedulerBridge {
         );
         let delayed_enabled =
             cfg.emby.delayed_delete_enabled || cfg.emby.delete_remote_115_enabled;
+        let hexpool_cron = format!(
+            "@every {}m",
+            cfg.hexpool.effective_auto_sync_interval_min()
+        );
         let hexpool_enabled = cfg.hexpool.enabled
-            && !cfg.hexpool.pool_url.trim().is_empty()
-            && !cfg.hexpool.node_token.trim().is_empty();
+            && (cfg.hexpool.auto_sync
+                || cfg.hexpool.publish_enabled
+                || (!cfg.hexpool.pool_url.trim().is_empty()
+                    && !cfg.hexpool.node_token.trim().is_empty()));
 
         let mut jobs = vec![
             self.build_job_descriptor(
@@ -303,10 +332,10 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 "guest_cleanup",
                 "115 访客水位清理",
                 "115",
-                CRON_DAILY_CLEANUP,
+                CRON_GUEST_CLEANUP,
                 any_guest_cleanup_enabled(&cfg),
                 false,
-                "按高低水位自动回收 115 访客账号临时转存与同播目录空间",
+                "每 5 分钟基于本地台账优先按高低水位自动回收 115 访客空间并支持清空回收站",
             ),
             self.build_job_descriptor(
                 "emby_shadow_sync",
@@ -318,6 +347,15 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 "定时同步 Emby 在库电影与剧集影子索引供订阅去重与追剧校验",
             ),
             self.build_job_descriptor(
+                "segment_backfill",
+                "Emby 片头片尾补全",
+                "emby",
+                CRON_SEGMENT_BACKFILL,
+                cfg.emby.media_segments.enabled,
+                false,
+                "消费片头片尾补全队列、反查父级剧集 ProviderIds 并按熔断冷却拉取 IntroDB/TODB",
+            ),
+            self.build_job_descriptor(
                 "subscription_sweep",
                 "追剧订阅巡检",
                 "subscription",
@@ -327,13 +365,31 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 "对账 Emby 影子库、恢复卡死投递、巡检固定分享并检索分发缺失剧集",
             ),
             self.build_job_descriptor(
+                "source_feed_poll",
+                "全源被动 Feed 轮询",
+                "subscription",
+                &feed_poll_cron,
+                sub_enabled,
+                false,
+                "按活跃订阅需求拉取 TG/Anime/PanSou/颠影 等非 PT 源被动 Feed 并自动匹配分发",
+            ),
+            self.build_job_descriptor(
                 "pt_keepalive",
                 "PT 站点保活",
                 "pt",
-                CRON_DAILY_PT_KEEPALIVE,
+                CRON_PT_KEEPALIVE_TICK,
                 has_pt_site,
                 false,
-                "对启用网页保活的 PT 站点低频保活，并仅在 auto_checkin 开启时签到",
+                "按持久化计划对启用网页保活的 PT 站点低频保活，并仅在 auto_checkin 开启时签到",
+            ),
+            self.build_job_descriptor(
+                "pt_rss_autofill",
+                "PT RSS 自动发现与巡检",
+                "pt",
+                CRON_PT_RSS_AUTOFILL,
+                has_pt_site,
+                false,
+                "自动发现 PT Passkey/RSS 链接、拉取解析种子 Feed 并可选匹配活跃订阅",
             ),
             self.build_job_descriptor(
                 "cookie_sync",
@@ -357,12 +413,26 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 "hexpool_sync",
                 "HexPool 共享索引同步",
                 "hexpool",
-                CRON_HEXPOOL_SYNC,
+                &hexpool_cron,
                 hexpool_enabled,
                 false,
-                "将本地已发布 HexPool 资源元数据同步至联邦共享网关",
+                "扫描已配置 STRM 路径并同步纯净 HexPool 共享索引至联邦网关",
             ),
         ];
+
+        for spec in collect_plugin_scheduled_jobs(&cfg) {
+            let targets = collect_plugin_scheduled_instances(&cfg, &spec);
+            let label = format!("{} {}", spec.display_name, spec.name);
+            jobs.push(self.build_job_descriptor(
+                &spec.job_id,
+                label,
+                "plugin",
+                &spec.cron,
+                !targets.is_empty(),
+                false,
+                format!("{}（{} 个启用实例）", spec.description, targets.len()),
+            ));
+        }
 
         for (idx, task) in cfg.strm.tasks.iter().enumerate() {
             let id = format!("strm:{idx}");
@@ -507,6 +577,19 @@ impl SchedulerBridge for ServerSchedulerBridge {
                         "summary": summary,
                     }))
                 }
+                "segment_backfill" => {
+                    let _guard = registry.begin("segment_backfill");
+                    let outcomes = run_segment_backfill_pass(&state, 10).await?;
+                    let saved: usize = outcomes.iter().map(|o| o.saved_segments).sum();
+                    Ok(json!({
+                        "ok": true,
+                        "id": "segment_backfill",
+                        "triggered": true,
+                        "processed": outcomes.len(),
+                        "saved_segments": saved,
+                        "outcomes": outcomes,
+                    }))
+                }
                 "subscription_sweep" => {
                     let _guard = registry.begin("subscription_sweep");
                     run_post_delivery_cycle(&state).await;
@@ -518,6 +601,16 @@ impl SchedulerBridge for ServerSchedulerBridge {
                         "delivered": delivered,
                     }))
                 }
+                "source_feed_poll" => {
+                    let _guard = registry.begin("source_feed_poll");
+                    let summary = run_poll_all_source_feeds(&state).await;
+                    Ok(json!({
+                        "ok": true,
+                        "id": "source_feed_poll",
+                        "triggered": true,
+                        "summary": summary,
+                    }))
+                }
                 "pt_keepalive" => {
                     let _guard = registry.begin("pt_keepalive");
                     let (keepalive_runs, checkin_runs) = run_pt_keepalive_sweep(&state).await;
@@ -527,6 +620,33 @@ impl SchedulerBridge for ServerSchedulerBridge {
                         "triggered": true,
                         "keepalive_runs": keepalive_runs,
                         "checkin_runs": checkin_runs,
+                    }))
+                }
+                "pt_rss_autofill" => {
+                    let _guard = registry.begin("pt_rss_autofill");
+                    let summary = run_pt_rss_autofill_pass(&state).await?;
+                    Ok(json!({
+                        "ok": true,
+                        "id": "pt_rss_autofill",
+                        "triggered": true,
+                        "summary": summary,
+                    }))
+                }
+                "plugin_scheduler" => {
+                    let cfg = state.config_snapshot();
+                    let specs = collect_plugin_scheduled_jobs(&cfg);
+                    let mut results = Vec::new();
+                    for spec in specs {
+                        let _guard = registry.begin(&spec.job_id);
+                        results.push(
+                            run_plugin_scheduled_job(&state, &spec, "manual", false).await,
+                        );
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "id": "plugin_scheduler",
+                        "triggered": true,
+                        "results": results,
                     }))
                 }
                 "cookie_sync" => {
@@ -560,6 +680,27 @@ impl SchedulerBridge for ServerSchedulerBridge {
                     }))
                 }
                 other => {
+                    if other.starts_with("plugin:") {
+                        let cfg = state.config_snapshot();
+                        let specs = collect_plugin_scheduled_jobs(&cfg);
+                        let spec = specs
+                            .into_iter()
+                            .find(|s| s.job_id.eq_ignore_ascii_case(other))
+                            .ok_or_else(|| {
+                                HexError::NotFound(format!(
+                                    "plugin scheduled job not found: {other}"
+                                ))
+                            })?;
+                        let _guard = registry.begin(&spec.job_id);
+                        let result =
+                            run_plugin_scheduled_job(&state, &spec, "manual", false).await;
+                        return Ok(json!({
+                            "ok": true,
+                            "id": spec.job_id,
+                            "triggered": true,
+                            "result": result,
+                        }));
+                    }
                     if let Some(rest) = other.strip_prefix("strm:") {
                         let idx: usize = rest.parse().map_err(|_| {
                             HexError::NotFound(format!("invalid STRM scheduler job id: {other}"))
@@ -1124,7 +1265,10 @@ async fn run_cron_scheduler_loop(
     let pt_keepalive_sched = CronSchedule::parse(CRON_DAILY_PT_KEEPALIVE).ok();
 
     let mut last_cookiecloud_sync: Option<Instant> = None;
+    let mut last_pt_keepalive_tick: Option<Instant> = None;
+    let mut last_pt_rss_autofill: Option<Instant> = None;
     let mut startup_shadow_done = false;
+    let mut startup_plugin_catchup_done = false;
     let boot_at = Instant::now();
 
     // Check every 15s so we never miss a 1-minute Cron window while deduping per minute bucket.
@@ -1141,9 +1285,21 @@ async fn run_cron_scheduler_loop(
             }
             _ = tick.tick() => {
                 let now_local = Local::now();
+                let now_utc = Utc::now();
+                let now_shanghai = now_utc.with_timezone(&shanghai_offset());
                 let cfg = state.config_snapshot();
 
-                // 0. Delayed startup Emby shadow sync once (30s after boot)
+                // 0a. Delayed startup plugin catch-up once (15s after boot) for daily plugin jobs (e.g. dian115 08:05)
+                if !startup_plugin_catchup_done && boot_at.elapsed() >= Duration::from_secs(15) {
+                    startup_plugin_catchup_done = true;
+                    let st = state.clone();
+                    let reg = registry.clone();
+                    tokio::spawn(async move {
+                        let _ = run_plugin_scheduled_startup_catchup(&st, Utc::now(), Some(&reg)).await;
+                    });
+                }
+
+                // 0b. Delayed startup Emby shadow sync once (30s after boot)
                 if !startup_shadow_done && boot_at.elapsed() >= Duration::from_secs(30) {
                     startup_shadow_done = true;
                     if !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty() {
@@ -1202,6 +1358,26 @@ async fn run_cron_scheduler_loop(
                     }
                 }
 
+                // 2b. Plugin scheduled actions (e.g. dian115 daily_signin at "5 8 * * *" + custom extra["scheduled_actions"])
+                for spec in collect_plugin_scheduled_jobs(&cfg) {
+                    if collect_plugin_scheduled_instances(&cfg, &spec).is_empty() {
+                        continue;
+                    }
+                    let Ok(sched) = CronSchedule::parse(&spec.cron) else {
+                        warn!(job_id = %spec.job_id, cron = %spec.cron, "invalid plugin scheduled action cron expression");
+                        continue;
+                    };
+                    if tracker.should_fire(&spec.job_id, &sched, &now_shanghai) {
+                        let st = state.clone();
+                        let reg = registry.clone();
+                        let spec_owned = spec.clone();
+                        tokio::spawn(async move {
+                            let _guard = reg.begin(&spec_owned.job_id);
+                            let _ = run_plugin_scheduled_job(&st, &spec_owned, "cron", true).await;
+                        });
+                    }
+                }
+
                 // 3. Daily 08:00 115 Cookie auto sign-in
                 if cfg.cookies.sign_in_enabled
                     && let Some(ref sched) = signin_sched
@@ -1255,19 +1431,49 @@ async fn run_cron_scheduler_loop(
                     }
                 }
 
-                // 6. PT low-frequency keepalive & check-in (strictly respects `manual_only` & `auto_checkin` guardrails)
-                if let Some(ref sched) = pt_keepalive_sched
-                    && tracker.should_fire("pt:daily_keepalive", sched, &now_local)
-                {
-                    let st = state.clone();
-                    let reg = registry.clone();
-                    tokio::spawn(async move {
-                        let _guard = reg.begin("pt_keepalive");
-                        let _ = run_pt_keepalive_sweep(&st).await;
-                    });
+                // 6. PT persistent low-frequency keepalive & check-in (every 30m due check + daily fallback)
+                let has_enabled_pt = cfg.plugins.instances.iter().any(|i| {
+                    i.enabled
+                        && matches!(
+                            i.plugin_type.trim().to_ascii_lowercase().as_str(),
+                            "pt" | "torznab"
+                        )
+                });
+                if has_enabled_pt {
+                    let ka_tick_due = last_pt_keepalive_tick
+                        .map(|t| t.elapsed() >= Duration::from_secs(30 * 60))
+                        .unwrap_or_else(|| boot_at.elapsed() >= Duration::from_secs(90));
+                    let daily_ka_due = pt_keepalive_sched
+                        .as_ref()
+                        .is_some_and(|s| tracker.should_fire("pt:daily_keepalive", s, &now_local));
+                    if ka_tick_due || daily_ka_due {
+                        last_pt_keepalive_tick = Some(Instant::now());
+                        let st = state.clone();
+                        let reg = registry.clone();
+                        tokio::spawn(async move {
+                            let _guard = reg.begin("pt_keepalive");
+                            let _ = run_pt_keepalive_sweep_inner(&st, false).await;
+                        });
+                    }
+
+                    // 6b. PT RSS Autofill & Feed Pass (every 15 minutes)
+                    let rss_due = last_pt_rss_autofill
+                        .map(|t| t.elapsed() >= Duration::from_secs(15 * 60))
+                        .unwrap_or_else(|| boot_at.elapsed() >= Duration::from_secs(120));
+                    if rss_due {
+                        last_pt_rss_autofill = Some(Instant::now());
+                        let st = state.clone();
+                        let reg = registry.clone();
+                        tokio::spawn(async move {
+                            let _guard = reg.begin("pt_rss_autofill");
+                            if let Err(e) = run_pt_rss_autofill_pass(&st).await {
+                                warn!(error = %e, "scheduled PT RSS autofill pass failed");
+                            }
+                        });
+                    }
                 }
 
-                // 7. 24h SQLite 14-table cleanup + share cache prune + 115 guest watermark cleanup
+                // 7. 24h SQLite 14-table cleanup + share cache prune (guest cleanup runs every 5m in maintenance loop)
                 if let Some(ref sched) = cleanup_sched
                     && tracker.should_fire("system:daily_cleanup", sched, &now_local)
                 {
@@ -1275,7 +1481,6 @@ async fn run_cron_scheduler_loop(
                     let reg = registry.clone();
                     tokio::spawn(async move {
                         let _guard_db = reg.begin("db_cleanup");
-                        let _guard_guest = reg.begin("guest_cleanup");
                         run_daily_maintenance_cleanup(&st).await;
                     });
                 }
@@ -1423,17 +1628,7 @@ pub(crate) async fn execute_scheduled_strm_task(
                             ..Default::default()
                         };
                         for rep in inc_report.strm_reports {
-                            combined.total_remote_files += rep.total_remote_files;
-                            combined.strm_written += rep.strm_written;
-                            combined.strm_unchanged += rep.strm_unchanged;
-                            combined.metadata_downloaded += rep.metadata_downloaded;
-                            combined.metadata_skipped += rep.metadata_skipped;
-                            combined.orphans_deleted += rep.orphans_deleted;
-                            combined.orphan_guard_triggered |= rep.orphan_guard_triggered;
-                            combined.pickcodes_cached += rep.pickcodes_cached;
-                            combined.remote_files_cached += rep.remote_files_cached;
-                            combined.observed_files.extend(rep.observed_files);
-                            combined.errors.extend(rep.errors);
+                            combined.extend_from(rep);
                         }
                         return Ok((combined, !inc_report.triggered_full_fallback));
                     }
@@ -1565,6 +1760,7 @@ fn spawn_scheduled_strm_task_inner(
                 );
                 handle.complete(&summary);
                 notify_media_servers_if_changed(&state, std::slice::from_ref(&report)).await;
+                let _ = sync_hexpool_from_strm_reports(&state, std::slice::from_ref(&report)).await;
                 state.emit_topic_event(
                     "strm",
                     json!({
@@ -1735,7 +1931,8 @@ fn spawn_scheduled_organizer_task_inner(
         )
         .with_policies(cfg.movie.clone(), cfg.tv.clone())
         .with_tmdb_client(tmdb_client)
-        .with_douban_client(douban_client);
+        .with_douban_client(douban_client)
+        .with_shared_inbox_cache(state.organizer_inbox_cache.clone());
 
         let run_opts = OrganizeRunOptions {
             task_index: idx as i64,
@@ -2130,22 +2327,44 @@ pub(crate) fn should_run_pt_auto_checkin(
     plugin_extra_bool(inst, "auto_checkin", false)
 }
 
+fn is_pt_plugin_type(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "pt" | "torznab")
+}
+
+fn plugin_extra_string(inst: &PluginInstanceConfig, key: &str) -> String {
+    inst.extra
+        .get(key)
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn plugin_extra_i64(inst: &PluginInstanceConfig, key: &str, default: i64) -> i64 {
+    inst.extra
+        .get(key)
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().map(|n| n as i64))
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        })
+        .unwrap_or(default)
+}
+
 fn build_pt_source_from_instance(
     inst: &PluginInstanceConfig,
     state_dir: &Path,
     global_proxy: Option<&str>,
 ) -> Option<PtSource> {
-    if !inst.enabled || !inst.plugin_type.trim().eq_ignore_ascii_case("pt") {
+    if !inst.enabled || !is_pt_plugin_type(&inst.plugin_type) {
         return None;
     }
-    let extra_str = |key: &str| -> String {
-        inst.extra
-            .get(key)
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    };
+    let extra_str = |key: &str| -> String { plugin_extra_string(inst, key) };
 
     let id = if inst.id.trim().is_empty() {
         inst.name.trim()
@@ -2178,6 +2397,14 @@ fn build_pt_source_from_instance(
             }
         }
     };
+    let rss_url = {
+        let custom = extra_str("rss_url");
+        if !custom.is_empty() {
+            custom
+        } else {
+            extra_str("auto_rss_url")
+        }
+    };
     let cfg = PtSourceConfig {
         id: id.to_owned(),
         site_id: {
@@ -2189,7 +2416,7 @@ fn build_pt_source_from_instance(
         api_url: extra_str("api_url"),
         token,
         passkey: extra_str("passkey"),
-        rss_url: extra_str("rss_url"),
+        rss_url,
         feed_mode: extra_str("feed_mode"),
         auto_confirm_announcement: plugin_extra_bool(inst, "auto_confirm_announcement", true),
         user_agent: extra_str("user_agent"),
@@ -2201,94 +2428,1319 @@ fn build_pt_source_from_instance(
     PtSource::from_config(cfg).ok()
 }
 
+// =============================================================================
+// 3b. Plugin Scheduled Actions Engine & Startup Catch-Up (Audit 7.13 & 10.13)
+// =============================================================================
+
+fn shanghai_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).expect("valid +08:00 offset")
+}
+
+fn plugin_job_mutex(job_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<DashMap<String, Arc<tokio::sync::Mutex<()>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(DashMap::new);
+    map.entry(job_id.trim().to_ascii_lowercase())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .value()
+        .clone()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PluginScheduledJobSpec {
+    pub job_id: String,
+    pub plugin_id: String,
+    pub display_name: String,
+    pub spec_id: String,
+    pub action_id: String,
+    pub name: String,
+    pub description: String,
+    pub cron: String,
+    pub enable_extra_key: String,
+    pub mode_extra_key: String,
+    pub catchup_after_hour: Option<u8>,
+    pub enabled_by_default: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PluginScheduledJobState {
+    pub job_id: String,
+    pub plugin_id: String,
+    pub spec_id: String,
+    pub action_id: String,
+    #[serde(default)]
+    pub last_run_at: String,
+    #[serde(default)]
+    pub last_run_date: String,
+    #[serde(default)]
+    pub last_trigger: String,
+    #[serde(default)]
+    pub last_ok: bool,
+    #[serde(default)]
+    pub last_message: String,
+    #[serde(default)]
+    pub instances_attempted: usize,
+    #[serde(default)]
+    pub instances_succeeded: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PluginSchedulerPersistedState {
+    #[serde(default = "default_state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub jobs: BTreeMap<String, PluginScheduledJobState>,
+}
+
+fn default_state_version() -> u32 {
+    1
+}
+
+fn normalize_plugin_type_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn yaml_map_str(map: &serde_yaml_ng::Mapping, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = map.get(serde_yaml_ng::Value::String((*k).to_owned()))
+            && let Some(s) = v.as_str()
+        {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn yaml_map_bool(map: &serde_yaml_ng::Mapping, keys: &[&str], default: bool) -> bool {
+    for k in keys {
+        if let Some(v) = map.get(serde_yaml_ng::Value::String((*k).to_owned())) {
+            if let Some(b) = v.as_bool() {
+                return b;
+            }
+            if let Some(s) = v.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => return true,
+                    "false" | "0" | "no" | "off" => return false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    default
+}
+
+fn yaml_map_u8(map: &serde_yaml_ng::Mapping, keys: &[&str]) -> Option<u8> {
+    for k in keys {
+        if let Some(v) = map.get(serde_yaml_ng::Value::String((*k).to_owned())) {
+            if let Some(n) = v.as_u64() {
+                return u8::try_from(n).ok();
+            }
+            if let Some(n) = v.as_i64() {
+                return u8::try_from(n).ok();
+            }
+            if let Some(s) = v.as_str()
+                && let Ok(n) = s.trim().parse::<u8>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Collect declarative scheduled actions across enabled plugin instances:
+/// - Built-in defaults (e.g. `dian115` `daily_signin` at `"5 8 * * *"` via `dian115_scheduled_actions()`)
+/// - Any plugin instance `extra["scheduled_actions"]` custom specs.
+pub(crate) fn collect_plugin_scheduled_jobs(cfg: &HexgateConfig) -> Vec<PluginScheduledJobSpec> {
+    let mut specs = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    let has_dian115 = cfg
+        .plugins
+        .instances
+        .iter()
+        .any(|i| i.enabled && normalize_plugin_type_id(&i.plugin_type) == "dian115");
+    if has_dian115 {
+        for sa in dian115_scheduled_actions() {
+            let job_id = format!("plugin:dian115:{}", sa.id.trim().to_ascii_lowercase());
+            if seen_ids.insert(job_id.clone()) {
+                specs.push(PluginScheduledJobSpec {
+                    job_id,
+                    plugin_id: "dian115".into(),
+                    display_name: "颠影".into(),
+                    spec_id: sa.id,
+                    action_id: sa.action_id,
+                    name: sa.name,
+                    description: sa.description,
+                    cron: sa.cron,
+                    enable_extra_key: sa.enable_extra_key,
+                    mode_extra_key: sa.mode_extra_key,
+                    catchup_after_hour: Some(sa.catchup_after_hour),
+                    enabled_by_default: sa.enabled_by_default,
+                });
+            }
+        }
+    }
+
+    for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
+        let pid = normalize_plugin_type_id(&inst.plugin_type);
+        if pid.is_empty() {
+            continue;
+        }
+        let Some(raw_actions) = inst.extra.get("scheduled_actions") else {
+            continue;
+        };
+        let Some(seq) = raw_actions.as_sequence() else {
+            continue;
+        };
+        let display_name = if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else {
+            pid.clone()
+        };
+        for item in seq {
+            let Some(map) = item.as_mapping() else {
+                continue;
+            };
+            let action_id = yaml_map_str(map, &["action_id", "action"]);
+            let cron = yaml_map_str(map, &["cron", "default_cron", "cron_expr"]);
+            if action_id.is_empty() || cron.is_empty() {
+                continue;
+            }
+            let spec_id = {
+                let raw_id = yaml_map_str(map, &["id", "spec_id"]);
+                if raw_id.is_empty() {
+                    action_id.clone()
+                } else {
+                    raw_id
+                }
+            };
+            let job_id = format!("plugin:{pid}:{}", spec_id.to_ascii_lowercase());
+            if !seen_ids.insert(job_id.clone()) {
+                continue;
+            }
+            let name = {
+                let t = yaml_map_str(map, &["name", "title"]);
+                if t.is_empty() {
+                    "定时任务".to_owned()
+                } else {
+                    t
+                }
+            };
+            let description = yaml_map_str(map, &["description"]);
+            let enable_extra_key = yaml_map_str(map, &["enable_extra_key"]);
+            let mode_extra_key = yaml_map_str(map, &["mode_extra_key"]);
+            let catchup_after_hour = yaml_map_u8(map, &["catchup_after_hour"]);
+            let enabled_by_default = yaml_map_bool(map, &["enabled_by_default"], true);
+            specs.push(PluginScheduledJobSpec {
+                job_id,
+                plugin_id: pid.clone(),
+                display_name: display_name.clone(),
+                spec_id,
+                action_id,
+                name,
+                description,
+                cron,
+                enable_extra_key,
+                mode_extra_key,
+                catchup_after_hour,
+                enabled_by_default,
+            });
+        }
+    }
+
+    specs
+}
+
+pub(crate) fn collect_plugin_scheduled_instances(
+    cfg: &HexgateConfig,
+    spec: &PluginScheduledJobSpec,
+) -> Vec<PluginInstanceConfig> {
+    cfg.plugins
+        .instances
+        .iter()
+        .filter(|inst| {
+            if !inst.enabled || normalize_plugin_type_id(&inst.plugin_type) != spec.plugin_id {
+                return false;
+            }
+            if !spec.enable_extra_key.trim().is_empty() {
+                return plugin_extra_bool(inst, &spec.enable_extra_key, spec.enabled_by_default);
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
+/// Determine whether a daily plugin scheduled action missed today's scheduled window while offline
+/// and has not yet completed today (Asia/Shanghai calendar day, matching Go `plugin_scheduler.go`).
+pub(crate) fn should_run_plugin_startup_catchup(
+    spec: &PluginScheduledJobSpec,
+    persisted: Option<&PluginScheduledJobState>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let Some(catchup_hr) = spec.catchup_after_hour else {
+        return false;
+    };
+    if catchup_hr > 23 {
+        return false;
+    }
+    let now_sh = now_utc.with_timezone(&shanghai_offset());
+    let now_mins = now_sh.hour() * 60 + now_sh.minute();
+
+    // If cron specifies an exact daily `<min> <hour> * * *` window (e.g. "5 8 * * *"),
+    // treat the window as missed once local Shanghai time reaches or passes that minute.
+    let fields: Vec<&str> = spec.cron.split_whitespace().collect();
+    let window_passed = if fields.len() == 5
+        && fields[2] == "*"
+        && fields[3] == "*"
+        && fields[4] == "*"
+        && let (Ok(min), Ok(hr)) = (fields[0].parse::<u32>(), fields[1].parse::<u32>())
+        && min <= 59
+        && hr <= 23
+    {
+        now_mins >= hr * 60 + min
+    } else {
+        (now_sh.hour() as u8) >= catchup_hr
+    };
+    if !window_passed {
+        return false;
+    }
+
+    let today = now_sh.format("%Y-%m-%d").to_string();
+    !persisted.is_some_and(|st| st.last_run_date == today && st.last_ok)
+}
+
+async fn load_plugin_scheduler_state(state: &AppState) -> PluginSchedulerPersistedState {
+    match state
+        .store
+        .get_internal_state_json(STATE_KEY_PLUGIN_SCHEDULER)
+        .await
+    {
+        Ok(Some(raw)) if !raw.trim().is_empty() => {
+            serde_json::from_str::<PluginSchedulerPersistedState>(&raw).unwrap_or_default()
+        }
+        _ => PluginSchedulerPersistedState::default(),
+    }
+}
+
+async fn save_plugin_scheduler_state(
+    state: &AppState,
+    persisted: &PluginSchedulerPersistedState,
+) {
+    if let Ok(raw) = serde_json::to_string(persisted)
+        && let Err(e) = state
+            .store
+            .set_internal_state_json(STATE_KEY_PLUGIN_SCHEDULER, &raw)
+            .await
+    {
+        warn!(error = %e, "failed to persist plugin_scheduler_state");
+    }
+}
+
+async fn execute_plugin_scheduled_action_live(
+    state: &AppState,
+    plugin_id: &str,
+    inst: &PluginInstanceConfig,
+    action_id: &str,
+    params: &Value,
+) -> Result<SourceActionResponse> {
+    let proxy = {
+        let cfg = state.config.read();
+        (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
+    };
+    let state_dir = state.data_dir().join("plugins").join("state");
+
+    match normalize_plugin_type_id(plugin_id).as_str() {
+        "dian115" => {
+            let src =
+                Dian115Source::from_plugin_instance(inst, proxy.as_deref(), Some(state_dir))?;
+            src.execute_action(action_id, params).await
+        }
+        "pt" | "torznab" => {
+            let pt = build_pt_source_from_instance(inst, &state_dir, proxy.as_deref())
+                .ok_or_else(|| HexError::NotFound(format!("PT source unavailable: {}", inst.id)))?;
+            pt.execute_action(action_id, params).await
+        }
+        other => Err(HexError::Unsupported(format!(
+            "plugin scheduled action not supported for plugin type: {other}"
+        ))),
+    }
+}
+
+pub(crate) async fn run_plugin_scheduled_job(
+    state: &AppState,
+    spec: &PluginScheduledJobSpec,
+    trigger: &str,
+    skip_if_done_today: bool,
+) -> Value {
+    let st = state.clone();
+    run_plugin_scheduled_job_with_executor(
+        state,
+        spec,
+        trigger,
+        skip_if_done_today,
+        Utc::now(),
+        move |plugin_id, inst, action_id, params| {
+            let st_inner = st.clone();
+            async move {
+                execute_plugin_scheduled_action_live(&st_inner, &plugin_id, &inst, &action_id, &params)
+                    .await
+            }
+        },
+    )
+    .await
+}
+
+pub(crate) async fn run_plugin_scheduled_job_with_executor<F, Fut>(
+    state: &AppState,
+    spec: &PluginScheduledJobSpec,
+    trigger: &str,
+    skip_if_done_today: bool,
+    now_utc: DateTime<Utc>,
+    exec_fn: F,
+) -> Value
+where
+    F: Fn(String, PluginInstanceConfig, String, Value) -> Fut,
+    Fut: Future<Output = Result<SourceActionResponse>>,
+{
+    let mu = plugin_job_mutex(&spec.job_id);
+    let _guard = mu.lock().await;
+
+    let today = now_utc
+        .with_timezone(&shanghai_offset())
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut persisted = load_plugin_scheduler_state(state).await;
+    if skip_if_done_today
+        && persisted
+            .jobs
+            .get(&spec.job_id)
+            .is_some_and(|st| st.last_run_date == today && st.last_ok)
+    {
+        return json!({
+            "job_id": spec.job_id,
+            "skipped": true,
+            "reason": "already_done_today",
+            "date": today,
+        });
+    }
+
+    let cfg = state.config_snapshot();
+    let targets = collect_plugin_scheduled_instances(&cfg, spec);
+    if targets.is_empty() {
+        return json!({
+            "job_id": spec.job_id,
+            "skipped": true,
+            "reason": "no_enabled_instances",
+            "attempted": 0,
+            "succeeded": 0,
+        });
+    }
+
+    let mut attempted = 0usize;
+    let mut succeeded = 0usize;
+    let mut instance_results = Vec::with_capacity(targets.len());
+    let mut last_message = String::new();
+
+    for inst in targets {
+        attempted += 1;
+        let inst_label = if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else if !inst.id.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            spec.display_name.clone()
+        };
+
+        let mut params = json!({
+            "skip_if_done_today": skip_if_done_today,
+            "trigger": trigger,
+        });
+        if !spec.mode_extra_key.trim().is_empty() {
+            let mode = {
+                let raw = plugin_extra_string(&inst, &spec.mode_extra_key).to_ascii_lowercase();
+                if raw.is_empty() {
+                    "normal".to_owned()
+                } else {
+                    raw
+                }
+            };
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("mode".into(), json!(mode));
+            }
+        }
+
+        match exec_fn(
+            spec.plugin_id.clone(),
+            inst.clone(),
+            spec.action_id.clone(),
+            params,
+        )
+        .await
+        {
+            Ok(resp) if resp.ok => {
+                succeeded += 1;
+                let msg = if resp.message.trim().is_empty() {
+                    "执行成功".to_owned()
+                } else {
+                    resp.message.trim().to_owned()
+                };
+                last_message = msg.clone();
+                state.emit_system_log(
+                    "info",
+                    "subscription",
+                    format!(
+                        "{}「{}」{}（{}）成功：{}",
+                        spec.display_name, inst_label, spec.name, trigger, msg
+                    ),
+                    Some(json!({
+                        "action": format!("{}.{}", spec.plugin_id, spec.spec_id),
+                        "job_id": spec.job_id,
+                        "instance": inst_label,
+                        "trigger": trigger,
+                        "data": resp.data,
+                    })),
+                );
+                instance_results.push(json!({
+                    "instance_id": inst.id,
+                    "instance_name": inst_label,
+                    "ok": true,
+                    "message": msg,
+                    "data": resp.data,
+                }));
+            }
+            Ok(resp) => {
+                let msg = if resp.message.trim().is_empty() {
+                    "未成功".to_owned()
+                } else {
+                    resp.message.trim().to_owned()
+                };
+                last_message = msg.clone();
+                state.emit_system_log(
+                    "warn",
+                    "subscription",
+                    format!(
+                        "{}「{}」{}（{}）未成功：{}",
+                        spec.display_name, inst_label, spec.name, trigger, msg
+                    ),
+                    Some(json!({
+                        "action": format!("{}.{}", spec.plugin_id, spec.spec_id),
+                        "job_id": spec.job_id,
+                        "instance": inst_label,
+                        "trigger": trigger,
+                        "data": resp.data,
+                    })),
+                );
+                instance_results.push(json!({
+                    "instance_id": inst.id,
+                    "instance_name": inst_label,
+                    "ok": false,
+                    "message": msg,
+                    "data": resp.data,
+                }));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                last_message = msg.clone();
+                state.emit_system_log(
+                    "warn",
+                    "subscription",
+                    format!(
+                        "{}「{}」{}（{}）失败：{}",
+                        spec.display_name, inst_label, spec.name, trigger, msg
+                    ),
+                    Some(json!({
+                        "action": format!("{}.{}", spec.plugin_id, spec.spec_id),
+                        "job_id": spec.job_id,
+                        "instance": inst_label,
+                        "trigger": trigger,
+                        "error": msg,
+                    })),
+                );
+                instance_results.push(json!({
+                    "instance_id": inst.id,
+                    "instance_name": inst_label,
+                    "ok": false,
+                    "error": msg,
+                }));
+            }
+        }
+    }
+
+    let all_ok = attempted > 0 && succeeded == attempted;
+    let now_iso = now_utc.to_rfc3339();
+    persisted.version = 1;
+    persisted.updated_at = now_iso.clone();
+    persisted.jobs.insert(
+        spec.job_id.clone(),
+        PluginScheduledJobState {
+            job_id: spec.job_id.clone(),
+            plugin_id: spec.plugin_id.clone(),
+            spec_id: spec.spec_id.clone(),
+            action_id: spec.action_id.clone(),
+            last_run_at: now_iso.clone(),
+            last_run_date: today.clone(),
+            last_trigger: trigger.to_owned(),
+            last_ok: all_ok,
+            last_message: last_message.clone(),
+            instances_attempted: attempted,
+            instances_succeeded: succeeded,
+        },
+    );
+    save_plugin_scheduler_state(state, &persisted).await;
+
+    json!({
+        "job_id": spec.job_id,
+        "plugin_id": spec.plugin_id,
+        "spec_id": spec.spec_id,
+        "trigger": trigger,
+        "date": today,
+        "last_run_at": now_iso,
+        "ok": all_ok,
+        "attempted": attempted,
+        "succeeded": succeeded,
+        "message": last_message,
+        "instances": instance_results,
+    })
+}
+
+async fn run_plugin_scheduled_startup_catchup(
+    state: &AppState,
+    now_utc: DateTime<Utc>,
+    registry: Option<&SchedulerJobRegistry>,
+) -> usize {
+    let st = state.clone();
+    run_plugin_scheduled_startup_catchup_with_executor(
+        state,
+        now_utc,
+        registry,
+        move |plugin_id, inst, action_id, params| {
+            let st_inner = st.clone();
+            async move {
+                execute_plugin_scheduled_action_live(
+                    &st_inner,
+                    &plugin_id,
+                    &inst,
+                    &action_id,
+                    &params,
+                )
+                .await
+            }
+        },
+    )
+    .await
+}
+
+async fn run_plugin_scheduled_startup_catchup_with_executor<F, Fut>(
+    state: &AppState,
+    now_utc: DateTime<Utc>,
+    registry: Option<&SchedulerJobRegistry>,
+    exec_fn: F,
+) -> usize
+where
+    F: Fn(String, PluginInstanceConfig, String, Value) -> Fut + Clone,
+    Fut: Future<Output = Result<SourceActionResponse>>,
+{
+    let cfg = state.config_snapshot();
+    let specs = collect_plugin_scheduled_jobs(&cfg);
+    if specs.is_empty() {
+        return 0;
+    }
+    let persisted = load_plugin_scheduler_state(state).await;
+    let mut executed = 0usize;
+    for spec in specs {
+        if collect_plugin_scheduled_instances(&cfg, &spec).is_empty() {
+            continue;
+        }
+        if !should_run_plugin_startup_catchup(&spec, persisted.jobs.get(&spec.job_id), now_utc) {
+            continue;
+        }
+        let _reg_guard = registry.map(|r| r.begin(&spec.job_id));
+        let res = run_plugin_scheduled_job_with_executor(
+            state,
+            &spec,
+            "startup_catchup",
+            true,
+            now_utc,
+            exec_fn.clone(),
+        )
+        .await;
+        if !res.get("skipped").and_then(Value::as_bool).unwrap_or(false) {
+            executed += 1;
+        }
+    }
+    executed
+}
+
+// =============================================================================
+// 3c. PT Persistent Keepalive & PT RSS Autofill (Audit 9.10)
+// =============================================================================
+
+fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(t)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn redact_url_sensitive_params(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let key = k.into_owned();
+            let low = key.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "passkey" | "sign" | "authkey" | "token" | "apikey" | "api_key" | "key" | "secret"
+            ) {
+                (key, "***".to_owned())
+            } else {
+                (key, v.into_owned())
+            }
+        })
+        .collect();
+    if !pairs.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
 pub(crate) async fn run_pt_keepalive_sweep(state: &AppState) -> (usize, usize) {
+    run_pt_keepalive_sweep_inner(state, true).await
+}
+
+async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usize, usize) {
+    let _guard = state.pt_keepalive_lock.lock().await;
+
     let (instances, proxy) = {
         let cfg = state.config.read();
         let p = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
         (cfg.plugins.instances.clone(), p)
     };
     let state_dir = state.data_dir().join("plugins").join("state");
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339();
+    let today = now
+        .with_timezone(&shanghai_offset())
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // Load prior persisted site records so schedules & history survive server restarts.
+    let prev_items: HashMap<String, Value> = state
+        .store
+        .get_internal_state_json(STATE_KEY_PT_KEEPALIVE)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|it| {
+                    let id = it
+                        .get("instance_id")
+                        .and_then(Value::as_str)?
+                        .trim()
+                        .to_owned();
+                    (!id.is_empty()).then_some((id, it))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut keepalive_runs = 0usize;
     let mut checkin_runs = 0usize;
+    let mut items_out: Vec<Value> = Vec::new();
+
+    for inst in instances.iter().filter(|i| is_pt_plugin_type(&i.plugin_type)) {
+        let prev = prev_items.get(&inst.id);
+        let prev_str = |k: &str| -> String {
+            prev.and_then(|v| v.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        let prev_i64 = |k: &str| -> i64 {
+            prev.and_then(|v| v.get(k))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        };
+
+        let mut last_ka_at = prev_str("last_keepalive_at");
+        let mut last_ka_status = prev_str("last_keepalive_status");
+        let mut last_ka_message = prev_str("last_keepalive_message");
+        let mut next_ka_at = prev_str("next_keepalive_at");
+
+        let mut last_ck_at = prev_str("last_checkin_at");
+        let mut last_ck_date = prev_str("last_checkin_date");
+        let mut last_ck_status = prev_str("last_checkin_status");
+        let mut last_ck_message = prev_str("last_checkin_message");
+        let mut next_ck_at = prev_str("next_checkin_at");
+        let mut checkin_streak = prev_i64("checkin_streak");
+        let mut last_points_delta = prev_i64("last_points_delta");
+
+        let interval_days = plugin_extra_i64(inst, "keepalive_interval_days", 2).clamp(1, 30);
+        let has_cookie = !inst.token.trim().is_empty()
+            || !plugin_extra_string(inst, "cookie").is_empty()
+            || !plugin_extra_string(inst, "api_key").is_empty();
+
+        let pt_src_opt = if inst.enabled {
+            build_pt_source_from_instance(inst, &state_dir, proxy.as_deref())
+        } else {
+            None
+        };
+
+        let (site_id, site_name, preset_mode, checkin_supported, inactivity_days) =
+            if let Some(ref pt_src) = pt_src_opt {
+                (
+                    pt_src.preset().id.clone(),
+                    pt_src.preset().name.clone(),
+                    pt_src.preset().effective_keepalive_mode().to_owned(),
+                    pt_src.preset().supports_checkin(),
+                    pt_src.preset().effective_inactivity_days(),
+                )
+            } else {
+                let sid = {
+                    let s = plugin_extra_string(inst, "site_id");
+                    if !s.is_empty() { s } else { inst.id.clone() }
+                };
+                let sname = if !inst.name.trim().is_empty() {
+                    inst.name.trim().to_owned()
+                } else {
+                    sid.clone()
+                };
+                let drv = plugin_extra_string(inst, "driver").to_ascii_lowercase();
+                let mode = if drv == "mteam_api" || sid.eq_ignore_ascii_case("mteam") {
+                    "manual_only".to_owned()
+                } else {
+                    "web_visit".to_owned()
+                };
+                (sid, sname, mode, false, 60)
+            };
+
+        let want_keepalive = inst.enabled && should_run_pt_keepalive(inst, &preset_mode);
+        let want_checkin =
+            inst.enabled && should_run_pt_auto_checkin(inst, checkin_supported, &preset_mode);
+
+        if let Some(ref pt_src) = pt_src_opt
+            && (want_keepalive || want_checkin)
+        {
+            let keepalive_due = want_keepalive
+                && has_cookie
+                && (force_all || parse_rfc3339_utc(&next_ka_at).is_none_or(|dt| now >= dt));
+            let checkin_due = want_checkin
+                && has_cookie
+                && (force_all
+                    || (last_ck_date != today
+                        && parse_rfc3339_utc(&next_ck_at).is_none_or(|dt| now >= dt)));
+
+            let mut checkin_allowed = checkin_due;
+            if keepalive_due {
+                let ka_res = state.pt_keepalive.run_keepalive(pt_src).await;
+                if !ka_res.skipped {
+                    keepalive_runs += 1;
+                    last_ka_at = if !ka_res.checked_at.trim().is_empty() {
+                        ka_res.checked_at.clone()
+                    } else {
+                        now_iso.clone()
+                    };
+                    last_ka_status = ka_res.status.clone();
+                    last_ka_message = ka_res.message.clone();
+                    if ka_res.ok {
+                        next_ka_at = (now + ChronoDuration::days(interval_days)).to_rfc3339();
+                        state.emit_system_log(
+                            "info",
+                            "pt",
+                            format!(
+                                "PT 站点「{}」保活完成：{}",
+                                ka_res.site_id, ka_res.message
+                            ),
+                            Some(json!(ka_res)),
+                        );
+                        checkin_allowed = checkin_due
+                            && should_run_pt_auto_checkin(
+                                inst,
+                                ka_res.checkin_supported,
+                                &ka_res.mode,
+                            );
+                    } else {
+                        next_ka_at = (now + ChronoDuration::hours(12)).to_rfc3339();
+                        checkin_allowed = false;
+                        state.emit_system_log(
+                            "warn",
+                            "pt",
+                            format!(
+                                "PT 站点「{}」保活失败（{}）：{}",
+                                ka_res.site_id, ka_res.status, ka_res.message
+                            ),
+                            Some(json!(ka_res)),
+                        );
+                    }
+                } else {
+                    checkin_allowed = false;
+                }
+            }
+
+            // P0 #28: Execute attendance check-in ONLY when `auto_checkin == true`, supported, and NOT `manual_only`.
+            if checkin_allowed {
+                let ck_res = state.pt_keepalive.run_checkin(pt_src).await;
+                checkin_runs += 1;
+                last_ck_at = if !ck_res.checked_at.trim().is_empty() {
+                    ck_res.checked_at.clone()
+                } else {
+                    now_iso.clone()
+                };
+                last_ck_status = ck_res.status.clone();
+                last_ck_message = ck_res.message.clone();
+                if ck_res.points_delta > 0 {
+                    last_points_delta = i64::from(ck_res.points_delta);
+                }
+                if ck_res.consecutive_signin > 0 {
+                    checkin_streak = i64::from(ck_res.consecutive_signin);
+                }
+                if ck_res.ok || ck_res.already_signed {
+                    last_ck_date = today.clone();
+                    next_ck_at = (now + ChronoDuration::hours(24)).to_rfc3339();
+                } else {
+                    next_ck_at = (now + ChronoDuration::hours(6)).to_rfc3339();
+                }
+                let level = if ck_res.ok { "info" } else { "warn" };
+                state.emit_system_log(
+                    level,
+                    "pt",
+                    format!(
+                        "PT 站点「{}」自动签到（{}）：{}",
+                        ck_res.site_id, ck_res.status, ck_res.message
+                    ),
+                    Some(json!(ck_res)),
+                );
+            }
+        }
+
+        let health = if !inst.enabled {
+            "disabled"
+        } else if last_ka_status == "cookie_expired" || last_ck_status == "cookie_expired" {
+            "cookie_expired"
+        } else if last_ka_status == "challenge" || last_ck_status == "challenge" {
+            "challenge"
+        } else if preset_mode != "manual_only" && !has_cookie {
+            "no_cookie"
+        } else if matches!(
+            last_ka_status.as_str(),
+            "error" | "announcement_pending" | "rate_limited"
+        ) {
+            "warning"
+        } else {
+            "ok"
+        };
+
+        let instance_name = if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else {
+            site_name.clone()
+        };
+
+        items_out.push(json!({
+            "instance_id": inst.id,
+            "instance_name": instance_name,
+            "site_id": site_id,
+            "site_name": site_name,
+            "base_url": inst.base_url.trim(),
+            "enabled": inst.enabled,
+            "has_cookie": has_cookie,
+            "keepalive_mode": preset_mode,
+            "keepalive_enabled": want_keepalive,
+            "keepalive_interval_days": interval_days,
+            "auto_checkin": want_checkin,
+            "checkin_supported": checkin_supported,
+            "inactivity_days": inactivity_days,
+            "health": health,
+            "last_keepalive_at": last_ka_at,
+            "last_keepalive_status": last_ka_status,
+            "last_keepalive_message": last_ka_message,
+            "next_keepalive_at": next_ka_at,
+            "last_checkin_at": last_ck_at,
+            "last_checkin_date": last_ck_date,
+            "last_checkin_status": last_ck_status,
+            "last_checkin_message": last_ck_message,
+            "next_checkin_at": next_ck_at,
+            "checkin_streak": checkin_streak,
+            "last_points_delta": last_points_delta,
+        }));
+    }
+
+    let mut enabled_cnt = 0usize;
+    let mut ok_cnt = 0usize;
+    let mut need_attention = 0usize;
+    let mut expired_or_challenge = 0usize;
+    let mut manual_only = 0usize;
+    let mut auto_checkin_enabled = 0usize;
+    for it in &items_out {
+        if it.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+            enabled_cnt += 1;
+        }
+        if it.get("keepalive_mode").and_then(Value::as_str) == Some("manual_only") {
+            manual_only += 1;
+        }
+        if it.get("auto_checkin").and_then(Value::as_bool).unwrap_or(false) {
+            auto_checkin_enabled += 1;
+        }
+        match it.get("health").and_then(Value::as_str).unwrap_or("") {
+            "ok" => ok_cnt += 1,
+            "cookie_expired" | "challenge" => {
+                expired_or_challenge += 1;
+                need_attention += 1;
+            }
+            "no_cookie" | "warning" | "overdue" | "manual_due" | "unrecorded" => {
+                need_attention += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let summary = json!({
+        "total": items_out.len(),
+        "enabled": enabled_cnt,
+        "ok": ok_cnt,
+        "need_attention": need_attention,
+        "expired_or_challenge": expired_or_challenge,
+        "manual_only": manual_only,
+        "auto_checkin_enabled": auto_checkin_enabled,
+    });
+    let persisted_payload = json!({
+        "summary": summary,
+        "items": items_out,
+        "last_run_at": now_iso,
+        "keepalive_runs": keepalive_runs,
+        "checkin_runs": checkin_runs,
+    });
+    if let Ok(raw) = serde_json::to_string(&persisted_payload)
+        && let Err(e) = state
+            .store
+            .set_internal_state_json(STATE_KEY_PT_KEEPALIVE, &raw)
+            .await
+    {
+        warn!(error = %e, "failed to persist pt_keepalive_status");
+    }
+
+    (keepalive_runs, checkin_runs)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PtRssSiteAutofillState {
+    pub instance_id: String,
+    pub site_id: String,
+    pub site_name: String,
+    #[serde(default)]
+    pub effective_rss_url: String,
+    #[serde(default)]
+    pub auto_rss_url: String,
+    #[serde(default)]
+    pub passkey_discovered: bool,
+    #[serde(default)]
+    pub last_fetched_at: String,
+    #[serde(default)]
+    pub item_count: usize,
+    #[serde(default)]
+    pub new_items: usize,
+    #[serde(default)]
+    pub seen_guids: Vec<String>,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PtRssAutofillPersistedState {
+    #[serde(default = "default_state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub last_run_at: String,
+    #[serde(default)]
+    pub sites: BTreeMap<String, PtRssSiteAutofillState>,
+}
+
+fn build_pt_rss_http_client(proxy: Option<&str>, insecure_tls: bool) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("Hexgate-PT-RSS/1.0");
+    if insecure_tls {
+        b = b.danger_accept_invalid_certs(true);
+    }
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty())
+        && !matches!(p.to_ascii_lowercase().as_str(), "direct" | "none" | "off")
+        && let Ok(prx) = reqwest::Proxy::all(p)
+    {
+        b = b.proxy(prx);
+    }
+    b.build().unwrap_or_default()
+}
+
+/// PT RSS Autofill scheduled worker:
+/// - Auto-discovers NexusPHP passkey + `auto_rss_url` for enabled PT instances missing an RSS URL
+///   (persisting discovered fields without overriding custom `rss_url`).
+/// - Fetches & parses RSS feeds via `hexgate_sources::fetch_pt_rss_feed`.
+/// - Persists discovered/fetched state to `pt_rss_autofill_state` in SQLite internal state.
+/// - Optionally matches newly discovered feed items against active subscriptions with gaps.
+pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> {
+    let _guard = state.pt_rss_lock.lock().await;
+
+    let (instances, global_proxy, sub_enabled) = {
+        let cfg = state.config.read();
+        let p = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
+        (cfg.plugins.instances.clone(), p, cfg.subscription.enabled)
+    };
+    let state_dir = state.data_dir().join("plugins").join("state");
+    let now_iso = Utc::now().to_rfc3339();
+
+    let mut persisted: PtRssAutofillPersistedState = state
+        .store
+        .get_internal_state_json(STATE_KEY_PT_RSS_AUTOFILL)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+    let mut sites_checked = 0usize;
+    let mut discovered_count = 0usize;
+    let mut fetched_items_total = 0usize;
+    let mut new_items_total = 0usize;
+    let mut new_source_items: Vec<SourceItem> = Vec::new();
+    let mut discovered_config_updates: Vec<(String, String, String)> = Vec::new();
 
     for inst in instances
         .iter()
-        .filter(|i| i.enabled && i.plugin_type.trim().eq_ignore_ascii_case("pt"))
+        .filter(|i| i.enabled && is_pt_plugin_type(&i.plugin_type))
     {
-        let Some(pt_src) = build_pt_source_from_instance(inst, &state_dir, proxy.as_deref()) else {
-            continue;
+        sites_checked += 1;
+        let site_id = {
+            let s = plugin_extra_string(inst, "site_id");
+            if !s.is_empty() { s } else { inst.id.clone() }
         };
-        let preset_mode = pt_src.preset().effective_keepalive_mode();
-        let preset_checkin_supported = pt_src.preset().supports_checkin();
-        let want_keepalive = should_run_pt_keepalive(inst, preset_mode);
-        let want_checkin = should_run_pt_auto_checkin(inst, preset_checkin_supported, preset_mode);
+        let site_name = if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else {
+            site_id.clone()
+        };
 
-        if !want_keepalive && !want_checkin {
-            debug!(
-                site = %pt_src.preset().id,
-                mode = %preset_mode,
-                "PT site skipped: both keepalive_enabled and auto_checkin disabled or manual_only"
-            );
+        let mut site_state = persisted
+            .sites
+            .get(&inst.id)
+            .cloned()
+            .unwrap_or_else(|| PtRssSiteAutofillState {
+                instance_id: inst.id.clone(),
+                site_id: site_id.clone(),
+                site_name: site_name.clone(),
+                ..Default::default()
+            });
+        site_state.site_id = site_id.clone();
+        site_state.site_name = site_name.clone();
+
+        let custom_rss = plugin_extra_string(inst, "rss_url");
+        let existing_auto_rss = plugin_extra_string(inst, "auto_rss_url");
+        let mut effective_rss = if !custom_rss.is_empty() {
+            custom_rss.clone()
+        } else if !existing_auto_rss.is_empty() {
+            existing_auto_rss.clone()
+        } else {
+            String::new()
+        };
+
+        let has_cred = !inst.token.trim().is_empty()
+            || !plugin_extra_string(inst, "cookie").is_empty()
+            || !plugin_extra_string(inst, "passkey").is_empty();
+        if effective_rss.is_empty()
+            && has_cred
+            && let Some(pt_src) =
+                build_pt_source_from_instance(inst, &state_dir, global_proxy.as_deref())
+        {
+            let disc = pt_src.discover_rss(false).await;
+            if disc.supported && (!disc.passkey.is_empty() || !disc.auto_rss_url.is_empty()) {
+                discovered_count += 1;
+                site_state.passkey_discovered = !disc.passkey.is_empty();
+                if !disc.auto_rss_url.is_empty() {
+                    effective_rss = disc.auto_rss_url.clone();
+                    site_state.auto_rss_url = redact_url_sensitive_params(&disc.auto_rss_url);
+                }
+                discovered_config_updates.push((
+                    inst.id.clone(),
+                    disc.passkey.clone(),
+                    disc.auto_rss_url.clone(),
+                ));
+            }
+        }
+
+        if effective_rss.is_empty() {
+            persisted.sites.insert(inst.id.clone(), site_state);
             continue;
         }
+        site_state.effective_rss_url = redact_url_sensitive_params(&effective_rss);
 
-        let mut checkin_allowed_after_keepalive = want_checkin;
-        if want_keepalive {
-            let keepalive_res = state.pt_keepalive.run_keepalive(&pt_src).await;
-            if keepalive_res.skipped {
-                debug!(
-                    site = %keepalive_res.site_id,
-                    mode = %keepalive_res.mode,
-                    "PT keepalive skipped by guardrail"
-                );
-                continue;
+        let inst_proxy = {
+            let p = plugin_extra_string(inst, "proxy_url");
+            if !p.is_empty() {
+                Some(p)
+            } else {
+                let p2 = plugin_extra_string(inst, "proxy");
+                if !p2.is_empty() {
+                    Some(p2)
+                } else {
+                    global_proxy.clone()
+                }
             }
-            keepalive_runs += 1;
-            if !keepalive_res.ok {
-                state.emit_system_log(
-                    "warn",
-                    "pt",
-                    format!(
-                        "PT 站点「{}」保活失败（{}）：{}",
-                        keepalive_res.site_id, keepalive_res.status, keepalive_res.message
-                    ),
-                    Some(json!(keepalive_res)),
-                );
-                continue;
+        };
+        let client = build_pt_rss_http_client(inst_proxy.as_deref(), inst.insecure_tls);
+        match fetch_pt_rss_feed(&client, &effective_rss, &site_id, &site_name, false).await {
+            Ok(feed_items) => {
+                fetched_items_total += feed_items.len();
+                let mut seen: HashSet<String> = site_state.seen_guids.iter().cloned().collect();
+                let mut site_new = 0usize;
+                for it in feed_items {
+                    let dedup_key = if !it.guid.trim().is_empty() {
+                        it.guid.trim().to_owned()
+                    } else if !it.info_hash.trim().is_empty() {
+                        it.info_hash.trim().to_ascii_lowercase()
+                    } else {
+                        it.title.trim().to_owned()
+                    };
+                    if dedup_key.is_empty() || !seen.insert(dedup_key.clone()) {
+                        continue;
+                    }
+                    site_state.seen_guids.push(dedup_key);
+                    site_new += 1;
+                    new_items_total += 1;
+                    new_source_items.push(it.into_source_item());
+                }
+                if site_state.seen_guids.len() > 200 {
+                    let drop_n = site_state.seen_guids.len() - 200;
+                    site_state.seen_guids.drain(0..drop_n);
+                }
+                site_state.item_count = fetched_items_total;
+                site_state.new_items = site_new;
+                site_state.last_fetched_at = now_iso.clone();
+                site_state.last_error.clear();
             }
-            state.emit_system_log(
-                "info",
-                "pt",
-                format!(
-                    "PT 站点「{}」保活完成：{}",
-                    keepalive_res.site_id, keepalive_res.message
-                ),
-                Some(json!(keepalive_res)),
-            );
-            checkin_allowed_after_keepalive = should_run_pt_auto_checkin(
-                inst,
-                keepalive_res.checkin_supported,
-                &keepalive_res.mode,
-            );
+            Err(e) => {
+                site_state.last_error = e.to_string();
+                warn!(
+                    instance_id = %inst.id,
+                    site = %site_name,
+                    error = %e,
+                    "PT RSS autofill fetch failed"
+                );
+            }
         }
 
-        // P0 #28: Execute attendance check-in ONLY when `auto_checkin == true`, supported, and NOT `manual_only`.
-        if checkin_allowed_after_keepalive {
-            let checkin_res = state.pt_keepalive.run_checkin(&pt_src).await;
-            checkin_runs += 1;
-            let level = if checkin_res.ok { "info" } else { "warn" };
-            state.emit_system_log(
-                level,
-                "pt",
-                format!(
-                    "PT 站点「{}」自动签到（{}）：{}",
-                    checkin_res.site_id, checkin_res.status, checkin_res.message
-                ),
-                Some(json!(checkin_res)),
-            );
+        persisted.sites.insert(inst.id.clone(), site_state);
+    }
+
+    // Best-effort persist newly discovered passkey/auto_rss_url into config without touching custom rss_url.
+    if !discovered_config_updates.is_empty() {
+        let rev = state.config_revision();
+        let mut next_cfg = state.config_snapshot();
+        let mut changed = false;
+        for (inst_id, passkey, auto_rss) in &discovered_config_updates {
+            if let Some(inst) = next_cfg
+                .plugins
+                .instances
+                .iter_mut()
+                .find(|i| i.id == *inst_id)
+            {
+                if !passkey.is_empty() && plugin_extra_string(inst, "passkey").is_empty() {
+                    inst.extra.insert(
+                        "passkey".into(),
+                        serde_yaml_ng::Value::String(passkey.clone()),
+                    );
+                    changed = true;
+                }
+                if !auto_rss.is_empty() && plugin_extra_string(inst, "auto_rss_url") != *auto_rss {
+                    inst.extra.insert(
+                        "auto_rss_url".into(),
+                        serde_yaml_ng::Value::String(auto_rss.clone()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = state.persist_config(Some(&rev), next_cfg);
         }
     }
-    (keepalive_runs, checkin_runs)
+
+    let mut matched_subscriptions = 0usize;
+    let mut matched_dispatches = 0usize;
+    if sub_enabled && !new_source_items.is_empty() {
+        let (matched, dispatched) =
+            match_and_dispatch_feed_items_to_subscriptions(state, &new_source_items, "pt").await;
+        matched_subscriptions = matched;
+        matched_dispatches = dispatched;
+    }
+
+    persisted.version = 1;
+    persisted.last_run_at = now_iso.clone();
+    if let Ok(raw) = serde_json::to_string(&persisted)
+        && let Err(e) = state
+            .store
+            .set_internal_state_json(STATE_KEY_PT_RSS_AUTOFILL, &raw)
+            .await
+    {
+        warn!(error = %e, "failed to persist pt_rss_autofill_state");
+    }
+
+    if discovered_count > 0 || new_items_total > 0 || matched_dispatches > 0 {
+        state.emit_system_log(
+            "info",
+            "pt",
+            format!(
+                "PT RSS 巡检完成：检查 {} 个站点、自动发现 {} 个、拉取 {} 条（新增 {} 条、命中分发 {} 条）",
+                sites_checked,
+                discovered_count,
+                fetched_items_total,
+                new_items_total,
+                matched_dispatches
+            ),
+            Some(json!({
+                "sites_checked": sites_checked,
+                "discovered_count": discovered_count,
+                "fetched_items": fetched_items_total,
+                "new_items": new_items_total,
+                "matched_subscriptions": matched_subscriptions,
+                "matched_dispatches": matched_dispatches,
+            })),
+        );
+    }
+
+    Ok(json!({
+        "ok": true,
+        "sites_checked": sites_checked,
+        "discovered_count": discovered_count,
+        "fetched_items": fetched_items_total,
+        "new_items": new_items_total,
+        "matched_subscriptions": matched_subscriptions,
+        "matched_dispatches": matched_dispatches,
+        "last_run_at": now_iso,
+        "sites": persisted.sites,
+    }))
 }
 
 async fn run_db_and_share_cache_cleanup(state: &AppState) -> Result<(u64, u64, u64)> {
@@ -2308,37 +3760,175 @@ async fn run_db_and_share_cache_cleanup(state: &AppState) -> Result<(u64, u64, u
     Ok((report.total_deleted, lists, skips))
 }
 
-async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
-    let cookies_cfg = state.config.read().cookies.clone();
-    let any_guest_enabled = cookies_cfg.guest_cleanup_enabled
-        || cookies_cfg
-            .guest_cookies
-            .iter()
-            .any(|g| g.enabled && g.guest_cleanup_enabled);
-    if !force && !any_guest_enabled {
-        return json!({ "skipped": true, "accounts_checked": 0 });
-    }
-    let mut cleanup_dirs = Vec::new();
-    if !cookies_cfg.instant_transfer_dir.trim().is_empty() {
-        cleanup_dirs.push(normalize_cloud_path(&cookies_cfg.instant_transfer_dir));
-    }
-    if !cookies_cfg.coplay_copy_dir.trim().is_empty() {
-        let coplay_dir = normalize_cloud_path(&cookies_cfg.coplay_copy_dir);
-        if !cleanup_dirs.contains(&coplay_dir) {
-            cleanup_dirs.push(coplay_dir);
+fn cookies_extra_bool(cookies_cfg: &CookiesConfig, keys: &[&str], default: bool) -> bool {
+    for k in keys {
+        if let Some(v) = cookies_cfg.extra.get(*k) {
+            if let Some(b) = v.as_bool() {
+                return b;
+            }
+            if let Some(s) = v.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => return true,
+                    "false" | "0" | "no" | "off" => return false,
+                    _ => {}
+                }
+            }
         }
     }
-    let base_cfg = GuestCleanupConfig {
-        enabled: force || cookies_cfg.guest_cleanup_enabled,
-        high_watermark_pct: cookies_cfg.guest_cleanup_high_pct.clamp(2, 100),
-        low_watermark_pct: cookies_cfg.guest_cleanup_low_pct.clamp(1, 99),
-        cleanup_dirs,
-        ..GuestCleanupConfig::default()
+    default
+}
+
+fn cookies_extra_str(cookies_cfg: &CookiesConfig, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = cookies_cfg.extra.get(*k)
+            && let Some(s) = v.as_str()
+        {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn build_guest_cleanup_config_for_account(
+    cookies_cfg: &CookiesConfig,
+    account_name: &str,
+    force: bool,
+) -> GuestCleanupConfig {
+    let mut cfg = if let Some(acct) = cookies_cfg
+        .guest_cookies
+        .iter()
+        .find(|g| !account_name.trim().is_empty() && g.name.trim().eq_ignore_ascii_case(account_name.trim()))
+    {
+        GuestCleanupConfig::from_cookie_account(cookies_cfg, acct)
+    } else {
+        let mut cleanup_dirs = Vec::new();
+        if !cookies_cfg.instant_transfer_dir.trim().is_empty() {
+            cleanup_dirs.push(normalize_cloud_path(&cookies_cfg.instant_transfer_dir));
+        }
+        if !cookies_cfg.coplay_copy_dir.trim().is_empty() {
+            let coplay_dir = normalize_cloud_path(&cookies_cfg.coplay_copy_dir);
+            if !cleanup_dirs.contains(&coplay_dir) {
+                cleanup_dirs.push(coplay_dir);
+            }
+        }
+        let empty_recycle_bin = cookies_extra_bool(
+            cookies_cfg,
+            &[
+                "guest_cleanup_empty_recycle_bin",
+                "empty_recycle_bin",
+                "clean_recycle_bin",
+            ],
+            false,
+        );
+        let recycle_password = cookies_extra_str(
+            cookies_cfg,
+            &["guest_cleanup_recycle_password", "recycle_password"],
+        );
+        let mut base = GuestCleanupConfig {
+            enabled: cookies_cfg.guest_cleanup_enabled,
+            high_watermark_pct: cookies_cfg.guest_cleanup_high_pct.clamp(2, 100),
+            low_watermark_pct: cookies_cfg.guest_cleanup_low_pct.clamp(1, 99),
+            empty_recycle_bin,
+            recycle_password,
+            ..GuestCleanupConfig::default()
+        };
+        if !cleanup_dirs.is_empty() {
+            base.cleanup_dirs = cleanup_dirs;
+        }
+        base
     };
+    if force {
+        cfg.enabled = true;
+    }
+    cfg
+}
+
+/// Run guest watermark cleanup for a single operator using `GuestCleanupService::cleanup_account_with_ledger`
+/// against an optional local `GuestFileLedger` (0 folder-list API calls when ledger covers target bytes).
+#[cfg(test)]
+async fn run_guest_cleanup_for_operator<O: hexgate_p115::GuestCleanupOperator + ?Sized>(
+    op: &O,
+    cookies_cfg: &CookiesConfig,
+    ledger: Option<&hexgate_p115::GuestFileLedger>,
+    force: bool,
+) -> Result<GuestCleanupAccountReport> {
+    let cfg = build_guest_cleanup_config_for_account(cookies_cfg, op.account_name(), force);
     let svc = GuestCleanupService::new();
-    let rep = svc.cleanup_pool(&state.pool115, &base_cfg).await;
-    if rep.accounts_checked > 0 {
-        let level = if rep.accounts.iter().any(|a| a.error.is_some()) {
+    svc.cleanup_account_with_ledger(op, &cfg, ledger, true).await
+}
+
+/// 5-minute cadence guest space cleanup backed by `state.pool115.guest_ledger()` and honoring
+/// per-account/global `empty_recycle_bin` and stricter sibling watermarks (Audit 3.9).
+async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
+    let cookies_cfg = state.config.read().cookies.clone();
+    if !force && !any_guest_cleanup_enabled(&state.config_snapshot()) {
+        return json!({ "skipped": true, "accounts_checked": 0 });
+    }
+
+    let ledger = state.pool115.guest_ledger();
+    let targets = state.pool115.collect_guest_cleanup_targets();
+    let svc = GuestCleanupService::new();
+    let mut summary = GuestCleanupReport::default();
+
+    for target in targets {
+        let mut acct_cfg =
+            build_guest_cleanup_config_for_account(&cookies_cfg, &target.account_name, force);
+        if target.cleanup_enabled {
+            acct_cfg.enabled = true;
+            if target.low_watermark_pct > 0
+                && target.high_watermark_pct > target.low_watermark_pct
+                && target.high_watermark_pct <= 100
+            {
+                acct_cfg.low_watermark_pct = target.low_watermark_pct;
+                acct_cfg.high_watermark_pct = target.high_watermark_pct;
+            }
+        }
+        if !acct_cfg.enabled {
+            continue;
+        }
+
+        summary.accounts_checked += 1;
+        match svc
+            .cleanup_account_with_ledger(target.driver.as_ref(), &acct_cfg, ledger.as_ref(), true)
+            .await
+        {
+            Ok(acct_report) => {
+                if acct_report.triggered {
+                    summary.accounts_triggered += 1;
+                }
+                summary.total_deleted_files += acct_report.deleted_files;
+                summary.total_deleted_bytes += acct_report.deleted_bytes;
+                if !acct_cfg.dry_run && acct_report.deleted_files > 0 {
+                    for slot in &target.slot_names {
+                        state.pool115.purge_caches_for_account(slot);
+                    }
+                }
+                summary.accounts.push(acct_report);
+            }
+            Err(err) => {
+                warn!(
+                    account = %target.account_name,
+                    account_key = %target.account_key,
+                    error = %err,
+                    "guest watermark cleanup failed"
+                );
+                summary.accounts.push(GuestCleanupAccountReport {
+                    account_name: target.account_name,
+                    account_key: target.account_key,
+                    high_watermark_pct: acct_cfg.high_watermark_pct,
+                    low_watermark_pct: acct_cfg.low_watermark_pct,
+                    error: Some(err.to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    if summary.accounts_triggered > 0 || summary.accounts.iter().any(|a| a.error.is_some()) {
+        let level = if summary.accounts.iter().any(|a| a.error.is_some()) {
             "warn"
         } else {
             "info"
@@ -2348,50 +3938,222 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
             "115",
             format!(
                 "115 访客水位清理完成：检查 {} 个账号、触发 {} 个、清理 {} 个文件（{} 字节）",
-                rep.accounts_checked,
-                rep.accounts_triggered,
-                rep.total_deleted_files,
-                rep.total_deleted_bytes
+                summary.accounts_checked,
+                summary.accounts_triggered,
+                summary.total_deleted_files,
+                summary.total_deleted_bytes
             ),
-            Some(json!(rep)),
+            Some(json!(summary)),
         );
     }
-    json!(rep)
+    json!(summary)
 }
 
-async fn run_hexpool_sync_once(state: &AppState) -> Result<Value> {
-    let enabled_rows = state.services.hexpool.browse_published("", 500).await?;
+/// Post-STRM HexPool incremental ingest hook (Audit 7.3 & 10.8):
+/// whenever scheduled full, incremental life-event, or targeted STRM produces non-empty
+/// `added_entries` or `removed_paths`, convert into `HexPoolStmCandidate`s and call
+/// `state.services.hexpool.ingest_strm_changes(&candidates, &removed_paths)` when auto-sync is enabled.
+pub(crate) async fn sync_hexpool_from_strm_reports(
+    state: &AppState,
+    reports: &[StrmRunReport],
+) -> Option<HexPoolScanReport> {
     let hp_cfg = state.config.read().hexpool.clone();
-    if hp_cfg.pool_url.trim().is_empty() || hp_cfg.node_token.trim().is_empty() {
-        return Ok(json!({
-            "published": enabled_rows.len(),
-            "remote_synced": false,
-            "message": "gateway not configured; local index ready",
-        }));
+    if !hp_cfg.enabled || !hp_cfg.auto_sync {
+        return None;
     }
-    let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
-    let meta: Vec<ResourceMetadata> = enabled_rows.iter().map(ResourceMetadata::from).collect();
-    let resp = gateway.publish_batch(&meta).await?;
-    state.emit_system_log(
-        "info",
-        "hexpool",
-        format!(
-            "HexPool 共享索引同步完成：本地 {} 条、远端更新 {}、跳过 {}",
-            enabled_rows.len(),
-            resp.upserted,
-            resp.skipped
-        ),
-        Some(json!({
-            "published": enabled_rows.len(),
-            "upserted": resp.upserted,
-            "skipped": resp.skipped,
-        })),
-    );
+
+    let mut candidates: Vec<HexPoolStmCandidate> = Vec::new();
+    let mut removed_paths: Vec<String> = Vec::new();
+    let mut seen_removed: HashSet<String> = HashSet::new();
+
+    for rep in reports {
+        for entry in &rep.added_entries {
+            if entry.remote_path.trim().is_empty() {
+                continue;
+            }
+            candidates.push(HexPoolStmCandidate {
+                driver_name: entry.driver_name.clone(),
+                file_path: entry.remote_path.clone(),
+                file_name: entry.file_name.clone(),
+                file_size: entry.file_size,
+                pick_code: entry.pick_code.clone(),
+                sha1: entry.sha1.clone(),
+                media_type: entry.media_type.clone(),
+                publish_origin: "strm".into(),
+                ..Default::default()
+            });
+        }
+        for p in &rep.removed_paths {
+            let norm = normalize_cloud_path(p);
+            if !norm.is_empty() && norm != "/" && seen_removed.insert(norm.clone()) {
+                removed_paths.push(norm);
+            }
+        }
+    }
+
+    if candidates.is_empty() && removed_paths.is_empty() {
+        return None;
+    }
+
+    state.services.hexpool.update_config(hp_cfg).await;
+    match state
+        .services
+        .hexpool
+        .ingest_strm_changes(&candidates, &removed_paths)
+        .await
+    {
+        Ok(report) => {
+            if report.upserted > 0 || report.stale_pruned > 0 {
+                state.emit_system_log(
+                    "info",
+                    "hexpool",
+                    format!(
+                        "STRM 联动 HexPool 增量同步完成：新增/更新 {}、移除 {}（网关上报 {}、撤销 {}）",
+                        report.upserted,
+                        report.stale_pruned,
+                        report.gateway_upserted,
+                        report.gateway_revoked
+                    ),
+                    Some(json!(report)),
+                );
+                state.emit_topic_event("hexpool", json!({ "strm_ingest": report }));
+            }
+            Some(report)
+        }
+        Err(e) => {
+            warn!(error = %e, "post-STRM HexPool incremental ingest failed");
+            None
+        }
+    }
+}
+
+/// Periodic / on-demand HexPool full & incremental scan-and-sync job (Audit 7.3 & 10.8):
+/// scans configured 115 STRM task roots (or configured `publish_dirs`) via
+/// `HexPoolService::scan_and_sync_driver` and publishes deltas to the gateway.
+pub(crate) async fn run_hexpool_sync_once(state: &AppState) -> Result<Value> {
+    let cfg = state.config_snapshot();
+    let hp_cfg = cfg.hexpool.clone();
+    state.services.hexpool.update_config(hp_cfg.clone()).await;
+
+    // Group target scan roots per 115 driver name (aligned with Go: locked to configured 115 STRM paths).
+    let mut roots_by_driver: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for task in cfg.strm.tasks.iter().filter(|t| t.enabled && !t.path.trim().is_empty()) {
+        let stype = task.storage_type.trim();
+        let sname = task.storage_name.trim();
+        let is_115 = stype.is_empty()
+            || stype.eq_ignore_ascii_case("115")
+            || stype.eq_ignore_ascii_case("p115")
+            || stype.eq_ignore_ascii_case("dual115")
+            || is_115_driver_name(state, sname);
+        if !is_115 {
+            continue;
+        }
+        let drv_key = if !sname.is_empty() {
+            sname.to_owned()
+        } else {
+            "115".to_owned()
+        };
+        let norm = normalize_cloud_path(&task.path);
+        let entry = roots_by_driver.entry(drv_key).or_default();
+        if !entry.contains(&norm) {
+            entry.push(norm);
+        }
+    }
+
+    if roots_by_driver.is_empty() && !hp_cfg.publish_dirs.is_empty() {
+        let drv_key = if !hp_cfg.publish_driver.trim().is_empty() {
+            hp_cfg.publish_driver.trim().to_owned()
+        } else {
+            "115".to_owned()
+        };
+        let dirs: Vec<String> = hp_cfg
+            .publish_dirs
+            .iter()
+            .map(|p| normalize_cloud_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !dirs.is_empty() {
+            roots_by_driver.insert(drv_key, dirs);
+        }
+    }
+
+    let mut scan_reports: Vec<HexPoolScanReport> = Vec::new();
+    let mut total_scanned = 0usize;
+    let mut total_upserted = 0usize;
+    let mut total_pruned = 0usize;
+    let mut total_gw_upserted = 0usize;
+    let mut total_gw_revoked = 0usize;
+
+    for (drv_name, roots) in roots_by_driver {
+        let Some(driver) = resolve_storage_driver(state, &drv_name, "115") else {
+            warn!(driver = %drv_name, "HexPool scan_and_sync_driver skipped: driver unavailable");
+            continue;
+        };
+        match state
+            .services
+            .hexpool
+            .scan_and_sync_driver(&drv_name, driver, &roots, true)
+            .await
+        {
+            Ok(rep) => {
+                total_scanned += rep.scanned;
+                total_upserted += rep.upserted;
+                total_pruned += rep.stale_pruned;
+                total_gw_upserted += rep.gateway_upserted;
+                total_gw_revoked += rep.gateway_revoked;
+                scan_reports.push(rep);
+            }
+            Err(e) => {
+                warn!(driver = %drv_name, error = %e, "HexPool scan_and_sync_driver failed");
+            }
+        }
+    }
+
+    let enabled_rows = state.services.hexpool.browse_published("", 500).await?;
+    let gateway_configured =
+        !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty();
+    let mut fallback_skipped = 0usize;
+    if scan_reports.is_empty() && gateway_configured && !enabled_rows.is_empty() {
+        let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
+        let meta: Vec<ResourceMetadata> = enabled_rows.iter().map(ResourceMetadata::from).collect();
+        let resp = gateway.publish_batch(&meta).await?;
+        total_gw_upserted += resp.upserted;
+        fallback_skipped = resp.skipped;
+    }
+
+    if total_scanned > 0 || total_gw_upserted > 0 || total_pruned > 0 {
+        state.emit_system_log(
+            "info",
+            "hexpool",
+            format!(
+                "HexPool 共享索引同步完成：扫描 {}、入库 {}、清理失效 {}、本地有效 {} 条、远端更新 {}",
+                total_scanned,
+                total_upserted,
+                total_pruned,
+                enabled_rows.len(),
+                total_gw_upserted
+            ),
+            Some(json!({
+                "scanned": total_scanned,
+                "upserted": total_upserted,
+                "stale_pruned": total_pruned,
+                "published": enabled_rows.len(),
+                "gateway_upserted": total_gw_upserted,
+                "gateway_revoked": total_gw_revoked,
+            })),
+        );
+    }
+
     Ok(json!({
+        "scanned": total_scanned,
+        "upserted": total_upserted,
+        "stale_pruned": total_pruned,
         "published": enabled_rows.len(),
-        "remote_synced": true,
-        "upserted": resp.upserted,
-        "skipped": resp.skipped,
+        "remote_synced": gateway_configured,
+        "gateway_upserted": total_gw_upserted,
+        "gateway_revoked": total_gw_revoked,
+        "skipped": fallback_skipped,
+        "scan_reports": scan_reports,
     }))
 }
 
@@ -2399,7 +4161,6 @@ async fn run_daily_maintenance_cleanup(state: &AppState) {
     if let Err(e) = run_db_and_share_cache_cleanup(state).await {
         state.emit_system_log("error", "system", format!("每日数据库清理失败: {e}"), None);
     }
-    let _ = run_guest_watermark_cleanup(state, false).await;
 }
 
 // =============================================================================
@@ -2764,6 +4525,10 @@ async fn run_targeted_strm_for_paths(
         }
     }
 
+    if !reports.is_empty() {
+        let _ = sync_hexpool_from_strm_reports(state, &reports).await;
+    }
+
     (reports, created_local_strms)
 }
 
@@ -3099,7 +4864,8 @@ async fn execute_single_media_pipeline_job(
             )
             .with_policies(cfg.movie.clone(), cfg.tv.clone())
             .with_tmdb_client(tmdb_client)
-            .with_douban_client(douban_client);
+            .with_douban_client(douban_client)
+            .with_shared_inbox_cache(state.organizer_inbox_cache.clone());
 
             let run_opts = OrganizeRunOptions {
                 task_index: resolved_task_idx,
@@ -3500,6 +5266,7 @@ async fn run_incremental_life_events_loop(
                             );
                         }
                         notify_media_servers_if_changed(&state, &all_strm_reports).await;
+                        let _ = sync_hexpool_from_strm_reports(&state, &all_strm_reports).await;
                     }
                     Err(e) => {
                         warn!(error = %e, backoff_secs = err_backoff_secs, "115 multi-account incremental sync failed");
@@ -5240,12 +7007,517 @@ pub(crate) async fn poll_standalone_completed_downloads_with_tracker(
     handed_off
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SourceFeedPollSummary {
+    pub polled_sources: usize,
+    pub skipped_sources: usize,
+    pub skipped_reason: String,
+    pub received_items: usize,
+    pub matched_subscriptions: usize,
+    pub dispatched: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn feed_item_matches_media(
+    item: &SourceItem,
+    media_tmdb_id: i64,
+    media_imdb_id: &str,
+    media_title: &str,
+    media_original_title: &str,
+) -> bool {
+    if media_tmdb_id > 0 && item.tmdb_id > 0 {
+        return item.tmdb_id == media_tmdb_id;
+    }
+    let norm_imdb = media_imdb_id.trim().to_ascii_lowercase();
+    if !norm_imdb.is_empty() && !item.imdb_id.trim().is_empty() {
+        return item.imdb_id.trim().eq_ignore_ascii_case(&norm_imdb);
+    }
+    let hay = format!("{} {}", item.title, item.subtitle).to_ascii_lowercase();
+    for needle in [media_title, media_original_title] {
+        let t = needle.trim().to_ascii_lowercase();
+        if t.chars().count() >= 2 && hay.contains(&t) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match newly polled passive feed `SourceItem`s against active (or upgrade-enabled) subscriptions
+/// and dispatch winning candidates via `execute_subscription_dispatch`.
+async fn match_and_dispatch_feed_items_to_subscriptions(
+    state: &AppState,
+    items: &[SourceItem],
+    fallback_kind: &str,
+) -> (usize, usize) {
+    if items.is_empty() {
+        return (0, 0);
+    }
+    let Ok(subs) = state.store.list_subscriptions().await else {
+        return (0, 0);
+    };
+    let pref = QualityPreference::default();
+    let mut matched_subs = 0usize;
+    let mut total_dispatched = 0usize;
+
+    for sub in subs
+        .into_iter()
+        .filter(|s| s.status == "active" || (s.status == "completed" && s.upgrade_enabled))
+    {
+        let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await else {
+            continue;
+        };
+        let matched: Vec<CandidateInput> = items
+            .iter()
+            .filter(|it| {
+                feed_item_matches_media(
+                    it,
+                    media.tmdb_id,
+                    &media.imdb_id,
+                    &media.title,
+                    &media.original_title,
+                )
+            })
+            .cloned()
+            .map(|it| it.into_candidate_input(fallback_kind))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        matched_subs += 1;
+        match execute_subscription_dispatch(state, sub.id, media.tmdb_id, &matched, &pref).await {
+            Ok(outcome) => {
+                total_dispatched += outcome.delivered_count;
+            }
+            Err(e) => {
+                warn!(
+                    subscription_id = sub.id,
+                    error = %e,
+                    "passive feed subscription dispatch failed"
+                );
+            }
+        }
+    }
+    (matched_subs, total_dispatched)
+}
+
+/// Poll passive feeds from enabled non-PT sources (TG, Anime, PanSou, Dian115, etc.) for active
+/// subscriptions, strictly respecting feed demand so it makes ZERO source calls when no active
+/// or upgrade-enabled subscriptions exist (Audit 9.5).
+pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPollSummary {
+    let cfg = state.config_snapshot();
+    if !cfg.subscription.enabled {
+        return SourceFeedPollSummary {
+            skipped_reason: "subscription_disabled".into(),
+            ..Default::default()
+        };
+    }
+
+    let disabled_ids: HashSet<String> = cfg
+        .plugins
+        .instances
+        .iter()
+        .filter(|i| !i.enabled && !i.id.trim().is_empty())
+        .map(|i| i.id.trim().to_ascii_lowercase())
+        .collect();
+
+    let feed_sources: Vec<Arc<dyn ResourceSource>> = state
+        .sources
+        .iter()
+        .filter(|e| {
+            let src = e.value();
+            let k = src.kind().trim().to_ascii_lowercase();
+            !matches!(k.as_str(), "pt" | "torznab")
+                && !disabled_ids.contains(&src.id().trim().to_ascii_lowercase())
+        })
+        .map(|e| e.value().clone())
+        .collect();
+
+    if feed_sources.is_empty() {
+        return SourceFeedPollSummary {
+            skipped_reason: "no_non_pt_sources".into(),
+            ..Default::default()
+        };
+    }
+
+    // Demand check: idle cleanly with 0 network requests when no active/upgrade subscriptions exist!
+    let active_subs = state
+        .store
+        .list_subscriptions()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.status == "active" || (s.status == "completed" && s.upgrade_enabled))
+        .count();
+    if active_subs == 0 {
+        return SourceFeedPollSummary {
+            skipped_sources: feed_sources.len(),
+            skipped_reason: "no_active_subscriptions".into(),
+            ..Default::default()
+        };
+    }
+
+    let now_unix = Utc::now().timestamp();
+    let since_unix = state
+        .store
+        .get_internal_state_json(STATE_KEY_SOURCE_FEED_POLL)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("last_poll_unix").and_then(Value::as_i64))
+        .unwrap_or_else(|| (now_unix - 24 * 3600).max(0));
+
+    let mut summary = SourceFeedPollSummary::default();
+    let mut collected_items: Vec<SourceItem> = Vec::new();
+
+    for src in feed_sources {
+        match src.fetch_feed(since_unix, 60).await {
+            Ok(resp) => {
+                summary.polled_sources += 1;
+                summary.received_items += resp.items.len();
+                summary.warnings.extend(resp.warnings);
+                collected_items.extend(resp.items);
+            }
+            Err(HexError::Unsupported(_)) => {
+                summary.skipped_sources += 1;
+            }
+            Err(e) => {
+                summary
+                    .warnings
+                    .push(format!("源 {} ({}) Feed 拉取失败: {e}", src.id(), src.kind()));
+            }
+        }
+    }
+
+    if !collected_items.is_empty() {
+        let (matched, dispatched) =
+            match_and_dispatch_feed_items_to_subscriptions(state, &collected_items, "feed").await;
+        summary.matched_subscriptions = matched;
+        summary.dispatched = dispatched;
+    }
+
+    let state_json = json!({
+        "last_poll_unix": now_unix,
+        "last_run_at": Utc::now().to_rfc3339(),
+        "polled_sources": summary.polled_sources,
+        "skipped_sources": summary.skipped_sources,
+        "received_items": summary.received_items,
+        "dispatched": summary.dispatched,
+    });
+    if let Ok(raw) = serde_json::to_string(&state_json) {
+        let _ = state
+            .store
+            .set_internal_state_json(STATE_KEY_SOURCE_FEED_POLL, &raw)
+            .await;
+    }
+
+    if summary.dispatched > 0 {
+        state.emit_system_log(
+            "info",
+            "subscription",
+            format!(
+                "全源被动 Feed 轮询完成：轮询 {} 个源、获取 {} 条、命中 {} 个订阅并分发 {} 条",
+                summary.polled_sources,
+                summary.received_items,
+                summary.matched_subscriptions,
+                summary.dispatched
+            ),
+            Some(json!(summary)),
+        );
+        state.emit_topic_event("subscriptions", json!({ "source_feed_poll": summary }));
+    }
+
+    summary
+}
+
+/// Inspect `state.manual_offline_tracker` entries, poll 115 offline completion status via `pool115`,
+/// and upon completion automatically enqueue a `MediaPipelineJob` (organize + targeted STRM) and
+/// remove the finished entry (Audit 7.11).
+pub(crate) async fn poll_manual_offline_tracker(state: &AppState) -> usize {
+    let st = state.clone();
+    poll_manual_offline_tracker_with_checker(state, move |entry| {
+        let st_inner = st.clone();
+        async move {
+            let poller = ServerOfflinePoller { state: st_inner };
+            poller
+                .check_cloud_offline(&entry.account_name, &entry.info_hash, &entry.save_path)
+                .await
+        }
+    })
+    .await
+}
+
+pub(crate) async fn poll_manual_offline_tracker_with_checker<F, Fut>(
+    state: &AppState,
+    checker: F,
+) -> usize
+where
+    F: Fn(ManualOfflineTrackEntry) -> Fut,
+    Fut: Future<Output = Result<OfflineTaskStatus>>,
+{
+    if state.manual_offline_tracker.is_empty() {
+        return 0;
+    }
+
+    let snapshot: Vec<(String, ManualOfflineTrackEntry)> = state
+        .manual_offline_tracker
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+    let cfg = state.config_snapshot();
+    let now_unix = Utc::now().timestamp();
+    let mut enqueued = 0usize;
+
+    for (key, entry) in snapshot {
+        if entry.added_at > 0 && now_unix.saturating_sub(entry.added_at) > MANUAL_OFFLINE_TIMEOUT_SECS {
+            state.manual_offline_tracker.remove(&key);
+            continue;
+        }
+
+        let status = match checker(entry.clone()).await {
+            Ok(st) => st,
+            Err(e) => {
+                debug!(
+                    key = %key,
+                    info_hash = %entry.info_hash,
+                    error = %e,
+                    "manual_offline_tracker check failed; will retry"
+                );
+                continue;
+            }
+        };
+
+        match status.state {
+            OfflineTaskState::Completed => {
+                state.manual_offline_tracker.remove(&key);
+
+                let hint_val: Value = serde_json::from_str(entry.hint_json.trim())
+                    .unwrap_or_else(|_| json!({}));
+                let hint_str = |keys: &[&str]| -> String {
+                    for k in keys {
+                        if let Some(s) = hint_val.get(*k).and_then(Value::as_str) {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                return t.to_owned();
+                            }
+                        }
+                    }
+                    String::new()
+                };
+                let hint_i64 = |keys: &[&str]| -> i64 {
+                    for k in keys {
+                        if let Some(n) = hint_val.get(*k).and_then(Value::as_i64) {
+                            return n;
+                        }
+                    }
+                    0
+                };
+
+                let media_type = normalized_media_type(&hint_str(&["media_type", "type"])).to_owned();
+                let tmdb_id = hint_i64(&["tmdb_id"]);
+                let is_locked = tmdb_id > 0 && (media_type == "movie" || media_type == "tv");
+                let canonical_title = {
+                    let t = hint_str(&["canonical_title", "title", "name"]);
+                    if !t.is_empty() {
+                        t
+                    } else if !status.item_name.trim().is_empty() {
+                        status.item_name.trim().to_owned()
+                    } else {
+                        entry.info_hash.clone()
+                    }
+                };
+                let original_title = {
+                    let t = hint_str(&["original_title"]);
+                    if !t.is_empty() {
+                        t
+                    } else {
+                        canonical_title.clone()
+                    }
+                };
+                let media_year = hint_i64(&["year", "media_year"]);
+                let season_number = {
+                    let s = hint_i64(&["season_number", "season"]);
+                    (s > 0).then_some(s)
+                };
+                let subscription_id = hint_i64(&["subscription_id"]);
+                let media_request_id = hint_i64(&["media_request_id"]);
+                let overwrite_existing = hint_val
+                    .get("overwrite_existing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let origin = {
+                    let o = hint_str(&["origin"]);
+                    if !o.is_empty() { o } else { "external_api".to_owned() }
+                };
+
+                let save_path = if !entry.save_path.trim().is_empty() {
+                    normalize_cloud_path(&entry.save_path)
+                } else {
+                    let sp = cfg.organizer.share_transfer.save_path.trim();
+                    if sp.is_empty() {
+                        DEFAULT_TRANSFER_INBOX_DIR.to_owned()
+                    } else {
+                        normalize_cloud_path(sp)
+                    }
+                };
+
+                let organizer_task_index: i64 =
+                    if let Some(idx) = hint_val.get("organizer_task_index").and_then(Value::as_i64)
+                    {
+                        idx
+                    } else {
+                        cfg.organizer
+                            .tasks
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| {
+                                t.enabled
+                                    && !t.task_type.trim().eq_ignore_ascii_case("local")
+                                    && !t.source_path.trim().is_empty()
+                                    && path_under_cloud_root(&save_path, &t.source_path)
+                            })
+                            .map(|(i, _)| i as i64)
+                            .or_else(|| {
+                                cfg.organizer
+                                    .tasks
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, t)| {
+                                        t.enabled
+                                            && !t.task_type.trim().eq_ignore_ascii_case("local")
+                                    })
+                                    .map(|(i, _)| i as i64)
+                            })
+                            .unwrap_or(0)
+                    };
+
+                let strm_task_indexes_json = if entry.strm_task_index >= 0 {
+                    format!("[{}]", entry.strm_task_index)
+                } else if let Some(arr) = hint_val.get("strm_task_indexes").and_then(Value::as_array)
+                {
+                    serde_json::to_string(arr).unwrap_or_else(|_| "[-1]".into())
+                } else {
+                    "[-1]".to_owned()
+                };
+
+                let top_level_json = if !status.item_name.trim().is_empty() {
+                    serde_json::to_string(&[status.item_name.trim()])
+                        .unwrap_or_else(|_| "[]".into())
+                } else {
+                    "[]".to_owned()
+                };
+                let snap = ShareTransferSnapshotRow {
+                    share_code: format!("manual_offline:{}", entry.info_hash),
+                    save_path: save_path.clone(),
+                    task_index: organizer_task_index.max(0),
+                    top_level_json,
+                    files_json: "[]".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                };
+                let snapshot_id = state
+                    .store
+                    .create_share_transfer_snapshot(&snap)
+                    .await
+                    .unwrap_or(0);
+
+                let auto_organize = entry.auto_organize;
+                let job = MediaPipelineJobRow {
+                    id: 0,
+                    correlation_id: format!("manual-offline-{}", entry.info_hash),
+                    identity_mode: if is_locked { "locked" } else { "infer" }.into(),
+                    origin,
+                    subscription_id,
+                    media_request_id,
+                    media_type,
+                    tmdb_id,
+                    canonical_title: canonical_title.clone(),
+                    original_title,
+                    media_year,
+                    season_number,
+                    start_episode_number: 0,
+                    total_episode_count: 1,
+                    organizer_task_index,
+                    strm_task_indexes_json,
+                    auto_organize,
+                    auto_generate_strm: true,
+                    overwrite_existing,
+                    snapshot_id,
+                    stage: if auto_organize { "organize" } else { "strm" }.into(),
+                    status: "pending".into(),
+                    error_code: String::new(),
+                    error_message: String::new(),
+                    attempts: 0,
+                    last_attempt_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                };
+                match state.store.create_media_pipeline_job(&job).await {
+                    Ok(job_id) => {
+                        enqueued += 1;
+                        state.emit_system_log(
+                            "info",
+                            "organizer",
+                            format!(
+                                "手动 115 离线任务「{}」已完成，自动入队媒体流水线 #{}",
+                                canonical_title, job_id
+                            ),
+                            Some(json!({
+                                "info_hash": entry.info_hash,
+                                "pipeline_job_id": job_id,
+                                "snapshot_id": snapshot_id,
+                                "save_path": save_path,
+                            })),
+                        );
+                        state.emit_topic_event(
+                            "dashboard",
+                            json!({
+                                "manual_offline_completed": entry.info_hash,
+                                "pipeline_job_id": job_id,
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            info_hash = %entry.info_hash,
+                            error = %e,
+                            "failed to enqueue MediaPipelineJob for completed manual offline task"
+                        );
+                    }
+                }
+            }
+            OfflineTaskState::Failed => {
+                state.manual_offline_tracker.remove(&key);
+                state.emit_system_log(
+                    "error",
+                    "organizer",
+                    format!(
+                        "手动 115 离线任务（{}）失败：{}",
+                        entry.info_hash,
+                        if status.message.trim().is_empty() {
+                            "offline failed"
+                        } else {
+                            status.message.trim()
+                        }
+                    ),
+                    None,
+                );
+            }
+            OfflineTaskState::Running => {}
+        }
+    }
+
+    enqueued
+}
+
 async fn run_subscription_and_delivery_loop(
     state: AppState,
     mut cancel_rx: watch::Receiver<bool>,
     registry: SchedulerJobRegistry,
 ) {
     let mut last_sub_sweep = Instant::now();
+    let mut last_feed_poll = Instant::now();
     let mut last_share_watch = Instant::now();
     let mut dl_tracker = DownloaderCompletionTracker::new();
     let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -5263,6 +7535,12 @@ async fn run_subscription_and_delivery_loop(
                 // 1. Post-delivery 4-step closed loop
                 run_post_delivery_cycle(&state).await;
 
+                // 1b. Manual 115 offline completion watcher -> MediaPipelineJob (Audit 7.11)
+                let manual_enqueued = poll_manual_offline_tracker(&state).await;
+                if manual_enqueued > 0 {
+                    debug!(manual_enqueued, "enqueued MediaPipelineJobs from completed manual offline tasks");
+                }
+
                 // 2. Standalone / Hexgate-tagged completed download auto-organize monitor
                 let standalone =
                     poll_standalone_completed_downloads_with_tracker(&state, &mut dl_tracker).await;
@@ -5270,12 +7548,13 @@ async fn run_subscription_and_delivery_loop(
                     debug!(standalone, "handed off completed standalone downloads to pipeline");
                 }
 
-                let (sub_enabled, sched_enabled, sweep_mins, share_watch_mins) = {
+                let (sub_enabled, sched_enabled, sweep_mins, feed_poll_mins, share_watch_mins) = {
                     let cfg = state.config.read();
                     (
                         cfg.subscription.enabled,
                         cfg.subscription.effective_scheduler_enabled(),
                         cfg.subscription.check_interval_minutes.max(1),
+                        cfg.subscription.effective_feed_poll_interval_minutes().max(1),
                         if cfg.subscription.share_watch_interval_minutes > 0 {
                             cfg.subscription.share_watch_interval_minutes
                         } else {
@@ -5288,13 +7567,26 @@ async fn run_subscription_and_delivery_loop(
                     continue;
                 }
 
-                // 3. Pinned share watcher sweep
+                // 3. Demand-gated passive source feed poller (TG/Anime/PanSou/Dian115) (Audit 9.5)
+                if last_feed_poll.elapsed() >= Duration::from_secs(feed_poll_mins * 60) {
+                    last_feed_poll = Instant::now();
+                    let _guard = registry.begin("source_feed_poll");
+                    let feed_sum = run_poll_all_source_feeds(&state).await;
+                    if feed_sum.dispatched > 0 {
+                        debug!(
+                            dispatched = feed_sum.dispatched,
+                            "periodic PollAllSourceFeeds dispatched candidates"
+                        );
+                    }
+                }
+
+                // 4. Pinned share watcher sweep
                 if last_share_watch.elapsed() >= Duration::from_secs(share_watch_mins * 60) {
                     last_share_watch = Instant::now();
                     run_pinned_share_watch_sweep(&state).await;
                 }
 
-                // 4. Periodic active subscription search & dispatch sweep
+                // 5. Periodic active subscription search & dispatch sweep
                 if last_sub_sweep.elapsed() >= Duration::from_secs(sweep_mins * 60) {
                     last_sub_sweep = Instant::now();
                     let _guard = registry.begin("subscription_sweep");
@@ -5764,6 +8056,215 @@ async fn lookup_cached_pickcode_for_deletion(
         .filter(|s| !s.trim().is_empty())
 }
 
+/// Drain due rows from `segment_backfill_queue`, resolving missing episode external IDs via
+/// `MediaSegmentsService::resolve_episode_external_ids` (including parent Series `ProviderIds`
+/// lookup!), fetching IntroDB/TODB segments respecting circuit-breaker cooldowns, and updating
+/// queue status cleanly (Audit 5.9 & 6.14).
+pub(crate) async fn run_segment_backfill_pass(
+    state: &AppState,
+    max_jobs: usize,
+) -> Result<Vec<BackfillRunOutcome>> {
+    let (emby_cfg, seg_cfg, proxy) = {
+        let cfg = state.config.read();
+        let p = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
+        (cfg.emby.clone(), cfg.emby.media_segments.clone(), p)
+    };
+    if !seg_cfg.enabled {
+        return Ok(Vec::new());
+    }
+
+    // Keep MediaSegmentsService synced with current Emby & segment configs (preserving circuits/cache).
+    let cur_emby = state.services.segments.emby_config();
+    if cur_emby.as_ref().is_none_or(|c| {
+        c.url.trim() != emby_cfg.url.trim() || c.api_key.trim() != emby_cfg.api_key.trim()
+    }) {
+        state.services.segments.update_emby_config(emby_cfg.clone());
+    }
+    let cur_seg = state.services.segments.config();
+    if cur_seg.enabled != seg_cfg.enabled
+        || cur_seg.introdb_enabled != seg_cfg.introdb_enabled
+        || cur_seg.introdb_base_url != seg_cfg.introdb_base_url
+        || cur_seg.is_todb_enabled() != seg_cfg.is_todb_enabled()
+        || cur_seg.theintrodb_base_url != seg_cfg.theintrodb_base_url
+        || cur_seg.todb_enabled != seg_cfg.todb_enabled
+        || cur_seg.todb_api_key != seg_cfg.todb_api_key
+    {
+        state
+            .services
+            .segments
+            .update_config(seg_cfg.clone(), proxy.as_deref());
+    }
+
+    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
+    let mut outcomes = Vec::new();
+
+    for _ in 0..max_jobs.max(1) {
+        let Some(job) = state.store.claim_next_segment_backfill().await? else {
+            break;
+        };
+
+        let parsed_tvdb = job
+            .series_key
+            .trim()
+            .strip_prefix("tvdb:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let mut meta = SegmentItemMeta {
+            item_id: job.item_id.clone(),
+            item_type: "Episode".into(),
+            series_id: job.series_id.clone(),
+            series_key: job.series_key.clone(),
+            series_name: job.series_name.clone(),
+            episode_name: job.episode_name.clone(),
+            imdb_id: job.imdb_id.clone(),
+            tmdb_id: job.tmdb_id,
+            tvdb_id: parsed_tvdb,
+            season_number: job.season_number,
+            episode_number: job.episode_number,
+            run_time_ms: 0,
+        };
+
+        let is_manual_recheck = job.reason.eq_ignore_ascii_case("manual_recheck");
+        let needs_external_enrichment = is_manual_recheck
+            || !meta.can_fetch_external()
+            || meta.imdb_id.trim().is_empty()
+            || meta.tmdb_id <= 0
+            || meta.season_number <= 0
+            || meta.episode_number <= 0;
+
+        if needs_external_enrichment && let Some(ref emby) = emby_client {
+            let mut ep_detail_opt = emby.get_item_detail(&meta.item_id).await.ok().flatten();
+            if ep_detail_opt.is_none() && !meta.series_id.trim().is_empty() {
+                let mut pids = HashMap::new();
+                if !meta.imdb_id.trim().is_empty() {
+                    pids.insert("Imdb".to_owned(), meta.imdb_id.trim().to_owned());
+                }
+                if meta.tmdb_id > 0 {
+                    pids.insert("Tmdb".to_owned(), meta.tmdb_id.to_string());
+                }
+                if meta.tvdb_id > 0 {
+                    pids.insert("Tvdb".to_owned(), meta.tvdb_id.to_string());
+                }
+                ep_detail_opt = Some(EmbyItemDetail {
+                    id: meta.item_id.clone(),
+                    name: meta.episode_name.clone(),
+                    item_type: "Episode".into(),
+                    series_id: meta.series_id.clone(),
+                    series_name: meta.series_name.clone(),
+                    parent_index_number: meta.season_number,
+                    index_number: meta.episode_number,
+                    provider_ids: pids,
+                    ..Default::default()
+                });
+            }
+
+            if let Some(mut ep_detail) = ep_detail_opt {
+                if ep_detail.series_id.trim().is_empty() && !meta.series_id.trim().is_empty() {
+                    ep_detail.series_id = meta.series_id.clone();
+                }
+                if meta.series_id.is_empty() && !ep_detail.series_id.is_empty() {
+                    meta.series_id = ep_detail.series_id.clone();
+                }
+                if meta.series_name.is_empty() && !ep_detail.series_name.is_empty() {
+                    meta.series_name = ep_detail.series_name.clone();
+                }
+                if meta.episode_name.is_empty() && !ep_detail.name.is_empty() {
+                    meta.episode_name = ep_detail.name.clone();
+                }
+                if (is_manual_recheck || meta.season_number <= 0)
+                    && ep_detail.parent_index_number > 0
+                {
+                    meta.season_number = ep_detail.parent_index_number;
+                }
+                if (is_manual_recheck || meta.episode_number <= 0) && ep_detail.index_number > 0 {
+                    meta.episode_number = ep_detail.index_number;
+                }
+                if ep_detail.run_time_ticks > 0 {
+                    meta.run_time_ms = ep_detail.run_time_ticks / 10_000;
+                }
+
+                // Resolve episode + parent Series ProviderIds via MediaSegmentsService::resolve_episode_external_ids!
+                if let Ok(resolved_ids) = state
+                    .services
+                    .segments
+                    .resolve_episode_external_ids(&ep_detail)
+                    .await
+                {
+                    if (is_manual_recheck || meta.imdb_id.trim().is_empty())
+                        && !resolved_ids.imdb_id.is_empty()
+                    {
+                        meta.imdb_id = resolved_ids.imdb_id;
+                    }
+                    if (is_manual_recheck || meta.tmdb_id <= 0) && resolved_ids.tmdb_id > 0 {
+                        meta.tmdb_id = resolved_ids.tmdb_id;
+                    }
+                    if (is_manual_recheck || meta.tvdb_id <= 0) && resolved_ids.tvdb_id > 0 {
+                        meta.tvdb_id = resolved_ids.tvdb_id;
+                    }
+                    meta.series_key = meta.canonical_series_key();
+                }
+            }
+        }
+
+        if !meta.can_fetch_external() {
+            state
+                .store
+                .complete_segment_backfill(&job.item_id, "done", "insufficient external ids", None)
+                .await?;
+            outcomes.push(BackfillRunOutcome {
+                item_id: job.item_id,
+                status: "done".into(),
+                saved_segments: 0,
+                wrote_missing: false,
+                error: "insufficient external ids".into(),
+            });
+            continue;
+        }
+
+        let res = state.services.segments.fetch_episode_segments(&meta).await;
+        let (saved, wrote_missing) = state
+            .services
+            .segments
+            .persist_fetch_result(&meta, &res)
+            .await?;
+
+        if saved || wrote_missing {
+            state
+                .store
+                .complete_segment_backfill(&job.item_id, "done", "", None)
+                .await?;
+            outcomes.push(BackfillRunOutcome {
+                item_id: job.item_id,
+                status: "done".into(),
+                saved_segments: res.segments.len(),
+                wrote_missing,
+                error: String::new(),
+            });
+            continue;
+        }
+
+        let err_msg = res
+            .transient_error
+            .unwrap_or_else(|| "all segment sources skipped (circuit open)".into());
+        let backoff_secs = (120i64 * job.attempts.max(1) * job.attempts.max(1)).min(6 * 3600);
+        let next_retry = (Utc::now() + ChronoDuration::seconds(backoff_secs)).to_rfc3339();
+        let next_status = if job.attempts >= 5 { "failed" } else { "pending" };
+        state
+            .store
+            .complete_segment_backfill(&job.item_id, next_status, &err_msg, Some(&next_retry))
+            .await?;
+        outcomes.push(BackfillRunOutcome {
+            item_id: job.item_id,
+            status: next_status.into(),
+            saved_segments: 0,
+            wrote_missing: false,
+            error: err_msg,
+        });
+    }
+
+    Ok(outcomes)
+}
+
 async fn run_emby_and_maintenance_loop(
     state: AppState,
     mut cancel_rx: watch::Receiver<bool>,
@@ -5792,6 +8293,7 @@ async fn run_emby_and_maintenance_loop(
     let mut last_segment_drain = Instant::now();
     let mut last_disabled_persist = Instant::now();
     let mut last_guest_vip_sync: Option<Instant> = None;
+    let mut last_guest_cleanup = Instant::now();
     let mut last_session_gc = Instant::now();
     let mut last_coplay_gc = Instant::now();
     let mut last_purge = Instant::now();
@@ -5807,16 +8309,28 @@ async fn run_emby_and_maintenance_loop(
             _ = tick_fast.tick() => {
                 // 1. Emby Monitor live session poll (`EmbyMonitorService::poll_sessions_once` uses
                 //    `format_episode_display_title`, `record_playback_all`, and rich session snapshots)
-                let (emby_enabled, poll_secs, emby_configured, segments_enabled, hexpool_enabled) = {
+                let (
+                    emby_enabled,
+                    poll_secs,
+                    emby_configured,
+                    segments_enabled,
+                    guest_cleanup_enabled,
+                    hexpool_enabled,
+                    hexpool_interval_secs,
+                ) = {
                     let cfg = state.config.read();
                     (
                         cfg.emby_monitor.enabled,
                         cfg.emby_monitor.poll_interval_seconds.max(10),
                         !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty(),
                         cfg.emby.media_segments.enabled,
+                        any_guest_cleanup_enabled(&cfg),
                         cfg.hexpool.enabled
-                            && !cfg.hexpool.pool_url.trim().is_empty()
-                            && !cfg.hexpool.node_token.trim().is_empty(),
+                            && (cfg.hexpool.auto_sync
+                                || cfg.hexpool.publish_enabled
+                                || (!cfg.hexpool.pool_url.trim().is_empty()
+                                    && !cfg.hexpool.node_token.trim().is_empty())),
+                        cfg.hexpool.effective_auto_sync_interval_min() * 60,
                     )
                 };
                 if emby_enabled
@@ -5886,10 +8400,11 @@ async fn run_emby_and_maintenance_loop(
                     }
                 }
 
-                // 4. MediaSegmentBackfillWorker periodic drain (every 30s)
-                if segments_enabled && last_segment_drain.elapsed() >= Duration::from_secs(30) {
+                // 4. MediaSegments Backfill Queue Consumer (every 60s, resolving parent Series ProviderIds)
+                if segments_enabled && last_segment_drain.elapsed() >= Duration::from_secs(60) {
                     last_segment_drain = Instant::now();
-                    match segment_worker.drain_once(5).await {
+                    let _guard = registry.begin("segment_backfill");
+                    match run_segment_backfill_pass(&state, 5).await {
                         Ok(outcomes) if !outcomes.is_empty() => {
                             let saved: usize = outcomes.iter().map(|o| o.saved_segments).sum();
                             if saved > 0 {
@@ -5904,7 +8419,7 @@ async fn run_emby_and_maintenance_loop(
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            debug!(error = %e, "MediaSegmentBackfillWorker::drain_once failed");
+                            debug!(error = %e, "run_segment_backfill_pass failed");
                         }
                     }
                 }
@@ -5927,6 +8442,13 @@ async fn run_emby_and_maintenance_loop(
                     }
                 }
 
+                // 5b. 115 Guest Space Watermark Cleanup every 5 minutes (local ledger first, Audit 3.9)
+                if guest_cleanup_enabled && last_guest_cleanup.elapsed() >= Duration::from_secs(300) {
+                    last_guest_cleanup = Instant::now();
+                    let _guard = registry.begin("guest_cleanup");
+                    let _ = run_guest_watermark_cleanup(&state, false).await;
+                }
+
                 // 6. Expired CoPlay copies cleanup (every 5 minutes)
                 if last_coplay_gc.elapsed() >= Duration::from_secs(300) {
                     last_coplay_gc = Instant::now();
@@ -5945,8 +8467,10 @@ async fn run_emby_and_maintenance_loop(
                     }
                 }
 
-                // 8. Periodic HexPool published index sync (every 30 minutes when enabled)
-                if hexpool_enabled && last_hexpool_sync.elapsed() >= Duration::from_secs(1800) {
+                // 8. Periodic HexPool scan & published index sync (honoring effective_auto_sync_interval_min)
+                if hexpool_enabled
+                    && last_hexpool_sync.elapsed() >= Duration::from_secs(hexpool_interval_secs)
+                {
                     last_hexpool_sync = Instant::now();
                     let _guard = registry.begin("hexpool_sync");
                     if let Err(e) = run_hexpool_sync_once(&state).await {
@@ -6548,10 +9072,32 @@ mod tests {
                             break;
                         }
                     }
-                    cap_inner
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    let raw_req = String::from_utf8_lossy(&buf).into_owned();
+                    let first_line = raw_req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET ")
+                        && first_line.contains("/Library/VirtualFolders")
+                    {
+                        let body = r#"[{"Path":"/container/strm","Locations":["/container/strm"]}]"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first_line.starts_with("GET ")
+                        && first_line.contains("/Library/MediaFolders")
+                    {
+                        let body =
+                            r#"{"Items":[{"Path":"/container/strm","Locations":["/container/strm"]}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    cap_inner.lock().unwrap().push(raw_req);
                     let _ = sock
                         .write_all(
                             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -6898,8 +9444,11 @@ mod tests {
             "115_signin",
             "guest_cleanup",
             "emby_shadow_sync",
+            "segment_backfill",
             "subscription_sweep",
+            "source_feed_poll",
             "pt_keepalive",
+            "pt_rss_autofill",
             "cookie_sync",
             "delayed_deletions",
             "hexpool_sync",
@@ -7339,6 +9888,928 @@ mod tests {
         assert_eq!(
             poll_standalone_completed_downloads_with_tracker(&state, &mut tracker).await,
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_scheduler_cron_matching_startup_catchup_and_live_dian115_persistence() {
+        // Spawn a mock Dian115 portal server handling browser-challenge, browser-session, and signin
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let signin_calls = Arc::new(AtomicUsize::new(0));
+        let signin_srv = signin_calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let sc = signin_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut expected: Option<usize> = None;
+                    while let Ok(n) = sock.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if expected.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected = Some(pos + 4 + cl);
+                        }
+                        if expected.is_some_and(|t| buf.len() >= t) {
+                            break;
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&buf);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (body, extra) = if path.contains("/browser-challenge") {
+                        (json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 }).to_string(), "")
+                    } else if path.contains("/browser-session") {
+                        (
+                            json!({ "code": "ok", "server_time_ms": Utc::now().timestamp_millis(), "ttl": 600 })
+                                .to_string(),
+                            "Set-Cookie: __Host-portal_browser=bs-1; Path=/\r\n",
+                        )
+                    } else if path.contains("/signin") || path.contains("/check-in") || path.contains("/checkin") {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                        (
+                            json!({
+                                "code": "ok",
+                                "message": "签到成功",
+                                "points_delta": 10,
+                                "points_balance": 120,
+                                "consecutive_signin": 5,
+                                "already_signed": false
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else {
+                        (json!({ "code": "ok" }).to_string(), "")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            let mut dian_inst = PluginInstanceConfig {
+                id: "dian-main".into(),
+                name: "颠影主号".into(),
+                plugin_type: "dian115".into(),
+                base_url: format!("http://{addr}"),
+                token: "portal-tok-xyz".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            dian_inst.extra.insert(
+                "auto_signin".into(),
+                serde_yaml_ng::Value::Bool(true),
+            );
+            dian_inst.extra.insert(
+                "signin_mode".into(),
+                serde_yaml_ng::Value::String("lucky".into()),
+            );
+            cfg.plugins.instances.push(dian_inst);
+        }
+
+        // 1. Collect built-in dian115 daily_signin spec ("5 8 * * *") and verify Cron matching
+        let specs = collect_plugin_scheduled_jobs(&state.config_snapshot());
+        let daily = specs
+            .iter()
+            .find(|s| s.job_id == "plugin:dian115:daily_signin")
+            .expect("dian115 daily_signin spec must be collected");
+        assert_eq!(daily.cron, "5 8 * * *");
+        let sched = CronSchedule::parse(&daily.cron).unwrap();
+        let mut cron_tracker = CronFireTracker::new();
+        let sh = shanghai_offset();
+        let t_0805 = sh.with_ymd_and_hms(2026, 6, 15, 8, 5, 12).unwrap();
+        let t_0804 = sh.with_ymd_and_hms(2026, 6, 15, 8, 4, 59).unwrap();
+        assert!(!cron_tracker.should_fire(&daily.job_id, &sched, &t_0804));
+        assert!(cron_tracker.should_fire(&daily.job_id, &sched, &t_0805));
+        assert!(!cron_tracker.should_fire(&daily.job_id, &sched, &t_0805));
+
+        // 2. Startup catch-up window logic: 07:59 / 08:04 -> false; 09:30 -> true
+        let t_0759_utc = sh.with_ymd_and_hms(2026, 6, 15, 7, 59, 0).unwrap().with_timezone(&Utc);
+        let t_0804_utc = sh.with_ymd_and_hms(2026, 6, 15, 8, 4, 0).unwrap().with_timezone(&Utc);
+        let t_0930_utc = sh.with_ymd_and_hms(2026, 6, 15, 9, 30, 0).unwrap().with_timezone(&Utc);
+        assert!(!should_run_plugin_startup_catchup(daily, None, t_0759_utc));
+        assert!(!should_run_plugin_startup_catchup(daily, None, t_0804_utc));
+        assert!(should_run_plugin_startup_catchup(daily, None, t_0930_utc));
+
+        // 3. Execute startup catch-up with mock executor -> persists to plugin_scheduler_state & skips repeat!
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let ec1 = exec_calls.clone();
+        let ran1 = run_plugin_scheduled_startup_catchup_with_executor(
+            &state,
+            t_0930_utc,
+            None,
+            move |_pid, _inst, action, params| {
+                let c = ec1.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(action, "checkin");
+                    assert_eq!(params["mode"], "lucky");
+                    Ok(SourceActionResponse {
+                        ok: true,
+                        message: "补签成功 +10".into(),
+                        data: json!({ "points_delta": 10 }),
+                    })
+                }
+            },
+        )
+        .await;
+        assert_eq!(ran1, 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+        // Verify persisted internal state JSON
+        let raw_state = state
+            .store
+            .get_internal_state_json(STATE_KEY_PLUGIN_SCHEDULER)
+            .await
+            .unwrap()
+            .expect("plugin_scheduler_state must be persisted");
+        let parsed: PluginSchedulerPersistedState = serde_json::from_str(&raw_state).unwrap();
+        let job_st = parsed
+            .jobs
+            .get("plugin:dian115:daily_signin")
+            .expect("job state must be persisted");
+        assert!(job_st.last_ok);
+        assert_eq!(job_st.last_run_date, "2026-06-15");
+        assert_eq!(job_st.last_trigger, "startup_catchup");
+
+        // Second catch-up same day must skip cleanly!
+        let ec2 = exec_calls.clone();
+        let ran2 = run_plugin_scheduled_startup_catchup_with_executor(
+            &state,
+            t_0930_utc,
+            None,
+            move |_pid, _inst, _action, _params| {
+                let c = ec2.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(SourceActionResponse::default())
+                }
+            },
+        )
+        .await;
+        assert_eq!(ran2, 0);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Verify ServerSchedulerBridge exposes and manually triggers live Dian115Source::execute_action!
+        let handle = spawn_scheduler(state.clone());
+        let bridge = state.scheduler_bridge().unwrap();
+        let listed = bridge.list_jobs();
+        assert!(listed.iter().any(|j| j["id"] == "plugin:dian115:daily_signin"));
+        let trig = bridge
+            .trigger_job("plugin:dian115:daily_signin")
+            .await
+            .unwrap();
+        assert_eq!(trig["ok"], true);
+        assert!(signin_calls.load(Ordering::SeqCst) >= 1);
+        assert!(handle.shutdown_with_timeout(Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn pt_keepalive_persists_status_and_pt_rss_autofill_fetches_and_deduplicates() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_url_srv = base_url.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let base_inner = base_url_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body) = if path.contains("torrentrss.php") {
+                        (
+                            "application/rss+xml; charset=utf-8",
+                            format!(
+                                r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>MockPT</title>
+    <item>
+      <title>Severance.S02E01.2160p.WEB-DL.H265[人生切割术]</title>
+      <guid>{base_inner}/details.php?id=88001</guid>
+      <link>{base_inner}/details.php?id=88001</link>
+      <enclosure url="{base_inner}/download.php?id=88001&amp;passkey=secretpass1234567890" length="4294967296" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="42" />
+      <torznab:attr name="downloadvolumefactor" value="0" />
+    </item>
+  </channel>
+</rss>"#
+                            ),
+                        )
+                    } else if path.contains("attendance.php") {
+                        (
+                            "text/html; charset=utf-8",
+                            "<html><body>签到成功，这是您的第 3 次签到，本次签到获得 20 魔力值</body></html>"
+                                .to_owned(),
+                        )
+                    } else {
+                        (
+                            "text/html; charset=utf-8",
+                            "<html><body>欢迎回来, tester | <a href=\"logout.php\">退出</a> | 魔力值: 999</body></html>"
+                                .to_owned(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.subscription.enabled = false;
+            let mut pt_live = PluginInstanceConfig {
+                id: "pt-live".into(),
+                name: "MockNexusPT".into(),
+                plugin_type: "pt".into(),
+                base_url: base_url.clone(),
+                token: "c_secure_uid=123; c_secure_pass=abc".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            pt_live.extra.insert(
+                "site_id".into(),
+                serde_yaml_ng::Value::String("hdsky".into()),
+            );
+            pt_live.extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            pt_live.extra.insert(
+                "auto_checkin".into(),
+                serde_yaml_ng::Value::Bool(false),
+            );
+            pt_live.extra.insert(
+                "rss_url".into(),
+                serde_yaml_ng::Value::String(format!(
+                    "{base_url}/torrentrss.php?passkey=secretpass1234567890"
+                )),
+            );
+
+            let mut pt_mteam = PluginInstanceConfig {
+                id: "pt-mteam".into(),
+                name: "M-Team".into(),
+                plugin_type: "pt".into(),
+                base_url: "https://api.m-team.cc".into(),
+                token: "api-key-only".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            pt_mteam.extra.insert(
+                "site_id".into(),
+                serde_yaml_ng::Value::String("mteam".into()),
+            );
+            pt_mteam.extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("mteam_api".into()),
+            );
+            pt_mteam.extra.insert(
+                "auto_checkin".into(),
+                serde_yaml_ng::Value::Bool(true),
+            );
+
+            cfg.plugins.instances.push(pt_live);
+            cfg.plugins.instances.push(pt_mteam);
+        }
+
+        // 1. PT Keepalive acquires state.pt_keepalive_lock, skips manual_only M-Team, persists pt_keepalive_status!
+        let (ka_runs, ck_runs) = run_pt_keepalive_sweep(&state).await;
+        assert_eq!(ka_runs, 1);
+        assert_eq!(ck_runs, 0);
+
+        let raw_ka = state
+            .store
+            .get_internal_state_json(STATE_KEY_PT_KEEPALIVE)
+            .await
+            .unwrap()
+            .expect("pt_keepalive_status must be persisted");
+        let ka_json: Value = serde_json::from_str(&raw_ka).unwrap();
+        assert_eq!(ka_json["summary"]["total"], 2);
+        assert_eq!(ka_json["summary"]["manual_only"], 1);
+        assert!(ka_json["last_run_at"].is_string());
+        assert_eq!(ka_json["items"].as_array().unwrap().len(), 2);
+
+        // 2. PT RSS Autofill fetches & parses via fetch_pt_rss_feed, persists pt_rss_autofill_state, deduplicates!
+        let rss1 = run_pt_rss_autofill_pass(&state).await.unwrap();
+        assert_eq!(rss1["ok"], true);
+        assert_eq!(rss1["fetched_items"], 1);
+        assert_eq!(rss1["new_items"], 1);
+
+        let raw_rss = state
+            .store
+            .get_internal_state_json(STATE_KEY_PT_RSS_AUTOFILL)
+            .await
+            .unwrap()
+            .expect("pt_rss_autofill_state must be persisted");
+        let rss_state: Value = serde_json::from_str(&raw_rss).unwrap();
+        assert_eq!(rss_state["sites"]["pt-live"]["new_items"], 1);
+        assert!(
+            !rss_state["sites"]["pt-live"]["effective_rss_url"]
+                .as_str()
+                .unwrap_or("")
+                .contains("secretpass1234567890"),
+            "passkey must be redacted in persisted rss url"
+        );
+
+        let rss2 = run_pt_rss_autofill_pass(&state).await.unwrap();
+        assert_eq!(rss2["fetched_items"], 1);
+        assert_eq!(rss2["new_items"], 0, "second pass must deduplicate seen GUIDs");
+    }
+
+    #[tokio::test]
+    async fn post_strm_hexpool_incremental_ingest_and_guest_cleanup_ledger_zero_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. Post-STRM HexPool incremental ingest & removal hook
+        {
+            let mut cfg = state.config.write();
+            cfg.hexpool.enabled = true;
+            cfg.hexpool.auto_sync = true;
+            cfg.hexpool.min_file_size_mb = 50;
+            cfg.hexpool.exclude_samples = true;
+        }
+        let sha1_valid = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let add_report = StrmRunReport {
+            task_name: "Movies".into(),
+            strm_written: 1,
+            added_entries: vec![hexgate_strm::StrmGeneratedEntry {
+                strm_path: "/strm/Movies/Dune.2021.2160p.strm".into(),
+                remote_path: "/Movies/Dune.2021.2160p.mkv".into(),
+                pick_code: "pc_dune_4k".into(),
+                file_id: "fid_dune".into(),
+                file_name: "Dune.2021.2160p.mkv".into(),
+                file_size: 80 * 1024 * 1024, // 80 MiB >= 50 MiB
+                sha1: sha1_valid.into(),
+                driver_name: "115".into(),
+                media_type: "movie".into(),
+            }],
+            ..Default::default()
+        };
+        let ingest_rep = sync_hexpool_from_strm_reports(&state, &[add_report])
+            .await
+            .expect("auto_sync enabled must ingest STRM additions");
+        assert_eq!(ingest_rep.upserted, 1);
+        assert_eq!(
+            state
+                .services
+                .hexpool
+                .browse_published("", 100)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Removing the path prunes it from HexPool published index
+        let del_report = StrmRunReport {
+            task_name: "Movies".into(),
+            orphans_deleted: 1,
+            removed_paths: vec!["/Movies/Dune.2021.2160p.mkv".into()],
+            ..Default::default()
+        };
+        let prune_rep = sync_hexpool_from_strm_reports(&state, &[del_report])
+            .await
+            .expect("auto_sync enabled must prune removed STRM paths");
+        assert_eq!(prune_rep.stale_pruned, 1);
+        assert!(
+            state
+                .services
+                .hexpool
+                .browse_published("", 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Periodic run_hexpool_sync_once scans driver roots via scan_and_sync_driver
+        let mock_driver = Arc::new(InMemoryCloudDriver::new(vec![VfsFile {
+            id: "f_scan1".into(),
+            parent_id: "d_movies".into(),
+            name: "Arrival.2016.2160p.mkv".into(),
+            path: "/Movies/Arrival.2016.2160p.mkv".into(),
+            size: 120 * 1024 * 1024,
+            is_dir: false,
+            pick_code: "pc_arr_4k".into(),
+            sha1: "AABBCCDDEEFF00112233445566778899AABBCCDD".into(),
+            ..Default::default()
+        }]));
+        state.drivers.register("115", mock_driver);
+        state.config.write().strm.tasks.push(StrmTaskConfig {
+            name: "Movies".into(),
+            path: "/Movies".into(),
+            storage_name: "115".into(),
+            storage_type: "115".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let sync_res = run_hexpool_sync_once(&state).await.unwrap();
+        assert_eq!(sync_res["upserted"], 1);
+        assert_eq!(sync_res["published"], 1);
+
+        // 2. GuestCleanup ledger zero-listing pass + empty_recycle_bin honoring
+        struct MockGuestOp {
+            space: SpaceInfo,
+            list_calls: AtomicUsize,
+            deleted_ids: Mutex<Vec<String>>,
+            recycle_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl hexgate_p115::GuestCleanupOperator for MockGuestOp {
+            fn account_name(&self) -> &str {
+                "guest-fast"
+            }
+            fn account_key(&self) -> &str {
+                "uid:9001"
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(self.space.clone())
+            }
+            async fn get_dir_by_path(&self, _path: &str) -> Result<VfsFile> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(VfsFile::default())
+            }
+            async fn list_dir_files(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
+                self.deleted_ids.lock().unwrap().extend(file_ids.iter().cloned());
+                Ok(())
+            }
+            async fn clean_recycle_bin(&self, _password: &str) -> Result<()> {
+                self.recycle_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let ledger = hexgate_p115::GuestFileLedger::in_memory();
+        ledger.record(hexgate_p115::GuestFileRecord {
+            driver_name: "uid:9001".into(),
+            parent_path: "/Hexgate秒传缓存".into(),
+            path: "/Hexgate秒传缓存/old1.mkv".into(),
+            file_id: "g_old1".into(),
+            name: "old1.mkv".into(),
+            size: 150,
+            modified_at: 1_700_000_100,
+            updated_at: 1_700_000_100,
+            ..Default::default()
+        });
+        ledger.record(hexgate_p115::GuestFileRecord {
+            driver_name: "uid:9001".into(),
+            parent_path: "/Hexgate秒传缓存".into(),
+            path: "/Hexgate秒传缓存/old2.mkv".into(),
+            file_id: "g_old2".into(),
+            name: "old2.mkv".into(),
+            size: 100,
+            modified_at: 1_700_000_200,
+            updated_at: 1_700_000_200,
+            ..Default::default()
+        });
+
+        let mut cookies_cfg = CookiesConfig {
+            guest_cleanup_enabled: true,
+            guest_cleanup_high_pct: 85,
+            guest_cleanup_low_pct: 70,
+            instant_transfer_dir: "/Hexgate秒传缓存".into(),
+            ..Default::default()
+        };
+        cookies_cfg.extra.insert(
+            "guest_cleanup_empty_recycle_bin".into(),
+            serde_yaml_ng::Value::Bool(true),
+        );
+
+        let op = MockGuestOp {
+            space: SpaceInfo {
+                total_bytes: 1000,
+                used_bytes: 900, // 90% >= 85%, target 70% = 700 -> need 200 bytes
+                free_bytes: 100,
+            },
+            list_calls: AtomicUsize::new(0),
+            deleted_ids: Mutex::new(Vec::new()),
+            recycle_calls: AtomicUsize::new(0),
+        };
+        let rep = run_guest_cleanup_for_operator(&op, &cookies_cfg, Some(&ledger), false)
+            .await
+            .unwrap();
+        assert!(rep.triggered);
+        assert_eq!(rep.deleted_files, 2);
+        assert_eq!(rep.deleted_file_ids, vec!["g_old1", "g_old2"]);
+        assert_eq!(
+            op.list_calls.load(Ordering::SeqCst),
+            0,
+            "ledger-first cleanup must make ZERO 115 folder-list calls"
+        );
+        assert!(rep.recycle_bin_cleaned);
+        assert_eq!(op.recycle_calls.load(Ordering::SeqCst), 1);
+        assert!(ledger.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_offline_tracker_completion_creates_pipeline_job_and_source_feed_demand_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. manual_offline_tracker completion -> MediaPipelineJob creation + entry removal
+        let hash = "deadbeef0123456789abcdef0123456789abcdef";
+        state.manual_offline_tracker.insert(
+            hash.into(),
+            ManualOfflineTrackEntry {
+                info_hash: hash.into(),
+                account_name: "main115".into(),
+                save_dir_id: "d_inbox".into(),
+                save_path: "/Inbox".into(),
+                hint_json: json!({
+                    "tmdb_id": 693134,
+                    "media_type": "movie",
+                    "canonical_title": "Dune: Part Two",
+                    "year": 2024
+                })
+                .to_string(),
+                added_at: Utc::now().timestamp(),
+                auto_organize: true,
+                strm_task_index: 0,
+            },
+        );
+
+        // Poll 1: still running -> 0 jobs created, entry stays tracked
+        let n1 = poll_manual_offline_tracker_with_checker(&state, |_e| async {
+            Ok(OfflineTaskStatus {
+                state: OfflineTaskState::Running,
+                item_name: "Dune.Part.Two.2024.mkv".into(),
+                message: String::new(),
+            })
+        })
+        .await;
+        assert_eq!(n1, 0);
+        assert!(state.manual_offline_tracker.contains_key(hash));
+
+        // Poll 2: completed -> removes entry and enqueues locked MediaPipelineJob!
+        let n2 = poll_manual_offline_tracker_with_checker(&state, |_e| async {
+            Ok(OfflineTaskStatus {
+                state: OfflineTaskState::Completed,
+                item_name: "Dune.Part.Two.2024.mkv".into(),
+                message: String::new(),
+            })
+        })
+        .await;
+        assert_eq!(n2, 1);
+        assert!(!state.manual_offline_tracker.contains_key(hash));
+
+        let (jobs, _) = state
+            .store
+            .query_media_pipeline_jobs(Some("pending"), None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].identity_mode, "locked");
+        assert_eq!(jobs[0].tmdb_id, 693134);
+        assert_eq!(jobs[0].media_type, "movie");
+        assert_eq!(jobs[0].canonical_title, "Dune: Part Two");
+        assert_eq!(jobs[0].stage, "organize");
+        assert!(jobs[0].auto_organize);
+        assert!(jobs[0].auto_generate_strm);
+        assert_eq!(jobs[0].strm_task_indexes_json, "[0]");
+        assert!(jobs[0].snapshot_id > 0);
+
+        // 2. PollAllSourceFeeds demand gating: 0 calls when no active subscriptions exist!
+        struct MockFeedSource {
+            feed_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl ResourceSource for MockFeedSource {
+            fn id(&self) -> &str {
+                "tg-mock"
+            }
+            fn kind(&self) -> &str {
+                "tg"
+            }
+            async fn search(&self, _q: &SearchQuery) -> Result<Vec<CandidateInput>> {
+                Ok(Vec::new())
+            }
+            async fn fetch_feed(
+                &self,
+                _since_unix: i64,
+                _limit: usize,
+            ) -> Result<hexgate_sources::SourceItemsResponse> {
+                self.feed_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(hexgate_sources::SourceItemsResponse {
+                    items: vec![SourceItem {
+                        external_id: "tg-msg-1".into(),
+                        source_kind: "cloud_share".into(),
+                        provider: "tg".into(),
+                        title: "Severance S02E01 2160p".into(),
+                        download_url: "https://115cdn.com/s/sw3test".into(),
+                        tmdb_id: 95396,
+                        ..Default::default()
+                    }],
+                    warnings: Vec::new(),
+                })
+            }
+        }
+
+        let feed_src = Arc::new(MockFeedSource {
+            feed_calls: AtomicUsize::new(0),
+        });
+        state.sources.insert("tg-mock".into(), feed_src.clone());
+
+        let idle_sum = run_poll_all_source_feeds(&state).await;
+        assert_eq!(idle_sum.polled_sources, 0);
+        assert_eq!(idle_sum.skipped_reason, "no_active_subscriptions");
+        assert_eq!(feed_src.feed_calls.load(Ordering::SeqCst), 0);
+
+        // Create an active subscription -> now PollAllSourceFeeds polls the non-PT source!
+        let now_iso = Utc::now().to_rfc3339();
+        let media_id = state
+            .store
+            .upsert_media_item(&hexgate_db::MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "Severance".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "returning".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            })
+            .await
+            .unwrap();
+        let _sub_id = state
+            .store
+            .create_subscription(&hexgate_db::SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "auto".into(),
+                rule_set_id: None,
+                seasons_json: "[2]".into(),
+                follow_future: true,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            })
+            .await
+            .unwrap();
+
+        let active_sum = run_poll_all_source_feeds(&state).await;
+        assert_eq!(active_sum.polled_sources, 1);
+        assert_eq!(active_sum.received_items, 1);
+        assert_eq!(feed_src.feed_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn media_segments_backfill_consumer_resolves_parent_series_ids_and_respects_circuit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_base = format!("http://{addr}");
+        let series_fetches = Arc::new(AtomicUsize::new(0));
+        let introdb_fetches = Arc::new(AtomicUsize::new(0));
+        let sf_srv = series_fetches.clone();
+        let if_srv = introdb_fetches.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let sf = sf_srv.clone();
+                let idf = if_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = if path.contains("Ids=ep-101") {
+                        // Episode item deliberately lacks ProviderIds; only points to parent SeriesId!
+                        (
+                            "200 OK",
+                            json!({
+                                "Items": [{
+                                    "Id": "ep-101",
+                                    "Name": "Pilot",
+                                    "Type": "Episode",
+                                    "SeriesId": "series-55",
+                                    "SeriesName": "Severance",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 3,
+                                    "RunTimeTicks": 30_000_000_000_i64,
+                                    "ProviderIds": {}
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if path.contains("Ids=series-55") {
+                        sf.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "Items": [{
+                                    "Id": "series-55",
+                                    "Name": "Severance",
+                                    "Type": "Series",
+                                    "ProviderIds": {
+                                        "Imdb": "tt11280740",
+                                        "Tmdb": "95396"
+                                    }
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else if path.starts_with("/segments?") && path.contains("imdb_id=tt11280740") {
+                        idf.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "intro": {
+                                    "start_sec": 10.0,
+                                    "end_sec": 95.0,
+                                    "confidence": 0.96
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = mock_base.clone();
+            cfg.emby.api_key = "test-emby-key".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.introdb_enabled = true;
+            cfg.emby.media_segments.introdb_base_url = mock_base.clone();
+            cfg.emby.media_segments.todb_enabled = false;
+        }
+
+        let now_iso = Utc::now().to_rfc3339();
+        state
+            .store
+            .enqueue_segment_backfill(
+                &hexgate_db::SegmentBackfillQueueRow {
+                    item_id: "ep-101".into(),
+                    series_id: "series-55".into(),
+                    series_key: String::new(),
+                    series_name: "Severance".into(),
+                    episode_name: "Pilot".into(),
+                    imdb_id: String::new(), // Missing on episode! Must resolve from parent series-55!
+                    tmdb_id: 0,
+                    season_number: 1,
+                    episode_number: 3,
+                    reason: "playback_miss".into(),
+                    priority: 10,
+                    status: "pending".into(),
+                    attempts: 0,
+                    next_retry_at: now_iso.clone(),
+                    last_error: String::new(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let outcomes = run_segment_backfill_pass(&state, 5).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].item_id, "ep-101");
+        assert_eq!(outcomes[0].status, "done");
+        assert_eq!(outcomes[0].saved_segments, 1);
+        assert!(series_fetches.load(Ordering::SeqCst) >= 1);
+        assert_eq!(introdb_fetches.load(Ordering::SeqCst), 1);
+
+        let saved_segs = state.store.get_media_segments("ep-101").await.unwrap();
+        assert_eq!(saved_segs.len(), 1);
+        assert_eq!(saved_segs[0].segment_type, "intro");
+        assert_eq!(saved_segs[0].start_ms, 10_000);
+        assert_eq!(saved_segs[0].end_ms, 95_000);
+        assert_eq!(saved_segs[0].imdb_id, "tt11280740");
+        assert_eq!(saved_segs[0].tmdb_id, 95396);
+
+        // Verify circuit breaker cooldown is respected: open introdb circuit -> skips HTTP & reschedules!
+        let _ = state
+            .services
+            .segments
+            .record_circuit_failure("introdb", 429, "rate limited", None, Utc::now())
+            .await
+            .unwrap();
+        state
+            .store
+            .enqueue_segment_backfill(
+                &hexgate_db::SegmentBackfillQueueRow {
+                    item_id: "ep-102".into(),
+                    series_id: "series-55".into(),
+                    series_key: "tmdb:95396".into(),
+                    series_name: "Severance".into(),
+                    episode_name: "Ep4".into(),
+                    imdb_id: "tt11280740".into(),
+                    tmdb_id: 95396,
+                    season_number: 1,
+                    episode_number: 4,
+                    reason: "playback_miss".into(),
+                    priority: 10,
+                    status: "pending".into(),
+                    attempts: 0,
+                    next_retry_at: now_iso.clone(),
+                    last_error: String::new(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let cb_outcomes = run_segment_backfill_pass(&state, 5).await.unwrap();
+        assert_eq!(cb_outcomes.len(), 1);
+        assert_eq!(cb_outcomes[0].item_id, "ep-102");
+        assert_eq!(cb_outcomes[0].status, "pending");
+        assert!(cb_outcomes[0].error.contains("circuit"));
+        assert_eq!(
+            introdb_fetches.load(Ordering::SeqCst),
+            1,
+            "open circuit breaker must block additional IntroDB HTTP fetches"
         );
     }
 }

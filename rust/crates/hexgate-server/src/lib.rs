@@ -25,6 +25,68 @@ pub use routes::{
 pub use scheduler::spawn_background_scheduler;
 pub use state::AppState;
 
+pub const ADDITIONAL_EMBY_PORT_START: u16 = 2077;
+pub const ADDITIONAL_EMBY_PORT_END: u16 = 2082;
+
+/// Resolve effective bind ports for enabled `emby.additional_servers` entries (Audit 5.14):
+/// - Entries with explicit `port > 0` keep their configured port (unless already bound).
+/// - Entries with `port == 0` automatically receive the next available port from `2077..=2082`
+///   matching Go `internal/server/caddyfile.go`, skipping any already-bound or explicitly reserved ports.
+pub fn resolve_additional_emby_ports(
+    servers: &[hexgate_core::config::EmbyAdditionalServerConfig],
+    already_bound: &HashSet<u16>,
+) -> Vec<(usize, u16)> {
+    let mut reserved: HashSet<u16> = already_bound.clone();
+    // Reserve explicitly configured ports first so auto-assigned `port == 0` servers never collide with them
+    for srv in servers {
+        if srv.enabled && !srv.url.trim().is_empty() && srv.port > 0 {
+            reserved.insert(srv.port);
+        }
+    }
+
+    let mut assigned_ports: HashSet<u16> = already_bound.clone();
+    let mut next_auto_port = ADDITIONAL_EMBY_PORT_START;
+    let mut out = Vec::new();
+
+    for (idx, srv) in servers.iter().enumerate() {
+        if !srv.enabled || srv.url.trim().is_empty() {
+            continue;
+        }
+        let port = if srv.port > 0 {
+            srv.port
+        } else {
+            while next_auto_port <= ADDITIONAL_EMBY_PORT_END
+                && (reserved.contains(&next_auto_port) || assigned_ports.contains(&next_auto_port))
+            {
+                next_auto_port += 1;
+            }
+            if next_auto_port > ADDITIONAL_EMBY_PORT_END {
+                warn!(
+                    server = %srv.name,
+                    "skipping additional Emby server listener: auto-port range {ADDITIONAL_EMBY_PORT_START}..={ADDITIONAL_EMBY_PORT_END} exhausted"
+                );
+                continue;
+            }
+            let picked = next_auto_port;
+            next_auto_port += 1;
+            picked
+        };
+
+        if !assigned_ports.insert(port) {
+            warn!(
+                server = %srv.name,
+                port,
+                "skipping additional Emby server listener: port already bound"
+            );
+            continue;
+        }
+        reserved.insert(port);
+        out.push((idx, port));
+    }
+
+    out
+}
+
 /// Normalize Go-style bind addresses (`:2083`, `2084`, `0.0.0.0:2084`) into a `SocketAddr`-bindable string.
 pub fn normalize_bind_addr(raw: &str, default_host: &str) -> String {
     let trimmed = raw.trim();
@@ -181,20 +243,11 @@ where
         }));
     }
 
-    // Additional Emby server listeners (`emby.additional_servers`)
-    for (idx, srv) in additional_servers.iter().enumerate() {
-        if !srv.enabled || srv.port == 0 || srv.url.trim().is_empty() {
-            continue;
-        }
-        if !bound_ports.insert(srv.port) {
-            warn!(
-                server = %srv.name,
-                port = srv.port,
-                "skipping additional Emby server listener: port already bound"
-            );
-            continue;
-        }
-        let bind_addr = format!("0.0.0.0:{}", srv.port);
+    // Additional Emby server listeners (`emby.additional_servers`, Audit 5.14 auto-ports 2077..=2082)
+    for (idx, port) in resolve_additional_emby_ports(&additional_servers, &bound_ports) {
+        let srv = &additional_servers[idx];
+        bound_ports.insert(port);
+        let bind_addr = format!("0.0.0.0:{port}");
         match TcpListener::bind(&bind_addr).await {
             Ok(extra_listener) => {
                 info!(
@@ -3009,5 +3062,164 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(local_bytes.as_ref(), b"local-emby-video-bytes");
+    }
+
+    #[tokio::test]
+    async fn wave13_cors_origin_null_sse_headers_and_additional_emby_auto_ports() {
+        use hexgate_core::config::EmbyAdditionalServerConfig;
+
+        // 1. Additional Emby auto-port allocation from 2077..=2082 (Audit 5.14)
+        let servers = vec![
+            EmbyAdditionalServerConfig {
+                name: "auto-1".into(),
+                enabled: true,
+                url: "http://127.0.0.1:8096".into(),
+                api_key: "k1".into(),
+                port: 0,
+                ..Default::default()
+            },
+            EmbyAdditionalServerConfig {
+                name: "explicit-2078".into(),
+                enabled: true,
+                url: "http://127.0.0.1:8097".into(),
+                api_key: "k2".into(),
+                port: 2078,
+                ..Default::default()
+            },
+            EmbyAdditionalServerConfig {
+                name: "disabled".into(),
+                enabled: false,
+                url: "http://127.0.0.1:8098".into(),
+                api_key: "k3".into(),
+                port: 0,
+                ..Default::default()
+            },
+            EmbyAdditionalServerConfig {
+                name: "auto-2".into(),
+                enabled: true,
+                url: "http://127.0.0.1:8099".into(),
+                api_key: "k4".into(),
+                port: 0,
+                ..Default::default()
+            },
+        ];
+        let already_bound = HashSet::from([2083u16, 2084u16, 2077u16]);
+        let resolved = resolve_additional_emby_ports(&servers, &already_bound);
+        // 2077 is already_bound, 2078 is explicitly reserved by index 1 -> auto-1 gets 2079, explicit gets 2078, auto-2 gets 2080!
+        assert_eq!(resolved, vec![(0, 2079), (1, 2078), (3, 2080)]);
+
+        // Exhaustion beyond 2077..=2082 cleanly caps at 6 auto-assigned ports
+        let many: Vec<EmbyAdditionalServerConfig> = (0..8)
+            .map(|i| EmbyAdditionalServerConfig {
+                name: format!("s{i}"),
+                enabled: true,
+                url: format!("http://127.0.0.1:{}", 8100 + i),
+                api_key: "k".into(),
+                port: 0,
+                ..Default::default()
+            })
+            .collect();
+        let auto_all = resolve_additional_emby_ports(&many, &HashSet::new());
+        assert_eq!(
+            auto_all,
+            vec![
+                (0, 2077),
+                (1, 2078),
+                (2, 2079),
+                (3, 2080),
+                (4, 2081),
+                (5, 2082)
+            ]
+        );
+
+        // 2. CORS Origin: null on sandboxed plugin iframe routes vs normal wildcard CORS
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+
+        let preflight_null = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/third-party-tools/plugin/demo/index.html")
+                    .header(header::ORIGIN, "null")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "Authorization, Content-Type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight_null.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight_null
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "null"
+        );
+        assert_eq!(
+            preflight_null
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            preflight_null.headers().get(header::VARY).unwrap(),
+            "Origin"
+        );
+        assert_eq!(
+            preflight_null
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .unwrap(),
+            "Authorization, Content-Type"
+        );
+
+        // Normal non-plugin route keeps wildcard CORS without Allow-Credentials: true
+        let normal_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::ORIGIN, "https://example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(normal_resp.status(), StatusCode::OK);
+        assert_eq!(
+            normal_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+        assert!(normal_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
+
+        // 3. SSE /api/events response includes X-Accel-Buffering: no
+        let admin_tok = crate::auth::issue_admin_token(&state.jwt_secret(), "admin").unwrap();
+        let sse_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/events?token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sse_resp.headers().get("x-accel-buffering").unwrap(),
+            "no"
+        );
     }
 }

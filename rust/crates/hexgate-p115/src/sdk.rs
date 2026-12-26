@@ -17,10 +17,20 @@ use serde_json::Value;
 use sha1::Sha1;
 
 use crate::crypto::{digest, ec115::EcdhCipher, m115};
+use crate::debug::{Debug115Event, is_debug_115_enabled, record_debug_115_event};
 use crate::oss::{
     API_UPLOAD_INFO_V2, CALLBACK_203_RETRY_DELAYS, DynamicOssEndpointCache, OSS_DEFAULT_ENDPOINT,
     OSS_INTERNAL_DEFAULT_ENDPOINT, OSS_MULTIPART_THRESHOLD, OssCredentials, OssUploadParams,
     OssUploader, ResolvedOssEndpoint, parse_upload_endpoint_json,
+};
+
+pub use crate::debug::{
+    DEBUG_115_RING_CAPACITY, clear_debug_115_events, list_debug_115_events,
+    sanitize_debug_115_text, sanitize_debug_115_url, set_debug_115_enabled,
+};
+pub use crate::debug::{
+    Debug115Event as SdkDebug115Event, is_debug_115_enabled as sdk_is_debug_115_enabled,
+    record_debug_115_event as sdk_record_debug_115_event,
 };
 
 pub const UA_DEFAULT: &str = "Mozilla/5.0";
@@ -707,6 +717,81 @@ impl Pan115Client {
             }
             _ => {}
         }
+        if is_debug_115_enabled() {
+            record_debug_115_event(Debug115Event::new(
+                "sdk",
+                self.account_name(),
+                "ERROR",
+                "sdk.observe_client_error",
+                0,
+                0,
+                false,
+                err.to_string(),
+            ));
+        }
+    }
+
+    async fn send_traced(
+        &self,
+        method: &str,
+        url: &str,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(u16, bytes::Bytes)> {
+        let started = std::time::Instant::now();
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                match resp.bytes().await {
+                    Ok(body) => {
+                        if is_debug_115_enabled() {
+                            record_debug_115_event(Debug115Event::new(
+                                "sdk",
+                                self.account_name(),
+                                method,
+                                url,
+                                status,
+                                started.elapsed().as_millis() as u64,
+                                status < 400,
+                                format!("bytes={}", body.len()),
+                            ));
+                        }
+                        Ok((status, body))
+                    }
+                    Err(e) => {
+                        let mapped = Self::map_reqwest_err(e);
+                        if is_debug_115_enabled() {
+                            record_debug_115_event(Debug115Event::new(
+                                "sdk",
+                                self.account_name(),
+                                method,
+                                url,
+                                status,
+                                started.elapsed().as_millis() as u64,
+                                false,
+                                mapped.to_string(),
+                            ));
+                        }
+                        Err(mapped)
+                    }
+                }
+            }
+            Err(e) => {
+                let mapped = Self::map_reqwest_err(e);
+                if is_debug_115_enabled() {
+                    record_debug_115_event(Debug115Event::new(
+                        "sdk",
+                        self.account_name(),
+                        method,
+                        url,
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        false,
+                        mapped.to_string(),
+                    ));
+                }
+                Err(mapped)
+            }
+        }
     }
 
     pub(crate) fn check_raw_http_status_for_client(&self, status: u16, body: &[u8]) -> Result<()> {
@@ -783,6 +868,7 @@ impl Pan115Client {
             "last_error": self.counters.last_error.read().clone(),
             "has_instance_cookie_hook": self.cookie_failure_hook.read().is_some(),
             "has_global_cookie_hook": GLOBAL_COOKIE_FAILURE_HOOK.read().is_some(),
+            "debug_115_enabled": is_debug_115_enabled(),
         })
     }
 
@@ -930,16 +1016,12 @@ impl Pan115Client {
     pub async fn cookie_check(&self) -> Result<()> {
         let url = self.endpoints.read().status_check.clone();
         let headers = self.auth_headers(None)?;
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .query(&[("_", now_millis().to_string())])
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         self.check_raw_http_status_for_client(status, &body)?;
         let json: Value =
             serde_json::from_slice(&body).map_err(|e| HexError::Serialization(e.to_string()))?;
@@ -972,16 +1054,12 @@ impl Pan115Client {
     pub async fn get_user(&self) -> Result<UserInfo> {
         let url = self.endpoints.read().user_info.clone();
         let headers = self.auth_headers(None)?;
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .query(&[("_", now_secs().to_string())])
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
         let data = json.get("data").unwrap_or(&json);
         let user_id = json_i64(data, &["user_id", "uid"]).unwrap_or(0);
@@ -1024,15 +1102,8 @@ impl Pan115Client {
     pub async fn index_info(&self) -> Result<IndexInfo> {
         let url = self.endpoints.read().file_index_info.clone();
         let headers = self.auth_headers(None)?;
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let req = self.http.get(&url).headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
         let data = json.get("data").filter(|d| d.is_object()).unwrap_or(&json);
         let space_obj = data
@@ -1282,16 +1353,8 @@ impl Pan115Client {
 
         let url = self.endpoints.read().file_list.clone();
         let headers = self.auth_headers(None)?;
-        let resp = self
-            .http
-            .get(&url)
-            .query(&query)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let req = self.http.get(&url).query(&query).headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
         let total = json_i64(&json, &["count"]).unwrap_or(0).max(0) as usize;
@@ -1482,16 +1545,12 @@ impl Pan115Client {
     pub async fn get_file_stat(&self, file_id: &str) -> Result<VfsFile> {
         let url = self.endpoints.read().file_stat.clone();
         let headers = self.auth_headers(None)?;
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .query(&[("aid", "1"), ("cid", file_id)])
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
         let name = json_str(&json, &["file_name", "name"]).unwrap_or_default();
@@ -1688,16 +1747,8 @@ impl Pan115Client {
 
     async fn post_basic_form(&self, url: &str, form: &[(String, String)]) -> Result<()> {
         let headers = self.auth_headers(None)?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(headers)
-            .form(form)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let req = self.http.post(url).headers(headers).form(form);
+        let (status, body) = self.send_traced("POST", url, req).await?;
         let _ = self.parse_checked_json_for_client(status, &body)?;
         Ok(())
     }
@@ -2308,17 +2359,13 @@ impl Pan115Client {
         };
         let url = self.endpoints.read().download_get_url.clone();
         let headers = self.auth_headers(Some(ua))?;
-        let resp = self
+        let req = self
             .http
             .post(&url)
             .query(&[("t", now_secs().to_string())])
             .headers(headers)
-            .form(&[("data", encoded)])
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .form(&[("data", encoded)]);
+        let (status, body) = self.send_traced("POST", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
         let encoded_data = json
@@ -2396,17 +2443,13 @@ impl Pan115Client {
         };
         let url = self.endpoints.read().download_android_url.clone();
         let headers = self.auth_headers(Some(ua))?;
-        let resp = self
+        let req = self
             .http
             .post(&url)
             .query(&[("t", now_secs().to_string())])
             .headers(headers)
-            .form(&[("data", encoded)])
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .form(&[("data", encoded)]);
+        let (status, body) = self.send_traced("POST", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
         let encoded_data = json

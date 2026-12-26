@@ -922,6 +922,80 @@ impl Store {
     // API Request Logs Queries & Aggregations
     // -------------------------------------------------------------------------
 
+    /// Insert a single `api_request_logs` row with busy retry and return its row ID.
+    pub async fn insert_api_request_log(&self, entry: &ApiRequestLogEntry) -> Result<i64> {
+        let now = now_iso();
+        with_busy_retry(|| async {
+            let res = sqlx::query(
+                r#"INSERT INTO api_request_logs
+                   (event_type, category, method, url, status_code, driver_type, account_name,
+                    duration, is_success, error_msg, request_size, response_size, client_ip, extra, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            )
+            .bind(&entry.event_type)
+            .bind(&entry.category)
+            .bind(&entry.method)
+            .bind(&entry.url)
+            .bind(entry.status_code)
+            .bind(&entry.driver_type)
+            .bind(&entry.account_name)
+            .bind(entry.duration_ms)
+            .bind(entry.is_success)
+            .bind(&entry.error_msg)
+            .bind(entry.request_size)
+            .bind(entry.response_size)
+            .bind(&entry.client_ip)
+            .bind(&entry.extra)
+            .bind(&now)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+            Ok(res.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// List `api_request_logs` filtered by optional HTTP method, URL/path prefix, and minimum
+    /// HTTP status code, ordered newest-first. Automatically flushes attached `LogBatcher`.
+    pub async fn list_api_request_logs(
+        &self,
+        method: Option<&str>,
+        path_prefix: Option<&str>,
+        status_min: Option<i64>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ApiRequestLogRow>> {
+        self.flush_logs().await;
+
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM api_request_logs WHERE 1 = 1");
+        if let Some(m) = method.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND UPPER(method) = ");
+            qb.push_bind(m.to_ascii_uppercase());
+        }
+        if let Some(prefix) = path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            let escaped = prefix
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            qb.push(" AND url LIKE ");
+            qb.push_bind(format!("{escaped}%"));
+            qb.push(" ESCAPE '\\'");
+        }
+        if let Some(min_status) = status_min {
+            qb.push(" AND status_code >= ");
+            qb.push_bind(min_status);
+        }
+        qb.push(" ORDER BY created_at DESC, id DESC LIMIT ");
+        qb.push_bind(limit.clamp(1, 1000));
+        qb.push(" OFFSET ");
+        qb.push_bind(offset.max(0));
+
+        qb.build_query_as()
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
     pub async fn query_api_request_logs(
         &self,
         q: &ApiRequestLogQuery,

@@ -12,10 +12,11 @@ use hexgate_core::{
 };
 use hexgate_db::{
     normalize_organizer_correction_title, DownloadEpisodePlanRow, MediaPipelineJobRow,
-    OrganizerRecordRow, RemoteFileCacheRow, Store,
+    OrganizerRecordRow, RemoteFileCacheRow, ShareTransferOriginalNameRow,
+    ShareTransferSnapshotRow, Store,
 };
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::confidence::{
     assess_match_confidence, CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED,
@@ -24,7 +25,7 @@ use crate::douban::DoubanClient;
 use crate::episode_plan::{
     build_download_episode_plan, EpisodePlanBuildInput, EpisodePlanFileInput, EpisodePlanIndex,
 };
-use crate::media_context::MediaHint;
+use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY};
 use crate::naming::{
     category_dest_path, format_episode_filename_with_fields, format_extra_filename_with_fields,
     format_movie_filename_with_fields, movie_base_name, normalize_default_tv_template,
@@ -44,6 +45,7 @@ use crate::variety::normalize_episode_sequence_for_match;
 const BATCH_RENAME_CHUNK: usize = 100;
 const DEFAULT_INBOX_SCAN_TTL: Duration = Duration::from_secs(90);
 const DEFAULT_115_MOVE_THROTTLE: Duration = Duration::from_secs(2);
+const MAX_TARGETED_SUBTREE_DIR_COUNT: usize = 3;
 
 fn is_fatal_cloud_err(err: &HexError) -> bool {
     err.is_rate_limited_or_risk()
@@ -235,12 +237,29 @@ pub struct InboxScanCache {
     entries: DashMap<String, InboxScanSnapshot>,
 }
 
+impl Default for InboxScanCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_INBOX_SCAN_TTL)
+    }
+}
+
+/// Create a thread-safe shared [`InboxScanCache`] handle with the default 90s TTL
+/// so multiple [`OrganizerEngine`] runs on the same inbox reuse recent tree scans.
+pub fn new_shared_inbox_cache() -> Arc<InboxScanCache> {
+    Arc::new(InboxScanCache::default())
+}
+
 impl InboxScanCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
             entries: DashMap::new(),
         }
+    }
+
+    /// Create a thread-safe shared [`InboxScanCache`] with a custom TTL.
+    pub fn shared(ttl: Duration) -> Arc<Self> {
+        Arc::new(Self::new(ttl))
     }
 
     fn key(driver_name: &str, source_path: &str) -> String {
@@ -259,6 +278,64 @@ impl InboxScanCache {
             .map(|snap| snap.files.clone())
     }
 
+    /// Look up cached entries for a targeted snapshot (`top_level` names under `source_path`).
+    /// Returns `Some(matching_entries)` ONLY when an unexpired snapshot for `source_id` exists
+    /// and contains every requested top-level entry (aligned with Go `lookupInboxScanForTopLevel`).
+    pub fn get_for_top_level(
+        &self,
+        driver_name: &str,
+        source_path: &str,
+        source_id: &str,
+        top_level: &[String],
+    ) -> Option<Vec<VfsFile>> {
+        if top_level.is_empty() || source_id.is_empty() {
+            return None;
+        }
+        let clean_root = normalize_cloud_path(source_path);
+        let cleaned_targets: Vec<String> = top_level
+            .iter()
+            .map(|raw| raw.trim().trim_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned_targets.is_empty() {
+            return None;
+        }
+        let entries = self.get(driver_name, source_path, source_id)?;
+        let target_paths: Vec<String> = cleaned_targets
+            .iter()
+            .map(|name| {
+                if clean_root == "/" {
+                    normalize_cloud_path(&format!("/{name}"))
+                } else {
+                    normalize_cloud_path(&format!("{clean_root}/{name}"))
+                }
+            })
+            .collect();
+
+        // Every requested top-level item must be represented in the cached snapshot.
+        for target in &target_paths {
+            let prefix = format!("{target}/");
+            let found = entries.iter().any(|e| {
+                let ep = normalize_cloud_path(&e.path);
+                ep == *target || ep.starts_with(&prefix)
+            });
+            if !found {
+                return None;
+            }
+        }
+
+        let matched: Vec<VfsFile> = entries
+            .into_iter()
+            .filter(|e| {
+                let ep = normalize_cloud_path(&e.path);
+                target_paths
+                    .iter()
+                    .any(|t| ep == *t || ep.starts_with(&format!("{t}/")))
+            })
+            .collect();
+        (!matched.is_empty()).then_some(matched)
+    }
+
     pub fn store(&self, driver_name: &str, source_path: &str, source_id: &str, files: Vec<VfsFile>) {
         let key = Self::key(driver_name, source_path);
         self.entries.insert(
@@ -269,6 +346,46 @@ impl InboxScanCache {
                 fetched_at: Instant::now(),
             },
         );
+    }
+
+    /// Merge targeted subtree/list entries into an existing unexpired inbox snapshot
+    /// without poisoning a cold cache with a partial listing (aligned with Go `mergeInboxScanEntries`).
+    pub fn merge_entries(
+        &self,
+        driver_name: &str,
+        source_path: &str,
+        source_id: &str,
+        additions: &[VfsFile],
+    ) {
+        if source_id.is_empty() || additions.is_empty() {
+            return;
+        }
+        let key = Self::key(driver_name, source_path);
+        let Some(mut snap) = self.entries.get_mut(&key) else {
+            return;
+        };
+        if snap.source_id != source_id || snap.fetched_at.elapsed() >= self.ttl {
+            return;
+        }
+        let mut index_by_path: HashMap<String, usize> = HashMap::with_capacity(snap.files.len());
+        for (i, f) in snap.files.iter().enumerate() {
+            let p = normalize_cloud_path(&f.path);
+            if p != "/" {
+                index_by_path.insert(p, i);
+            }
+        }
+        for add in additions {
+            let p = normalize_cloud_path(&add.path);
+            if p == "/" {
+                continue;
+            }
+            if let Some(&idx) = index_by_path.get(&p) {
+                snap.files[idx] = add.clone();
+            } else {
+                index_by_path.insert(p, snap.files.len());
+                snap.files.push(add.clone());
+            }
+        }
     }
 
     pub fn evict_paths(&self, driver_name: &str, source_path: &str, mutated_paths: &[String]) {
@@ -356,6 +473,34 @@ impl OrganizerEngine {
     pub fn with_inbox_cache_ttl(mut self, ttl: Duration) -> Self {
         self.inbox_cache = Arc::new(InboxScanCache::new(ttl));
         self
+    }
+
+    /// Create a thread-safe shared [`InboxScanCache`] handle with the default 90s TTL.
+    pub fn new_shared_inbox_cache() -> Arc<InboxScanCache> {
+        new_shared_inbox_cache()
+    }
+
+    /// Attach a shared [`InboxScanCache`] handle so repeated organizer runs reuse recent scans.
+    pub fn with_shared_inbox_cache(mut self, cache: Arc<InboxScanCache>) -> Self {
+        self.inbox_cache = cache;
+        self
+    }
+
+    /// Return a clone of this engine's [`InboxScanCache`] handle for sharing across runs.
+    pub fn inbox_cache(&self) -> Arc<InboxScanCache> {
+        self.inbox_cache.clone()
+    }
+
+    /// Check whether a distinct original share-transfer filename has already been recorded in `store`.
+    pub async fn is_share_transfer_original_name_processed(&self, file_name: &str) -> Result<bool> {
+        if !is_distinct_share_transfer_original_name(file_name) {
+            return Ok(false);
+        }
+        Ok(self
+            .store
+            .find_share_transfer_original_name(file_name)
+            .await?
+            .is_some())
     }
 
     pub fn tmdb_client(&self) -> Arc<TmdbClient> {
@@ -501,6 +646,136 @@ impl OrganizerEngine {
         if let Some(h) = hint {
             let paths: Vec<String> = candidate_files.iter().map(|f| f.path.clone()).collect();
             h.effective_context().validate_files(&paths)?;
+        }
+
+        // Load active pending share-transfer snapshots (hinted snapshot or unhinted non-pipeline snapshots)
+        let active_snapshots = self
+            .load_active_share_transfer_snapshots(&src_norm, options.task_index, hint)
+            .await?;
+        let mut snapshot_top_share_codes: HashMap<String, String> = HashMap::new();
+        for snap in &active_snapshots {
+            for name in decode_snapshot_top_levels(&snap.top_level_json) {
+                let trimmed = name.trim_matches('/').to_owned();
+                if !trimmed.is_empty() {
+                    snapshot_top_share_codes
+                        .entry(trimmed)
+                        .or_insert_with(|| snap.share_code.clone());
+                }
+            }
+        }
+
+        // Share-transfer original filename deduplication via Stage 1a Store APIs:
+        // avoid re-organizing or misnaming files whose distinct original share-transfer filename
+        // was already processed (unless `overwrite_existing` explicitly requests re-processing).
+        let mut share_dedup_evict_paths: Vec<String> = Vec::new();
+        let mut share_dedup_deleted_count: usize = 0;
+        let mut share_snapshot_kept_files: Vec<(VfsFile, String)> = Vec::new();
+        if !overwrite_existing && !candidate_files.is_empty() {
+            let distinct_names: Vec<String> = candidate_files
+                .iter()
+                .filter(|f| is_distinct_share_transfer_original_name(&f.name))
+                .map(|f| f.name.clone())
+                .collect();
+            let existing_names = if !distinct_names.is_empty() {
+                self.store
+                    .existing_share_transfer_original_names(&distinct_names)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+
+            if !existing_names.is_empty() {
+                let mut kept: Vec<VfsFile> = Vec::with_capacity(candidate_files.len());
+                let mut snapshot_dup_files: Vec<VfsFile> = Vec::new();
+
+                for file in candidate_files {
+                    let norm_name = normalize_share_transfer_original_name(&file.name);
+                    if is_distinct_share_transfer_original_name(&file.name)
+                        && existing_names.contains(&norm_name)
+                    {
+                        let matched_row = self
+                            .store
+                            .find_share_transfer_original_name(&file.name)
+                            .await
+                            .ok()
+                            .flatten();
+                        debug!(
+                            file = %file.name,
+                            share_code = matched_row
+                                .as_ref()
+                                .map(|r| r.share_code.as_str())
+                                .unwrap_or(""),
+                            "skipping already-processed share-transfer original filename"
+                        );
+                        report.deduped += 1;
+                        report.skipped += 1;
+                        let in_active_snapshot = !snapshot_top_share_codes.is_empty()
+                            && top_level_segment_under(&src_norm, &file.path)
+                                .is_some_and(|seg| snapshot_top_share_codes.contains_key(seg));
+                        if in_active_snapshot {
+                            snapshot_dup_files.push(file);
+                        }
+                        continue;
+                    }
+                    kept.push(file);
+                }
+
+                if !dry_run && !snapshot_dup_files.is_empty() {
+                    let dup_ids: Vec<String> = snapshot_dup_files
+                        .iter()
+                        .filter(|f| !f.id.trim().is_empty())
+                        .map(|f| f.id.clone())
+                        .collect();
+                    if !dup_ids.is_empty() && driver.delete_files(&dup_ids).await.is_ok() {
+                        share_dedup_deleted_count = dup_ids.len();
+                        for dup in &snapshot_dup_files {
+                            let old_p = normalize_cloud_path(&dup.path);
+                            let _ = self
+                                .store
+                                .delete_remote_file_by_path(driver.account_name(), &old_p)
+                                .await;
+                            share_dedup_evict_paths.push(old_p);
+                        }
+                    }
+                }
+                candidate_files = kept;
+            }
+        }
+
+        if !active_snapshots.is_empty() {
+            for f in &candidate_files {
+                if let Some(top) = top_level_segment_under(&src_norm, &f.path)
+                    && let Some(sc) = snapshot_top_share_codes.get(top)
+                {
+                    share_snapshot_kept_files.push((f.clone(), sc.clone()));
+                }
+            }
+            if !dry_run {
+                let payload_files: Vec<serde_json::Value> = share_snapshot_kept_files
+                    .iter()
+                    .map(|(f, sc)| {
+                        serde_json::json!({
+                            "path": normalize_cloud_path(&f.path),
+                            "name": f.name,
+                            "share_code": sc,
+                        })
+                    })
+                    .collect();
+                let payload_json =
+                    serde_json::to_string(&payload_files).unwrap_or_else(|_| "[]".to_owned());
+                for snap in &active_snapshots {
+                    let _ = self
+                        .store
+                        .prepare_share_transfer_snapshot(
+                            snap.id,
+                            &payload_json,
+                            share_dedup_deleted_count as i64,
+                            share_snapshot_kept_files.len() as i64,
+                        )
+                        .await;
+                }
+            }
         }
 
         // Count videos per immediate parent dir to detect single-work movie MoveRoot opportunities
@@ -752,6 +1027,28 @@ impl OrganizerEngine {
         report.planned = report.items.len();
 
         if dry_run || report.items.is_empty() {
+            if !dry_run {
+                if !share_dedup_evict_paths.is_empty() {
+                    self.inbox_cache.evict_paths(
+                        driver.account_name(),
+                        &src_norm,
+                        &share_dedup_evict_paths,
+                    );
+                }
+                if !active_snapshots.is_empty() && report.failed == 0 {
+                    for snap in &active_snapshots {
+                        let _ = self
+                            .store
+                            .complete_share_transfer_snapshot(
+                                snap.id,
+                                "",
+                                share_dedup_deleted_count as i64,
+                                0,
+                            )
+                            .await;
+                    }
+                }
+            }
             return Ok(report);
         }
 
@@ -1108,6 +1405,9 @@ impl OrganizerEngine {
             }
         }
 
+        if !share_dedup_evict_paths.is_empty() {
+            mutated_paths.extend(share_dedup_evict_paths);
+        }
         if !mutated_paths.is_empty() {
             self.inbox_cache
                 .evict_paths(driver.account_name(), &src_norm, &mutated_paths);
@@ -1241,6 +1541,45 @@ impl OrganizerEngine {
                         item.ambiguous_count,
                     )
                     .await;
+            }
+        }
+
+        if !report.cancelled && !active_snapshots.is_empty() {
+            if report.failed == 0 {
+                if !share_snapshot_kept_files.is_empty() {
+                    let records: Vec<ShareTransferOriginalNameRow> = share_snapshot_kept_files
+                        .iter()
+                        .map(|(f, sc)| ShareTransferOriginalNameRow {
+                            id: 0,
+                            original_name: f.name.clone(),
+                            normalized_name: normalize_share_transfer_original_name(&f.name),
+                            original_path: normalize_cloud_path(&f.path),
+                            share_code: sc.clone(),
+                            save_path: src_norm.clone(),
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                        })
+                        .collect();
+                    let _ = self
+                        .store
+                        .batch_record_share_transfer_original_names(&records)
+                        .await;
+                }
+                for snap in &active_snapshots {
+                    let _ = self
+                        .store
+                        .complete_share_transfer_snapshot(
+                            snap.id,
+                            "",
+                            share_dedup_deleted_count as i64,
+                            share_snapshot_kept_files.len() as i64,
+                        )
+                        .await;
+                }
+            } else {
+                for snap in &active_snapshots {
+                    let _ = self.store.fail_share_transfer_snapshot(snap.id).await;
+                }
             }
         }
 
@@ -1440,34 +1779,131 @@ impl OrganizerEngine {
     ) -> Result<Vec<VfsFile>> {
         let acct = driver.account_name();
 
-        // Targeted Snapshot fast-path (90s inbox cache hit or targeted subtree scan)
+        // 1. Targeted Snapshot fast-path (aligned with Go `scanOrganizerSourceTree`):
+        //    a) Hit unexpired 90s shared inbox cache if ALL snapshot top-level entries exist (0 RPCs);
+        //    b) On cache miss for direct single-segment top-level names, perform 1 lightweight `list_dir`:
+        //       - If all entries are direct files -> return immediately (`targeted_list`, 0 tree scans);
+        //       - If 1..=3 subdirs -> scan ONLY those subdirs via `list_flat_tree` (`targeted_subtree`).
         if let Some(h) = hint
             && h.snapshot_id > 0
-            && let Ok(Some(snap)) = self
-                .store
-                .find_pending_share_transfer_snapshot(h.snapshot_id, src_norm, task_index)
-                .await
-            && let Ok(top_names) = serde_json::from_str::<Vec<String>>(&snap.top_level_json)
-            && !top_names.is_empty()
-            && let Some(cached) = self.inbox_cache.get(acct, src_norm, &root_dir.id)
+            && let Some(snap) = self
+                .find_pending_share_transfer_snapshot_compat(h.snapshot_id, src_norm, task_index)
+                .await?
         {
-            let top_set: HashSet<String> = top_names
-                .iter()
-                .map(|s| s.trim_matches('/').to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let filtered: Vec<VfsFile> = cached
-                .into_iter()
-                .filter(|f| {
-                    top_level_segment_under(src_norm, &f.path)
-                        .is_some_and(|seg| top_set.contains(seg))
-                })
-                .collect();
-            if !filtered.is_empty() {
+            if h.pipeline_job_id > 0
+                && snap.pipeline_job_id > 0
+                && snap.pipeline_job_id != h.pipeline_job_id
+            {
+                return Err(HexError::InvalidInput(format!(
+                    "{MEDIA_ERROR_IDENTITY}: 快照 {} 未绑定到媒体流水线任务 {}",
+                    snap.id, h.pipeline_job_id
+                )));
+            }
+            let top_names = decode_snapshot_top_levels(&snap.top_level_json);
+            if !top_names.is_empty() {
+                if let Some(cached) =
+                    self.inbox_cache
+                        .get_for_top_level(acct, src_norm, &root_dir.id, &top_names)
+                {
+                    return Ok(cached);
+                }
+
+                if let Some(direct_names) = normalize_direct_top_level_names(&top_names)
+                    && let Ok(children) = driver.list_dir(&root_dir.id).await
+                {
+                    let by_name: HashMap<String, VfsFile> = children
+                        .into_iter()
+                        .filter(|c| !c.name.is_empty())
+                        .map(|c| (c.name.clone(), c))
+                        .collect();
+                    let mut all_found = true;
+                    let mut matched_files: Vec<VfsFile> = Vec::new();
+                    let mut matched_dirs: Vec<VfsFile> = Vec::new();
+                    for name in &direct_names {
+                        let Some(mut child) = by_name.get(name).cloned() else {
+                            all_found = false;
+                            break;
+                        };
+                        child.path = if src_norm == "/" {
+                            normalize_cloud_path(&format!("/{name}"))
+                        } else {
+                            normalize_cloud_path(&format!("{src_norm}/{name}"))
+                        };
+                        if child.is_dir {
+                            matched_dirs.push(child);
+                        } else {
+                            matched_files.push(child);
+                        }
+                    }
+
+                    if all_found && matched_dirs.is_empty() && !matched_files.is_empty() {
+                        self.inbox_cache
+                            .merge_entries(acct, src_norm, &root_dir.id, &matched_files);
+                        return Ok(matched_files);
+                    }
+
+                    if all_found
+                        && !matched_dirs.is_empty()
+                        && matched_dirs.len() <= MAX_TARGETED_SUBTREE_DIR_COUNT
+                    {
+                        let mut targeted_entries =
+                            Vec::with_capacity(matched_files.len() + matched_dirs.len());
+                        targeted_entries.extend(matched_files);
+                        let mut subtree_ok = true;
+                        for dir in matched_dirs {
+                            let dir_id = dir.id.clone();
+                            let dir_path = dir.path.clone();
+                            targeted_entries.push(dir);
+                            match driver.list_flat_tree(&dir_id, &dir_path, Some(4)).await {
+                                Ok(sub_entries) => targeted_entries.extend(sub_entries),
+                                Err(_) => {
+                                    subtree_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if subtree_ok {
+                            self.inbox_cache.merge_entries(
+                                acct,
+                                src_norm,
+                                &root_dir.id,
+                                &targeted_entries,
+                            );
+                            return Ok(targeted_entries);
+                        }
+                    }
+                }
+
+                // Fallback: full inbox scan (or existing cache) filtered strictly to snapshot top-levels
+                let all_files = if let Some(cached) =
+                    self.inbox_cache.get(acct, src_norm, &root_dir.id)
+                {
+                    cached
+                } else {
+                    let scanned = driver
+                        .list_flat_tree(&root_dir.id, src_norm, Some(4))
+                        .await?;
+                    self.inbox_cache
+                        .store(acct, src_norm, &root_dir.id, scanned.clone());
+                    scanned
+                };
+                let top_set: HashSet<String> = top_names
+                    .iter()
+                    .map(|s| s.trim_matches('/').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let filtered: Vec<VfsFile> = all_files
+                    .into_iter()
+                    .filter(|f| {
+                        top_level_segment_under(src_norm, &f.path)
+                            .is_some_and(|seg| top_set.contains(seg))
+                    })
+                    .collect();
                 return Ok(filtered);
             }
         }
 
+        // 2. Standard full inbox scan with shared 90s cache reuse
         if let Some(cached) = self.inbox_cache.get(acct, src_norm, &root_dir.id) {
             return Ok(cached);
         }
@@ -1478,6 +1914,64 @@ impl OrganizerEngine {
         self.inbox_cache
             .store(acct, src_norm, &root_dir.id, files.clone());
         Ok(files)
+    }
+
+    async fn find_pending_share_transfer_snapshot_compat(
+        &self,
+        snapshot_id: i64,
+        src_norm: &str,
+        task_index: i64,
+    ) -> Result<Option<ShareTransferSnapshotRow>> {
+        if let Some(snap) = self
+            .store
+            .find_pending_share_transfer_snapshot(snapshot_id, src_norm, task_index)
+            .await?
+        {
+            return Ok(Some(snap));
+        }
+        let trimmed = src_norm.trim_start_matches('/');
+        if !trimmed.is_empty() && trimmed != src_norm {
+            return self
+                .store
+                .find_pending_share_transfer_snapshot(snapshot_id, trimmed, task_index)
+                .await;
+        }
+        Ok(None)
+    }
+
+    async fn load_active_share_transfer_snapshots(
+        &self,
+        src_norm: &str,
+        task_index: i64,
+        hint: Option<&MediaHint>,
+    ) -> Result<Vec<ShareTransferSnapshotRow>> {
+        if let Some(h) = hint
+            && h.snapshot_id > 0
+        {
+            if let Some(snap) = self
+                .find_pending_share_transfer_snapshot_compat(h.snapshot_id, src_norm, task_index)
+                .await?
+            {
+                return Ok(vec![snap]);
+            }
+            return Ok(Vec::new());
+        }
+        let mut list = self
+            .store
+            .list_pending_share_transfer_snapshots(src_norm, task_index)
+            .await
+            .unwrap_or_default();
+        if list.is_empty() {
+            let trimmed = src_norm.trim_start_matches('/');
+            if !trimmed.is_empty() && trimmed != src_norm {
+                list = self
+                    .store
+                    .list_pending_share_transfer_snapshots(trimmed, task_index)
+                    .await
+                    .unwrap_or_default();
+            }
+        }
+        Ok(list)
     }
 
     async fn load_protected_top_levels(&self, save_path: &str, task_index: i64) -> HashSet<String> {
@@ -2184,6 +2678,68 @@ fn top_level_segment_under<'a>(root_norm: &str, full_path: &'a str) -> Option<&'
             .and_then(|r| r.strip_prefix('/'))?
     };
     rest.split('/').next().filter(|s| !s.is_empty())
+}
+
+fn normalize_share_transfer_original_name(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn is_distinct_share_transfer_original_name(name: &str) -> bool {
+    let file_name = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .trim();
+    if stem.chars().count() < 6 {
+        return false;
+    }
+    // Avoid matching generic episode-only names like "S01E01.mkv", "EP01.mkv", "01.mkv", "第01集.mkv"
+    // across unrelated shows (aligned with Go `isDistinctShareTransferOriginalName`).
+    let parsed = parse_media_filename(file_name);
+    !parsed.title.trim().is_empty()
+}
+
+fn decode_snapshot_top_levels(payload: &str) -> Vec<String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(values) = serde_json::from_str::<Vec<String>>(trimmed) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(values.len());
+    for raw in values {
+        let cleaned = raw.trim().replace('\\', "/");
+        let cleaned = cleaned.trim_matches('/').to_owned();
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn normalize_direct_top_level_names(top_level: &[String]) -> Option<Vec<String>> {
+    if top_level.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(top_level.len());
+    let mut seen = HashSet::with_capacity(top_level.len());
+    for raw in top_level {
+        let name = raw.trim().trim_matches('/');
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
+        if seen.insert(name.to_owned()) {
+            out.push(name.to_owned());
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Format an explicit Go-style path helper for callers that want direct access without templates.
@@ -3607,5 +4163,482 @@ mod tests {
             .unwrap();
         assert!(rep_pre.cancelled);
         assert_eq!(rep_pre.scanned, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_inbox_cache_reuses_scans_across_engines_and_supports_targeted_subtree_fast_scan() {
+        struct SubtreeCountingDriver {
+            list_dir_calls: AtomicUsize,
+            tree_scan_dirs: Mutex<Vec<String>>,
+            direct_children: Vec<VfsFile>,
+            trees_by_dir_id: HashMap<String, Vec<VfsFile>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for SubtreeCountingDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "shared115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                Ok(VfsFile {
+                    id: format!("dir:{norm}"),
+                    name: Path::new(&norm)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("/")
+                        .to_owned(),
+                    path: norm,
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.list_dir_calls.fetch_add(1, Ordering::SeqCst);
+                if dir_id == "dir:/Inbox" {
+                    Ok(self.direct_children.clone())
+                } else {
+                    Ok(vec![])
+                }
+            }
+            async fn list_flat_tree(
+                &self,
+                dir_id: &str,
+                _root: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                self.tree_scan_dirs.lock().unwrap().push(dir_id.to_owned());
+                Ok(self.trees_by_dir_id.get(dir_id).cloned().unwrap_or_default())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:new:{n}"))
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let shared_cache = new_shared_inbox_cache();
+
+        let drv = Arc::new(SubtreeCountingDriver {
+            list_dir_calls: AtomicUsize::new(0),
+            tree_scan_dirs: Mutex::new(Vec::new()),
+            direct_children: vec![
+                VfsFile {
+                    id: "f_ep1".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "Severance.S01E01.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_ep2".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "Severance.S01E02.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "cid_showpack".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "ShowPack".into(),
+                    is_dir: true,
+                    ..Default::default()
+                },
+            ],
+            trees_by_dir_id: HashMap::from([
+                (
+                    "cid_showpack".into(),
+                    vec![VfsFile {
+                        id: "f_pack1".into(),
+                        parent_id: "cid_showpack".into(),
+                        name: "Dune.2021.2160p.mkv".into(),
+                        path: "/Inbox/ShowPack/Dune.2021.2160p.mkv".into(),
+                        size: 5_000_000_000,
+                        ..Default::default()
+                    }],
+                ),
+                (
+                    "dir:/Inbox".into(),
+                    vec![
+                        VfsFile {
+                            id: "f_ep1".into(),
+                            parent_id: "dir:/Inbox".into(),
+                            name: "Severance.S01E01.mkv".into(),
+                            path: "/Inbox/Severance.S01E01.mkv".into(),
+                            size: 2_000_000_000,
+                            ..Default::default()
+                        },
+                        VfsFile {
+                            id: "f_ep2".into(),
+                            parent_id: "dir:/Inbox".into(),
+                            name: "Severance.S01E02.mkv".into(),
+                            path: "/Inbox/Severance.S01E02.mkv".into(),
+                            size: 2_000_000_000,
+                            ..Default::default()
+                        },
+                        VfsFile {
+                            id: "f_pack1".into(),
+                            parent_id: "cid_showpack".into(),
+                            name: "Dune.2021.2160p.mkv".into(),
+                            path: "/Inbox/ShowPack/Dune.2021.2160p.mkv".into(),
+                            size: 5_000_000_000,
+                            ..Default::default()
+                        },
+                    ],
+                ),
+            ]),
+        });
+
+        // 1. Cold cache + single-file snapshot -> targeted_list (1 list_dir, 0 list_flat_tree!)
+        let snap_file = store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                share_code: "sc_file".into(),
+                save_path: "/Inbox".into(),
+                task_index: 0,
+                top_level_json: r#"["Severance.S01E01.mkv"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let engine1 = OrganizerEngine::new(
+            store.clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_shared_inbox_cache(shared_cache.clone())
+        .with_move_throttle(Duration::ZERO);
+
+        let rep1 = engine1
+            .organize_with_options(
+                drv.clone(),
+                "snap-file",
+                "/Inbox",
+                true,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        snapshot_id: snap_file,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep1.planned, 1);
+        assert_eq!(drv.list_dir_calls.load(Ordering::SeqCst), 1);
+        assert!(drv.tree_scan_dirs.lock().unwrap().is_empty());
+
+        // 2. Cold cache + single-subdir snapshot -> targeted_subtree ONLY on `cid_showpack`!
+        let snap_dir = store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                share_code: "sc_dir".into(),
+                save_path: "/Inbox".into(),
+                task_index: 0,
+                top_level_json: r#"["ShowPack"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let rep2 = engine1
+            .organize_with_options(
+                drv.clone(),
+                "snap-dir",
+                "/Inbox",
+                true,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        snapshot_id: snap_dir,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep2.planned, 1);
+        assert_eq!(
+            drv.tree_scan_dirs.lock().unwrap().as_slice(),
+            &["cid_showpack"]
+        );
+
+        // 3. Full unhinted run on engine1 populates shared cache; engine2 sharing the same
+        //    Arc<InboxScanCache> reuses it for BOTH unhinted and snapshot-hinted runs (0 extra RPCs!)
+        let full_rep = engine1
+            .organize_directory(drv.clone(), "full-prime", "/Inbox", true)
+            .await
+            .unwrap();
+        assert_eq!(full_rep.planned, 3);
+        let list_before = drv.list_dir_calls.load(Ordering::SeqCst);
+        let scans_before = drv.tree_scan_dirs.lock().unwrap().len();
+
+        let engine2 = OrganizerEngine::new(
+            store.clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_shared_inbox_cache(shared_cache.clone())
+        .with_move_throttle(Duration::ZERO);
+
+        let snap_ep2 = store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                share_code: "sc_ep2".into(),
+                save_path: "/Inbox".into(),
+                task_index: 0,
+                top_level_json: r#"["Severance.S01E02.mkv"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let cached_rep = engine2
+            .organize_with_options(
+                drv.clone(),
+                "engine2-cached",
+                "/Inbox",
+                true,
+                OrganizeRunOptions {
+                    hint: Some(MediaHint {
+                        snapshot_id: snap_ep2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_rep.planned, 1);
+        assert_eq!(cached_rep.items[0].file.id, "f_ep2");
+        assert_eq!(drv.list_dir_calls.load(Ordering::SeqCst), list_before);
+        assert_eq!(drv.tree_scan_dirs.lock().unwrap().len(), scans_before);
+    }
+
+    #[tokio::test]
+    async fn cloud_organize_dedupes_existing_share_transfer_original_names_and_records_new_ones() {
+        struct ShareDedupeDriver {
+            files: Vec<VfsFile>,
+            deletes: Mutex<Vec<String>>,
+            moves: Mutex<Vec<(String, Vec<String>)>>,
+            renames: Mutex<HashMap<String, String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for ShareDedupeDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "share115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                Ok(VfsFile {
+                    id: format!("dir:{norm}"),
+                    name: Path::new(&norm)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("/")
+                        .to_owned(),
+                    path: norm,
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:new:{n}"))
+            }
+            async fn move_files(&self, dst: &str, ids: &[String]) -> Result<()> {
+                self.moves.lock().unwrap().push((dst.to_owned(), ids.to_vec()));
+                Ok(())
+            }
+            async fn batch_rename(&self, r: &HashMap<String, String>) -> Result<()> {
+                self.renames.lock().unwrap().extend(r.clone());
+                Ok(())
+            }
+            async fn delete_files(&self, ids: &[String]) -> Result<()> {
+                self.deletes.lock().unwrap().extend(ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let engine = OrganizerEngine::new(
+            store.clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+
+        // Pre-seed processed share-transfer original name
+        store
+            .upsert_share_transfer_original_name(&ShareTransferOriginalNameRow {
+                original_name: "Dune.Part.Two.2024.2160p.mkv".into(),
+                original_path: "/Inbox/Batch1/Dune.Part.Two.2024.2160p.mkv".into(),
+                share_code: "sc_prev".into(),
+                save_path: "/Inbox".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(engine
+            .is_share_transfer_original_name_processed("Dune.Part.Two.2024.2160p.mkv")
+            .await
+            .unwrap());
+        assert!(!engine
+            .is_share_transfer_original_name_processed("S01E01.mkv")
+            .await
+            .unwrap());
+
+        let snap_id = store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                share_code: "sc_batch2".into(),
+                save_path: "/Inbox".into(),
+                task_index: 0,
+                top_level_json: r#"["Batch2"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let drv = Arc::new(ShareDedupeDriver {
+            files: vec![
+                VfsFile {
+                    id: "fid-dup-dune".into(),
+                    parent_id: "dir:/Inbox/Batch2".into(),
+                    name: "Dune.Part.Two.2024.2160p.mkv".into(),
+                    path: "/Inbox/Batch2/Dune.Part.Two.2024.2160p.mkv".into(),
+                    size: 8_000_000_000,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "fid-new-opp".into(),
+                    parent_id: "dir:/Inbox/Batch2".into(),
+                    name: "Oppenheimer.2023.2160p.mkv".into(),
+                    path: "/Inbox/Batch2/Oppenheimer.2023.2160p.mkv".into(),
+                    size: 9_000_000_000,
+                    ..Default::default()
+                },
+            ],
+            deletes: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()),
+            renames: Mutex::new(HashMap::new()),
+        });
+
+        let rep = engine
+            .organize_with_options(
+                drv.clone(),
+                "share-dedupe-run",
+                "/Inbox",
+                false,
+                OrganizeRunOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.deduped, 1);
+        assert_eq!(rep.skipped, 1);
+        assert_eq!(rep.succeeded, 1);
+        assert_eq!(rep.failed, 0);
+        // Active-snapshot duplicate deleted from cloud; new file organized & recorded!
+        assert_eq!(drv.deletes.lock().unwrap().as_slice(), &["fid-dup-dune"]);
+        assert!(drv.renames.lock().unwrap().contains_key("fid-new-opp"));
+        assert!(!drv.renames.lock().unwrap().contains_key("fid-dup-dune"));
+        assert!(store
+            .find_share_transfer_original_name("Oppenheimer.2023.2160p.mkv")
+            .await
+            .unwrap()
+            .is_some());
+        let snap = store.get_share_transfer_snapshot(snap_id).await.unwrap().unwrap();
+        assert_eq!(snap.status, "completed");
+
+        // Subsequent unhinted run without a snapshot skips already-processed file without deleting
+        engine.invalidate_inbox_cache("share115", "/Inbox");
+        let drv2 = Arc::new(ShareDedupeDriver {
+            files: vec![VfsFile {
+                id: "fid-opp-again".into(),
+                parent_id: "dir:/Inbox".into(),
+                name: "Oppenheimer.2023.2160p.mkv".into(),
+                path: "/Inbox/Oppenheimer.2023.2160p.mkv".into(),
+                size: 9_000_000_000,
+                ..Default::default()
+            }],
+            deletes: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()),
+            renames: Mutex::new(HashMap::new()),
+        });
+        let rep2 = engine
+            .organize_directory(drv2.clone(), "no-snap-dedupe", "/Inbox", false)
+            .await
+            .unwrap();
+        assert_eq!(rep2.deduped, 1);
+        assert_eq!(rep2.skipped, 1);
+        assert_eq!(rep2.succeeded, 0);
+        assert!(drv2.deletes.lock().unwrap().is_empty());
+        assert!(drv2.moves.lock().unwrap().is_empty());
+
+        // overwrite_existing bypasses original-name dedupe
+        engine.invalidate_inbox_cache("share115", "/Inbox");
+        let rep3 = engine
+            .organize_with_options(
+                drv2.clone(),
+                "overwrite-bypass",
+                "/Inbox",
+                false,
+                OrganizeRunOptions {
+                    overwrite_existing: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep3.deduped, 0);
+        assert_eq!(rep3.succeeded, 1);
     }
 }

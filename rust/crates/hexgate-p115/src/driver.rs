@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::crypto::digest;
 use crate::oss::{CALLBACK_203_RETRY_DELAYS, OSS_MULTIPART_THRESHOLD, OssUploader};
+use crate::debug::{Debug115Event, is_debug_115_enabled, record_debug_115_event};
 use crate::sdk::{
     AccountInfo, CookieFailureHook, DownFolderItem, MAX_DIR_PAGE_LIMIT, OfflineTaskListResponse,
     Pan115Client, RecycleBinItem, ShareSendInfo, ShareSendOptions, UploadInitResult, UserInfo,
@@ -370,6 +371,7 @@ impl Driver115 {
                 "misses": self.cache_counters.dir_pickcode_misses.load(Ordering::Relaxed),
             },
             "share_snap_cache_entries": self.share_snap_cache.len(),
+            "debug_115_enabled": is_debug_115_enabled(),
             "client": self.client.debug_snapshot(),
         })
     }
@@ -634,6 +636,18 @@ impl Driver115 {
             } else if e.is_auth() {
                 *self.cookie_check_cache.lock() = None;
                 *self.user_info_cache.lock() = None;
+            }
+            if is_debug_115_enabled() {
+                record_debug_115_event(Debug115Event::new(
+                    "driver",
+                    &self.account_name,
+                    "UPSTREAM_ERR",
+                    format!("quota={}", self.quota_key),
+                    0,
+                    0,
+                    false,
+                    e.to_string(),
+                ));
             }
         }
         res
@@ -1147,6 +1161,18 @@ impl StorageDriver for Driver115 {
     ) -> Result<VfsFile> {
         let norm = normalize_cloud_path(path);
         if let Some(cached) = self.get_cached_dir_id(&norm) {
+            if is_debug_115_enabled() {
+                record_debug_115_event(Debug115Event::new(
+                    "driver",
+                    &self.account_name,
+                    "DIR_LOOKUP",
+                    &norm,
+                    200,
+                    0,
+                    true,
+                    format!("cache_hit cid={cached}"),
+                ));
+            }
             return Ok(VfsFile {
                 id: cached,
                 name: norm.rsplit('/').next().unwrap_or_default().to_owned(),
@@ -1155,9 +1181,22 @@ impl StorageDriver for Driver115 {
                 ..Default::default()
             });
         }
+        let started = Instant::now();
         self.pace_and_charge(priority).await?;
         let cid = self.handle_upstream_error(self.client.dir_name_to_cid(&norm).await)?;
         self.cache_dir_entry(&norm, &cid);
+        if is_debug_115_enabled() {
+            record_debug_115_event(Debug115Event::new(
+                "driver",
+                &self.account_name,
+                "DIR_LOOKUP",
+                &norm,
+                200,
+                started.elapsed().as_millis() as u64,
+                true,
+                format!("cache_miss cid={cid}"),
+            ));
+        }
         Ok(VfsFile {
             id: cid,
             name: norm.rsplit('/').next().unwrap_or_default().to_owned(),
@@ -1319,7 +1358,7 @@ impl StorageDriver for Driver115 {
         let now = Instant::now();
         // Note: both branches already invoke `self.handle_upstream_error` which records
         // rate-limit/risk cooldown once; do not double-charge cooldown at the outer layer.
-        Self::fetch_download_with_fallback(
+        let res = Self::fetch_download_with_fallback(
             &self.android_health,
             now,
             || async {
@@ -1335,7 +1374,24 @@ impl StorageDriver for Driver115 {
                 self.handle_upstream_error(self.client.download_with_ua(pick_code, user_agent).await)
             },
         )
-        .await
+        .await;
+        if is_debug_115_enabled() {
+            let (ok, detail) = match &res {
+                Ok(info) => (true, format!("file={} size={}", info.file_name, info.file_size)),
+                Err(e) => (false, e.to_string()),
+            };
+            record_debug_115_event(Debug115Event::new(
+                "driver",
+                &self.account_name,
+                "RESOLVE_DOWNLOAD",
+                format!("pick_code={pick_code}"),
+                if ok { 200 } else { 0 },
+                now.elapsed().as_millis() as u64,
+                ok,
+                detail,
+            ));
+        }
+        res
     }
 
     async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {

@@ -398,6 +398,24 @@ pub fn should_ignore_local_entry_name(name: &str) -> bool {
     )
 }
 
+pub fn normalize_extension_set(exts: &[String]) -> HashSet<String> {
+    exts.iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            let stripped = trimmed.trim_start_matches('.');
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(format!(".{stripped}"))
+            }
+        })
+        .collect()
+}
+
+const DEFAULT_NON_SUBTITLE_SIDECAR_EXTS: &[&str] = &[
+    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".bmp",
+];
+
 pub fn is_video_file(name: &str) -> bool {
     let ext = lowercase_ext(name);
     !ext.is_empty() && DEFAULT_VIDEO_EXTS.contains(&ext.as_str())
@@ -416,9 +434,27 @@ pub fn is_sidecar_file(name: &str) -> bool {
     !ext.is_empty() && DEFAULT_SIDECAR_EXTS.contains(&ext.as_str())
 }
 
+pub fn is_sidecar_file_with_subtitle_exts(name: &str, subtitle_exts: &HashSet<String>) -> bool {
+    if subtitle_exts.is_empty() {
+        return is_sidecar_file(name);
+    }
+    let ext = lowercase_ext(name);
+    !ext.is_empty()
+        && (subtitle_exts.contains(&ext)
+            || DEFAULT_NON_SUBTITLE_SIDECAR_EXTS.contains(&ext.as_str()))
+}
+
 pub fn is_subtitle_file(name: &str) -> bool {
     let ext = lowercase_ext(name);
     !ext.is_empty() && DEFAULT_SUBTITLE_EXTS.contains(&ext.as_str())
+}
+
+pub fn is_subtitle_file_with_exts(name: &str, exts: &HashSet<String>) -> bool {
+    if exts.is_empty() {
+        return is_subtitle_file(name);
+    }
+    let ext = lowercase_ext(name);
+    !ext.is_empty() && exts.contains(&ext)
 }
 
 /// Returns true for samples, trailers, teasers, featurettes, NCOP/NCED, PV/CM, BD menus,
@@ -596,10 +632,45 @@ fn re_explicit_episode() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:^|[\s._\-\[\(（【])(?:e|ep|episode)[\s._-]*(\d{1,4})(?:v\d)?(?:[\s._\-\[\]\(\)（）【】]|$)",
+            r"(?i)(?:^|[\s._\-\[\(（【])(?:(ep|episode)[\s._-]*(\d{1,4})|(e)[\s._-]*(\d{1,4}))(?:v\d)?(?:[\s._\-\[\]\(\)（）【】]|$)",
         )
         .unwrap()
     })
+}
+
+fn find_explicit_episode(s: &str) -> Option<(usize, usize, i32)> {
+    let max_year = Utc::now().year() + 2;
+    for caps in re_explicit_episode().captures_iter(s) {
+        let full = caps.get(0)?;
+        if let Some(num_m) = caps.get(2) {
+            if let Ok(ep) = num_m.as_str().parse::<i32>() {
+                return Some((full.start(), full.end(), ep));
+            }
+            continue;
+        }
+        if let (Some(e_m), Some(num_m)) = (caps.get(3), caps.get(4)) {
+            let Ok(ep) = num_m.as_str().parse::<i32>() else {
+                continue;
+            };
+            let has_sep_after_e = num_m.start() > e_m.end();
+            let preceded_by_alpha_hyphen = e_m.start() >= 2
+                && s[..e_m.start()].ends_with('-')
+                && s[..e_m.start() - 1]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphabetic());
+            let is_four_digit_year =
+                num_m.as_str().len() == 4 && (1900..=max_year).contains(&ep);
+            if has_sep_after_e && (is_four_digit_year || preceded_by_alpha_hyphen) {
+                continue;
+            }
+            if preceded_by_alpha_hyphen && is_four_digit_year {
+                continue;
+            }
+            return Some((full.start(), full.end(), ep));
+        }
+    }
+    None
 }
 
 fn re_cjk_season_episode() -> &'static Regex {
@@ -668,14 +739,86 @@ fn re_season_dir_name() -> &'static Regex {
     })
 }
 
+fn re_season_dir_prefix() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:s|season|saison|staffel|temporada|stagione|시즌|シーズン)[\s._-]*(\d{1,4})[\s._\-\(\[（【]+(.+)$",
+        )
+        .unwrap()
+    })
+}
+
 fn re_cn_season_dir_name() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^第\s*(\d{1,4})\s*[季期]$").unwrap())
 }
 
+fn re_cn_season_dir_prefix() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^第\s*(\d{1,4})\s*[季期][\s._\-\(\[（【]+(.+)$").unwrap())
+}
+
 fn re_cn_num_season_dir_name() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^第\s*([一二三四五六七八九十两兩]{1,3})\s*[季期]$").unwrap())
+}
+
+fn re_cn_num_season_dir_prefix() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"^第\s*([一二三四五六七八九十两兩]{1,3})\s*[季期][\s._\-\(\[（【]+(.+)$")
+            .unwrap()
+    })
+}
+
+fn re_hyphen_numeric_title() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^\d+(?:-\d+)+$").unwrap())
+}
+
+fn re_dotted_acronym() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(^|[\s._\-\(\[])((?:[a-z]\.){2,}[a-z])(\.?)([a-z]*)").unwrap()
+    })
+}
+
+fn re_honorific_abbr() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(^|[\s._\-\(\[&])(mr|mrs|ms|dr|prof|st|jr|sr)\.").unwrap()
+    })
+}
+
+fn re_single_letter_hyphen_word() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)(^|[\s._\(\[])([a-z]-[a-z]{2,}|[a-z]{2,}-[a-z])($|[\s._\-\)\],!！?？:;])",
+        )
+        .unwrap()
+    })
+}
+
+fn re_multi_letter_hyphen_word() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)(^|[\s._\(\[])([a-z]{2,}(?:-[a-z]{2,})+)($|[\s._\)\],!！?？:;])",
+        )
+        .unwrap()
+    })
+}
+
+fn re_ascii_word_bang() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)(^|[\s._\(\[])([a-z][a-z0-9\u{E001}\u{E002}]*)(!+)($|[\s._\-\)\],?:;])",
+        )
+        .unwrap()
+    })
 }
 
 fn re_anime_dash() -> &'static Regex {
@@ -1359,21 +1502,22 @@ pub fn apply_tv_path_context(mut parsed: ParsedMedia, file_path: &str) -> Parsed
     parsed
 }
 
-/// Check if a directory name is a season folder (`Season 1`, `Season 0`, `S02`, `第2季`, `第三季`, `Saison 4`, `시즌 2`, etc.).
+/// Check if a directory name is a season folder (`Season 1`, `Season 0`, `S02`, `第2季`, `第三季`,
+/// `Saison 4`, `시즌 2`, or suffixed forms like `Season 1 (2024)`, `Season 02 1080p`, `第1季 2160P`,
+/// `S01 - BluRay`, `S02_Remux`).
 pub fn is_season_directory_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let norm = normalize_full_width_digits(trimmed);
-    re_season_dir_name().is_match(&norm)
-        || re_cn_season_dir_name().is_match(&norm)
-        || re_cn_num_season_dir_name().is_match(&norm)
+    season_directory_number(name).is_some()
 }
 
-/// Parse season number from a season directory name, preserving `Some(0)` for Specials (`Season 0` / `第0季`).
+/// Parse season number from a season directory name, preserving `Some(0)` for Specials (`Season 0` / `第0季`)
+/// and supporting harmless trailing suffixes (`Season 1 (2024)`, `Season 02 1080p`, `第1季 2160P`,
+/// `S01 - BluRay`, `S02_Remux`).
 pub fn season_directory_number(name: &str) -> Option<i32> {
-    let norm = normalize_full_width_digits(name.trim());
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = normalize_full_width_digits(trimmed);
     if let Some(caps) = re_season_dir_name().captures(&norm) {
         return caps[1].parse::<i32>().ok();
     }
@@ -1383,7 +1527,139 @@ pub fn season_directory_number(name: &str) -> Option<i32> {
     if let Some(caps) = re_cn_num_season_dir_name().captures(&norm) {
         return parse_chinese_numeral(&caps[1]);
     }
+
+    // Reject filenames/folders carrying explicit episode markers (e.g. `S01 - E01`, `S01 - 01`).
+    if has_explicit_episode_marker(&norm) {
+        return None;
+    }
+    if let Some(caps) = re_season_dir_prefix().captures(&norm)
+        && let Ok(n) = caps[1].parse::<i32>()
+        && is_season_dir_suffix(&caps[2])
+    {
+        return Some(n);
+    }
+    if let Some(caps) = re_cn_season_dir_prefix().captures(&norm)
+        && let Ok(n) = caps[1].parse::<i32>()
+        && is_season_dir_suffix(&caps[2])
+    {
+        return Some(n);
+    }
+    if let Some(caps) = re_cn_num_season_dir_prefix().captures(&norm)
+        && let Some(n) = parse_chinese_numeral(&caps[1])
+        && is_season_dir_suffix(&caps[2])
+    {
+        return Some(n);
+    }
     None
+}
+
+fn is_season_dir_suffix(raw_suffix: &str) -> bool {
+    let trimmed = raw_suffix.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if has_explicit_episode_marker(trimmed) {
+        return false;
+    }
+    let mut cleaned = re_cjk_total_or_range_ep().replace_all(trimmed, " ").into_owned();
+    cleaned = re_complete_season_pack().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_audio_channel().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_audio_channel_compact().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_color_bit_12().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_color_bit_10().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_color_bit_8().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_frame_rate().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_quality_token().replace_all(&cleaned, " ").into_owned();
+
+    let norm = normalize_loose_separators(&cleaned);
+    let tokens: Vec<&str> = norm
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '+' | '&' | '|' | ',' | '~' | '～'))
+        .map(trim_token_punct)
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let max_year = Utc::now().year() + 2;
+    let mut prev_part_label = false;
+    for tok in tokens {
+        let lower = tok.to_ascii_lowercase();
+        let is_year = tok.len() == 4
+            && tok.chars().all(|c| c.is_ascii_digit())
+            && tok
+                .parse::<i32>()
+                .is_ok_and(|y| (1900..=max_year).contains(&y));
+        if is_year {
+            prev_part_label = false;
+            continue;
+        }
+        if prev_part_label && tok.len() <= 2 && tok.chars().all(|c| c.is_ascii_digit()) {
+            prev_part_label = false;
+            continue;
+        }
+        if matches!(lower.as_str(), "part" | "pt" | "cour" | "vol" | "disc" | "disk" | "cd") {
+            prev_part_label = true;
+            continue;
+        }
+        prev_part_label = false;
+        let allowed = is_technical_start_token(tok)
+            || is_quality_or_codec_token(tok)
+            || is_fansub_tail_token(tok)
+            || is_subtitle_or_language_token(tok)
+            || is_decorative_bracket_content(tok)
+            || is_title_noise_token(tok)
+            || matches!(
+                lower.as_str(),
+                "specials"
+                    | "special"
+                    | "sp"
+                    | "ova"
+                    | "oad"
+                    | "extras"
+                    | "extra"
+                    | "bonus"
+                    | "complete"
+                    | "remastered"
+                    | "extended"
+                    | "uncut"
+                    | "unrated"
+                    | "hq"
+                    | "3d"
+                    | "dd"
+                    | "ddp"
+                    | "dts"
+                    | "aac"
+                    | "ac3"
+                    | "eac3"
+                    | "flac"
+                    | "opus"
+                    | "truehd"
+                    | "atmos"
+                    | "hmax"
+                    | "dsnp"
+                    | "atvp"
+                    | "blu"
+                    | "ray"
+                    | "h"
+                    | "x"
+                    | "264"
+                    | "265"
+                    | "高码"
+                    | "高码率"
+                    | "原盘"
+                    | "特典"
+                    | "番外"
+                    | "完结"
+                    | "全集"
+                    | "典藏版"
+                    | "收藏版"
+                    | "重制版"
+                    | "加长版"
+                    | "导演剪辑版"
+            );
+        if !allowed {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn parse_season_from_path_dirs(clean_path: &str) -> Option<i32> {
@@ -1443,7 +1719,7 @@ pub fn has_explicit_episode_marker(name: &str) -> bool {
         || re_season_x_episode().is_match(&norm)
         || re_cjk_season_episode().is_match(&norm)
         || re_cjk_season_episode_rev().is_match(&norm)
-        || re_explicit_episode().is_match(&norm)
+        || find_explicit_episode(&norm).is_some()
         || re_cjk_episode().is_match(&norm)
         || re_cjk_num_episode().is_match(&norm)
         || re_cjk_period_num().is_match(&norm)
@@ -1745,8 +2021,8 @@ fn extract_season_episode(base: &str) -> (Option<i32>, Option<i32>, bool, bool) 
     let mut episode: Option<i32> = None;
     let mut is_anime_bracket = false;
 
-    if let Some(caps) = re_explicit_episode().captures(base) {
-        episode = caps[1].parse::<i32>().ok();
+    if let Some((_, _, ep)) = find_explicit_episode(base) {
+        episode = Some(ep);
     } else if let Some(caps) = re_cjk_episode_range().captures(base) {
         let start_ep = caps[1].parse::<i32>().unwrap_or(0);
         let end_ep = caps[2].parse::<i32>().unwrap_or(0);
@@ -1831,16 +2107,17 @@ fn extract_multi_episode_end(base: &str, start_ep: i32) -> Option<i32> {
     let mut is_x_format = false;
     let loc = re_season_episode()
         .find(base)
+        .map(|m| m.end())
         .or_else(|| {
             let m = re_season_x_episode().find(base);
             if m.is_some() {
                 is_x_format = true;
             }
-            m
+            m.map(|x| x.end())
         })
-        .or_else(|| re_explicit_episode().find(base));
+        .or_else(|| find_explicit_episode(base).map(|(_, end, _)| end));
 
-    let Some(m) = loc else {
+    let Some(end_pos) = loc else {
         if let Some(caps) = re_cjk_episode_range().captures(base) {
             let s = caps[1].parse::<i32>().unwrap_or(0);
             let e = caps[2].parse::<i32>().unwrap_or(0);
@@ -1851,7 +2128,7 @@ fn extract_multi_episode_end(base: &str, start_ep: i32) -> Option<i32> {
         return None;
     };
 
-    let mut pos = m.end();
+    let mut pos = end_pos;
     if pos > 0 && pos <= base.len() {
         let prev = base.as_bytes()[pos - 1];
         if matches!(prev, b'-' | b'~' | b'&' | b'+' | b'x' | b'X') {
@@ -2215,7 +2492,15 @@ fn find_episode_anchor_end(base: &str, air_date_loc: Option<(usize, usize)>) -> 
         re_season_episode(),
         re_season_episode_no_e(),
         re_season_x_episode(),
-        re_explicit_episode(),
+    ] {
+        if let Some(m) = re.find(base) {
+            return Some(m.end());
+        }
+    }
+    if let Some((_, end, _)) = find_explicit_episode(base) {
+        return Some(end);
+    }
+    for re in [
         re_cjk_episode_range(),
         re_cjk_episode(),
         re_cjk_num_episode(),
@@ -2576,6 +2861,7 @@ fn extract_title(base: &str, clean: &str, _season: i32, episode: i32, year: Opti
     });
     let stripped = re_quality_token().replace_all(&stripped, " ");
     let stripped = re_season_episode().replace_all(&stripped, " ");
+    let stripped = re_season_only().replace_all(&stripped, " ");
     let stripped = re_cjk_season_episode().replace_all(&stripped, " ");
     let stripped = re_cjk_episode().replace_all(&stripped, " ");
     let stripped = re_cjk_num_episode().replace_all(&stripped, " ");
@@ -2588,6 +2874,128 @@ fn extract_title(base: &str, clean: &str, _season: i32, episode: i32, year: Opti
     strip_parsed_episode_from_title(&title, episode)
 }
 
+const SENTINEL_DOT: char = '\u{E001}';
+const SENTINEL_HYPHEN: char = '\u{E002}';
+const SENTINEL_BANG: char = '\u{E003}';
+
+fn protect_special_title_tokens(prefix: &str, base: &str) -> String {
+    let mut s = prefix.to_owned();
+
+    // 1. Preserve dotted acronyms like `S.H.I.E.L.D.` / `U.N.C.L.E.` (including when the trailing
+    //    dot was consumed by `.S07E12`, or when followed immediately by `.Word`).
+    s = re_dotted_acronym()
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let pre = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let body = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let trail_dot = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let tail_letters = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+
+            if tail_letters.is_empty() {
+                // Entire `body` is the acronym (e.g. `S.H.I.E.L.D` or `S.H.I.E.L.D.`).
+                let protected = body.replace('.', &SENTINEL_DOT.to_string());
+                if trail_dot.is_empty() {
+                    format!("{pre}{protected}{SENTINEL_DOT}")
+                } else {
+                    format!("{pre}{protected}{SENTINEL_DOT} ")
+                }
+            } else if trail_dot.is_empty() {
+                // Greedy match ate the first letter of a following word (e.g. `S.H.I.E.L.D.Agents`
+                // matched `body = "S.H.I.E.L.D.A"`, `tail_letters = "gents"`).
+                // Peel back that last letter + check that at least 3 dotted letters remain.
+                let prefix_acr = &body[..body.len() - 1];
+                let first_letter = &body[body.len() - 1..];
+                if prefix_acr.matches('.').count() >= 3 {
+                    let protected = prefix_acr.replace('.', &SENTINEL_DOT.to_string());
+                    format!("{pre}{protected} {first_letter}{tail_letters}")
+                } else {
+                    full.to_owned()
+                }
+            } else {
+                // `body.` followed immediately by letters (e.g. `S.H.I.E.L.D.Agents`).
+                let protected = body.replace('.', &SENTINEL_DOT.to_string());
+                format!("{pre}{protected}{SENTINEL_DOT} {tail_letters}")
+            }
+        })
+        .into_owned();
+
+    // 2. Preserve title honorific abbreviations like `Mr.`, `Mrs.`, `Ms.`, `Dr.`, `St.`, `Prof.`, `Jr.`, `Sr.`.
+    s = re_honorific_abbr()
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let pre = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let abbr = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            format!("{pre}{abbr}{SENTINEL_DOT} ")
+        })
+        .into_owned();
+
+    // 3. Preserve single-letter hyphenated words (`WALL-E`, `K-ON!`, `X-Men`, `V-Wars`).
+    s = re_single_letter_hyphen_word()
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let pre = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let word = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let post = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            format!(
+                "{pre}{}{post}",
+                word.replace('-', &SENTINEL_HYPHEN.to_string())
+            )
+        })
+        .into_owned();
+
+    // 4. Preserve multi-letter tight hyphenated title words (`Spider-Man`, `Spider-Verse`, `Nine-Nine`,
+    //    `Ant-Man`, `Shang-Chi`) when hyphens are not acting as the filename's global word separator.
+    let base_uses_other_sep = base.contains([' ', '.', '_']);
+    let single_standalone_hyphen =
+        !base_uses_other_sep && prefix.trim() == base.trim() && prefix.matches('-').count() == 1;
+    if base_uses_other_sep || single_standalone_hyphen {
+        s = re_multi_letter_hyphen_word()
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let pre = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let word = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                let post = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                if is_quality_or_codec_token(word)
+                    || is_title_noise_token(word)
+                    || re_quality_token().is_match(word)
+                {
+                    return full.to_owned();
+                }
+                format!(
+                    "{pre}{}{post}",
+                    word.replace('-', &SENTINEL_HYPHEN.to_string())
+                )
+            })
+            .into_owned();
+    }
+
+    // 5. Preserve trailing exclamation marks on non-noise ASCII/hyphenated title words (`K-ON!`, `Haikyu!!`).
+    s = re_ascii_word_bang()
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let pre = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let word = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let bangs = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+            let post = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+            let restored = restore_special_title_tokens(word);
+            if is_quality_or_codec_token(&restored) || is_title_noise_token(&restored) {
+                return full.to_owned();
+            }
+            let protected_bangs: String = bangs.chars().map(|_| SENTINEL_BANG).collect();
+            format!("{pre}{word}{protected_bangs}{post}")
+        })
+        .into_owned();
+
+    s
+}
+
+fn restore_special_title_tokens(s: &str) -> String {
+    if !s.contains([SENTINEL_DOT, SENTINEL_HYPHEN, SENTINEL_BANG]) {
+        return s.to_owned();
+    }
+    s.replace(SENTINEL_DOT, ".")
+        .replace(SENTINEL_HYPHEN, "-")
+        .replace(SENTINEL_BANG, "!")
+}
+
 fn extract_primary_title(base: &str, year: Option<i32>) -> Option<String> {
     let prefix = title_prefix(base, year);
     let prefix = strip_leading_noise(&prefix);
@@ -2596,22 +3004,28 @@ fn extract_primary_title(base: &str, year: Option<i32>) -> Option<String> {
     }
 
     let prefix = remove_decorative_brackets(&prefix);
-    let norm = normalize_separators(&prefix);
+    let trimmed_raw = prefix.trim().trim_matches(|c| matches!(c, '.' | '_' | ' '));
+    if re_hyphen_numeric_title().is_match(trimmed_raw) {
+        return Some(trimmed_raw.to_owned());
+    }
+
+    let protected = protect_special_title_tokens(&prefix, base);
+    let norm = normalize_separators(&protected);
     let norm = strip_leading_noise(&norm);
     let norm = remove_noise_words_from_title(&norm);
     let norm = strip_leading_title_labels(&norm);
 
     if let Some(t) = leading_numeric_title(&norm, year) {
-        return Some(t);
+        return Some(restore_special_title_tokens(&t));
     }
     if let Some(t) = leading_cjk_title(&norm) {
-        return Some(t);
+        return Some(restore_special_title_tokens(&t));
     }
     if let Some(t) = leading_latin_title(&norm) {
-        return Some(t);
+        return Some(restore_special_title_tokens(&t));
     }
     if let Some(t) = leading_unicode_title(&norm) {
-        return Some(t);
+        return Some(restore_special_title_tokens(&t));
     }
     None
 }
@@ -2635,7 +3049,6 @@ fn title_prefix(base: &str, year: Option<i32>) -> String {
         re_cjk_period_num(),
         re_cjk_period_cn(),
         re_cjk_total_or_range_ep(),
-        re_explicit_episode(),
         re_air_date_sep(),
         re_air_date_cjk(),
         re_air_date_8(),
@@ -2646,6 +3059,11 @@ fn title_prefix(base: &str, year: Option<i32>) -> String {
         {
             cut = m.start();
         }
+    }
+    if let Some((start, _, _)) = find_explicit_episode(&base)
+        && start < cut
+    {
+        cut = start;
     }
     for re in [re_pilot_keyword(), re_cjk_variant(), re_ova_oad()] {
         if let Some(m) = re.find(&base)
@@ -4161,5 +4579,181 @@ mod tests {
         assert!(is_ignored_sample_or_extra("Show.PV02.mp4"));
         assert!(is_ignored_sample_or_extra("subtitle.srt"));
         assert!(!is_ignored_sample_or_extra("The.Menu.2022.1080p.BluRay.mkv"));
+    }
+
+    #[test]
+    fn preserves_special_hyphenated_and_punctuated_titles() {
+        let walle = parse_media_filename("WALL-E.2008.2160p.UHD.BluRay.REMUX.mkv");
+        assert_eq!(walle.kind, Some(MediaKind::Movie));
+        assert_eq!(walle.title, "WALL-E");
+        assert_eq!(walle.year, Some(2008));
+        assert_eq!(walle.season, None);
+        assert_eq!(walle.episode, None);
+
+        let walle_paren = parse_media_filename("WALL-E (2008) 1080p.mkv");
+        assert_eq!(walle_paren.kind, Some(MediaKind::Movie));
+        assert_eq!(walle_paren.title, "WALL-E");
+        assert_eq!(walle_paren.year, Some(2008));
+
+        let walle_dot = parse_media_filename("WALL·E.2008.2160p.UHD.BluRay.mkv");
+        assert_eq!(walle_dot.kind, Some(MediaKind::Movie));
+        assert_eq!(walle_dot.title, "WALL·E");
+        assert_eq!(walle_dot.year, Some(2008));
+
+        let kon_ep = parse_media_filename("K-ON!.S01E01.1080p.BluRay.mkv");
+        assert_eq!(kon_ep.title, "K-ON!");
+        assert_eq!(kon_ep.season, Some(1));
+        assert_eq!(kon_ep.episode, Some(1));
+
+        let kon_sp = parse_media_filename("[VCB-Studio] K-ON! [SP02][Ma10p_1080p][x265_flac].mkv");
+        assert_eq!(kon_sp.title, "K-ON!");
+        assert_eq!(kon_sp.content_kind, CONTENT_KIND_EXTRA);
+
+        let kon_anime = parse_media_filename("[ANi] K-ON! - 03 [1080p].mkv");
+        assert_eq!(kon_anime.title, "K-ON!");
+        assert_eq!(kon_anime.episode, Some(3));
+        assert_eq!(kon_anime.kind, Some(MediaKind::Anime));
+
+        let shield = parse_media_filename("Agents.of.S.H.I.E.L.D.S07E12E13.1080p.WEB-DL.mkv");
+        assert_eq!(shield.title, "Agents of S.H.I.E.L.D.");
+        assert_eq!(shield.season, Some(7));
+        assert_eq!(shield.episode, Some(12));
+        assert_eq!(shield.episode_end, Some(13));
+
+        let shield_sp = parse_media_filename("Agents of S.H.I.E.L.D. (2013) S01E01.mkv");
+        assert_eq!(shield_sp.title, "Agents of S.H.I.E.L.D.");
+        assert_eq!(shield_sp.year, Some(2013));
+        assert_eq!(shield_sp.season, Some(1));
+        assert_eq!(shield_sp.episode, Some(1));
+
+        let shield_short = parse_media_filename("S.H.I.E.L.D.S01E02.1080p.mkv");
+        assert_eq!(shield_short.title, "S.H.I.E.L.D.");
+        assert_eq!(shield_short.season, Some(1));
+        assert_eq!(shield_short.episode, Some(2));
+
+        let shield_word = parse_media_filename("S.H.I.E.L.D.Files.S01E01.1080p.mkv");
+        assert_eq!(shield_word.title, "S.H.I.E.L.D. Files");
+
+        let uncle = parse_media_filename("The.Man.from.U.N.C.L.E.2015.1080p.BluRay.mkv");
+        assert_eq!(uncle.title, "The Man from U.N.C.L.E.");
+        assert_eq!(uncle.year, Some(2015));
+
+        let mr_robot = parse_media_filename("Mr.Robot.S03E08.1080p.AMZN.WEB-DL.DDP5.1.mkv");
+        assert_eq!(mr_robot.title, "Mr. Robot");
+        assert_eq!(mr_robot.season, Some(3));
+        assert_eq!(mr_robot.episode, Some(8));
+
+        let mr_robot_sp = parse_media_filename("Mr. Robot S01E01.mkv");
+        assert_eq!(mr_robot_sp.title, "Mr. Robot");
+
+        let dr_stone = parse_media_filename("Dr.Stone.S01E01.1080p.WEB-DL.mkv");
+        assert_eq!(dr_stone.title, "Dr. Stone");
+        assert_eq!(dr_stone.season, Some(1));
+        assert_eq!(dr_stone.episode, Some(1));
+
+        let dr_stone_anime = parse_media_filename("[SubsPlease] Dr. Stone - 05 [1080p].mkv");
+        assert_eq!(dr_stone_anime.title, "Dr. Stone");
+        assert_eq!(dr_stone_anime.episode, Some(5));
+
+        let spider = parse_media_filename("Spider-Man.No.Way.Home.2021.2160p.UHD.BluRay.mkv");
+        assert_eq!(spider.title, "Spider-Man No Way Home");
+        assert_eq!(spider.year, Some(2021));
+
+        let spider_solo = parse_media_filename("Spider-Man.2002.1080p.BluRay.mkv");
+        assert_eq!(spider_solo.title, "Spider-Man");
+        assert_eq!(spider_solo.year, Some(2002));
+
+        let xmen = parse_media_filename("X-Men.Days.of.Future.Past.2014.2160p.UHD.BluRay.mkv");
+        assert_eq!(xmen.title, "X-Men Days of Future Past");
+        assert_eq!(xmen.year, Some(2014));
+
+        let xmen_solo = parse_media_filename("X-Men.2000.1080p.mkv");
+        assert_eq!(xmen_solo.title, "X-Men");
+        assert_eq!(xmen_solo.year, Some(2000));
+
+        // Dash-separated multi-word release names still split cleanly into words
+        let dash_sep = parse_media_filename("The-Dark-Knight-2008-1080p.mkv");
+        assert_eq!(dash_sep.title, "The Dark Knight");
+        assert_eq!(dash_sep.year, Some(2008));
+
+        // Hyphenated numeric title preserved
+        let n911 = parse_media_filename("9-1-1.S05E01.1080p.mkv");
+        assert_eq!(n911.title, "9-1-1");
+        assert_eq!(n911.season, Some(5));
+        assert_eq!(n911.episode, Some(1));
+    }
+
+    #[test]
+    fn parses_suffixed_season_directories_and_parent_context() {
+        for (dir, want) in [
+            ("Season 1 (2024)", Some(1)),
+            ("Season 02 1080p", Some(2)),
+            ("第1季 2160P", Some(1)),
+            ("第二季 1080p 中字", Some(2)),
+            ("S01 - BluRay", Some(1)),
+            ("S02_Remux", Some(2)),
+            ("Season 0 (Specials)", Some(0)),
+            ("S03.2160p.WEB-DL.H.265", Some(3)),
+            ("Season 4 Part 2", Some(4)),
+        ] {
+            assert_eq!(
+                season_directory_number(dir),
+                want,
+                "season_directory_number({dir:?})"
+            );
+            assert!(
+                is_season_directory_name(dir),
+                "is_season_directory_name({dir:?}) should be true"
+            );
+            assert!(
+                is_generic_container_dir(dir),
+                "is_generic_container_dir({dir:?}) should be true"
+            );
+        }
+
+        // Full show folders or episode files must NOT be misclassified as season folders
+        for not_season in [
+            "Severance S01 2160p",
+            "庆余年 第2季 2160P",
+            "Season of the Witch (2011)",
+            "S01E01 1080p",
+            "S01 - E01",
+            "S01 - 01",
+            "S01 - Severance",
+            "Season 1 - The Beginning",
+        ] {
+            assert_eq!(
+                season_directory_number(not_season),
+                None,
+                "season_directory_number({not_season:?}) should be None"
+            );
+            assert!(
+                !is_season_directory_name(not_season),
+                "is_season_directory_name({not_season:?}) should be false"
+            );
+        }
+
+        let ctx1 =
+            parse_media_with_context("/TV/Agents of S.H.I.E.L.D. (2013)/Season 1 (2024)/05.1080p.mkv");
+        assert_eq!(ctx1.title, "Agents of S.H.I.E.L.D.");
+        assert_eq!(ctx1.year, Some(2013));
+        assert_eq!(ctx1.season, Some(1));
+        assert!(ctx1.season_explicit);
+        assert_eq!(ctx1.episode, Some(5));
+
+        let ctx2 = parse_media_with_context("/TV/庆余年/第1季 2160P/08.mkv");
+        assert_eq!(ctx2.title, "庆余年");
+        assert_eq!(ctx2.season, Some(1));
+        assert_eq!(ctx2.episode, Some(8));
+
+        let ctx3 = parse_media_with_context("/TV/Severance/S02_Remux/03.2160p.mkv");
+        assert_eq!(ctx3.title, "Severance");
+        assert_eq!(ctx3.season, Some(2));
+        assert_eq!(ctx3.episode, Some(3));
+
+        let ctx4 = parse_media_with_context("/TV/Dr. Stone/S01 - BluRay/02.mkv");
+        assert_eq!(ctx4.title, "Dr. Stone");
+        assert_eq!(ctx4.season, Some(1));
+        assert_eq!(ctx4.episode, Some(2));
     }
 }

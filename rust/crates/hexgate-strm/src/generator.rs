@@ -27,6 +27,22 @@ const REMOTE_CACHE_BATCH_SIZE: usize = 500;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Detailed metadata for a `.strm` file written during a full, targeted, or incremental
+/// STRM run, enabling HexPool incremental publish sync and targeted Emby notifications
+/// without re-scanning remote cloud storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrmGeneratedEntry {
+    pub strm_path: String,
+    pub remote_path: String,
+    pub pick_code: String,
+    pub file_id: String,
+    pub file_name: String,
+    pub file_size: i64,
+    pub sha1: String,
+    pub driver_name: String,
+    pub media_type: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StrmRunReport {
     pub task_name: String,
@@ -41,7 +57,30 @@ pub struct StrmRunReport {
     #[serde(default)]
     pub remote_files_cached: usize,
     pub observed_files: Vec<ObservedFile>,
+    #[serde(default)]
+    pub added_entries: Vec<StrmGeneratedEntry>,
+    #[serde(default)]
+    pub removed_paths: Vec<String>,
     pub errors: Vec<String>,
+}
+
+impl StrmRunReport {
+    /// Merge another [`StrmRunReport`] into `self` (preserving added/removed HexPool sync entries).
+    pub fn extend_from(&mut self, other: StrmRunReport) {
+        self.total_remote_files += other.total_remote_files;
+        self.strm_written += other.strm_written;
+        self.strm_unchanged += other.strm_unchanged;
+        self.metadata_downloaded += other.metadata_downloaded;
+        self.metadata_skipped += other.metadata_skipped;
+        self.orphans_deleted += other.orphans_deleted;
+        self.orphan_guard_triggered |= other.orphan_guard_triggered;
+        self.pickcodes_cached += other.pickcodes_cached;
+        self.remote_files_cached += other.remote_files_cached;
+        self.observed_files.extend(other.observed_files);
+        self.added_entries.extend(other.added_entries);
+        self.removed_paths.extend(other.removed_paths);
+        self.errors.extend(other.errors);
+    }
 }
 
 /// Optional execution controls for [`StrmGenerator::run_task_with_options`] and
@@ -482,8 +521,10 @@ impl StrmGenerator {
 
         // 2. Partition into STRM targets and optional metadata sidecars, and build incremental index
         let effective_sys_host = self.resolve_system_host(&opts.system_host);
+        let entry_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
+        let entry_media_type = task.media_type.trim().to_owned();
         let mut expected_strm_paths = HashSet::new();
-        let mut strm_jobs: Vec<(PathBuf, String)> = Vec::new();
+        let mut strm_jobs: Vec<(PathBuf, String, StrmGeneratedEntry)> = Vec::new();
         let mut meta_jobs: Vec<(VfsFile, PathBuf)> = Vec::new();
         let mut file_map: HashMap<String, BaselineFileEntry> = HashMap::with_capacity(files.len());
 
@@ -538,7 +579,18 @@ impl StrmGenerator {
                             sha1: f.sha1.clone(),
                             pick_code: f.pick_code.clone(),
                         });
-                        strm_jobs.push((out_path, content));
+                        let gen_entry = StrmGeneratedEntry {
+                            strm_path: out_path.to_string_lossy().into_owned(),
+                            remote_path: f.path.clone(),
+                            pick_code: f.pick_code.clone(),
+                            file_id: f.id.clone(),
+                            file_name: f.name.clone(),
+                            file_size: f.size,
+                            sha1: f.sha1.clone(),
+                            driver_name: entry_driver_name.clone(),
+                            media_type: entry_media_type.clone(),
+                        };
+                        strm_jobs.push((out_path, content, gen_entry));
                     }
                     Ok(None) => {}
                     Err(e) => report.errors.push(format!("unsafe strm path {}: {e}", f.path)),
@@ -577,21 +629,32 @@ impl StrmGenerator {
 
         // 3. Concurrent bounded atomic STRM writes respecting task.mode (skip vs overwrite)
         let skip_existing = self.effective_skip_existing(task);
-        let write_results: Vec<std::result::Result<bool, String>> = stream::iter(strm_jobs)
-            .map(|(path, content)| async move {
-                write_strm_with_mode(&path, &content, skip_existing).await
-            })
-            .buffer_unordered(self.write_concurrency)
-            .collect()
-            .await;
+        let write_results: Vec<std::result::Result<Option<StrmGeneratedEntry>, String>> =
+            stream::iter(strm_jobs)
+                .map(|(path, content, entry)| async move {
+                    match write_strm_with_mode(&path, &content, skip_existing).await {
+                        Ok(true) => Ok(Some(entry)),
+                        Ok(false) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                })
+                .buffer_unordered(self.write_concurrency)
+                .collect()
+                .await;
 
         for res in write_results {
             match res {
-                Ok(true) => report.strm_written += 1,
-                Ok(false) => report.strm_unchanged += 1,
+                Ok(Some(entry)) => {
+                    report.strm_written += 1;
+                    report.added_entries.push(entry);
+                }
+                Ok(None) => report.strm_unchanged += 1,
                 Err(e) => report.errors.push(e),
             }
         }
+        report
+            .added_entries
+            .sort_by(|a, b| a.strm_path.cmp(&b.strm_path));
 
         // 4. Optional metadata sidecar downloads:
         //    - Non-115 drivers: bounded concurrency (4 workers) without 115's 1 QPS cap
@@ -691,8 +754,10 @@ impl StrmGenerator {
                             }
                             if fs::remove_file(&canon_p).await.is_ok() {
                                 report.orphans_deleted += 1;
+                                report.removed_paths.push(p.to_string_lossy().into_owned());
                             }
                         }
+                        report.removed_paths.sort();
                     }
                 }
             }
@@ -814,8 +879,30 @@ impl StrmGenerator {
         system_host: &str,
         redirect_port_override: u16,
     ) -> Result<bool> {
+        Ok(self
+            .apply_single_file_with_path(
+                global_cfg,
+                task,
+                file,
+                binding_generation,
+                system_host,
+                redirect_port_override,
+            )
+            .await?
+            .is_some())
+    }
+
+    pub(crate) async fn apply_single_file_with_path(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        file: &VfsFile,
+        binding_generation: i64,
+        system_host: &str,
+        redirect_port_override: u16,
+    ) -> Result<Option<PathBuf>> {
         if file.is_dir || file.name.trim().is_empty() || file.path.trim().is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let strm_exts = build_ext_set(&global_cfg.strm_exts);
         let ext = Path::new(&file.name)
@@ -824,7 +911,7 @@ impl StrmGenerator {
             .map(|e| format!(".{}", e.to_ascii_lowercase()))
             .unwrap_or_default();
         if !strm_exts.contains(&ext) {
-            return Ok(false);
+            return Ok(None);
         }
 
         let effective_gen = self.resolve_binding_generation(binding_generation).await;
@@ -853,7 +940,7 @@ impl StrmGenerator {
         let Some((_rel, out_path)) =
             resolve_strm_output_path(&output_root, &norm_path, &root_path, task.strip_prefix)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let eff_sys_host = self.resolve_system_host(system_host);
         let content = render_strm_content_with_system_host(
@@ -864,9 +951,10 @@ impl StrmGenerator {
             redirect_port_override,
         );
         let skip_existing = self.effective_skip_existing(task);
-        write_strm_with_mode(&out_path, &content, skip_existing)
+        let written = write_strm_with_mode(&out_path, &content, skip_existing)
             .await
-            .map_err(HexError::Other)
+            .map_err(HexError::Other)?;
+        Ok(if written { Some(out_path) } else { None })
     }
 
     /// Download a single metadata sidecar file (e.g. `.nfo`, `.srt`, `.jpg`) atomically.
@@ -935,6 +1023,29 @@ impl StrmGenerator {
             return Ok(false);
         };
         remove_confined_file(&output_root, &out_path).await
+    }
+
+    pub(crate) async fn remove_single_file_with_path(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        cloud_path: &str,
+    ) -> Result<Option<PathBuf>> {
+        let output_root = PathBuf::from(effective_output_dir(task, global_cfg));
+        if !fs::try_exists(&output_root).await.unwrap_or(false) {
+            return Ok(None);
+        }
+        let root_path = normalize_cloud_path(&task.path);
+        let Some((_rel, out_path)) =
+            resolve_strm_output_path(&output_root, cloud_path, &root_path, task.strip_prefix)?
+        else {
+            return Ok(None);
+        };
+        if remove_confined_file(&output_root, &out_path).await? {
+            Ok(Some(out_path))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Safely remove a single sidecar file corresponding to `cloud_path`.
@@ -1165,8 +1276,9 @@ impl StrmGenerator {
             if !file.pick_code.is_empty() {
                 report.pickcodes_cached += 1;
             }
+            let entry_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
             match self
-                .apply_single_file_with_system_host(
+                .apply_single_file_with_path(
                     global_cfg,
                     task,
                     &file,
@@ -1176,8 +1288,21 @@ impl StrmGenerator {
                 )
                 .await
             {
-                Ok(true) => report.strm_written += 1,
-                Ok(false) => report.strm_unchanged += 1,
+                Ok(Some(out_path)) => {
+                    report.strm_written += 1;
+                    report.added_entries.push(StrmGeneratedEntry {
+                        strm_path: out_path.to_string_lossy().into_owned(),
+                        remote_path: file.path.clone(),
+                        pick_code: file.pick_code.clone(),
+                        file_id: file.id.clone(),
+                        file_name: file.name.clone(),
+                        file_size: file.size,
+                        sha1: file.sha1.clone(),
+                        driver_name: entry_driver_name,
+                        media_type: task.media_type.trim().to_owned(),
+                    });
+                }
+                Ok(None) => report.strm_unchanged += 1,
                 Err(e) => {
                     report.errors.push(format!("write strm {norm}: {e}"));
                     continue;
@@ -2907,5 +3032,105 @@ mod tests {
         let ready = check_strm_ready(&full_cfg, true);
         assert!(ready.ready);
         assert!(ready.missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_and_targeted_runs_populate_added_entries_and_removed_paths() {
+        let db = Database::open_in_memory().await.unwrap();
+        let events = EventBus::new(16);
+        let generator = StrmGenerator::new(db.store(), events);
+        let tmp = tempfile::tempdir().unwrap();
+
+        let driver = Arc::new(MockDriver {
+            files: vec![VfsFile {
+                id: "fid_hp_1".into(),
+                parent_id: "100".into(),
+                name: "Interstellar (2014).mkv".into(),
+                path: "/Media/Movies/Interstellar (2014).mkv".into(),
+                size: 42_000_000,
+                sha1: "AABBCCDDEEFF".into(),
+                is_dir: false,
+                pick_code: "pc_interstellar".into(),
+                ..Default::default()
+            }],
+        });
+
+        let global = StrmConfig {
+            redirect_host: "http://127.0.0.1:2084".into(),
+            ..Default::default()
+        };
+        let task = StrmTaskConfig {
+            name: "movies-hp".into(),
+            path: "/Media".into(),
+            mode: "skip".into(),
+            output_dir: tmp.path().to_string_lossy().into_owned(),
+            strip_prefix: 0,
+            strm_format: "pickcode".into(),
+            storage_name: "115-primary".into(),
+            storage_type: "115".into(),
+            media_type: "movie".into(),
+            download_metadata: false,
+            enabled: true,
+            clean_orphans: true,
+            ..Default::default()
+        };
+
+        // Pre-create an orphan .strm to verify removed_paths reporting
+        let orphan = tmp.path().join("Movies/Stale.strm");
+        tokio::fs::create_dir_all(orphan.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&orphan, "stale").await.unwrap();
+
+        let rep1 = generator
+            .run_task(driver.clone(), &global, &task, 1)
+            .await
+            .unwrap();
+        assert_eq!(rep1.strm_written, 1);
+        assert_eq!(rep1.added_entries.len(), 1);
+        let entry = &rep1.added_entries[0];
+        assert!(entry.strm_path.ends_with("Movies/Interstellar (2014).strm"));
+        assert_eq!(entry.remote_path, "/Media/Movies/Interstellar (2014).mkv");
+        assert_eq!(entry.pick_code, "pc_interstellar");
+        assert_eq!(entry.file_id, "fid_hp_1");
+        assert_eq!(entry.file_name, "Interstellar (2014).mkv");
+        assert_eq!(entry.file_size, 42_000_000);
+        assert_eq!(entry.sha1, "AABBCCDDEEFF");
+        assert_eq!(entry.driver_name, "115-primary");
+        assert_eq!(entry.media_type, "movie");
+
+        assert_eq!(rep1.orphans_deleted, 1);
+        assert_eq!(rep1.removed_paths, vec![orphan.to_string_lossy().into_owned()]);
+
+        // Second identical run in skip mode writes nothing -> added_entries & removed_paths empty
+        let rep2 = generator
+            .run_task(driver.clone(), &global, &task, 1)
+            .await
+            .unwrap();
+        assert_eq!(rep2.strm_written, 0);
+        assert!(rep2.added_entries.is_empty());
+        assert!(rep2.removed_paths.is_empty());
+
+        // Targeted run on a fresh output dir populates added_entries cleanly
+        let tmp2 = tempfile::tempdir().unwrap();
+        let targeted_task = StrmTaskConfig {
+            output_dir: tmp2.path().to_string_lossy().into_owned(),
+            ..task
+        };
+        let rep3 = generator
+            .apply_targeted_paths(
+                driver,
+                &global,
+                &targeted_task,
+                &["/Media/Movies/Interstellar (2014).mkv".into()],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep3.strm_written, 1);
+        assert_eq!(rep3.added_entries.len(), 1);
+        assert_eq!(rep3.added_entries[0].sha1, "AABBCCDDEEFF");
+        assert_eq!(rep3.added_entries[0].driver_name, "115-primary");
+        assert_eq!(rep3.added_entries[0].media_type, "movie");
     }
 }

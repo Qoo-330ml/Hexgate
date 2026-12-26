@@ -7,6 +7,7 @@ pub mod emby_client;
 pub mod embymonitor;
 pub mod filemanager;
 pub mod hexpool;
+pub mod host_policy;
 pub mod iplocation;
 pub mod mediasegments;
 pub mod notification;
@@ -27,17 +28,17 @@ pub use cookiesync::{
 pub use economy::{
     AdjustGranulesRequest, CheckinCalendar, CheckinDayStatus, CheckinError, CheckinResult,
     CouponClaimResult, CreateAdminCouponRequest, CreateUserRedPacketRequest, DetailedCheckinResult,
-    EconomyService, EconomySettings, EconomyStats, GracePassSummary, GraceWorker,
-    GraceWorkerStats, GraceWorkerStatus, InflationStats, OrderFulfilledPointsResult,
-    OrderRefundedPointsEvent, PersonalInviteResult, PointsCouponRow, PointsDiscountQuote,
-    PointsRedeemOrderRow, PointsShopItemRow, PortalAuthResult, SelfUnbanResult, UserInviteSummary,
-    WalletTransactionRow, WalletTypeBreakdown, BAN_REASON_EXPIRED_GRACE, ECONOMY_SETTINGS_KEY,
-    ERR_ALREADY_CHECKED_IN,
+    EconomyService, EconomySettings, EconomyStats, GraceAlertHook, GraceAlertUser,
+    GracePassSummary, GraceRunReport, GraceWorker, GraceWorkerStats, GraceWorkerStatus,
+    InflationStats, OrderFulfilledPointsResult, OrderRefundedPointsEvent, PersonalInviteResult,
+    PointsCouponRow, PointsDiscountQuote, PointsRedeemOrderRow, PointsShopItemRow,
+    PortalAuthResult, SelfUnbanResult, UserInviteSummary, WalletTransactionRow,
+    WalletTypeBreakdown, BAN_REASON_EXPIRED_GRACE, ECONOMY_SETTINGS_KEY, ERR_ALREADY_CHECKED_IN,
 };
 pub use emby_client::{
     extract_primary_image_tag, join_emby_endpoint, EmbyAuthUser, EmbyEpisodeItem, EmbyHttpClient,
-    EmbyItemDetailMeta, EmbyRawSession, EmbySeriesItem, EmbyUser, StopSessionAttempt,
-    StopSessionResult,
+    EmbyItemDetail, EmbyItemDetailMeta, EmbyMediaFolder, EmbyRawSession, EmbyRemoteUser,
+    EmbySeriesItem, EmbyUser, StopSessionAttempt, StopSessionResult,
 };
 pub use embymonitor::{
     extract_ip, format_episode_display_title, match_client_control_violation, network_key,
@@ -46,21 +47,26 @@ pub use embymonitor::{
     MonitorStatus, PollSessionsSummary, RiskAlert,
 };
 pub use filemanager::{
-    move_local_path_with_exdev_fallback, normalize_storage_id, BridgeCopyResult,
+    move_local_path_with_exdev_fallback, normalize_storage_id, BridgeCopyResult, CachedDirListing,
     CrossDriverSearchHit, FileManagerService, LocalEntry, LocalFileManager, LocalRoot,
     P115RapidTransferRequest, P115RapidTransferResult, TransferCancelToken, TransferEndpoint,
-    TransferProgress,
+    TransferProgress, BRIDGE_COPY_MAX_DEPTH,
 };
 pub use hexpool::{
-    build_ws_url, compute_webhook_signature, parse_sign_check, sha1_upper_hex, validate_sha1,
-    validate_sign_check, verify_webhook_signature, verify_webhook_signature_at, ApplyNodeRequest,
-    ApplyNodeResponse, ApplyStatusRequest, ApplyStatusResponse, AssistLimiter, AssistPermit,
-    AssistQuotaSnapshot, BatchDeleteRequest, BatchDeleteResponse, BatchUpsertRequest,
-    BatchUpsertResponse, BrowseQuery, ChallengeRequest, ChallengeResponse, HexPoolGatewayClient,
-    HexPoolService, HexPoolStats, HexPoolTransferLogRow, HexPoolTunnelClient, ReceiveBatchResult,
-    ReceiveItemInput, ReceiveItemOutcome, RegisterNodeRequest, RegisterNodeResponse, ResourceItem,
-    ResourceListResponse, ResourceMetadata, WsMessage, HEXPOOL_HEADER_SIGNATURE,
-    HEXPOOL_HEADER_TIMESTAMP, MAX_RANGE_BYTES,
+    build_ws_url, compute_webhook_signature, extract_media_metadata, parse_sign_check,
+    sha1_upper_hex, validate_sha1, validate_sign_check, verify_webhook_signature,
+    verify_webhook_signature_at, ApplyNodeRequest, ApplyNodeResponse, ApplyStatusRequest,
+    ApplyStatusResponse, AssistLimiter, AssistPermit, AssistQuotaSnapshot, BatchDeleteRequest,
+    BatchDeleteResponse, BatchUpsertRequest, BatchUpsertResponse, BrowseQuery, ChallengeRequest,
+    ChallengeResponse, ExtractedMediaMeta, HexPoolGatewayClient, HexPoolPurityFilter,
+    HexPoolScanReport, HexPoolService, HexPoolStats, HexPoolStmCandidate, HexPoolStrmCandidate,
+    HexPoolTransferLogRow, HexPoolTunnelClient, ReceiveBatchResult, ReceiveItemInput,
+    ReceiveItemOutcome, RegisterNodeRequest, RegisterNodeResponse, ResourceItem,
+    ResourceListResponse, ResourceMetadata, WsMessage, DEFAULT_MIN_MEDIA_SIZE_BYTES,
+    HEXPOOL_HEADER_SIGNATURE, HEXPOOL_HEADER_TIMESTAMP, HEXPOOL_VIDEO_EXTENSIONS, MAX_RANGE_BYTES,
+};
+pub use host_policy::{
+    HostPolicyPermit, HostPolicyRegistry, StorageHostPolicy, DEFAULT_POLICY_CACHE_TTL_SEC,
 };
 pub use iplocation::{
     build_hiofd_security_fields, format_go_location, is_private_or_loopback, parse_ip138_html,
@@ -71,9 +77,9 @@ pub use mediasegments::{
     normalize_segment_type, parse_introdb_segments, parse_theintrodb_v4_segments,
     parse_theintrodb_v4_segments_with_runtime, to_emby_segment_type, validate_segment,
     BackfillRunOutcome, EmbySegmentItem, EmbySegmentsResponse, MediaSegmentBackfillWorker,
-    MediaSegmentsService, ResolveSegmentsResult, ResolvedSegment, SeasonIntroMarkRow,
-    SegmentFetchResult, SegmentItemMeta, SegmentLookupQuery, SegmentStatusSummary,
-    SYNTHETIC_CREDITS_DURATION_MS, TICKS_PER_MILLISECOND,
+    MediaSegmentsService, ResolveSegmentsResult, ResolvedExternalIds, ResolvedSegment,
+    SeasonIntroMarkRow, SegmentFetchResult, SegmentItemMeta, SegmentLookupQuery,
+    SegmentStatusSummary, SYNTHETIC_CREDITS_DURATION_MS, TICKS_PER_MILLISECOND,
 };
 pub use notification::{
     build_coalesced_arrival_messages, canonical_notification_event, decrypt_wechat_work_callback,
@@ -81,7 +87,8 @@ pub use notification::{
     is_notification_event_enabled, render_webhook_body, safe_wechat_work_card_description,
     serverchan3_endpoint, verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer,
     ArrivalItem, NotificationChannel, NotificationMessage, NotificationService,
-    RichNotificationMessage, TestNotificationRequest, TestNotificationResult, WeChatWorkArticle,
+    RichNotificationMessage, RichNotificationPayload, TestNotificationRequest,
+    TestNotificationResult, WeChatWorkArticle,
 };
 pub use payment::{
     alipay_deeplink, build_epay_pay_url, cents_to_yuan, csv_safe_cell,
@@ -92,11 +99,12 @@ pub use payment::{
     verify_xorpay_signature, AnomalyOrderItem, CreateOrderFullOutput, CreateOrderFullRequest,
     CreateOrderRequest, CreatePayRequest, CreatePayResponse, DailyReconcileRow, DiscountPreview,
     EpayNotifyPayload, MarkPaidOutcome, NotifyHandleResult, NotifyPayload, OrderSummary,
-    PaymentOrderRow, PaymentProductRow, PaymentReconciler, PaymentService, PaymentStats,
-    ProvisioningPayload, QueryPayResponse, ReconcileAnomalies, ReconcileSummary, ReconcileTotals,
-    ReconcilerStatus, ReconciliationReport, RefundGatewayResponse, RefundOrderOutput,
-    RefundOrderRequest, RevokeResult, SlidingWindowLimiter, StockDriftItem, XorPayClient,
-    DEFAULT_RESERVED_USERNAMES, EVENT_ENTITLEMENT_REVOKED,
+    PaymentAnomalyAlert, PaymentAnomalyHook, PaymentOrderRow, PaymentProductRow, PaymentReconciler,
+    PaymentService, PaymentStats, ProvisioningPayload, QueryPayResponse, ReconcileAnomalies,
+    ReconcileReport, ReconcileSummary, ReconcileTotals, ReconcilerStatus, ReconciliationReport,
+    RefundGatewayResponse, RefundOrderOutput, RefundOrderRequest, RevokeResult,
+    SlidingWindowLimiter, StockDriftItem, XorPayClient, DEFAULT_RESERVED_USERNAMES,
+    EVENT_ENTITLEMENT_REVOKED,
 };
 pub use playbackstate::{
     is_playback_reopen_request, PlaybackStateService, PlaybackStateSnapshot,
@@ -138,6 +146,8 @@ impl ServicesHub {
 
 #[cfg(test)]
 mod stage2e_tests;
+#[cfg(test)]
+mod wave13_stage1b_tests;
 
 #[cfg(test)]
 mod tests {

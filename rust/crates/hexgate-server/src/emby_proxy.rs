@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame as AxumCloseFrame, Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
     ACCEPT_ENCODING, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
@@ -30,12 +30,16 @@ use futures_util::{SinkExt, StreamExt};
 use hexgate_core::StreamRequest;
 use hexgate_p115::PlaybackRouteContext;
 use hexgate_services::{
-    inject_emby_chapters, normalize_imdb_id, MediaSegmentBackfillWorker, SegmentItemMeta,
+    inject_emby_chapters, normalize_imdb_id, EmbyItemDetail, MediaSegmentBackfillWorker,
+    SegmentItemMeta,
 };
 use reqwest::Url;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode as TungCloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungCloseFrame;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
+use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, warn};
 
 use crate::auth::{
@@ -44,11 +48,11 @@ use crate::auth::{
     PlaybackAuthIdentity, DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
 };
 use crate::redirect302::{
-    build_content_disposition, extract_user_agent, ip_matches_trusted_proxies,
-    is_expired_notice_enabled, resolve_source_with_context, serve_expired_notice,
-    serve_resolved_playback, should_proxy_stream, OptionalPeerIp,
+    build_content_disposition, extract_user_agent, fetch_emby_user_group_ids,
+    ip_matches_trusted_proxies, is_expired_notice_enabled, resolve_source_with_context,
+    serve_expired_notice, serve_resolved_playback, should_proxy_stream, OptionalPeerIp,
 };
-use crate::state::AppState;
+use crate::state::{effective_emby_detail_preheat_debounce_ms, AppState};
 
 const MAX_INTERCEPT_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SOURCE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -445,7 +449,11 @@ impl ParsedCloudSource {
     }
 
     fn from_cache_string(raw: &str) -> Option<Self> {
-        if let Some(rest) = raw.strip_prefix("pc:")
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("pc:")
             && let Some((storage, pick_code)) = rest.split_once(':')
             && !pick_code.is_empty()
         {
@@ -454,13 +462,30 @@ impl ParsedCloudSource {
                 pick_code: pick_code.to_owned(),
             });
         }
-        if let Some(rest) = raw.strip_prefix("path:")
+        if let Some(rest) = trimmed.strip_prefix("pickcode:")
+            && !rest.trim().is_empty()
+        {
+            return Some(Self::PickCode {
+                storage: "115".to_owned(),
+                pick_code: rest.trim().to_owned(),
+            });
+        }
+        if let Some(rest) = trimmed.strip_prefix("path:")
             && let Some((storage, path)) = rest.split_once(':')
             && !path.is_empty()
         {
             return Some(Self::StoragePath {
                 storage: storage.to_owned(),
                 path: path.to_owned(),
+            });
+        }
+        if let Some(parsed) = parse_cloud_source_url(trimmed) {
+            return Some(parsed);
+        }
+        if trimmed.starts_with('/') {
+            return Some(Self::StoragePath {
+                storage: "115".to_owned(),
+                path: trimmed.to_owned(),
             });
         }
         None
@@ -574,7 +599,12 @@ fn resolve_strm_file_source(state: &AppState, emby_path: &str) -> Option<ParsedC
     parse_cloud_source_url(first_line)
 }
 
-fn cache_emby_source(state: &AppState, item_id: &str, ms_id: Option<&str>, src: &ParsedCloudSource) {
+fn cache_emby_source_memory(
+    state: &AppState,
+    item_id: &str,
+    ms_id: Option<&str>,
+    src: &ParsedCloudSource,
+) {
     let now = Instant::now();
     if state.emby_source_cache.len() >= 4096 {
         state.emby_source_cache.retain(|_, (_, exp)| now < *exp);
@@ -586,6 +616,26 @@ fn cache_emby_source(state: &AppState, item_id: &str, ms_id: Option<&str>, src: 
             .insert(format!("{item_id}|{ms}"), val.clone());
     }
     state.emby_source_cache.insert(item_id.to_owned(), val);
+}
+
+/// Cache resolved `item_id -> cloud_source` in memory AND asynchronously persist to SQLite
+/// `emby_path_cache` (Audit 2.5) so restarts avoid cold upstream Emby `/Items` roundtrips.
+fn cache_emby_source(state: &AppState, item_id: &str, ms_id: Option<&str>, src: &ParsedCloudSource) {
+    cache_emby_source_memory(state, item_id, ms_id, src);
+    let cache_str = src.to_cache_string();
+    let iid = item_id.to_owned();
+    let ms_key = ms_id
+        .filter(|s| !s.is_empty())
+        .map(|ms| format!("{item_id}|{ms}"));
+    let store = state.store.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = store.upsert_emby_path_cache(&iid, &cache_str).await;
+            if let Some(mk) = ms_key {
+                let _ = store.upsert_emby_path_cache(&mk, &cache_str).await;
+            }
+        });
+    }
 }
 
 fn lookup_cached_emby_source(
@@ -610,42 +660,97 @@ fn lookup_cached_emby_source(
     None
 }
 
+/// Look up `item_id -> cloud_source` from in-memory L1 cache first, falling back to persistent
+/// SQLite `emby_path_cache` on memory miss before calling upstream Emby `/Items` (Audit 2.5).
+async fn lookup_cached_emby_source_persistent(
+    state: &AppState,
+    item_id: &str,
+    ms_id: Option<&str>,
+) -> Option<ParsedCloudSource> {
+    if let Some(mem) = lookup_cached_emby_source(state, item_id, ms_id) {
+        return Some(mem);
+    }
+    if let Some(ms) = ms_id.filter(|s| !s.is_empty()) {
+        let key = format!("{item_id}|{ms}");
+        if let Ok(Some(raw)) = state.store.get_emby_path_cache(&key).await
+            && let Some(parsed) = ParsedCloudSource::from_cache_string(&raw)
+        {
+            cache_emby_source_memory(state, item_id, ms_id, &parsed);
+            return Some(parsed);
+        }
+    }
+    if let Ok(Some(raw)) = state.store.get_emby_path_cache(item_id).await
+        && let Some(parsed) = ParsedCloudSource::from_cache_string(&raw)
+    {
+        cache_emby_source_memory(state, item_id, ms_id, &parsed);
+        return Some(parsed);
+    }
+    None
+}
+
+/// Perform an Emby/Jellyfin `/Items` GET using `X-Emby-Token` header ONLY (never `?api_key=`),
+/// automatically falling back from `/emby/Items?...` to `/Items?...` on 404 (Jellyfin compat).
+async fn fetch_emby_items_json(
+    state: &AppState,
+    upstream: &UpstreamTarget,
+    ids: &str,
+    fields: &str,
+    timeout: Duration,
+) -> Option<Value> {
+    if upstream.api_key.is_empty() {
+        return None;
+    }
+    let base = upstream.base_url.trim_end_matches('/');
+    let enc_ids = urlencoding::encode(ids);
+    let primary_url = if base.ends_with("/emby") {
+        format!("{base}/Items?Ids={enc_ids}&Fields={fields}")
+    } else {
+        format!("{base}/emby/Items?Ids={enc_ids}&Fields={fields}")
+    };
+
+    let resp = state
+        .proxy_http
+        .get(&primary_url)
+        .header("X-Emby-Token", &upstream.api_key)
+        .timeout(timeout)
+        .send()
+        .await
+        .ok()?;
+
+    let resp = if resp.status() == reqwest::StatusCode::NOT_FOUND && !base.ends_with("/emby") {
+        let fallback_url = format!("{base}/Items?Ids={enc_ids}&Fields={fields}");
+        state
+            .proxy_http
+            .get(&fallback_url)
+            .header("X-Emby-Token", &upstream.api_key)
+            .timeout(timeout)
+            .send()
+            .await
+            .ok()?
+    } else {
+        resp
+    };
+
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json().await.ok()
+}
+
 async fn fetch_emby_item_cloud_source(
     state: &AppState,
     upstream: &UpstreamTarget,
     item_id: &str,
     ms_id: Option<&str>,
 ) -> Option<ParsedCloudSource> {
-    if upstream.api_key.is_empty() {
-        return None;
-    }
-    let base = upstream.base_url.trim_end_matches('/');
-    let url = if base.ends_with("/emby") {
-        format!(
-            "{base}/Items?Ids={}&Fields=Path,MediaSources&api_key={}",
-            urlencoding::encode(item_id),
-            urlencoding::encode(&upstream.api_key)
-        )
-    } else {
-        format!(
-            "{base}/emby/Items?Ids={}&Fields=Path,MediaSources&api_key={}",
-            urlencoding::encode(item_id),
-            urlencoding::encode(&upstream.api_key)
-        )
-    };
-
-    let resp = state
-        .proxy_http
-        .get(&url)
-        .header("X-Emby-Token", &upstream.api_key)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let doc: Value = resp.json().await.ok()?;
+    let doc = fetch_emby_items_json(
+        state,
+        upstream,
+        item_id,
+        "Path,MediaSources",
+        Duration::from_secs(5),
+    )
+    .await?;
     let item = doc.get("Items")?.as_array()?.first()?;
 
     if let Some(sources) = item.get("MediaSources").and_then(Value::as_array) {
@@ -753,36 +858,50 @@ async fn handle_emby_proxy(
             .await;
     }
 
-    // 6. Item detail & episode list `Chapters` injection + debounced detail preheat
+    // 6. Item detail & episode list `Chapters` injection + auth-first debounced detail preheat
     if method == Method::GET {
-        let (seg_enabled, merge_chapters, detail_preheat, playback_preheat) = {
+        let (seg_enabled, merge_chapters, detail_preheat, playback_preheat, debounce_ms) = {
             let cfg = state.config.read();
             (
                 cfg.emby.media_segments.enabled,
                 cfg.emby.media_segments.merge_chapters,
                 cfg.emby.detail_preheat_enabled,
                 cfg.emby.playback_preheat_enabled,
+                effective_emby_detail_preheat_debounce_ms(&cfg),
             )
         };
         if let Some((item_id, path_uid)) = match_item_detail(&path) {
-            let effective_uid = path_uid
-                .or_else(|| extract_emby_user_id(req.headers(), uri.query()))
-                .unwrap_or_default();
-            if !effective_uid.is_empty() {
-                state.emby_item_user_cache.insert(
-                    format!("{client_ip}|{item_id}"),
-                    (effective_uid.clone(), Instant::now() + ITEM_USER_CACHE_TTL),
-                );
-            }
-            if playback_preheat && detail_preheat {
-                schedule_detail_preheat(
+            // Audit 5.8: Verify a valid Emby token BEFORE caching item->user mapping or scheduling
+            // detail preheat (never preheat on unauthenticated or forged-token requests!).
+            let hint_uid = path_uid.or_else(|| extract_emby_user_id(req.headers(), uri.query()));
+            if let Some(tok) = extract_emby_token(req.headers(), uri.query())
+                && let Some(verified_uid) = verify_emby_token_for_upstream(
                     &state,
-                    &upstream,
-                    &item_id,
-                    &effective_uid,
-                    &client_ip,
-                    &extract_user_agent(req.headers()),
-                );
+                    &upstream.base_url,
+                    &upstream.api_key,
+                    &tok,
+                    hint_uid.as_deref(),
+                    extract_emby_device_id(req.headers(), uri.query()).as_deref(),
+                )
+                .await
+            {
+                if !verified_uid.is_empty() {
+                    state.emby_item_user_cache.insert(
+                        format!("{client_ip}|{item_id}"),
+                        (verified_uid.clone(), Instant::now() + ITEM_USER_CACHE_TTL),
+                    );
+                }
+                if playback_preheat && detail_preheat {
+                    schedule_detail_preheat(
+                        &state,
+                        &upstream,
+                        &item_id,
+                        &verified_uid,
+                        &client_ip,
+                        &extract_user_agent(req.headers()),
+                        Duration::from_millis(debounce_ms),
+                    );
+                }
             }
             if seg_enabled {
                 if merge_chapters {
@@ -826,6 +945,34 @@ async fn handle_emby_proxy(
 // Bidirectional WebSocket Proxy (`axum::extract::ws` <-> `tokio-tungstenite`)
 // =============================================================================
 
+fn is_valid_wire_close_code(code: u16) -> bool {
+    // RFC 6455: 1005 (No Status), 1006 (Abnormal), 1015 (TLS Handshake) MUST NOT be sent on the wire
+    !matches!(code, 1005 | 1006 | 1015) && code >= 1000
+}
+
+fn axum_close_to_tung(frame: Option<AxumCloseFrame>) -> Option<TungCloseFrame> {
+    let cf = frame?;
+    if !is_valid_wire_close_code(cf.code) {
+        return None;
+    }
+    Some(TungCloseFrame {
+        code: TungCloseCode::from(cf.code),
+        reason: cf.reason.to_string().into(),
+    })
+}
+
+fn tung_close_to_axum(frame: Option<TungCloseFrame>) -> Option<AxumCloseFrame> {
+    let cf = frame?;
+    let code: u16 = cf.code.into();
+    if !is_valid_wire_close_code(code) {
+        return None;
+    }
+    Some(AxumCloseFrame {
+        code,
+        reason: cf.reason.to_string().into(),
+    })
+}
+
 async fn handle_websocket_proxy(
     state: AppState,
     upstream: UpstreamTarget,
@@ -847,27 +994,18 @@ async fn handle_websocket_proxy(
 
     use axum::extract::FromRequestParts as _;
     let (mut parts, _body) = req.into_parts();
-    let ws_upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+    let mut ws_upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(u) => u,
         Err(e) => return e.into_response(),
     };
 
-    ws_upgrade.on_upgrade(move |client_ws| async move {
-        if let Err(e) = bridge_websocket(state, client_ws, ws_url, headers, client_ip).await {
-            debug!(error = %e, "emby websocket bridge closed");
-        }
-    })
-}
-
-async fn bridge_websocket(
-    state: AppState,
-    client_ws: WebSocket,
-    ws_url: String,
-    client_headers: HeaderMap,
-    client_ip: String,
-) -> anyhow::Result<()> {
-    let mut ws_req = ws_url.as_str().into_client_request()?;
-    for (k, v) in &client_headers {
+    // Audit 5.13: Connect to upstream WS BEFORE upgrading client so we can negotiate the exact
+    // `Sec-WebSocket-Protocol` selected by upstream and fail cleanly with 502 if upstream rejects.
+    let mut ws_req = match ws_url.as_str().into_client_request() {
+        Ok(r) => r,
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    for (k, v) in &headers {
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -887,19 +1025,50 @@ async fn bridge_websocket(
             tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_str().as_bytes()),
             tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(v.as_bytes()),
         ) {
-            ws_req.headers_mut().insert(hk, hv);
+            ws_req.headers_mut().append(hk, hv);
         }
     }
     if !client_ip.is_empty()
         && let Ok(hv) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&client_ip)
     {
-        ws_req
-            .headers_mut()
-            .insert("x-forwarded-for", hv.clone());
+        ws_req.headers_mut().insert("x-forwarded-for", hv.clone());
         ws_req.headers_mut().insert("x-real-ip", hv);
     }
 
-    let (upstream_ws, _) = tokio_tungstenite::connect_async(ws_req).await?;
+    let (upstream_ws, upstream_resp) = match tokio_tungstenite::connect_async(ws_req).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!(error = %e, "failed to connect to upstream emby websocket");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("upstream websocket connect failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(selected_proto) = upstream_resp
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ws_upgrade = ws_upgrade.protocols([selected_proto.to_owned()]);
+    }
+
+    ws_upgrade.on_upgrade(move |client_ws| async move {
+        if let Err(e) = bridge_websocket_streams(state, client_ws, upstream_ws).await {
+            debug!(error = %e, "emby websocket bridge closed");
+        }
+    })
+}
+
+async fn bridge_websocket_streams(
+    state: AppState,
+    client_ws: WebSocket,
+    upstream_ws: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) -> anyhow::Result<()> {
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
     let mut shutdown_rx = state.shutdown_rx();
@@ -927,7 +1096,11 @@ async fn bridge_websocket(
                     Some(Ok(AxumWsMsg::Pong(p))) => {
                         if up_tx.send(TungMsg::Pong(p)).await.is_err() { break; }
                     }
-                    Some(Ok(AxumWsMsg::Close(_))) | None => {
+                    Some(Ok(AxumWsMsg::Close(frame))) => {
+                        let _ = up_tx.send(TungMsg::Close(axum_close_to_tung(frame))).await;
+                        break;
+                    }
+                    None => {
                         let _ = up_tx.send(TungMsg::Close(None)).await;
                         break;
                     }
@@ -948,7 +1121,11 @@ async fn bridge_websocket(
                     Some(Ok(TungMsg::Pong(p))) => {
                         if client_tx.send(AxumWsMsg::Pong(p)).await.is_err() { break; }
                     }
-                    Some(Ok(TungMsg::Close(_))) | None => {
+                    Some(Ok(TungMsg::Close(frame))) => {
+                        let _ = client_tx.send(AxumWsMsg::Close(tung_close_to_axum(frame))).await;
+                        break;
+                    }
+                    None => {
                         let _ = client_tx.send(AxumWsMsg::Close(None)).await;
                         break;
                     }
@@ -1311,13 +1488,15 @@ async fn handle_playback_info_intercept(
                 user_name,
                 group_id,
             } => {
+                let user_groups = fetch_emby_user_group_ids(&state, &user_id).await;
                 let route_ctx = PlaybackRouteContext {
                     emby_user_id: user_id,
                     emby_user_name: user_name,
                     emby_group_id: group_id,
                     client_ip: client_ip.clone(),
                     user_agent: user_agent.clone(),
-                };
+                }
+                .with_groups(&user_groups);
                 // P0 #1 / #5.5: ALWAYS rewrite PlaybackInfo when `IsPlayback=true` even if
                 // `playback_preheat_enabled == false` (matching Go `redir302_playbackinfo.go`).
                 if is_playback {
@@ -1432,6 +1611,7 @@ fn schedule_detail_preheat(
     emby_uid: &str,
     client_ip: &str,
     user_agent: &str,
+    debounce: Duration,
 ) {
     let st = state.clone();
     let up = upstream.clone();
@@ -1442,9 +1622,9 @@ fn schedule_detail_preheat(
     state.services.playbackstate.schedule_detail_preheat(
         client_ip,
         item_id,
-        None,
+        Some(debounce),
         move || async move {
-            let src = match lookup_cached_emby_source(&st, &iid, None) {
+            let src = match lookup_cached_emby_source_persistent(&st, &iid, None).await {
                 Some(s) => s,
                 None => match fetch_emby_item_cloud_source(&st, &up, &iid, None).await {
                     Some(s) => s,
@@ -1460,13 +1640,17 @@ fn schedule_detail_preheat(
                     user_id,
                     user_name,
                     group_id,
-                } => PlaybackRouteContext {
-                    emby_user_id: user_id,
-                    emby_user_name: user_name,
-                    emby_group_id: group_id,
-                    client_ip: ip,
-                    user_agent: ua,
-                },
+                } => {
+                    let user_groups = fetch_emby_user_group_ids(&st, &user_id).await;
+                    PlaybackRouteContext {
+                        emby_user_id: user_id,
+                        emby_user_name: user_name,
+                        emby_group_id: group_id,
+                        client_ip: ip,
+                        user_agent: ua,
+                    }
+                    .with_groups(&user_groups)
+                }
                 _ => return,
             };
             if let ParsedCloudSource::PickCode { storage, pick_code } = &src
@@ -1479,7 +1663,11 @@ fn schedule_detail_preheat(
                     client_ip: route_ctx.client_ip.clone(),
                     force_refresh: false,
                 };
-                let _ = st.pool115.resolve_download_with_context(&req, &route_ctx).await;
+                let groups = route_ctx.group_ids();
+                let _ = st
+                    .pool115
+                    .resolve_download_with_groups(&req, &route_ctx, &groups, false)
+                    .await;
             } else {
                 spawn_background_preheat(st, iid, src, route_ctx);
             }
@@ -1571,7 +1759,8 @@ async fn handle_media_stream_intercept(
     };
 
     let ms_id = query_param_ci(uri.query(), "mediasourceid");
-    let cloud_src = match lookup_cached_emby_source(&state, &item_id, ms_id.as_deref()) {
+    let cloud_src = match lookup_cached_emby_source_persistent(&state, &item_id, ms_id.as_deref()).await
+    {
         Some(s) => Some(s),
         None => fetch_emby_item_cloud_source(&state, &upstream, &item_id, ms_id.as_deref()).await,
     };
@@ -1634,57 +1823,37 @@ async fn resolve_segment_item_meta(
         ..Default::default()
     };
 
-    if !upstream.api_key.is_empty() {
-        let base = upstream.base_url.trim_end_matches('/');
-        let items_url = |ids: &str, fields: &str| {
-            if base.ends_with("/emby") {
-                format!(
-                    "{base}/Items?Ids={}&Fields={fields}&api_key={}",
-                    urlencoding::encode(ids),
-                    urlencoding::encode(&upstream.api_key)
-                )
-            } else {
-                format!(
-                    "{base}/emby/Items?Ids={}&Fields={fields}&api_key={}",
-                    urlencoding::encode(ids),
-                    urlencoding::encode(&upstream.api_key)
-                )
-            }
-        };
-
-        if let Ok(resp) = state
-            .proxy_http
-            .get(items_url(
-                item_id,
-                "ProviderIds,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
-            ))
-            .header("X-Emby-Token", &upstream.api_key)
-            .timeout(Duration::from_secs(4))
-            .send()
+    if !upstream.api_key.is_empty()
+        && let Some(doc) = fetch_emby_items_json(
+            state,
+            upstream,
+            item_id,
+            "ProviderIds,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
+            Duration::from_secs(4),
+        )
+        .await
+        && let Some(it) = doc
+            .get("Items")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+    {
+        populate_segment_meta_from_item(&mut meta, it);
+        if meta.item_type.eq_ignore_ascii_case("Episode")
+            && !meta.series_id.is_empty()
+            && let Some(sdoc) = fetch_emby_items_json(
+                state,
+                upstream,
+                &meta.series_id,
+                "ProviderIds",
+                Duration::from_secs(4),
+            )
             .await
-            && resp.status().is_success()
-            && let Ok(doc) = resp.json::<Value>().await
-            && let Some(it) = doc.get("Items").and_then(Value::as_array).and_then(|a| a.first())
+            && let Some(ser) = sdoc
+                .get("Items")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
         {
-            populate_segment_meta_from_item(&mut meta, it);
-            if meta.item_type.eq_ignore_ascii_case("Episode")
-                && !meta.series_id.is_empty()
-                && let Ok(sresp) = state
-                    .proxy_http
-                    .get(items_url(&meta.series_id, "ProviderIds"))
-                    .header("X-Emby-Token", &upstream.api_key)
-                    .timeout(Duration::from_secs(4))
-                    .send()
-                    .await
-                && sresp.status().is_success()
-                && let Ok(sdoc) = sresp.json::<Value>().await
-                && let Some(ser) = sdoc
-                    .get("Items")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-            {
-                apply_series_provider_ids(&mut meta, ser);
-            }
+            apply_series_provider_ids(&mut meta, ser);
         }
     }
 
@@ -1776,17 +1945,57 @@ fn apply_series_provider_ids(meta: &mut SegmentItemMeta, series: &Value) {
     }
 }
 
+fn can_enqueue_segment_backfill(meta: &SegmentItemMeta) -> bool {
+    if meta.item_id.trim().is_empty() {
+        return false;
+    }
+    if meta.can_fetch_external() {
+        return true;
+    }
+    // Audit 5.9: Allow episodes lacking direct Imdb/Tmdb ProviderIds to enter backfill queue
+    // with `series_id` populated so `resolve_episode_external_ids` can look up parent Series IDs.
+    meta.item_type.eq_ignore_ascii_case("Episode")
+        && !meta.series_id.trim().is_empty()
+        && meta.season_number > 0
+        && meta.episode_number > 0
+}
+
 fn enqueue_segment_backfill_nonblocking(
     state: &AppState,
-    meta: SegmentItemMeta,
+    mut meta: SegmentItemMeta,
     reason: &'static str,
     priority: i64,
 ) {
-    if meta.item_id.trim().is_empty() || !meta.can_fetch_external() {
+    if !can_enqueue_segment_backfill(&meta) {
         return;
     }
-    let worker = MediaSegmentBackfillWorker::new(state.services.segments.clone());
+    let seg_service = state.services.segments.clone();
     tokio::spawn(async move {
+        if !meta.can_fetch_external() && !meta.series_id.trim().is_empty() {
+            let detail = EmbyItemDetail {
+                id: meta.item_id.clone(),
+                name: meta.episode_name.clone(),
+                item_type: meta.item_type.clone(),
+                series_id: meta.series_id.clone(),
+                series_name: meta.series_name.clone(),
+                parent_index_number: meta.season_number,
+                index_number: meta.episode_number,
+                ..Default::default()
+            };
+            if let Ok(resolved_ids) = seg_service.resolve_episode_external_ids(&detail).await {
+                if !resolved_ids.imdb_id.is_empty() {
+                    meta.imdb_id = resolved_ids.imdb_id;
+                }
+                if resolved_ids.tmdb_id > 0 {
+                    meta.tmdb_id = resolved_ids.tmdb_id;
+                }
+                if resolved_ids.tvdb_id > 0 {
+                    meta.tvdb_id = resolved_ids.tvdb_id;
+                }
+                meta.series_key = meta.canonical_series_key();
+            }
+        }
+        let worker = MediaSegmentBackfillWorker::new(seg_service);
         if let Err(e) = worker.enqueue(&meta, reason, priority, false).await {
             debug!(item_id = %meta.item_id, error = %e, "enqueue segment backfill failed");
         }
@@ -1805,14 +2014,17 @@ fn spawn_segment_backfill_check(
     }
     tokio::spawn(async move {
         let meta = resolve_segment_item_meta(&state, &upstream, &item_id, None).await;
-        if !meta.can_fetch_external() {
+        if !can_enqueue_segment_backfill(&meta) {
             return;
         }
-        if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await
-            && resolved.needs_backfill
-        {
-            let worker = MediaSegmentBackfillWorker::new(state.services.segments.clone());
-            let _ = worker.enqueue(&meta, reason, priority, false).await;
+        if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
+            let needs = resolved.needs_backfill
+                || (!meta.can_fetch_external()
+                    && resolved.segments.is_empty()
+                    && !meta.series_id.trim().is_empty());
+            if needs {
+                enqueue_segment_backfill_nonblocking(&state, meta, reason, priority);
+            }
         }
     });
 }
@@ -1961,7 +2173,11 @@ async fn handle_item_chapters_intercept(
             meta.series_key = meta.canonical_series_key();
         }
         if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
-            if resolved.needs_backfill {
+            let needs_backfill = resolved.needs_backfill
+                || (can_enqueue_segment_backfill(&meta)
+                    && !meta.can_fetch_external()
+                    && resolved.segments.is_empty());
+            if needs_backfill {
                 enqueue_segment_backfill_nonblocking(state, meta, "detail_view", 80);
             }
             if inject_emby_chapters(&mut doc, &resolved.segments) {
@@ -1969,15 +2185,48 @@ async fn handle_item_chapters_intercept(
             }
         }
     } else if let Some(items) = doc.get_mut("Items").and_then(Value::as_array_mut) {
+        // Audit 5.9: Collect all item IDs and warm MediaSegments L1 cache in a SINGLE batched
+        // SQL query (`get_segments_batch`), completely eliminating N+1 SQL queries on item lists.
+        let item_ids: Vec<String> = items
+            .iter()
+            .filter_map(|it| it.get("Id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let batch_segments = if !item_ids.is_empty() {
+            state
+                .services
+                .segments
+                .get_segments_batch(&item_ids)
+                .await
+                .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let mut list_backfills_enqueued = 0usize;
+        const MAX_LIST_BACKFILLS_PER_REQ: usize = 40;
+
         for item in items.iter_mut() {
             let mut meta = SegmentItemMeta::default();
             populate_segment_meta_from_item(&mut meta, item);
             if meta.item_id.is_empty() {
                 continue;
             }
+            if !meta.item_type.is_empty() && !meta.item_type.eq_ignore_ascii_case("Episode") {
+                continue;
+            }
             meta.series_key = meta.canonical_series_key();
             if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
-                if resolved.needs_backfill {
+                let has_batch_row = batch_segments.contains_key(&meta.item_id);
+                let needs_backfill = resolved.needs_backfill
+                    || (!has_batch_row
+                        && resolved.segments.is_empty()
+                        && can_enqueue_segment_backfill(&meta)
+                        && !meta.can_fetch_external());
+                if needs_backfill && list_backfills_enqueued < MAX_LIST_BACKFILLS_PER_REQ {
+                    list_backfills_enqueued += 1;
                     enqueue_segment_backfill_nonblocking(state, meta, "episode_list", 40);
                 }
                 if inject_emby_chapters(item, &resolved.segments) {
@@ -2161,4 +2410,382 @@ fn maybe_rewrite_upstream_redirect_location(
         &uid,
         DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use axum::routing::get;
+    use hexgate_db::{Database, MediaSegmentRow};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn wave13_emby_path_cache_persistent_jellyfin_fallback_and_auth_first_preheat() {
+        let items_hits = Arc::new(AtomicUsize::new(0));
+        let seen_api_key_in_query = Arc::new(AtomicUsize::new(0));
+        let hits_clone = items_hits.clone();
+        let query_leak_clone = seen_api_key_in_query.clone();
+
+        // Jellyfin-style upstream: /emby/Items returns 404, /Items succeeds when X-Emby-Token matches
+        let mock_jellyfin = axum::Router::new()
+            .route(
+                "/emby/Items",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/Items",
+                get(move |req: Request| {
+                    let hc = hits_clone.clone();
+                    let ql = query_leak_clone.clone();
+                    async move {
+                        hc.fetch_add(1, Ordering::SeqCst);
+                        if req
+                            .uri()
+                            .query()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains("api_key=")
+                        {
+                            ql.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let token = req
+                            .headers()
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if token != "jf-secret" {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        Json(json!({
+                            "Items": [{
+                                "Id": "jf-item-1",
+                                "Path": "http://127.0.0.1:2083/d/pickcode/pc_jf_999/Movie.mkv"
+                            }]
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/Users/u1/Items/jf-item-1",
+                get(|| async { Json(json!({ "Id": "jf-item-1", "Type": "Movie", "Name": "Demo" })) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_jellyfin).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "jf-secret".into();
+            cfg.emby.extra.insert(
+                "detail_preheat_debounce_ms".into(),
+                serde_yaml_ng::Value::Number(120.into()),
+            );
+        }
+
+        let upstream = UpstreamTarget {
+            base_url: format!("http://{addr}"),
+            api_key: "jf-secret".into(),
+        };
+
+        // 1. Auth-first detail preheat: unauthenticated request MUST NOT trigger preheat!
+        let app = emby_proxy_router(None).with_state(state.clone());
+        let resp_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Users/u1/Items/jf-item-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            items_hits.load(Ordering::SeqCst),
+            0,
+            "unauthenticated detail request must NOT trigger preheat!"
+        );
+
+        // 2. Jellyfin /emby/Items 404 -> falls back to /Items using X-Emby-Token (zero ?api_key= leak)
+        let fetched = fetch_emby_item_cloud_source(&state, &upstream, "jf-item-1", None)
+            .await
+            .expect("Jellyfin /Items fallback should succeed");
+        assert_eq!(fetched.to_cache_string(), "pc:115:pc_jf_999");
+        assert_eq!(items_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen_api_key_in_query.load(Ordering::SeqCst),
+            0,
+            "must send X-Emby-Token header and NEVER leak ?api_key= in query string"
+        );
+
+        // Allow async upsert_emby_path_cache task to commit to SQLite
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            state
+                .store
+                .get_emby_path_cache("jf-item-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pc:115:pc_jf_999")
+        );
+
+        // 3. Clear memory cache -> lookup_cached_emby_source_persistent recovers from SQLite without upstream call!
+        state.emby_source_cache.clear();
+        let recovered = lookup_cached_emby_source_persistent(&state, "jf-item-1", None)
+            .await
+            .expect("should recover from persistent emby_path_cache");
+        assert_eq!(recovered.to_cache_string(), "pc:115:pc_jf_999");
+        assert_eq!(items_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wave13_batched_media_segments_preserves_401_and_enqueues_series_id_backfill() {
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/Shows/ser-99/Episodes",
+                get(|req: Request| async move {
+                    if req.headers().get("x-emby-token").is_none() {
+                        return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+                    }
+                    Json(json!({
+                        "Items": [
+                            {
+                                "Id": "ep-1",
+                                "Type": "Episode",
+                                "Name": "Pilot",
+                                "SeriesId": "ser-99",
+                                "SeriesName": "TestShow",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 1,
+                                "Chapters": []
+                            },
+                            {
+                                "Id": "ep-2",
+                                "Type": "Episode",
+                                "Name": "Episode Two",
+                                "SeriesId": "ser-99",
+                                "SeriesName": "TestShow",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 2,
+                                "Chapters": []
+                            }
+                        ]
+                    }))
+                    .into_response()
+                }),
+            )
+            .route(
+                "/emby/MediaSegments/ep-1",
+                get(|| async { (StatusCode::UNAUTHORIZED, "unauthorized").into_response() }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.merge_chapters = true;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // Seed cached intro segment for ep-1 ONLY; leave ep-2 uncached & without direct Imdb/Tmdb IDs
+        let now = chrono::Utc::now().to_rfc3339();
+        state
+            .store
+            .upsert_media_segment(&MediaSegmentRow {
+                id: 0,
+                item_id: "ep-1".into(),
+                segment_type: "intro".into(),
+                series_id: "ser-99".into(),
+                series_key: "emby:ser-99".into(),
+                series_name: "TestShow".into(),
+                episode_name: "Pilot".into(),
+                imdb_id: String::new(),
+                tmdb_id: 0,
+                season_number: 1,
+                episode_number: 1,
+                start_ms: 10_000,
+                end_ms: 95_000,
+                source: "introdb".into(),
+                confidence: 0.95,
+                status: "ok".into(),
+                anomaly_reason: String::new(),
+                checked_at: now.clone(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+
+        // 1. Upstream 401 on /MediaSegments/{id} & /Shows/.../Episodes MUST NOT be swallowed!
+        let r_401_seg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/MediaSegments/ep-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_401_seg.status(), StatusCode::UNAUTHORIZED);
+
+        let r_401_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Shows/ser-99/Episodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_401_list.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated episode list injects ep-1 Chapters via batched lookup AND enqueues ep-2 with series_id!
+        let r_list = app
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Shows/ser-99/Episodes")
+                    .header("X-Emby-Token", "valid-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_list.status(), StatusCode::OK);
+        assert_eq!(
+            r_list.headers().get("x-hexgate-chapters-injected").unwrap(),
+            "1"
+        );
+        let bytes = axum::body::to_bytes(r_list.into_body(), 65536).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let ep1_chapters = doc["Items"][0]["Chapters"].as_array().unwrap();
+        assert!(
+            ep1_chapters
+                .iter()
+                .any(|c| c.get("MarkerType").and_then(Value::as_str) == Some("IntroStart")),
+            "ep-1 should have IntroStart injected"
+        );
+
+        // Wait briefly for non-blocking backfill enqueue of ep-2 (which had NO direct Imdb/Tmdb ProviderIds)
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let queued: Option<(String, String)> = sqlx::query_as(
+            "SELECT item_id, series_id FROM segment_backfill_queue WHERE item_id = 'ep-2' LIMIT 1",
+        )
+        .fetch_optional(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            queued,
+            Some(("ep-2".to_owned(), "ser-99".to_owned())),
+            "episode without direct ProviderIds must enqueue backfill WITH series_id!"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave13_websocket_forwards_subprotocol_and_close_frame() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Response as WsResp};
+
+        // Upstream WS server negotiating subprotocol "emby-v1" and closing with custom code 4001 + reason
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = up_listener.accept().await {
+                let ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |req: &WsReq, mut resp: WsResp| {
+                        if req.headers().contains_key("sec-websocket-protocol") {
+                            resp.headers_mut().insert(
+                                "sec-websocket-protocol",
+                                "emby-v1".parse().unwrap(),
+                            );
+                        }
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+                let (mut tx, mut rx) = ws.split();
+                if let Some(Ok(TungMsg::Text(msg))) = rx.next().await {
+                    let _ = tx.send(TungMsg::Text(format!("echo:{msg}").into())).await;
+                }
+                let _ = tx
+                    .send(TungMsg::Close(Some(TungCloseFrame {
+                        code: TungCloseCode::from(4001u16),
+                        reason: "session_revoked".into(),
+                    })))
+                    .await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.config.write().emby.url = format!("http://{up_addr}");
+
+        let proxy_app = emby_proxy_router(None).with_state(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let mut req = format!("ws://{proxy_addr}/embywebsocket")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("sec-websocket-protocol", "other-proto, emby-v1".parse().unwrap());
+
+        let (mut client_ws, resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("sec-websocket-protocol")
+                .and_then(|v| v.to_str().ok()),
+            Some("emby-v1"),
+            "proxy must negotiate upstream Sec-WebSocket-Protocol"
+        );
+
+        client_ws.send(TungMsg::Text("ping".into())).await.unwrap();
+        match client_ws.next().await.unwrap().unwrap() {
+            TungMsg::Text(t) => assert_eq!(t.as_str(), "echo:ping"),
+            other => panic!("expected echo text, got {other:?}"),
+        }
+        match client_ws.next().await.unwrap().unwrap() {
+            TungMsg::Close(Some(cf)) => {
+                assert_eq!(u16::from(cf.code), 4001);
+                assert_eq!(cf.reason.as_str(), "session_revoked");
+            }
+            other => panic!("expected CloseFrame(4001, session_revoked), got {other:?}"),
+        }
+    }
 }

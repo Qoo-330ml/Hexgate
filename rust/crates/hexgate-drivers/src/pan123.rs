@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use crate::util::{
     TtlMap, build_http_client, extra_map_json, hash_file_md5_hex, hash_file_range_md5,
-    json_param_bool, json_param_str, load_json_state, parse_flexible_datetime,
-    resolve_plugin_access_token, resolve_plugin_root_path, save_json_state, state_key_hash,
+    json_param_bool, json_param_str, legacy_state_key_hash, load_json_state_with_legacy,
+    parse_flexible_datetime, resolve_driver_state_paths, resolve_plugin_access_token,
+    resolve_plugin_root_path, save_json_state, state_key_hash,
     stream_file_range_body, validate_entry_name,
 };
 
@@ -189,6 +190,11 @@ impl Pan123Driver {
         } else {
             state_key_hash(&client_id)
         };
+        let legacy_client_id_hash = if client_id.is_empty() {
+            String::new()
+        } else {
+            legacy_state_key_hash(&client_id)
+        };
 
         let root_folder_id = cfg
             .root_folder_id
@@ -197,29 +203,19 @@ impl Pan123Driver {
             .ok()
             .filter(|&id| id >= 0);
 
-        let state_path = if static_token {
+        let state_paths = if static_token {
             None
         } else {
-            cfg.state_path.or_else(|| {
-                let dir = cfg.state_dir.or_else(|| {
-                    std::env::var("HEXGATE_PLUGIN_STATE_DIR")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                })?;
-                let key = if !cfg.id.trim().is_empty() {
-                    cfg.id.trim()
-                } else if !cfg.name.trim().is_empty() {
-                    cfg.name.trim()
-                } else {
-                    client_id.as_str()
-                };
-                Some(
-                    dir.join("123pan")
-                        .join(format!("{}.json", state_key_hash(key))),
-                )
-            })
+            let key = if !cfg.id.trim().is_empty() {
+                cfg.id.trim()
+            } else if !cfg.name.trim().is_empty() {
+                cfg.name.trim()
+            } else {
+                client_id.as_str()
+            };
+            resolve_driver_state_paths(cfg.state_path, cfg.state_dir, "123pan", key)
         };
+        let state_path = state_paths.as_ref().map(|p| p.primary.clone());
 
         let mut token_state = Pan123TokenState {
             client_id_hash: client_id_hash.clone(),
@@ -228,15 +224,22 @@ impl Pan123Driver {
         };
 
         if !static_token
-            && let Some(ref sp) = state_path
-            && let Some(saved) = load_json_state::<Pan123TokenState>(sp)
-            && saved.client_id_hash == client_id_hash
+            && let Some(ref sp) = state_paths
+            && let Some((mut saved, from_legacy)) =
+                load_json_state_with_legacy::<Pan123TokenState>(sp)
+            && (saved.client_id_hash == client_id_hash
+                || (!legacy_client_id_hash.is_empty()
+                    && saved.client_id_hash == legacy_client_id_hash))
             && !saved.access_token.trim().is_empty()
         {
             let valid = saved.expired_at.is_none_or(|exp| {
                 (exp - Utc::now()).num_seconds() > PAN123_TOKEN_REFRESH_MARGIN_SECS
             });
             if valid && token_state.access_token.is_empty() {
+                saved.client_id_hash = client_id_hash.clone();
+                if from_legacy {
+                    save_json_state(&sp.primary, &saved);
+                }
                 token_state = saved;
             }
         }
@@ -1536,5 +1539,62 @@ mod tests {
         assert_eq!(st.task_id, 4242);
         assert_eq!(st.status, 2);
         assert_eq!(st.process, 100.0);
+    }
+
+    #[test]
+    fn pan123_loads_go_sha256_state_and_migrates_legacy_sha1_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+        let subdir = state_dir.join("123pan");
+        let future_exp = Utc::now() + chrono::Duration::hours(24);
+
+        // 1. Legacy Rust SHA-1 filename + SHA-1 client_id_hash migrates cleanly to Go SHA-256!
+        let legacy_file = subdir.join(format!("{}.json", legacy_state_key_hash("p123-mig")));
+        let sha256_file = subdir.join(format!("{}.json", state_key_hash("p123-mig")));
+        save_json_state(
+            &legacy_file,
+            &Pan123TokenState {
+                client_id_hash: legacy_state_key_hash("cid-1"),
+                access_token: "tok-from-sha1".into(),
+                expired_at: Some(future_exp),
+            },
+        );
+        assert!(!sha256_file.exists());
+
+        let drv = Pan123Driver::new_with_config(Pan123Config {
+            id: "p123-mig".into(),
+            name: "Mig123".into(),
+            client_id: "cid-1".into(),
+            client_secret: "sec-1".into(),
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        });
+        assert_eq!(drv.token_state.read().unwrap().access_token, "tok-from-sha1");
+        assert!(sha256_file.exists());
+        let migrated: Pan123TokenState = crate::util::load_json_state(&sha256_file).unwrap();
+        assert_eq!(migrated.client_id_hash, state_key_hash("cid-1"));
+        assert_eq!(migrated.access_token, "tok-from-sha1");
+
+        // 2. When Go SHA-256 state exists alongside legacy SHA-1, SHA-256 wins!
+        save_json_state(
+            &sha256_file,
+            &Pan123TokenState {
+                client_id_hash: state_key_hash("cid-1"),
+                access_token: "tok-from-go-sha256".into(),
+                expired_at: Some(future_exp),
+            },
+        );
+        let drv2 = Pan123Driver::new_with_config(Pan123Config {
+            id: "p123-mig".into(),
+            name: "Mig123".into(),
+            client_id: "cid-1".into(),
+            client_secret: "sec-1".into(),
+            state_dir: Some(state_dir),
+            ..Default::default()
+        });
+        assert_eq!(
+            drv2.token_state.read().unwrap().access_token,
+            "tok-from-go-sha256"
+        );
     }
 }

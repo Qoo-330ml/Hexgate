@@ -4,7 +4,8 @@
 //! `delete_user` is ONLY for rolling back a half-created user during `plan_new` provisioning when
 //! setting library policy fails. Local user management deletion MUST NEVER call `delete_user`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use hexgate_core::{EmbyConfig, HexError, Result};
@@ -13,6 +14,8 @@ use serde_json::{json, Value};
 
 const DEFAULT_STOP_VERIFY_DELAY: Duration = Duration::from_millis(1200);
 const DEFAULT_STOP_BETWEEN_DELAY: Duration = Duration::from_millis(300);
+const SHORT_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const LONG_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EmbyUser {
@@ -119,11 +122,76 @@ pub struct EmbyItemDetailMeta {
     pub primary_image_tag: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbyMediaFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub collection_type: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_image_tag: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbyItemDetail {
+    #[serde(rename = "Id", alias = "id", default)]
+    pub id: String,
+    #[serde(rename = "Name", alias = "name", default)]
+    pub name: String,
+    #[serde(rename = "Type", alias = "type", default)]
+    pub item_type: String,
+    #[serde(rename = "Path", alias = "path", default)]
+    pub path: String,
+    #[serde(rename = "DateCreated", alias = "date_created", default)]
+    pub date_created: Option<String>,
+    #[serde(rename = "SeriesId", alias = "series_id", default)]
+    pub series_id: String,
+    #[serde(rename = "SeriesName", alias = "series_name", default)]
+    pub series_name: String,
+    #[serde(rename = "SeasonId", alias = "season_id", default)]
+    pub season_id: String,
+    #[serde(rename = "ParentIndexNumber", alias = "parent_index_number", default)]
+    pub parent_index_number: i64,
+    #[serde(rename = "IndexNumber", alias = "index_number", default)]
+    pub index_number: i64,
+    #[serde(rename = "ProviderIds", alias = "provider_ids", default)]
+    pub provider_ids: HashMap<String, String>,
+    #[serde(rename = "PrimaryImageTag", alias = "primary_image_tag", default)]
+    pub primary_image_tag: String,
+    #[serde(rename = "RunTimeTicks", alias = "run_time_ticks", default)]
+    pub run_time_ticks: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbyRemoteUser {
+    pub id: String,
+    pub name: String,
+    pub is_disabled: bool,
+    #[serde(default)]
+    pub is_administrator: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_image_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_date: Option<String>,
+    #[serde(default)]
+    pub policy: Value,
+}
+
 #[derive(Clone)]
 pub struct EmbyHttpClient {
     base_url: String,
     api_key: String,
     http: reqwest::Client,
+    long_http: reqwest::Client,
+    /// Per-client cached `/emby` prefix detection:
+    /// - `Some(true)`: server uses `/emby/{path}`
+    /// - `Some(false)`: server uses root `/{path}` (Jellyfin / root Emby)
+    /// - `None`: auto-detect on first request
+    use_emby_prefix: Arc<RwLock<Option<bool>>>,
     stop_verify_delay: Duration,
     stop_between_delay: Duration,
 }
@@ -131,13 +199,25 @@ pub struct EmbyHttpClient {
 impl EmbyHttpClient {
     pub fn new(base_url: &str, api_key: &str) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .timeout(SHORT_HTTP_TIMEOUT)
             .build()
             .unwrap_or_default();
+        let long_http = reqwest::Client::builder()
+            .timeout(LONG_HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_default();
+        let clean_base = base_url.trim().trim_end_matches('/').to_owned();
+        let initial_prefix = if clean_base.to_ascii_lowercase().ends_with("/emby") {
+            Some(true)
+        } else {
+            None
+        };
         Self {
-            base_url: base_url.trim().trim_end_matches('/').to_owned(),
+            base_url: clean_base,
             api_key: api_key.trim().to_owned(),
             http,
+            long_http,
+            use_emby_prefix: Arc::new(RwLock::new(initial_prefix)),
             stop_verify_delay: DEFAULT_STOP_VERIFY_DELAY,
             stop_between_delay: DEFAULT_STOP_BETWEEN_DELAY,
         }
@@ -154,6 +234,19 @@ impl EmbyHttpClient {
         self
     }
 
+    /// Seed the `/emby` prefix detection hint (e.g., `true` to try `/emby/{path}` first and
+    /// fall back to `/{path}` on 404; `false` for root-only Jellyfin mode).
+    pub fn with_emby_prefix(self, use_prefix: bool) -> Self {
+        if let Ok(mut g) = self.use_emby_prefix.write() {
+            *g = Some(use_prefix);
+        }
+        self
+    }
+
+    pub fn use_emby_prefix(&self) -> Option<bool> {
+        self.use_emby_prefix.read().ok().and_then(|g| *g)
+    }
+
     pub fn is_configured(&self) -> bool {
         !self.base_url.is_empty() && !self.api_key.is_empty()
     }
@@ -162,25 +255,54 @@ impl EmbyHttpClient {
         &self.base_url
     }
 
-    /// Jellyfin & Emby compatible URL join:
-    /// - Joins `base_url` + `path` directly (matching Go `internal/emby/client.go`, working on
-    ///   Jellyfin `/Users`, Jellyfin subpath `/jellyfin/Users`, Emby `/Users`, and Emby `/emby/Users`).
-    /// - Never doubles `/emby/emby` if both `base_url` and `path` contain `/emby`.
-    pub fn endpoint(&self, path: &str) -> String {
-        join_emby_endpoint(&self.base_url, path)
+    fn base_without_emby_suffix(&self) -> &str {
+        let len = self.base_url.len();
+        if len >= 5 && self.base_url[len - 5..].eq_ignore_ascii_case("/emby") {
+            &self.base_url[..len - 5]
+        } else {
+            &self.base_url
+        }
     }
 
-    fn emby_prefixed_fallback_url(&self, path: &str) -> Option<String> {
-        let base_lower = self.base_url.to_ascii_lowercase();
-        let clean_path = if path.starts_with('/') {
-            path
+    fn url_for_prefix_mode(&self, path: &str, use_emby_prefix: bool) -> String {
+        let root = self.base_without_emby_suffix();
+        let trimmed = path.trim();
+        let mut clean = if trimmed.starts_with('/') {
+            trimmed
         } else {
-            return None;
+            // Strip any accidental leading slashes before adding a single `/`
+            trimmed.trim_start_matches('/')
         };
-        if base_lower.ends_with("/emby") || clean_path.to_ascii_lowercase().starts_with("/emby/") {
-            return None;
+        if !clean.starts_with('/') {
+            let owned = format!("/{clean}");
+            return self.url_for_prefix_mode(&owned, use_emby_prefix);
         }
-        Some(format!("{}/emby{}", self.base_url, clean_path))
+        if clean.len() >= 6 && clean[..6].eq_ignore_ascii_case("/emby/") {
+            clean = &clean[5..];
+        } else if clean.eq_ignore_ascii_case("/emby") {
+            clean = "";
+        }
+        if use_emby_prefix {
+            format!("{root}/emby{clean}")
+        } else {
+            format!("{root}{clean}")
+        }
+    }
+
+    /// Jellyfin & Emby compatible URL join respecting cached prefix detection:
+    /// - Never doubles `/emby/emby` if both `base_url` and `path` contain `/emby`.
+    /// - Never leaks `api_key` in query parameters (always passed via `X-Emby-Token` header).
+    pub fn endpoint(&self, path: &str) -> String {
+        match self.use_emby_prefix() {
+            Some(flag) => self.url_for_prefix_mode(path, flag),
+            None => join_emby_endpoint(&self.base_url, path),
+        }
+    }
+
+    fn set_detected_prefix(&self, use_prefix: bool) {
+        if let Ok(mut g) = self.use_emby_prefix.write() {
+            *g = Some(use_prefix);
+        }
     }
 
     pub fn primary_image_url(&self, item_id: &str, tag: Option<&str>) -> String {
@@ -226,8 +348,34 @@ impl EmbyHttpClient {
         payload: Option<&Value>,
         label: &str,
     ) -> Result<reqwest::Response> {
+        self.send_with_client(false, method, path, extra_auth, payload, label)
+            .await
+    }
+
+    async fn send_long_with_emby_fallback(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        extra_auth: Option<&str>,
+        payload: Option<&Value>,
+        label: &str,
+    ) -> Result<reqwest::Response> {
+        self.send_with_client(true, method, path, extra_auth, payload, label)
+            .await
+    }
+
+    async fn send_with_client(
+        &self,
+        use_long: bool,
+        method: reqwest::Method,
+        path: &str,
+        extra_auth: Option<&str>,
+        payload: Option<&Value>,
+        label: &str,
+    ) -> Result<reqwest::Response> {
+        let client = if use_long { &self.long_http } else { &self.http };
         let build = |url: String| {
-            let mut req = self.http.request(method.clone(), url);
+            let mut req = client.request(method.clone(), url);
             if !self.api_key.is_empty() {
                 req = req.header("X-Emby-Token", &self.api_key);
             }
@@ -240,18 +388,51 @@ impl EmbyHttpClient {
             req
         };
 
-        let resp = build(self.endpoint(path))
-            .send()
-            .await
-            .map_err(|e| HexError::Network(self.redact_err(format!("{label} failed: {e}"))))?;
-
-        if resp.status().as_u16() == 404
-            && let Some(fallback_url) = self.emby_prefixed_fallback_url(path)
-            && let Ok(fb_resp) = build(fallback_url).send().await
-        {
-            return Ok(fb_resp);
+        match self.use_emby_prefix() {
+            Some(true) => {
+                let primary_url = self.url_for_prefix_mode(path, true);
+                let resp = build(primary_url)
+                    .send()
+                    .await
+                    .map_err(|e| HexError::Network(self.redact_err(format!("{label} failed: {e}"))))?;
+                if resp.status().as_u16() == 404 {
+                    let fallback_url = self.url_for_prefix_mode(path, false);
+                    if let Ok(fb_resp) = build(fallback_url).send().await
+                        && fb_resp.status().as_u16() != 404
+                    {
+                        self.set_detected_prefix(false);
+                        return Ok(fb_resp);
+                    }
+                }
+                Ok(resp)
+            }
+            Some(false) => {
+                let primary_url = self.url_for_prefix_mode(path, false);
+                build(primary_url)
+                    .send()
+                    .await
+                    .map_err(|e| HexError::Network(self.redact_err(format!("{label} failed: {e}"))))
+            }
+            None => {
+                let root_url = self.url_for_prefix_mode(path, false);
+                let resp = build(root_url)
+                    .send()
+                    .await
+                    .map_err(|e| HexError::Network(self.redact_err(format!("{label} failed: {e}"))))?;
+                if resp.status().as_u16() != 404 {
+                    self.set_detected_prefix(false);
+                    return Ok(resp);
+                }
+                let emby_url = self.url_for_prefix_mode(path, true);
+                if let Ok(fb_resp) = build(emby_url).send().await {
+                    if fb_resp.status().as_u16() != 404 {
+                        self.set_detected_prefix(true);
+                    }
+                    return Ok(fb_resp);
+                }
+                Ok(resp)
+            }
         }
-        Ok(resp)
     }
 
     async fn post_json(&self, path: &str, payload: Option<&Value>) -> Result<()> {
@@ -846,7 +1027,7 @@ impl EmbyHttpClient {
                 path.push_str(&urlencoding::encode(since));
             }
             let resp = self
-                .send_with_emby_fallback(
+                .send_long_with_emby_fallback(
                     reqwest::Method::GET,
                     &path,
                     None,
@@ -925,7 +1106,7 @@ impl EmbyHttpClient {
                 path.push_str(&urlencoding::encode(sid));
             }
             let resp = self
-                .send_with_emby_fallback(
+                .send_long_with_emby_fallback(
                     reqwest::Method::GET,
                     &path,
                     None,
@@ -1043,7 +1224,7 @@ impl EmbyHttpClient {
                 urlencoding::encode(&joined)
             );
             let resp = self
-                .send_with_emby_fallback(
+                .send_long_with_emby_fallback(
                     reqwest::Method::GET,
                     &path,
                     None,
@@ -1188,6 +1369,459 @@ impl EmbyHttpClient {
             }
         }
         Ok(Some(meta))
+    }
+
+    // -------------------------------------------------------------------------
+    // Go Parity Helper Methods (MediaFolders, ItemDetail, Delete, Refresh, User, Policy, ServerInfo)
+    // -------------------------------------------------------------------------
+
+    /// Fetch media libraries via `/Library/VirtualFolders`, falling back to `/Library/MediaFolders`
+    /// when virtual folders fail, are empty, or lack location paths (matching Go `Client.MediaFolders`).
+    pub async fn get_media_folders(&self) -> Result<Vec<EmbyMediaFolder>> {
+        let vf_res = self.fetch_virtual_folders().await;
+        if let Ok(ref vfolders) = vf_res
+            && !vfolders.is_empty()
+            && vfolders.iter().any(|f| !f.path.is_empty() || !f.paths.is_empty())
+        {
+            return Ok(vfolders.clone());
+        }
+
+        let mf_res = self.fetch_media_folders_legacy().await;
+        match (vf_res, mf_res) {
+            (Ok(vfolders), Ok(mfolders)) => {
+                if !mfolders.is_empty()
+                    && (vfolders.is_empty()
+                        || mfolders
+                            .iter()
+                            .any(|f| !f.path.is_empty() || !f.paths.is_empty()))
+                {
+                    Ok(mfolders)
+                } else {
+                    Ok(vfolders)
+                }
+            }
+            (Err(_), Ok(mfolders)) => Ok(mfolders),
+            (Ok(vfolders), Err(_)) => Ok(vfolders),
+            (Err(_), Err(merr)) => Err(merr),
+        }
+    }
+
+    async fn fetch_virtual_folders(&self) -> Result<Vec<EmbyMediaFolder>> {
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                "/Library/VirtualFolders",
+                None,
+                None,
+                "emby GET /Library/VirtualFolders",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby GET /Library/VirtualFolders HTTP {}", resp.status()),
+            });
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("emby virtual folders decode failed: {e}")))?;
+        let arr = body
+            .as_array()
+            .or_else(|| body.get("Items").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr.iter().map(parse_media_folder_value).collect())
+    }
+
+    async fn fetch_media_folders_legacy(&self) -> Result<Vec<EmbyMediaFolder>> {
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                "/Library/MediaFolders",
+                None,
+                None,
+                "emby GET /Library/MediaFolders",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby GET /Library/MediaFolders HTTP {}", resp.status()),
+            });
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("emby media folders decode failed: {e}")))?;
+        let arr = body
+            .get("Items")
+            .and_then(Value::as_array)
+            .or_else(|| body.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr.iter().map(parse_media_folder_value).collect())
+    }
+
+    /// Heavy paginated `/Items` query using the 60s `long_http` client for full library/shadow syncs.
+    pub async fn get_items_paged(
+        &self,
+        include_item_types: &str,
+        parent_id: Option<&str>,
+        fields: &str,
+        start_index: usize,
+        limit: usize,
+        min_date_last_saved: Option<&str>,
+    ) -> Result<(Vec<Value>, usize)> {
+        let mut path = format!(
+            "/Items?Recursive=true&StartIndex={start_index}&Limit={}",
+            limit.max(1)
+        );
+        if !include_item_types.trim().is_empty() {
+            path.push_str("&IncludeItemTypes=");
+            path.push_str(&urlencoding::encode(include_item_types.trim()));
+        }
+        if !fields.trim().is_empty() {
+            path.push_str("&Fields=");
+            path.push_str(&urlencoding::encode(fields.trim()));
+        }
+        if let Some(pid) = parent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            path.push_str("&ParentId=");
+            path.push_str(&urlencoding::encode(pid));
+        }
+        if let Some(since) = min_date_last_saved.map(str::trim).filter(|s| !s.is_empty()) {
+            path.push_str("&MinDateLastSaved=");
+            path.push_str(&urlencoding::encode(since));
+        }
+
+        let resp = self
+            .send_long_with_emby_fallback(
+                reqwest::Method::GET,
+                &path,
+                None,
+                None,
+                "emby paged /Items",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby paged /Items HTTP {}", resp.status()),
+            });
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("emby paged items decode failed: {e}")))?;
+        let items = body
+            .get("Items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total = body
+            .get("TotalRecordCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(items.len() as u64) as usize;
+        Ok((items, total))
+    }
+
+    /// Fetch rich `EmbyItemDetail` for a single Emby/Jellyfin item by ID.
+    pub async fn get_item_detail(&self, item_id: &str) -> Result<Option<EmbyItemDetail>> {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let path = format!(
+            "/Items?Ids={}&Fields=ProviderIds,Path,DateCreated,SeriesId,SeriesName,SeasonId,ParentIndexNumber,IndexNumber,RunTimeTicks",
+            urlencoding::encode(id)
+        );
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                &path,
+                None,
+                None,
+                "emby GET item detail",
+            )
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby GET item detail HTTP {}", resp.status()),
+            });
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("emby item detail decode failed: {e}")))?;
+        let Some(it) = body
+            .get("Items")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(EmbyItemDetail {
+            id: it
+                .get("Id")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .trim()
+                .to_owned(),
+            name: it
+                .get("Name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            item_type: it
+                .get("Type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            path: it
+                .get("Path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            date_created: it
+                .get("DateCreated")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            series_id: it
+                .get("SeriesId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            series_name: it
+                .get("SeriesName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            season_id: it
+                .get("SeasonId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            parent_index_number: it
+                .get("ParentIndexNumber")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            index_number: it
+                .get("IndexNumber")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            provider_ids: extract_provider_ids(it),
+            primary_image_tag: extract_primary_image_tag(it),
+            run_time_ticks: it
+                .get("RunTimeTicks")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        }))
+    }
+
+    /// Delete an Emby/Jellyfin media item (`DELETE /Items/{item_id}`).
+    pub async fn delete_item(&self, item_id: &str) -> Result<()> {
+        let id = item_id.trim();
+        if id.is_empty() {
+            return Err(HexError::InvalidInput("item_id is required".into()));
+        }
+        let path = format!("/Items/{}", urlencoding::encode(id));
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::DELETE,
+                &path,
+                None,
+                None,
+                "emby DELETE /Items/{id}",
+            )
+            .await?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        Err(HexError::Upstream {
+            code: resp.status().as_u16() as i64,
+            message: format!("emby DELETE item HTTP {}", resp.status()),
+        })
+    }
+
+    /// Trigger a full library refresh (`POST /Library/Refresh`).
+    pub async fn refresh_library(&self) -> Result<()> {
+        let resp = self
+            .send_long_with_emby_fallback(
+                reqwest::Method::POST,
+                "/Library/Refresh",
+                None,
+                None,
+                "emby POST /Library/Refresh",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby POST /Library/Refresh HTTP {}", resp.status()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fetch a remote Emby/Jellyfin user by ID (`GET /Users/{user_id}`), returning `Ok(None)` on 404.
+    pub async fn get_user_by_id(&self, user_id: &str) -> Result<Option<EmbyRemoteUser>> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Ok(None);
+        }
+        let path = format!("/Users/{}", urlencoding::encode(uid));
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                &path,
+                None,
+                None,
+                "emby GET /Users/{id}",
+            )
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby GET user HTTP {}", resp.status()),
+            });
+        }
+        let u: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("emby user decode failed: {e}")))?;
+        let policy = u.get("Policy").cloned().unwrap_or(Value::Null);
+        Ok(Some(EmbyRemoteUser {
+            id: u
+                .get("Id")
+                .and_then(Value::as_str)
+                .unwrap_or(uid)
+                .trim()
+                .to_owned(),
+            name: u
+                .get("Name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            is_disabled: policy
+                .get("IsDisabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            is_administrator: policy
+                .get("IsAdministrator")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            primary_image_tag: extract_primary_image_tag(&u),
+            last_activity_date: u
+                .get("LastActivityDate")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            policy,
+        }))
+    }
+
+    /// Replace a user's full policy JSON (`POST /Users/{user_id}/Policy`).
+    pub async fn set_user_policy(&self, user_id: &str, policy: &Value) -> Result<()> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Err(HexError::InvalidInput("user_id is required".into()));
+        }
+        let path = format!("/Users/{}/Policy", urlencoding::encode(uid));
+        self.post_json(&path, Some(policy)).await
+    }
+
+    /// Fetch server metadata JSON (`GET /System/Info`).
+    pub async fn get_server_info(&self) -> Result<Value> {
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                "/System/Info",
+                None,
+                None,
+                "emby GET /System/Info",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby GET /System/Info HTTP {}", resp.status()),
+            });
+        }
+        resp.json()
+            .await
+            .map_err(|e| HexError::Parse(format!("emby /System/Info decode failed: {e}")))
+    }
+}
+
+fn parse_media_folder_value(item: &Value) -> EmbyMediaFolder {
+    let id = ["ItemId", "Id", "Guid"]
+        .iter()
+        .find_map(|k| item.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_owned();
+    let name = item
+        .get("Name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let collection_type = item
+        .get("CollectionType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_path = |raw: &str| {
+        let t = raw.trim();
+        if !t.is_empty() && seen.insert(t.to_owned()) {
+            paths.push(t.to_owned());
+        }
+    };
+    if let Some(locs) = item.get("Locations").and_then(Value::as_array) {
+        for loc in locs {
+            if let Some(s) = loc.as_str() {
+                push_path(s);
+            }
+        }
+    }
+    if let Some(pinfos) = item
+        .pointer("/LibraryOptions/PathInfos")
+        .and_then(Value::as_array)
+    {
+        for pi in pinfos {
+            if let Some(s) = pi.get("Path").and_then(Value::as_str) {
+                push_path(s);
+            }
+        }
+    }
+    if let Some(p) = item.get("Path").and_then(Value::as_str) {
+        push_path(p);
+    }
+    let path = paths.first().cloned().unwrap_or_default();
+    EmbyMediaFolder {
+        id,
+        name,
+        collection_type,
+        path,
+        paths,
+        primary_image_tag: extract_primary_image_tag(item),
     }
 }
 
