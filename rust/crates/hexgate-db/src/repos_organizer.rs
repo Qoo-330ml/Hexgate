@@ -13,6 +13,18 @@ use crate::{with_busy_retry, with_busy_retry_policy, BusyRetryPolicy};
 
 pub const BINDING_GENERATION_GLOBAL_SCOPE: &str = "115:global";
 
+/// Build the canonical binding-generation scope key for a 115 account/driver name
+/// (Go `bindingScopeFor115Account` parity).
+pub fn binding_scope_for_account(account_name: &str) -> String {
+    format!("115:account:{}", account_name.trim())
+}
+
+/// Build the canonical binding-generation scope key for a STRM task index
+/// (Go `bindingScopeForStrmTask` parity).
+pub fn binding_scope_for_strm_task(task_index: usize) -> String {
+    format!("strm:task:{task_index}")
+}
+
 /// Normalize title for `organizer_corrections` lookup matching Go `normalizedTMDBTitle`:
 /// lowercase keeping only Unicode letters, digits, and CJK ideographs.
 pub fn normalize_organizer_correction_title(raw: &str) -> String {
@@ -233,6 +245,27 @@ impl Store {
         .await
     }
 
+    /// Reconcile binding generation for an arbitrary scope/account/task key.
+    /// When the fingerprint or root path changed, advances the generation monotonically and
+    /// immediately evicts stale `path_pickcode` entries from older generations.
+    pub async fn reconcile_binding_generation(
+        &self,
+        scope_key: &str,
+        fingerprint: &str,
+        root_path: &str,
+        reason: &str,
+    ) -> Result<(i64, bool)> {
+        let (generation, bumped) = self
+            .ensure_and_check_binding_generation(scope_key, fingerprint, root_path, reason)
+            .await?;
+        if bumped {
+            let _ = self
+                .delete_path_pickcode_before_generation(generation)
+                .await?;
+        }
+        Ok((generation, bumped))
+    }
+
     /// Purge cached remote directory/folder/file metadata for a driver (or all drivers when empty).
     pub async fn purge_driver_remote_caches(&self, driver_name: &str) -> Result<u64> {
         let driver = driver_name.trim();
@@ -290,19 +323,111 @@ impl Store {
         .map_err(db_err)
     }
 
+    pub async fn upsert_remote_file(&self, row: &RemoteFileCacheRow) -> Result<()> {
+        self.upsert_remote_files_batch(std::slice::from_ref(row))
+            .await?;
+        Ok(())
+    }
+
     pub async fn get_remote_file_by_path(
         &self,
         driver_name: &str,
         path: &str,
     ) -> Result<Option<RemoteFileCacheRow>> {
+        let driver = driver_name.trim();
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        if driver.is_empty() {
+            sqlx::query_as(
+                "SELECT * FROM remote_file_cache WHERE path = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+            )
+            .bind(path)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+        } else {
+            sqlx::query_as(
+                "SELECT * FROM remote_file_cache WHERE driver_name = ? AND path = ? LIMIT 1",
+            )
+            .bind(driver)
+            .bind(path)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+        }
+    }
+
+    pub async fn get_remote_file_by_remote_id(
+        &self,
+        driver_name: &str,
+        file_id: &str,
+    ) -> Result<Option<RemoteFileCacheRow>> {
+        let driver = driver_name.trim();
+        let file_id = file_id.trim();
+        if file_id.is_empty() {
+            return Ok(None);
+        }
+        if driver.is_empty() {
+            sqlx::query_as(
+                "SELECT * FROM remote_file_cache WHERE file_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+            )
+            .bind(file_id)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+        } else {
+            sqlx::query_as(
+                "SELECT * FROM remote_file_cache WHERE driver_name = ? AND file_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+            )
+            .bind(driver)
+            .bind(file_id)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+        }
+    }
+
+    pub async fn get_remote_file_by_pick_code(
+        &self,
+        pick_code: &str,
+    ) -> Result<Option<RemoteFileCacheRow>> {
+        let pick_code = pick_code.trim();
+        if pick_code.is_empty() {
+            return Ok(None);
+        }
         sqlx::query_as(
-            "SELECT * FROM remote_file_cache WHERE driver_name = ? AND path = ? LIMIT 1",
+            "SELECT * FROM remote_file_cache WHERE pick_code = ? ORDER BY updated_at DESC, id DESC LIMIT 1",
         )
-        .bind(driver_name)
-        .bind(path)
+        .bind(pick_code)
         .fetch_optional(self.pool())
         .await
         .map_err(db_err)
+    }
+
+    /// Resolve a cloud `remote_file_id` by path, checking `remote_file_cache` first
+    /// and falling back to the `files` table (`fid`).
+    pub async fn resolve_remote_file_id_by_path(
+        &self,
+        driver_name: &str,
+        path: &str,
+    ) -> Result<Option<String>> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        if let Some(row) = self.get_remote_file_by_path(driver_name, path).await?
+            && !row.file_id.trim().is_empty()
+        {
+            return Ok(Some(row.file_id));
+        }
+        if let Some(file_row) = self.get_file_by_path(path).await?
+            && !file_row.fid.trim().is_empty()
+        {
+            return Ok(Some(file_row.fid));
+        }
+        Ok(None)
     }
 
     pub async fn list_remote_file_children(
@@ -440,13 +565,16 @@ impl Store {
         if file_ids.is_empty() {
             return Ok(0);
         }
+        let driver = driver_name.trim();
         let mut total = 0_u64;
         for chunk in file_ids.chunks(400) {
-            let mut qb = QueryBuilder::<Sqlite>::new(
-                "DELETE FROM remote_file_cache WHERE driver_name = ",
-            );
-            qb.push_bind(driver_name);
-            qb.push(" AND file_id IN (");
+            let mut qb = QueryBuilder::<Sqlite>::new("DELETE FROM remote_file_cache WHERE ");
+            if !driver.is_empty() {
+                qb.push("driver_name = ");
+                qb.push_bind(driver);
+                qb.push(" AND ");
+            }
+            qb.push("file_id IN (");
             let mut sep = qb.separated(", ");
             for fid in chunk {
                 sep.push_bind(fid.as_str());
@@ -456,6 +584,83 @@ impl Store {
             total += res.rows_affected();
         }
         Ok(total)
+    }
+
+    pub async fn delete_remote_file_by_remote_id(
+        &self,
+        driver_name: &str,
+        file_id: &str,
+    ) -> Result<u64> {
+        let file_id = file_id.trim();
+        if file_id.is_empty() {
+            return Ok(0);
+        }
+        self.delete_remote_files_by_file_ids(driver_name, &[file_id.to_string()])
+            .await
+    }
+
+    pub async fn delete_remote_file_by_path(
+        &self,
+        driver_name: &str,
+        path: &str,
+    ) -> Result<u64> {
+        let driver = driver_name.trim();
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(0);
+        }
+        let res = if driver.is_empty() {
+            sqlx::query("DELETE FROM remote_file_cache WHERE path = ?")
+                .bind(path)
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?
+        } else {
+            sqlx::query("DELETE FROM remote_file_cache WHERE driver_name = ? AND path = ?")
+                .bind(driver)
+                .bind(path)
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?
+        };
+        Ok(res.rows_affected())
+    }
+
+    pub async fn delete_remote_files_by_path_prefix(
+        &self,
+        driver_name: &str,
+        prefix: &str,
+    ) -> Result<u64> {
+        let driver = driver_name.trim();
+        let clean = prefix.trim().trim_end_matches('/');
+        if clean.is_empty() {
+            return Ok(0);
+        }
+        let lower = format!("{clean}/");
+        let upper = format!("{clean}0");
+        let res = if driver.is_empty() {
+            sqlx::query(
+                "DELETE FROM remote_file_cache WHERE path = ? OR (path >= ? AND path < ?)",
+            )
+            .bind(clean)
+            .bind(&lower)
+            .bind(&upper)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                "DELETE FROM remote_file_cache WHERE driver_name = ? AND (path = ? OR (path >= ? AND path < ?))",
+            )
+            .bind(driver)
+            .bind(clean)
+            .bind(&lower)
+            .bind(&upper)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?
+        };
+        Ok(res.rows_affected())
     }
 
     pub async fn upsert_file(&self, f: &FileRow) -> Result<()> {
@@ -471,6 +676,15 @@ impl Store {
         with_busy_retry(|| async {
             let mut tx = self.begin_immediate().await?;
             for f in files {
+                // Evict stale row with a different fid occupying the same UNIQUE(path).
+                if !f.path.is_empty() {
+                    sqlx::query("DELETE FROM files WHERE path = ? AND fid <> ?")
+                        .bind(&f.path)
+                        .bind(&f.fid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                }
                 sqlx::query(
                     r#"INSERT INTO files
                        (fid, cid, name, path, size, pick_code, sha1, is_dir, type, mod_time,
@@ -530,6 +744,18 @@ impl Store {
             .map_err(db_err)
     }
 
+    pub async fn get_file_by_pick_code(&self, pick_code: &str) -> Result<Option<FileRow>> {
+        let pick_code = pick_code.trim();
+        if pick_code.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_as("SELECT * FROM files WHERE pick_code = ? ORDER BY updated_at DESC LIMIT 1")
+            .bind(pick_code)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
     pub async fn list_files_by_cid(&self, cid: &str) -> Result<Vec<FileRow>> {
         sqlx::query_as("SELECT * FROM files WHERE cid = ? ORDER BY is_dir DESC, name ASC")
             .bind(cid)
@@ -541,6 +767,36 @@ impl Store {
     pub async fn delete_file_by_fid(&self, fid: &str) -> Result<u64> {
         let res = sqlx::query("DELETE FROM files WHERE fid = ?")
             .bind(fid)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn delete_file_by_path(&self, path: &str) -> Result<u64> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query("DELETE FROM files WHERE path = ?")
+            .bind(path)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn delete_files_by_path_prefix(&self, prefix: &str) -> Result<u64> {
+        let clean = prefix.trim().trim_end_matches('/');
+        if clean.is_empty() {
+            return Ok(0);
+        }
+        let lower = format!("{clean}/");
+        let upper = format!("{clean}0");
+        let res = sqlx::query("DELETE FROM files WHERE path = ? OR (path >= ? AND path < ?)")
+            .bind(clean)
+            .bind(&lower)
+            .bind(&upper)
             .execute(self.pool())
             .await
             .map_err(db_err)?;

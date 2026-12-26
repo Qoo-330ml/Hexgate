@@ -8,14 +8,17 @@
 //! - `/my` portal PBKDF2 fallback authentication (`hexgate_core::crypto_util::{hash_portal_password, verify_portal_password}`)
 //! - Go `wallet_transactions.type` enum compatibility & complete inflation statistics
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
 use hexgate_core::crypto_util::{hash_portal_password, verify_portal_password};
 use hexgate_core::{EmbyConfig, HexError, Result};
 use hexgate_db::{EmbyUserAccountRow, Store};
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -28,6 +31,7 @@ use crate::emby_client::EmbyHttpClient;
 
 pub const ECONOMY_SETTINGS_KEY: &str = "economy_settings_v2";
 pub const BAN_REASON_EXPIRED_GRACE: &str = "expired_grace_exhausted";
+pub const ERR_ALREADY_CHECKED_IN: &str = "今日已签到，明天再来吧";
 
 // Shop item types (Go parity)
 pub const ITEM_TYPE_RENEW_DAYS: &str = "renew_days";
@@ -256,6 +260,45 @@ pub struct DetailedCheckinResult {
     pub total_reward: i64,
     pub balance_after: i64,
     pub is_vip: bool,
+}
+
+/// Distinct check-in error allowing HTTP routes to map duplicate check-ins directly to `409 Conflict`.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckinError {
+    #[error("今日已签到，明天再来吧")]
+    AlreadyCheckedIn(DetailedCheckinResult),
+    #[error(transparent)]
+    Other(#[from] HexError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalInviteResult {
+    pub code: String,
+    pub token: String,
+    pub invite_path: String,
+    pub cost_granules: i64,
+    pub expires_at: String,
+    pub account_valid_days: i64,
+    pub balance_after: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInviteSummary {
+    pub code: String,
+    pub token_prefix: String,
+    pub status: String,
+    pub expires_at: String,
+    pub account_valid_days: i64,
+    pub cost_granules: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub invitee_emby_user_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub invitee_emby_user_name: String,
+    pub rebate_granules: i64,
+    pub rebate_paid: bool,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,6 +816,23 @@ impl EconomyService {
     }
 
     /// Detailed Go-compatible local-timezone transactional check-in with VIP/group multiplier
+    /// and 7/14/30-day streak milestones. Returns `Err(CheckinError::AlreadyCheckedIn(_))` when
+    /// the user has already checked in today so HTTP routes can respond with `409 Conflict`.
+    pub async fn daily_checkin_strict(
+        &self,
+        emby_user_id: &str,
+        fallback_user_name: &str,
+    ) -> std::result::Result<DetailedCheckinResult, CheckinError> {
+        let res = self
+            .daily_checkin_detailed(emby_user_id, fallback_user_name)
+            .await?;
+        if res.already_checked_in {
+            return Err(CheckinError::AlreadyCheckedIn(res));
+        }
+        Ok(res)
+    }
+
+    /// Detailed Go-compatible local-timezone transactional check-in with VIP/group multiplier
     /// and 7/14/30-day streak milestones.
     pub async fn daily_checkin_detailed(
         &self,
@@ -783,7 +843,6 @@ impl EconomyService {
         if uid.is_empty() {
             return Err(HexError::InvalidInput("emby_user_id is required".into()));
         }
-        let has_v2 = self.has_economy_settings_v2().await;
         let cfg = self.get_economy_settings().await?;
         if !cfg.enabled {
             return Err(HexError::InvalidInput("积分系统暂未开启".into()));
@@ -868,22 +927,11 @@ impl EconomyService {
             1
         };
 
-        // Base reward: when `economy_settings_v2` is explicitly configured, use its min..=max
-        // range; otherwise default to deterministic 10 granules (preserving legacy test parity).
-        let base_reward = if has_v2 {
-            if cfg.checkin_base_max > cfg.checkin_base_min {
-                let span = (cfg.checkin_base_max - cfg.checkin_base_min + 1) as u64;
-                let entropy = u64::from_le_bytes(
-                    Uuid::now_v7().as_bytes()[8..16]
-                        .try_into()
-                        .unwrap_or([0u8; 8]),
-                );
-                cfg.checkin_base_min + (entropy % span) as i64
-            } else {
-                cfg.checkin_base_min
-            }
+        // Base reward: honor `checkin_base_min..=checkin_base_max` (defaults to [5, 10] matching Go).
+        let base_reward = if cfg.checkin_base_max > cfg.checkin_base_min {
+            rand::rngs::OsRng.gen_range(cfg.checkin_base_min..=cfg.checkin_base_max)
         } else {
-            10
+            cfg.checkin_base_min
         };
 
         let is_vip = user.never_expires
@@ -1168,32 +1216,130 @@ impl EconomyService {
 
     /// Non-destructive starter item seeding: uses `INSERT OR IGNORE` so admin-modified
     /// prices, descriptions, or disabled states are NEVER overwritten.
+    /// Seeds all 6 Go-parity default shop items including `ip_boost_perm` and `unban_pack`.
     pub async fn seed_default_shop_items(&self) -> Result<usize> {
+        struct SeedItem {
+            id: &'static str,
+            name: &'static str,
+            desc: &'static str,
+            kind: &'static str,
+            cost: i64,
+            duration_days: i64,
+            ip_delta: i64,
+            valid_days: i64,
+            per_user_limit: i64,
+            badge: &'static str,
+            features_json: &'static str,
+            sort_order: i64,
+        }
         let defaults = [
-            ("shop_renew_7d", "7天续期卡", "延长观影有效期 7 天", ITEM_TYPE_RENEW_DAYS, 100, 7, 0),
-            ("shop_renew_30d", "30天月卡", "延长观影有效期 30 天", ITEM_TYPE_RENEW_DAYS, 350, 30, 0),
-            ("shop_ip_boost", "并发IP+1卡", "临时提升 1 个并发播放 IP 额度", ITEM_TYPE_IP_BOOST_TEMP, 150, 30, 1),
-            ("shop_invite_1", "好友邀请码", "兑换 1 枚好友注册邀请码", ITEM_TYPE_INVITE_CODE, 500, 0, 0),
+            SeedItem {
+                id: "shop_renew_7d",
+                name: "7天续期卡",
+                desc: "延长观影有效期 7 天，并清零宽限扣分天数",
+                kind: ITEM_TYPE_RENEW_DAYS,
+                cost: 100,
+                duration_days: 7,
+                ip_delta: 0,
+                valid_days: 7,
+                per_user_limit: 0,
+                badge: "入门热门",
+                features_json: r#"["立即到账，有效期顺延 7 天","清零到期宽限扣分计数"]"#,
+                sort_order: 10,
+            },
+            SeedItem {
+                id: "shop_renew_30d",
+                name: "30天月卡",
+                desc: "延长观影有效期 30 天，适合长期活跃用户",
+                kind: ITEM_TYPE_RENEW_DAYS,
+                cost: 350,
+                duration_days: 30,
+                ip_delta: 0,
+                valid_days: 30,
+                per_user_limit: 0,
+                badge: "超值推荐",
+                features_json: r#"["有效期顺延 30 天","清零到期宽限扣分计数"]"#,
+                sort_order: 20,
+            },
+            SeedItem {
+                id: "shop_ip_boost",
+                name: "并发IP+1卡",
+                desc: "临时提升 1 个并发播放 IP 额度，到期自动恢复",
+                kind: ITEM_TYPE_IP_BOOST_TEMP,
+                cost: 150,
+                duration_days: 30,
+                ip_delta: 1,
+                valid_days: 30,
+                per_user_limit: 0,
+                badge: "限时扩容",
+                features_json: r#"["并发 IP 上限 +1","到期自动恢复原上限"]"#,
+                sort_order: 30,
+            },
+            SeedItem {
+                id: "shop_ip_boost_perm",
+                name: "永久并发上限 +1",
+                desc: "永久为账号增加 1 个同时在线 IP 并发名额",
+                kind: ITEM_TYPE_IP_BOOST_PERM,
+                cost: 600,
+                duration_days: 0,
+                ip_delta: 1,
+                valid_days: 0,
+                per_user_limit: 3,
+                badge: "永久特权",
+                features_json: r#"["并发 IP 上限永久 +1","单账号最多兑换 3 次"]"#,
+                sort_order: 40,
+            },
+            SeedItem {
+                id: "shop_unban_pack",
+                name: "到期封禁自助解封包",
+                desc: "仅适用于因到期宽限耗尽触发的自动封禁，解封并赠送 3 天缓冲期",
+                kind: ITEM_TYPE_UNBAN_PACK,
+                cost: 150,
+                duration_days: 3,
+                ip_delta: 0,
+                valid_days: 3,
+                per_user_limit: 0,
+                badge: "自助救急",
+                features_json: r#"["立即恢复 Emby 登录","赠送 3 天缓冲期，清零宽限天数"]"#,
+                sort_order: 50,
+            },
+            SeedItem {
+                id: "shop_invite_1",
+                name: "好友邀请码",
+                desc: "兑换 1 枚好友注册邀请码，好友首次现金付费可享返利",
+                kind: ITEM_TYPE_INVITE_CODE,
+                cost: 500,
+                duration_days: 0,
+                ip_delta: 0,
+                valid_days: 7,
+                per_user_limit: 0,
+                badge: "邀新返利",
+                features_json: r#"["生成专属注册链接","好友首次现金付费返 10% 等值积分"]"#,
+                sort_order: 60,
+            },
         ];
         let now = Utc::now().to_rfc3339();
         let mut inserted = 0usize;
-        for (idx, (id, name, desc, kind, cost, days, ip_delta)) in defaults.iter().enumerate() {
+        for item in &defaults {
             let res = sqlx::query(
                 r#"INSERT OR IGNORE INTO points_shop_items
                    (id, name, description, item_type, cost_granules, duration_days, ip_delta, group_id,
                     valid_days, stock, sold, per_user_limit, badge, features_json, enabled, sort_order,
                     created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, 0, 0, 0, '', '[]', 1, ?, ?, ?)"#,
+                   VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, 0, 0, ?, ?, ?, 1, ?, ?, ?)"#,
             )
-            .bind(*id)
-            .bind(*name)
-            .bind(*desc)
-            .bind(*kind)
-            .bind(*cost)
-            .bind(*days)
-            .bind(*ip_delta)
-            .bind(*days)
-            .bind(idx as i64)
+            .bind(item.id)
+            .bind(item.name)
+            .bind(item.desc)
+            .bind(item.kind)
+            .bind(item.cost)
+            .bind(item.duration_days)
+            .bind(item.ip_delta)
+            .bind(item.valid_days)
+            .bind(item.per_user_limit)
+            .bind(item.badge)
+            .bind(item.features_json)
+            .bind(item.sort_order)
             .bind(&now)
             .bind(&now)
             .execute(self.store.pool())
@@ -1511,17 +1657,22 @@ impl EconomyService {
                 )
             }
             "invite" | ITEM_TYPE_INVITE_CODE => {
+                let cfg = self.get_economy_settings().await.unwrap_or_default();
+                let raw_token = generate_invite_raw_token();
                 let invite_code = format!(
                     "INV{}",
                     Uuid::now_v7().simple().to_string()[..10].to_ascii_uppercase()
                 );
-                let token_hash = hex::encode(Sha256::digest(invite_code.as_bytes()));
-                let invite_exp = (now + ChronoDuration::hours(72)).to_rfc3339();
+                let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
+                let token_prefix: String = raw_token.chars().take(8).collect();
+                let expire_hours = cfg.invite_code_expire_hours.max(1);
+                let invite_exp = (now + ChronoDuration::hours(expire_hours)).to_rfc3339();
                 let valid_days = if item.valid_days > 0 {
                     item.valid_days
                 } else {
-                    30
+                    cfg.invite_code_account_days.max(1)
                 };
+                let invite_path = format!("/invite/{raw_token}");
                 sqlx::query(
                     r#"INSERT INTO emby_invites
                        (code, token_hash, token_prefix, expires_at, max_uses, used_count,
@@ -1531,7 +1682,7 @@ impl EconomyService {
                 )
                 .bind(&invite_code)
                 .bind(&token_hash)
-                .bind(&invite_code[..invite_code.len().min(6)])
+                .bind(&token_prefix)
                 .bind(&invite_exp)
                 .bind(&item.group_id)
                 .bind(valid_days)
@@ -1546,7 +1697,14 @@ impl EconomyService {
                 .map_err(|e| HexError::Other(e.to_string()))?;
                 (
                     format!("邀请码: {invite_code}"),
-                    json!({ "invite_code": invite_code, "expires_at": invite_exp }).to_string(),
+                    json!({
+                        "invite_code": invite_code,
+                        "invite_token": raw_token,
+                        "invite_path": invite_path,
+                        "expires_at": invite_exp,
+                        "account_valid_days": valid_days,
+                    })
+                    .to_string(),
                 )
             }
             _ => (
@@ -1870,6 +2028,225 @@ impl EconomyService {
         Ok((cost, balance))
     }
 
+    /// Mint a personal invite atomically in a single transaction, charging `settings.invite_code_cost`
+    /// and emitting `/invite/{rawToken}` matching Go `economy.CreatePersonalInvite`.
+    pub async fn create_personal_invite(
+        &self,
+        emby_user_id: &str,
+        emby_user_name: &str,
+    ) -> Result<PersonalInviteResult> {
+        let cfg = self.get_economy_settings().await?;
+        if !cfg.enabled {
+            return Err(HexError::InvalidInput("积分系统暂未开启".into()));
+        }
+        let uid = emby_user_id.trim();
+        if uid.is_empty() {
+            return Err(HexError::InvalidInput("emby_user_id is required".into()));
+        }
+        let uname = if emby_user_name.trim().is_empty() {
+            uid
+        } else {
+            emby_user_name.trim()
+        };
+
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let expire_hours = cfg.invite_code_expire_hours.max(1);
+        let account_days = cfg.invite_code_account_days.max(1);
+        let expires_at = (now + ChronoDuration::hours(expire_hours)).to_rfc3339();
+        let raw_token = generate_invite_raw_token();
+        let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
+        let token_prefix: String = raw_token.chars().take(8).collect();
+        let code = format!(
+            "inv_{}",
+            &Uuid::now_v7().simple().to_string()[..12]
+        );
+        let invite_path = format!("/invite/{raw_token}");
+
+        let mut tx = self.store.begin_immediate().await?;
+        let active_ban: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
+        )
+        .bind(uid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if active_ban.is_some() {
+            return Err(HexError::InvalidInput(
+                "banned accounts cannot generate invite codes".into(),
+            ));
+        }
+
+        let balance_after = if cfg.invite_code_cost > 0 {
+            let (bal, _, _) = adjust_granules_tx(
+                &mut tx,
+                &AdjustGranulesRequest {
+                    emby_user_id: uid.to_owned(),
+                    emby_user_name: uname.to_owned(),
+                    delta: -cfg.invite_code_cost,
+                    tx_type: TX_TYPE_SHOP_REDEEM.into(),
+                    related_type: "emby_invite".into(),
+                    related_id: code.clone(),
+                    related_order_id: String::new(),
+                    idempotency_key: format!("invite_mint:{code}"),
+                    note: format!("积分生成个人邀请码 {code}"),
+                    operator: uname.to_owned(),
+                    allow_clamp_to_zero: false,
+                },
+                &now_iso,
+            )
+            .await?;
+            bal
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+            .unwrap_or(0)
+        };
+
+        sqlx::query(
+            r#"INSERT INTO emby_invites
+               (code, token_hash, token_prefix, expires_at, max_uses, used_count, group_id,
+                library_scope, account_valid_days, inviter_emby_user_id, cost_granules,
+                note, is_active, created_by, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 1, 0, '', 'all', ?, ?, ?, ?, 1, ?, ?, ?)"#,
+        )
+        .bind(&code)
+        .bind(&token_hash)
+        .bind(&token_prefix)
+        .bind(&expires_at)
+        .bind(account_days)
+        .bind(uid)
+        .bind(cfg.invite_code_cost)
+        .bind(format!("用户 {uname} 个人中心生成"))
+        .bind(uname)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        Ok(PersonalInviteResult {
+            code,
+            token: raw_token,
+            invite_path,
+            cost_granules: cfg.invite_code_cost,
+            expires_at,
+            account_valid_days: account_days,
+            balance_after,
+        })
+    }
+
+    /// List a user's personal invites with real per-invitee rebate totals and overall total rebate
+    /// computed from `wallet_transactions(type='invite_rebate')`, matching Go `economy.ListUserInvites`.
+    pub async fn list_user_invites(
+        &self,
+        emby_user_id: &str,
+    ) -> Result<(Vec<UserInviteSummary>, i64)> {
+        let uid = emby_user_id.trim();
+        if uid.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        #[derive(FromRow)]
+        struct RawInvite {
+            code: String,
+            token_prefix: String,
+            expires_at: String,
+            max_uses: i64,
+            used_count: i64,
+            account_valid_days: i64,
+            cost_granules: i64,
+            invitee_emby_user_id: String,
+            invitee_emby_user_name: String,
+            is_active: bool,
+            created_at: String,
+            used_at: Option<String>,
+        }
+
+        let invites: Vec<RawInvite> = sqlx::query_as(
+            r#"SELECT code, token_prefix, expires_at, max_uses, used_count,
+                      account_valid_days, cost_granules, invitee_emby_user_id,
+                      invitee_emby_user_name, is_active, created_at, used_at
+               FROM emby_invites
+               WHERE inviter_emby_user_id = ?
+               ORDER BY created_at DESC
+               LIMIT 100"#,
+        )
+        .bind(uid)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let rebate_rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT related_id, amount_granules FROM wallet_transactions WHERE emby_user_id = ? AND type = ?",
+        )
+        .bind(uid)
+        .bind(TX_TYPE_INVITE_REBATE)
+        .fetch_all(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let mut rebate_by_invitee: HashMap<String, i64> = HashMap::new();
+        let mut total_rebate: i64 = 0;
+        for (related_id, amt) in rebate_rows {
+            if !related_id.trim().is_empty() {
+                *rebate_by_invitee.entry(related_id).or_insert(0) += amt;
+            }
+            total_rebate += amt;
+        }
+
+        let now = Utc::now();
+        let out = invites
+            .into_iter()
+            .map(|inv| {
+                let expired = !inv.expires_at.trim().is_empty()
+                    && hexgate_db::is_timestamp_due(&inv.expires_at, now);
+                let status = if inv.max_uses > 0 && inv.used_count >= inv.max_uses {
+                    "used"
+                } else if !inv.is_active {
+                    "revoked"
+                } else if expired {
+                    "expired"
+                } else {
+                    "active"
+                };
+                let rebate = if inv.invitee_emby_user_id.trim().is_empty() {
+                    0
+                } else {
+                    rebate_by_invitee
+                        .get(inv.invitee_emby_user_id.trim())
+                        .copied()
+                        .unwrap_or(0)
+                };
+                UserInviteSummary {
+                    code: inv.code,
+                    token_prefix: inv.token_prefix,
+                    status: status.to_owned(),
+                    expires_at: inv.expires_at,
+                    account_valid_days: inv.account_valid_days,
+                    cost_granules: inv.cost_granules,
+                    invitee_emby_user_id: inv.invitee_emby_user_id,
+                    invitee_emby_user_name: inv.invitee_emby_user_name,
+                    rebate_granules: rebate,
+                    rebate_paid: rebate > 0,
+                    created_at: inv.created_at,
+                    used_at: inv.used_at,
+                }
+            })
+            .collect();
+
+        Ok((out, total_rebate))
+    }
+
     // -------------------------------------------------------------------------
     // `/my` Portal PBKDF2 Fallback Authentication
     // -------------------------------------------------------------------------
@@ -1898,7 +2275,11 @@ impl EconomyService {
     }
 
     /// Verify a `/my` portal login against local PBKDF2 `portal_pass_hash` fallback.
-    /// Allows disabled/grace-banned or expired accounts to still sign in to `/my` to renew or unban.
+    ///
+    /// **SECURITY REDLINE**: Strictly permits fallback login ONLY when the user has an active ban
+    /// whose reason equals `BAN_REASON_EXPIRED_GRACE` (`"expired_grace_exhausted"`) and NO other
+    /// active ban reason. Manually banned users, risk-banned users, and active users whose Emby
+    /// password changed MUST NEVER authenticate via cached local PBKDF2 hash!
     pub async fn verify_portal_fallback_login(
         &self,
         username: &str,
@@ -1919,19 +2300,29 @@ impl EconomyService {
         let Some((uid, emby_name, pass_hash, enabled)) = row else {
             return Ok(None);
         };
-        if pass_hash.trim().is_empty() || !verify_portal_password(password, &pass_hash) {
+        if pass_hash.trim().is_empty() {
             return Ok(None);
         }
 
-        let is_grace_banned: bool = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 AND reason = ?",
+        // Security redline: verify user is actively banned SOLELY due to `expired_grace_exhausted`.
+        let active_ban_reasons: Vec<(String,)> = sqlx::query_as(
+            "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
         )
         .bind(&uid)
-        .bind(BAN_REASON_EXPIRED_GRACE)
-        .fetch_one(self.store.pool())
+        .fetch_all(self.store.pool())
         .await
-        .unwrap_or(0)
-            > 0;
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        let is_exclusively_grace_banned = !active_ban_reasons.is_empty()
+            && active_ban_reasons
+                .iter()
+                .all(|(r,)| r.trim() == BAN_REASON_EXPIRED_GRACE);
+        if !is_exclusively_grace_banned {
+            return Ok(None);
+        }
+
+        if !verify_portal_password(password, &pass_hash) {
+            return Ok(None);
+        }
 
         let now = Utc::now().to_rfc3339();
         let _ = sqlx::query(
@@ -1947,7 +2338,7 @@ impl EconomyService {
             emby_user_id: uid,
             emby_user_name: emby_name,
             via_fallback: true,
-            is_grace_banned,
+            is_grace_banned: true,
             enabled,
         }))
     }
@@ -3415,15 +3806,17 @@ pub struct GraceWorkerStatus {
     pub last_summary: GracePassSummary,
 }
 
+pub type GraceWorkerStats = GraceWorkerStatus;
+
 #[derive(Clone)]
 pub struct GraceWorker {
     service: EconomyService,
     interval: Duration,
+    running: Arc<AtomicBool>,
     state: Arc<Mutex<GraceWorkerInner>>,
 }
 
 struct GraceWorkerInner {
-    running: bool,
     last_run_at: Option<String>,
     run_count: u64,
     last_summary: GracePassSummary,
@@ -3441,8 +3834,8 @@ impl GraceWorker {
         Self {
             service,
             interval,
+            running: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(GraceWorkerInner {
-                running: false,
                 last_run_at: None,
                 run_count: 0,
                 last_summary: GracePassSummary::default(),
@@ -3452,15 +3845,28 @@ impl GraceWorker {
         }
     }
 
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn running_flag(&self) -> Arc<AtomicBool> {
+        self.running.clone()
+    }
+
+    /// Update live running state (useful when an external scheduler task drives `run_now()`).
+    pub fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
+    }
+
     pub fn start(&self) {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if st.running {
+        if self.running.load(Ordering::SeqCst) {
             return;
         }
         let (tx, mut rx) = watch::channel(false);
-        st.running = true;
+        self.running.store(true, Ordering::SeqCst);
         st.stop_tx = Some(tx);
         let worker = self.clone();
         let interval = self.interval;
@@ -3479,6 +3885,7 @@ impl GraceWorker {
                     }
                 }
             }
+            worker.running.store(false, Ordering::SeqCst);
         });
         st.handle = Some(handle);
     }
@@ -3488,7 +3895,7 @@ impl GraceWorker {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            st.running = false;
+            self.running.store(false, Ordering::SeqCst);
             if let Some(tx) = st.stop_tx.take() {
                 let _ = tx.send(true);
             }
@@ -3511,16 +3918,25 @@ impl GraceWorker {
     }
 
     pub fn status(&self) -> GraceWorkerStatus {
+        let running = self.running.load(Ordering::Relaxed);
         let Ok(st) = self.state.lock() else {
-            return GraceWorkerStatus::default();
+            return GraceWorkerStatus {
+                running,
+                interval_seconds: self.interval.as_secs(),
+                ..Default::default()
+            };
         };
         GraceWorkerStatus {
-            running: st.running,
+            running,
             interval_seconds: self.interval.as_secs(),
             last_run_at: st.last_run_at.clone(),
             run_count: st.run_count,
             last_summary: st.last_summary.clone(),
         }
+    }
+
+    pub fn stats(&self) -> GraceWorkerStats {
+        self.status()
     }
 }
 
@@ -3657,6 +4073,12 @@ pub(crate) async fn adjust_granules_tx(
     .map_err(|e| HexError::Other(e.to_string()))?;
 
     Ok((balance_after, true, effective_delta))
+}
+
+fn generate_invite_raw_token() -> String {
+    let mut buf = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
 fn normalize_coupon_code(raw: &str) -> String {

@@ -12,7 +12,10 @@ use crate::baseline::{
     load_baseline_snapshot_with_meta, save_baseline_snapshot, BaselineFileEntry, LoadedBaseline,
     ObservedFile,
 };
-use crate::generator::{StrmGenerator, StrmRunOptions, StrmRunReport};
+use crate::generator::{
+    effective_cache_driver_name, vfs_file_to_remote_cache_row, StrmGenerator, StrmRunOptions,
+    StrmRunReport,
+};
 
 const INCREMENTAL_PAGE_LIMIT: usize = 500;
 const INCREMENTAL_MAX_PAGES: usize = 10;
@@ -547,6 +550,7 @@ impl IncrementalSyncer {
                 && can_apply_incrementally
             {
                 let mut snap_dirty = false;
+                let cache_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
                 let mut task_report = StrmRunReport {
                     task_name: task.name.clone(),
                     ..Default::default()
@@ -560,10 +564,21 @@ impl IncrementalSyncer {
                                 && !ev.file_id.is_empty()
                                 && !ev.file_name.is_empty()
                             {
-                                snap.dir_map.insert(
-                                    ev.file_id.clone(),
-                                    join_cloud_path(&parent_path, &ev.file_name),
-                                );
+                                let dir_path = join_cloud_path(&parent_path, &ev.file_name);
+                                let vf = VfsFile {
+                                    id: ev.file_id.clone(),
+                                    parent_id: ev.parent_id.clone(),
+                                    name: ev.file_name.clone(),
+                                    path: dir_path.clone(),
+                                    is_dir: true,
+                                    ..Default::default()
+                                };
+                                if let Some(row) =
+                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                {
+                                    let _ = self.store.upsert_remote_file(&row).await;
+                                }
+                                snap.dir_map.insert(ev.file_id.clone(), dir_path);
                                 snap_dirty = true;
                             }
                         }
@@ -577,6 +592,7 @@ impl IncrementalSyncer {
                                 let is_meta =
                                     !is_media && matches_ext_set(&ev.file_name, &meta_exts);
                                 let mut pick_code = ev.pick_code.clone();
+                                let mut size = 0_i64;
                                 if (is_media || (task.download_metadata && is_meta))
                                     && pick_code.is_empty()
                                     && (task.effective_strm_format() == "pickcode" || is_meta)
@@ -585,17 +601,25 @@ impl IncrementalSyncer {
                                         .await
                                 {
                                     pick_code = found.pick_code;
+                                    size = found.size;
                                 }
                                 let vf = VfsFile {
                                     id: ev.file_id.clone(),
                                     parent_id: ev.parent_id.clone(),
                                     name: ev.file_name.clone(),
                                     path: full_path.clone(),
+                                    size,
                                     sha1: ev.sha1.clone(),
                                     pick_code: pick_code.clone(),
                                     is_dir: false,
                                     ..Default::default()
                                 };
+                                if let Some(row) =
+                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                    && self.store.upsert_remote_file(&row).await.is_ok()
+                                {
+                                    task_report.remote_files_cached += 1;
+                                }
                                 if is_media {
                                     match self
                                         .generator
@@ -620,7 +644,7 @@ impl IncrementalSyncer {
                                         file_id: ev.file_id.clone(),
                                         path: full_path.clone(),
                                         name: ev.file_name.clone(),
-                                        size: 0,
+                                        size,
                                         sha1: ev.sha1.clone(),
                                         pick_code: pick_code.clone(),
                                     };
@@ -652,7 +676,7 @@ impl IncrementalSyncer {
                                             path: full_path,
                                             pick_code,
                                             name: ev.file_name.clone(),
-                                            size: 0,
+                                            size,
                                             sha1: ev.sha1.clone(),
                                             is_media,
                                         },
@@ -671,6 +695,10 @@ impl IncrementalSyncer {
                             let new_parent = snap.dir_map.get(&ev.parent_id).cloned();
                             if let Some(old) = old_entry {
                                 snap_dirty = true;
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
+                                    .await;
                                 if old.is_media {
                                     if self
                                         .generator
@@ -716,6 +744,12 @@ impl IncrementalSyncer {
                                         is_dir: false,
                                         ..Default::default()
                                     };
+                                    if let Some(row) =
+                                        vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                        && self.store.upsert_remote_file(&row).await.is_ok()
+                                    {
+                                        task_report.remote_files_cached += 1;
+                                    }
                                     if is_media {
                                         if self
                                             .generator
@@ -775,6 +809,7 @@ impl IncrementalSyncer {
                                 let is_meta =
                                     !is_media && matches_ext_set(&ev.file_name, &meta_exts);
                                 let mut pick_code = ev.pick_code.clone();
+                                let mut size = 0_i64;
                                 if (is_media || (task.download_metadata && is_meta))
                                     && pick_code.is_empty()
                                     && (task.effective_strm_format() == "pickcode" || is_meta)
@@ -783,17 +818,25 @@ impl IncrementalSyncer {
                                         .await
                                 {
                                     pick_code = found.pick_code;
+                                    size = found.size;
                                 }
                                 let vf = VfsFile {
                                     id: ev.file_id.clone(),
                                     parent_id: ev.parent_id.clone(),
                                     name: ev.file_name.clone(),
                                     path: full_path.clone(),
+                                    size,
                                     sha1: ev.sha1.clone(),
                                     pick_code: pick_code.clone(),
                                     is_dir: false,
                                     ..Default::default()
                                 };
+                                if let Some(row) =
+                                    vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                    && self.store.upsert_remote_file(&row).await.is_ok()
+                                {
+                                    task_report.remote_files_cached += 1;
+                                }
                                 if is_media {
                                     if self
                                         .generator
@@ -808,7 +851,7 @@ impl IncrementalSyncer {
                                         file_id: ev.file_id.clone(),
                                         path: full_path.clone(),
                                         name: ev.file_name.clone(),
-                                        size: 0,
+                                        size,
                                         sha1: ev.sha1.clone(),
                                         pick_code: pick_code.clone(),
                                     };
@@ -840,7 +883,7 @@ impl IncrementalSyncer {
                                             path: full_path,
                                             pick_code,
                                             name: ev.file_name.clone(),
-                                            size: 0,
+                                            size,
                                             sha1: ev.sha1.clone(),
                                             is_media,
                                         },
@@ -857,6 +900,10 @@ impl IncrementalSyncer {
                             }
                             if let Some(old) = snap.file_map.remove(&ev.file_id) {
                                 snap_dirty = true;
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
+                                    .await;
                                 if old.is_media {
                                     if self
                                         .generator
@@ -904,6 +951,12 @@ impl IncrementalSyncer {
                                         is_dir: false,
                                         ..Default::default()
                                     };
+                                    if let Some(row) =
+                                        vfs_file_to_remote_cache_row(&cache_driver_name, &vf)
+                                        && self.store.upsert_remote_file(&row).await.is_ok()
+                                    {
+                                        task_report.remote_files_cached += 1;
+                                    }
                                     if is_media {
                                         if self
                                             .generator
@@ -964,6 +1017,10 @@ impl IncrementalSyncer {
                             }
                             if let Some(old) = snap.file_map.remove(&ev.file_id) {
                                 snap_dirty = true;
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &old.path)
+                                    .await;
                                 if old.is_media {
                                     if self
                                         .generator
@@ -987,6 +1044,10 @@ impl IncrementalSyncer {
                                 && !ev.file_name.is_empty()
                             {
                                 let full_path = join_cloud_path(parent_path, &ev.file_name);
+                                let _ = self
+                                    .store
+                                    .delete_remote_file_by_path(&cache_driver_name, &full_path)
+                                    .await;
                                 if matches_ext_set(&ev.file_name, &strm_exts) {
                                     if self
                                         .generator
@@ -1052,6 +1113,8 @@ impl IncrementalSyncer {
                     cancel: None,
                     account_key: Some(account_key.to_owned()),
                     baseline_task_key: Some(baseline_key.clone()),
+                    system_host: self.generator.system_host(),
+                    redirect_port: 0,
                 };
                 match self
                     .generator
@@ -1601,5 +1664,107 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(refreshed.binding_generation, 2);
+    }
+
+    #[tokio::test]
+    async fn incremental_events_sync_remote_file_cache_on_add_rename_and_delete() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(
+            StrmGenerator::new(store.clone(), EventBus::new(16)).with_system_host("192.168.1.99"),
+        );
+        let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let task = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: out_dir.path().to_string_lossy().into_owned(),
+            storage_name: "acct1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let cfg = StrmConfig::default();
+        let driver = Arc::new(MockIncrementalDriver::new("acct1"));
+
+        // Baseline scan populates Demo.mkv in remote_file_cache
+        generator
+            .run_task(driver.clone(), &cfg, &task, 1)
+            .await
+            .unwrap();
+        assert!(store
+            .get_remote_file_by_path("acct1", "/Movies/Demo.mkv")
+            .await
+            .unwrap()
+            .is_some());
+
+        store
+            .upsert_life_event_state("acct1", 1, "id:100", 0, "")
+            .await
+            .unwrap();
+
+        // Add -> Rename -> Delete incrementally
+        *driver.events.lock().unwrap() = vec![
+            BehaviorEvent {
+                id: 101,
+                event_type: 2,
+                file_id: "fid_inc_1".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Arrival.mkv".into(),
+                pick_code: "pc_arr".into(),
+                sha1: "112233".into(),
+                update_time: 1_700_000_101,
+            },
+            BehaviorEvent {
+                id: 102,
+                event_type: 24,
+                file_id: "fid_inc_1".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Arrival (2016).mkv".into(),
+                pick_code: "pc_arr".into(),
+                sha1: "112233".into(),
+                update_time: 1_700_000_102,
+            },
+            BehaviorEvent {
+                id: 103,
+                event_type: 22,
+                file_id: "f1-cid-1".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Demo.mkv".into(),
+                update_time: 1_700_000_103,
+                ..Default::default()
+            },
+        ];
+
+        let rep = syncer
+            .poll_and_sync("acct1", 1, driver, &cfg, &[task])
+            .await
+            .unwrap();
+        assert!(!rep.triggered_full_fallback);
+
+        // Old name removed from cache, renamed path cached with real file_id, deleted file evicted
+        assert!(store
+            .get_remote_file_by_path("acct1", "/Movies/Arrival.mkv")
+            .await
+            .unwrap()
+            .is_none());
+        let renamed_row = store
+            .get_remote_file_by_path("acct1", "/Movies/Arrival (2016).mkv")
+            .await
+            .unwrap()
+            .expect("renamed file should be present in remote_file_cache");
+        assert_eq!(renamed_row.file_id, "fid_inc_1");
+        assert_eq!(renamed_row.pick_code, "pc_arr");
+        assert!(store
+            .get_remote_file_by_path("acct1", "/Movies/Demo.mkv")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Generated incremental STRM used generator's fallback system_host!
+        let strm_content = tokio::fs::read_to_string(out_dir.path().join("Arrival (2016).strm"))
+            .await
+            .unwrap();
+        assert!(strm_content.starts_with("http://192.168.1.99:2083/strm/api/302?"));
     }
 }

@@ -12,7 +12,7 @@
 //! - Transparent HTTP streaming reverse proxy with single trusted `X-Forwarded-For` and upstream
 //!   302/307 STRM `Location` signing/rewriting.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,8 @@ use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
-    ACCEPT_ENCODING, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION,
-    UPGRADE, VARY,
+    ACCEPT_ENCODING, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE,
+    ETAG, HOST, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION, UPGRADE, VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -29,7 +29,9 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use hexgate_core::StreamRequest;
 use hexgate_p115::PlaybackRouteContext;
-use hexgate_services::{inject_emby_chapters, normalize_imdb_id, SegmentItemMeta};
+use hexgate_services::{
+    inject_emby_chapters, normalize_imdb_id, MediaSegmentBackfillWorker, SegmentItemMeta,
+};
 use reqwest::Url;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -42,8 +44,9 @@ use crate::auth::{
     PlaybackAuthIdentity, DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
 };
 use crate::redirect302::{
-    extract_user_agent, find_expired_notice_video, resolve_source_with_context,
-    serve_expired_notice, serve_resolved_playback, should_proxy_stream, OptionalPeerIp,
+    build_content_disposition, extract_user_agent, ip_matches_trusted_proxies,
+    is_expired_notice_enabled, resolve_source_with_context, serve_expired_notice,
+    serve_resolved_playback, should_proxy_stream, OptionalPeerIp,
 };
 use crate::state::AppState;
 
@@ -304,11 +307,82 @@ fn build_upstream_url(base_url: &str, uri: &Uri) -> Option<String> {
     }
 }
 
+fn is_public_https_upstream(u: &Url) -> bool {
+    if !u.scheme().eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.parse::<IpAddr>().is_ok() || h == "localhost" || !h.contains('.') {
+        return false;
+    }
+    for suffix in [".localhost", ".local", ".lan", ".internal", ".home.arpa"] {
+        if h.ends_with(suffix) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Match Go `resolveEmbyProxyHost` (P0 #2):
+/// - WebSocket upgrades and non-public-HTTPS upstreams (HTTP, IP, localhost, container name, LAN suffixes)
+///   preserve the client's original `Host` header so downstream Origin/Host checks & redirects work cleanly.
+/// - Public HTTPS domain upstreams use `upstream_url.host` so Cloudflare / Nginx virtual hosts route cleanly.
+fn resolve_emby_proxy_host(
+    client_headers: &HeaderMap,
+    upstream_url: &Url,
+    is_ws: bool,
+) -> Option<String> {
+    let client_host = client_headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if (is_ws || !is_public_https_upstream(upstream_url)) && client_host.is_some() {
+        return client_host;
+    }
+    upstream_url.host_str().map(|host| match upstream_url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    })
+}
+
+/// Only trust incoming `X-Forwarded-Proto` when the TCP peer IP matches configured `trusted_proxies`
+/// (P0 #2); otherwise derive scheme strictly from the listener (`"http"`).
+fn resolve_request_scheme(
+    state: &AppState,
+    client_headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> &'static str {
+    if let Some(ip) = peer_ip {
+        let trusted = state.config.read().system.trusted_proxies.clone();
+        if ip_matches_trusted_proxies(ip, &trusted)
+            && let Some(raw) = client_headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+        {
+            let first = raw.split(',').next().unwrap_or("").trim();
+            if first.eq_ignore_ascii_case("https") {
+                return "https";
+            }
+            if first.eq_ignore_ascii_case("http") {
+                return "http";
+            }
+        }
+    }
+    "http"
+}
+
 fn copy_request_headers_for_upstream(
     src: &HeaderMap,
     client_ip: &str,
     upstream_url: &str,
     strip_accept_encoding: bool,
+    strip_conditional_cache: bool,
+    preserve_local_host: bool,
 ) -> HeaderMap {
     let mut dst = HeaderMap::new();
     for (k, v) in src {
@@ -323,6 +397,9 @@ fn copy_request_headers_for_upstream(
         if strip_accept_encoding && k == ACCEPT_ENCODING {
             continue;
         }
+        if strip_conditional_cache && (k == IF_NONE_MATCH || k == IF_MODIFIED_SINCE) {
+            continue;
+        }
         dst.append(k.clone(), v.clone());
     }
     if !client_ip.is_empty()
@@ -331,14 +408,18 @@ fn copy_request_headers_for_upstream(
         dst.insert(HeaderName::from_static("x-forwarded-for"), hv.clone());
         dst.insert(HeaderName::from_static("x-real-ip"), hv);
     }
-    if let Ok(parsed) = Url::parse(upstream_url)
-        && let Some(host) = parsed.host_str()
-    {
-        let host_val = match parsed.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_owned(),
+    if let Ok(parsed) = Url::parse(upstream_url) {
+        let host_opt = if preserve_local_host {
+            resolve_emby_proxy_host(src, &parsed, false)
+        } else {
+            parsed.host_str().map(|host| match parsed.port() {
+                Some(p) => format!("{host}:{p}"),
+                None => host.to_owned(),
+            })
         };
-        if let Ok(hv) = HeaderValue::from_str(&host_val) {
+        if let Some(host_val) = host_opt
+            && let Ok(hv) = HeaderValue::from_str(&host_val)
+        {
             dst.insert(HOST, hv);
         }
     }
@@ -660,14 +741,16 @@ async fn handle_emby_proxy(
 
     // 4. `/Items/{id}/PlaybackInfo` interception (preheat & direct-link rewrite)
     if let Some(item_id) = match_playback_info(&path) {
-        return handle_playback_info_intercept(state, upstream, item_id, client_ip, req).await;
+        return handle_playback_info_intercept(state, upstream, item_id, client_ip, peer_ip, req)
+            .await;
     }
 
     // 5. `/Videos/{id}/stream*`, `/Audio/{id}/stream*`, `/Items/{id}/Download*` interception
     if (method == Method::GET || method == Method::HEAD)
         && let Some(item_id) = match_media_stream_or_download(&path)
     {
-        return handle_media_stream_intercept(state, upstream, item_id, client_ip, req).await;
+        return handle_media_stream_intercept(state, upstream, item_id, client_ip, peer_ip, req)
+            .await;
     }
 
     // 6. Item detail & episode list `Chapters` injection + debounced detail preheat
@@ -701,16 +784,26 @@ async fn handle_emby_proxy(
                     &extract_user_agent(req.headers()),
                 );
             }
-            if seg_enabled && merge_chapters {
-                return handle_item_chapters_intercept(
-                    &state,
-                    &upstream,
-                    Some(&item_id),
-                    &uri,
-                    req.headers(),
-                    &client_ip,
-                )
-                .await;
+            if seg_enabled {
+                if merge_chapters {
+                    return handle_item_chapters_intercept(
+                        &state,
+                        &upstream,
+                        Some(&item_id),
+                        &uri,
+                        req.headers(),
+                        &client_ip,
+                    )
+                    .await;
+                } else {
+                    spawn_segment_backfill_check(
+                        state.clone(),
+                        upstream.clone(),
+                        item_id,
+                        "detail_view",
+                        60,
+                    );
+                }
             }
         } else if seg_enabled && merge_chapters && match_episode_list(&path, uri.query()) {
             return handle_item_chapters_intercept(
@@ -726,7 +819,7 @@ async fn handle_emby_proxy(
     }
 
     // 7. General transparent HTTP reverse proxy (+ upstream 302/307 STRM Location rewrite)
-    proxy_http_transparent(&state, &upstream, &client_ip, req).await
+    proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await
 }
 
 // =============================================================================
@@ -872,11 +965,165 @@ async fn bridge_websocket(
 // PlaybackInfo Interception (Source Discovery, Preheat & Direct-Link Rewrite)
 // =============================================================================
 
+fn is_emby_playback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let parse_str = if trimmed.starts_with('/') {
+        format!("http://hexgate.local{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let Ok(u) = Url::parse(&parse_str) else {
+        return false;
+    };
+    let p = u.path().to_ascii_lowercase();
+    p.starts_with("/emby/videos/")
+        || p.starts_with("/videos/")
+        || p.starts_with("/emby/audio/")
+        || p.starts_with("/audio/")
+}
+
+fn is_non_standard_strm_playback_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(u) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+        return false;
+    }
+    if parse_cloud_source_url(trimmed).is_some() {
+        return false;
+    }
+    !is_emby_playback_url(trimmed)
+}
+
+fn rewrite_non_standard_strm_to_emby(doc: &mut Value) -> bool {
+    let Some(sources) = doc.get_mut("MediaSources").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for ms in sources.iter_mut() {
+        let Some(obj) = ms.as_object_mut() else {
+            continue;
+        };
+        let is_non_std = obj
+            .get("Path")
+            .and_then(Value::as_str)
+            .is_some_and(is_non_standard_strm_playback_path);
+        if !is_non_std {
+            continue;
+        }
+        let fallback = ["DirectStreamUrl", "TranscodingUrl"]
+            .iter()
+            .find_map(|k| {
+                obj.get(*k)
+                    .and_then(Value::as_str)
+                    .filter(|v| is_emby_playback_url(v))
+                    .map(str::to_owned)
+            });
+        if let Some(fb) = fallback {
+            obj.insert("Path".into(), Value::String(fb));
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn rewrite_remaining_strm_urls_and_sign(
+    state: &AppState,
+    doc: &mut Value,
+    client_headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    emby_uid: &str,
+    sign_urls: bool,
+) -> bool {
+    let Some(sources) = doc.get_mut("MediaSources").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let req_host = client_headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scheme = resolve_request_scheme(state, client_headers, peer_ip);
+    let secret = sign_urls.then(|| state.strm_sign_secret_bytes());
+    let mut changed = false;
+
+    for ms in sources.iter_mut() {
+        let Some(obj) = ms.as_object_mut() else {
+            continue;
+        };
+        for key in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
+            let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            if parse_cloud_source_url(&raw).is_none() {
+                continue;
+            }
+            let parse_str = if raw.starts_with('/') {
+                format!("http://hexgate.local{raw}")
+            } else {
+                raw.clone()
+            };
+            let Ok(mut parsed) = Url::parse(&parse_str) else {
+                continue;
+            };
+            let mut next_url = if let Some(host_str) = req_host {
+                let rebuilt = format!(
+                    "{scheme}://{host_str}{}{}",
+                    parsed.path(),
+                    parsed
+                        .query()
+                        .map(|q| format!("?{q}"))
+                        .unwrap_or_default()
+                );
+                if let Ok(u) = Url::parse(&rebuilt) {
+                    parsed = u;
+                }
+                parsed.to_string()
+            } else {
+                raw.clone()
+            };
+            if let Some(ref sec) = secret {
+                next_url = sign_playback_url(
+                    sec,
+                    &next_url,
+                    emby_uid,
+                    DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
+                );
+            }
+            if next_url != raw {
+                obj.insert(key.into(), Value::String(next_url));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn build_expired_notice_url_for_request(
+    state: &AppState,
+    client_headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> String {
+    if let Some(host) = client_headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let scheme = resolve_request_scheme(state, client_headers, peer_ip);
+        format!("{scheme}://{host}/hexgate/expired-notice.mp4")
+    } else {
+        "/hexgate/expired-notice.mp4".to_owned()
+    }
+}
+
 async fn handle_playback_info_intercept(
     state: AppState,
     upstream: UpstreamTarget,
     item_id: String,
     client_ip: String,
+    peer_ip: Option<IpAddr>,
     req: Request,
 ) -> Response {
     let method = req.method().clone();
@@ -892,7 +1139,14 @@ async fn handle_playback_info_intercept(
     };
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::POST);
-    let out_headers = copy_request_headers_for_upstream(&headers, &client_ip, &upstream_url, true);
+    let out_headers = copy_request_headers_for_upstream(
+        &headers,
+        &client_ip,
+        &upstream_url,
+        true,
+        false,
+        false,
+    );
 
     let resp = match state
         .proxy_http
@@ -915,7 +1169,7 @@ async fn handle_playback_info_intercept(
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let resp_headers = resp.headers().clone();
+    let mut resp_headers = resp.headers().clone();
     let resp_bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
@@ -934,32 +1188,49 @@ async fn handle_playback_info_intercept(
         return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
     };
 
+    if state.config.read().emby.media_segments.enabled {
+        spawn_segment_backfill_check(
+            state.clone(),
+            upstream.clone(),
+            item_id.clone(),
+            "playback",
+            100,
+        );
+    }
+
     let is_playback = query_param_ci(uri.query(), "isplayback")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let requested_ms = query_param_ci(uri.query(), "mediasourceid");
     let user_agent = extract_user_agent(&headers);
 
-    let mut emby_uid = extract_emby_user_id(&headers, uri.query()).unwrap_or_default();
-    if let Some(tok) = extract_emby_token(&headers, uri.query())
-        && let Some(verified) = verify_emby_token_for_upstream(
+    let claimed_uid = extract_emby_user_id(&headers, uri.query()).unwrap_or_default();
+    let cached_uid = state
+        .emby_item_user_cache
+        .get(&format!("{client_ip}|{item_id}"))
+        .and_then(|e| (Instant::now() < e.1).then(|| e.0.clone()))
+        .unwrap_or_default();
+    let hint_uid = if !claimed_uid.is_empty() {
+        claimed_uid.as_str()
+    } else {
+        cached_uid.as_str()
+    };
+
+    // P0 #7: Verify Emby token and NEVER accept an unverified spoofed `claimed_uid`.
+    let emby_uid = if let Some(tok) = extract_emby_token(&headers, uri.query()) {
+        verify_emby_token_for_upstream(
             &state,
             &upstream.base_url,
             &upstream.api_key,
             &tok,
-            (!emby_uid.is_empty()).then_some(emby_uid.as_str()),
+            (!hint_uid.is_empty()).then_some(hint_uid),
             extract_emby_device_id(&headers, uri.query()).as_deref(),
         )
         .await
-        && !verified.is_empty()
-    {
-        emby_uid = verified;
-    }
-    if emby_uid.is_empty()
-        && let Some(cached) = state.emby_item_user_cache.get(&format!("{client_ip}|{item_id}"))
-        && Instant::now() < cached.1
-    {
-        emby_uid = cached.0.clone();
-    }
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     if !emby_uid.is_empty() {
         state.emby_item_user_cache.insert(
             format!("{client_ip}|{item_id}"),
@@ -978,7 +1249,7 @@ async fn handle_playback_info_intercept(
             {
                 continue;
             }
-            for field in ["Path", "DirectStreamUrl"] {
+            for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
                 if let Some(raw_p) = ms.get(field).and_then(Value::as_str)
                     && let Some(parsed) = resolve_strm_file_source(&state, raw_p)
                 {
@@ -996,36 +1267,42 @@ async fn handle_playback_info_intercept(
     if let Some((ms_idx, cloud_src)) = found_source {
         let access = check_emby_user_playback_access(&state, &emby_uid).await;
         match access {
-            EmbyUserAccessStatus::Banned { reason, .. } if is_playback => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "error": reason, "code": "banned" })),
-                )
-                    .into_response();
-            }
-            EmbyUserAccessStatus::Expired { reason, .. } if is_playback => {
-                if find_expired_notice_video(&state).is_some() {
+            EmbyUserAccessStatus::Banned { reason, .. }
+            | EmbyUserAccessStatus::Expired { reason, .. }
+                if is_playback =>
+            {
+                if is_expired_notice_enabled(&state) {
+                    let notice_url =
+                        build_expired_notice_url_for_request(&state, &headers, peer_ip);
                     if let Some(ms) = doc
                         .get_mut("MediaSources")
                         .and_then(Value::as_array_mut)
                         .and_then(|arr| arr.get_mut(ms_idx))
                         .and_then(Value::as_object_mut)
                     {
-                        ms.insert(
-                            "DirectStreamUrl".into(),
-                            Value::String("/hexgate/expired-notice.mp4".into()),
-                        );
-                        ms.insert(
-                            "Path".into(),
-                            Value::String("/hexgate/expired-notice.mp4".into()),
-                        );
+                        ms.insert("DirectStreamUrl".into(), Value::String(notice_url.clone()));
+                        ms.insert("Path".into(), Value::String(notice_url.clone()));
+                        if ms
+                            .get("TranscodingUrl")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| parse_cloud_source_url(u).is_some())
+                        {
+                            ms.insert("TranscodingUrl".into(), Value::String(notice_url));
+                        }
+                        ms.insert("SupportsDirectStream".into(), Value::Bool(true));
+                        ms.insert("SupportsDirectPlay".into(), Value::Bool(true));
+                    }
+                    if let Ok(cd) =
+                        HeaderValue::from_str(&build_content_disposition("账号过期提示.mp4"))
+                    {
+                        resp_headers.insert(CONTENT_DISPOSITION, cd);
                     }
                     let out = serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec());
                     return rebuild_buffered_response(status, &resp_headers, out);
                 }
                 return (
                     StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "账号已到期，禁止播放", "reason": reason })),
+                    Json(json!({ "error": "账号已到期或已禁用，禁止播放", "reason": reason })),
                 )
                     .into_response();
             }
@@ -1041,7 +1318,9 @@ async fn handle_playback_info_intercept(
                     client_ip: client_ip.clone(),
                     user_agent: user_agent.clone(),
                 };
-                if is_playback && preheat_enabled {
+                // P0 #1 / #5.5: ALWAYS rewrite PlaybackInfo when `IsPlayback=true` even if
+                // `playback_preheat_enabled == false` (matching Go `redir302_playbackinfo.go`).
+                if is_playback {
                     let (stor, path_s, pc_opt) = match &cloud_src {
                         ParsedCloudSource::PickCode { storage, pick_code } => {
                             (storage.as_str(), "", Some(pick_code.clone()))
@@ -1053,17 +1332,49 @@ async fn handle_playback_info_intercept(
                     if let Ok(resolved) =
                         resolve_source_with_context(&state, stor, path_s, pc_opt, &route_ctx, false)
                             .await
-                        && !should_proxy_stream(&state, stor, &resolved)
+                        && !should_proxy_stream(&state, stor, &resolved, &user_agent)
                         && !resolved.url.is_empty()
-                        && let Some(ms) = doc
-                            .get_mut("MediaSources")
-                            .and_then(Value::as_array_mut)
-                            .and_then(|arr| arr.get_mut(ms_idx))
-                            .and_then(Value::as_object_mut)
                     {
-                        ms.insert("DirectStreamUrl".into(), Value::String(resolved.url.clone()));
-                        ms.insert("SupportsDirectStream".into(), Value::Bool(true));
-                        ms.insert("SupportsDirectPlay".into(), Value::Bool(true));
+                        let target_key = cloud_src.to_cache_string();
+                        if let Some(sources) =
+                            doc.get_mut("MediaSources").and_then(Value::as_array_mut)
+                        {
+                            for (idx, ms) in sources.iter_mut().enumerate() {
+                                let Some(obj) = ms.as_object_mut() else {
+                                    continue;
+                                };
+                                let mut matched_any_field = false;
+                                for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
+                                    if let Some(raw_p) = obj.get(field).and_then(Value::as_str)
+                                        && let Some(parsed) = resolve_strm_file_source(&state, raw_p)
+                                        && parsed.to_cache_string() == target_key
+                                    {
+                                        obj.insert(
+                                            field.into(),
+                                            Value::String(resolved.url.clone()),
+                                        );
+                                        matched_any_field = true;
+                                    }
+                                }
+                                if idx == ms_idx || matched_any_field {
+                                    obj.insert(
+                                        "DirectStreamUrl".into(),
+                                        Value::String(resolved.url.clone()),
+                                    );
+                                    obj.insert("SupportsDirectStream".into(), Value::Bool(true));
+                                    obj.insert("SupportsDirectPlay".into(), Value::Bool(true));
+                                }
+                            }
+                        }
+                        if !resolved.file_name.is_empty()
+                            && let Ok(cd) = HeaderValue::from_str(&build_content_disposition(
+                                &resolved.file_name,
+                            ))
+                        {
+                            resp_headers.insert(CONTENT_DISPOSITION, cd);
+                        }
+                    } else if preheat_enabled {
+                        spawn_background_preheat(state.clone(), item_id, cloud_src, route_ctx);
                     }
                 } else if preheat_enabled {
                     spawn_background_preheat(state.clone(), item_id, cloud_src, route_ctx);
@@ -1071,7 +1382,20 @@ async fn handle_playback_info_intercept(
             }
             _ => {}
         }
+    } else {
+        // Rewrite non-standard external `.strm` URLs back to Emby proxy playback URLs
+        let _ = rewrite_non_standard_strm_to_emby(&mut doc);
     }
+
+    // Rewrite any remaining Hexgate STRM URLs to match incoming scheme+Host, and HMAC-sign on playback
+    let _ = rewrite_remaining_strm_urls_and_sign(
+        &state,
+        &mut doc,
+        &headers,
+        peer_ip,
+        &emby_uid,
+        is_playback,
+    );
 
     let out = serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec());
     rebuild_buffered_response(status, &resp_headers, out)
@@ -1172,6 +1496,7 @@ async fn handle_media_stream_intercept(
     upstream: UpstreamTarget,
     item_id: String,
     client_ip: String,
+    peer_ip: Option<IpAddr>,
     req: Request,
 ) -> Response {
     let method = req.method().clone();
@@ -1198,16 +1523,16 @@ async fn handle_media_stream_intercept(
         )
         .await
         {
-            Some(uid) if !uid.is_empty() => uid,
-            Some(_) => claimed_uid.clone().unwrap_or_default(),
+            // P0 #7: NEVER fall back to unverified `claimed_uid` when upstream returned empty uid!
+            Some(uid) => uid,
             None => {
                 // Invalid token -> proxy directly to Emby so Emby returns its native 401
-                return proxy_http_transparent(&state, &upstream, &client_ip, req).await;
+                return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
             }
         }
     } else {
-        // No token on request -> fall through to upstream Emby unless local user is already known
-        return proxy_http_transparent(&state, &upstream, &client_ip, req).await;
+        // No token on request -> fall through to upstream Emby
+        return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
     };
 
     // Enforce local Emby user expiry / ban state
@@ -1224,6 +1549,9 @@ async fn handle_media_stream_intercept(
             normalized_path: None,
         },
         EmbyUserAccessStatus::Banned { reason, .. } => {
+            if is_expired_notice_enabled(&state) {
+                return serve_expired_notice(State(state), method, headers).await;
+            }
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": reason, "code": "banned" })),
@@ -1231,17 +1559,8 @@ async fn handle_media_stream_intercept(
                 .into_response();
         }
         EmbyUserAccessStatus::Expired { reason, .. } => {
-            if find_expired_notice_video(&state).is_some()
-                && state
-                    .config
-                    .read()
-                    .emby
-                    .extra
-                    .get("expired_notice_enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            {
-                return serve_expired_notice(State(state), method).await;
+            if is_expired_notice_enabled(&state) {
+                return serve_expired_notice(State(state), method, headers).await;
             }
             return (
                 StatusCode::FORBIDDEN,
@@ -1259,7 +1578,7 @@ async fn handle_media_stream_intercept(
 
     let Some(cloud_src) = cloud_src else {
         // Local / non-cloud Emby media -> transparent pass-through to Emby!
-        return proxy_http_transparent(&state, &upstream, &client_ip, req).await;
+        return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
     };
 
     let (storage, path_s, pick_code) = match cloud_src {
@@ -1283,7 +1602,7 @@ async fn handle_media_stream_intercept(
 
     // On transient 502/404 from cloud lookup, transparently fall back to native Emby stream
     if resp.status().is_server_error() || resp.status() == StatusCode::NOT_FOUND {
-        return proxy_http_transparent(&state, &upstream, &client_ip, req).await;
+        return proxy_http_transparent(&state, &upstream, &client_ip, peer_ip, req).await;
     }
     resp
 }
@@ -1457,6 +1776,47 @@ fn apply_series_provider_ids(meta: &mut SegmentItemMeta, series: &Value) {
     }
 }
 
+fn enqueue_segment_backfill_nonblocking(
+    state: &AppState,
+    meta: SegmentItemMeta,
+    reason: &'static str,
+    priority: i64,
+) {
+    if meta.item_id.trim().is_empty() || !meta.can_fetch_external() {
+        return;
+    }
+    let worker = MediaSegmentBackfillWorker::new(state.services.segments.clone());
+    tokio::spawn(async move {
+        if let Err(e) = worker.enqueue(&meta, reason, priority, false).await {
+            debug!(item_id = %meta.item_id, error = %e, "enqueue segment backfill failed");
+        }
+    });
+}
+
+fn spawn_segment_backfill_check(
+    state: AppState,
+    upstream: UpstreamTarget,
+    item_id: String,
+    reason: &'static str,
+    priority: i64,
+) {
+    if item_id.trim().is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let meta = resolve_segment_item_meta(&state, &upstream, &item_id, None).await;
+        if !meta.can_fetch_external() {
+            return;
+        }
+        if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await
+            && resolved.needs_backfill
+        {
+            let worker = MediaSegmentBackfillWorker::new(state.services.segments.clone());
+            let _ = worker.enqueue(&meta, reason, priority, false).await;
+        }
+    });
+}
+
 async fn handle_media_segments_intercept(
     state: &AppState,
     upstream: &UpstreamTarget,
@@ -1466,7 +1826,15 @@ async fn handle_media_segments_intercept(
     client_ip: &str,
 ) -> Response {
     let upstream_json = if let Some(upstream_url) = build_upstream_url(&upstream.base_url, uri) {
-        let out_headers = copy_request_headers_for_upstream(headers, client_ip, &upstream_url, true);
+        // P0 #21 / #5.9: Strip If-None-Match / If-Modified-Since so Emby doesn't 304 and bypass injection.
+        let out_headers = copy_request_headers_for_upstream(
+            headers,
+            client_ip,
+            &upstream_url,
+            true,
+            true,
+            false,
+        );
         match state
             .proxy_http
             .get(&upstream_url)
@@ -1475,10 +1843,24 @@ async fn handle_media_segments_intercept(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                resp.json::<Value>().await.unwrap_or_else(|_| json!({ "Items": [] }))
+            Ok(resp) => {
+                let st = StatusCode::from_u16(resp.status().as_u16())
+                    .unwrap_or(StatusCode::BAD_GATEWAY);
+                // NEVER swallow upstream 401/403 auth rejections!
+                if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
+                    let rh = resp.headers().clone();
+                    let body = resp.bytes().await.unwrap_or_default();
+                    return rebuild_buffered_response(st, &rh, body.to_vec());
+                }
+                if st.is_success() {
+                    resp.json::<Value>()
+                        .await
+                        .unwrap_or_else(|_| json!({ "Items": [] }))
+                } else {
+                    json!({ "Items": [] })
+                }
             }
-            _ => json!({ "Items": [] }),
+            Err(_) => json!({ "Items": [] }),
         }
     } else {
         json!({ "Items": [] })
@@ -1492,6 +1874,9 @@ async fn handle_media_segments_intercept(
         .await
     {
         Ok((payload, resolved)) => {
+            if resolved.needs_backfill {
+                enqueue_segment_backfill_nonblocking(state, meta, "playback", 100);
+            }
             let mut resp = Json(payload).into_response();
             if let Ok(tag) = HeaderValue::from_str(&resolved.source_tag) {
                 resp.headers_mut().insert("x-hexgate-segments", tag);
@@ -1516,7 +1901,15 @@ async fn handle_item_chapters_intercept(
     let Some(upstream_url) = build_upstream_url(&upstream.base_url, uri) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
-    let out_headers = copy_request_headers_for_upstream(headers, client_ip, &upstream_url, true);
+    // P0 #21 / #5.9: Strip If-None-Match / If-Modified-Since so Emby doesn't return 304 Not Modified.
+    let out_headers = copy_request_headers_for_upstream(
+        headers,
+        client_ip,
+        &upstream_url,
+        true,
+        true,
+        false,
+    );
     let resp = match state
         .proxy_http
         .get(&upstream_url)
@@ -1536,7 +1929,7 @@ async fn handle_item_chapters_intercept(
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let resp_headers = resp.headers().clone();
+    let mut resp_headers = resp.headers().clone();
     let resp_bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
@@ -1561,11 +1954,19 @@ async fn handle_item_chapters_intercept(
             ..Default::default()
         };
         populate_segment_meta_from_item(&mut meta, &doc);
-        meta.series_key = meta.canonical_series_key();
-        if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await
-            && inject_emby_chapters(&mut doc, &resolved.segments)
-        {
-            injected = true;
+        // Enrich parent Series ProviderIds if this is an Episode with missing external IDs
+        if meta.item_type.eq_ignore_ascii_case("Episode") && !meta.can_fetch_external() {
+            meta = resolve_segment_item_meta(state, upstream, item_id, uri.query()).await;
+        } else {
+            meta.series_key = meta.canonical_series_key();
+        }
+        if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
+            if resolved.needs_backfill {
+                enqueue_segment_backfill_nonblocking(state, meta, "detail_view", 80);
+            }
+            if inject_emby_chapters(&mut doc, &resolved.segments) {
+                injected = true;
+            }
         }
     } else if let Some(items) = doc.get_mut("Items").and_then(Value::as_array_mut) {
         for item in items.iter_mut() {
@@ -1575,15 +1976,20 @@ async fn handle_item_chapters_intercept(
                 continue;
             }
             meta.series_key = meta.canonical_series_key();
-            if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await
-                && inject_emby_chapters(item, &resolved.segments)
-            {
-                injected = true;
+            if let Ok(resolved) = state.services.segments.resolve_for_item(&meta, &[]).await {
+                if resolved.needs_backfill {
+                    enqueue_segment_backfill_nonblocking(state, meta, "episode_list", 40);
+                }
+                if inject_emby_chapters(item, &resolved.segments) {
+                    injected = true;
+                }
             }
         }
     }
 
     let out = if injected {
+        resp_headers.remove(ETAG);
+        resp_headers.remove(LAST_MODIFIED);
         serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec())
     } else {
         resp_bytes.to_vec()
@@ -1627,6 +2033,7 @@ async fn proxy_http_transparent(
     state: &AppState,
     upstream: &UpstreamTarget,
     client_ip: &str,
+    peer_ip: Option<IpAddr>,
     req: Request,
 ) -> Response {
     let method = req.method().clone();
@@ -1638,8 +2045,16 @@ async fn proxy_http_transparent(
     };
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
-    let out_headers =
-        copy_request_headers_for_upstream(&client_headers, client_ip, &upstream_url, false);
+    // P0 #2: Preserve client Host for local/HTTP/LAN upstreams, forward Accept-Encoding untouched
+    // (paired with `.no_gzip()` on `state.proxy_http`).
+    let out_headers = copy_request_headers_for_upstream(
+        &client_headers,
+        client_ip,
+        &upstream_url,
+        false,
+        false,
+        true,
+    );
 
     let mut req_builder = state
         .proxy_http
@@ -1680,6 +2095,7 @@ async fn proxy_http_transparent(
                 state,
                 raw_loc,
                 &client_headers,
+                peer_ip,
                 &uri,
             )
             && let Ok(hv) = HeaderValue::from_str(&rewritten)
@@ -1705,6 +2121,7 @@ fn maybe_rewrite_upstream_redirect_location(
     state: &AppState,
     raw_loc: &str,
     client_headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
     orig_uri: &Uri,
 ) -> Option<String> {
     let trimmed = raw_loc.trim();
@@ -1720,12 +2137,8 @@ fn maybe_rewrite_upstream_redirect_location(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let proto = client_headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
-        .unwrap_or("http");
+    // P0 #2: Only trust X-Forwarded-Proto when peer IP matches configured `trusted_proxies`.
+    let proto = resolve_request_scheme(state, client_headers, peer_ip);
 
     if let Some(host_str) = req_host {
         let rebuilt = format!(

@@ -64,8 +64,7 @@ impl Store {
             match self.pool.begin_with("BEGIN IMMEDIATE").await {
                 Ok(tx) => return Ok(tx),
                 Err(e) => {
-                    let msg = e.to_string().to_ascii_lowercase();
-                    let retryable = msg.contains("locked") || msg.contains("busy");
+                    let retryable = crate::is_sqlx_busy_error(&e);
                     last_err = Some(e);
                     if !retryable || attempt == MAX_ATTEMPTS {
                         break;
@@ -85,6 +84,10 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub async fn get_binding_generation(&self, scope_key: &str) -> Result<i64> {
+        let scope_key = scope_key.trim();
+        if scope_key.is_empty() {
+            return self.get_binding_generation_high_water().await;
+        }
         let row: Option<(i64,)> = sqlx::query_as(
             "SELECT generation FROM binding_generation_states WHERE scope_key = ?",
         )
@@ -92,7 +95,10 @@ impl Store {
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(row.map(|(g,)| g).unwrap_or(1))
+        match row {
+            Some((g,)) => Ok(g.max(1)),
+            None => self.get_binding_generation_high_water().await,
+        }
     }
 
     pub async fn bump_binding_generation(
@@ -243,47 +249,95 @@ impl Store {
         Ok(row.map(|(p,)| p))
     }
 
+    /// Delete stale `path_pickcode` entries older than `min_generation`
+    /// (Go `PathPickCodeStore.DeleteBeforeGeneration` parity).
+    pub async fn delete_path_pickcode_before_generation(&self, min_generation: i64) -> Result<u64> {
+        if min_generation <= 0 {
+            return Ok(0);
+        }
+        crate::with_busy_retry(|| async {
+            let res = sqlx::query("DELETE FROM path_pickcode WHERE binding_generation < ?")
+                .bind(min_generation)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+            Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    /// Delete a `path_pickcode` cache entry by remote cloud path (for deletion guard / purge cleanup).
+    pub async fn delete_path_pickcode_by_path(&self, path: &str) -> Result<u64> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query("DELETE FROM path_pickcode WHERE path = ?")
+            .bind(path)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    /// Delete `path_pickcode` cache entries by pick_code (for deletion guard / purge cleanup).
+    pub async fn delete_path_pickcode_by_pick_code(&self, pick_code: &str) -> Result<u64> {
+        let pick_code = pick_code.trim();
+        if pick_code.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query("DELETE FROM path_pickcode WHERE pick_code = ?")
+            .bind(pick_code)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn upsert_remote_files_batch(&self, rows: &[RemoteFileCacheRow]) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
         }
         let now = now_iso();
-        let mut tx = self.begin_immediate().await?;
-        for r in rows {
-            sqlx::query(
-                r#"INSERT INTO remote_file_cache
-                   (driver_name, parent_path, path, file_id, parent_id, name, is_dir, size, modified_at, pick_code, sha1, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(driver_name, path) DO UPDATE SET
-                     parent_path = excluded.parent_path,
-                     file_id = excluded.file_id,
-                     parent_id = excluded.parent_id,
-                     name = excluded.name,
-                     is_dir = excluded.is_dir,
-                     size = excluded.size,
-                     modified_at = excluded.modified_at,
-                     pick_code = excluded.pick_code,
-                     sha1 = excluded.sha1,
-                     updated_at = excluded.updated_at"#,
-            )
-            .bind(&r.driver_name)
-            .bind(&r.parent_path)
-            .bind(&r.path)
-            .bind(&r.file_id)
-            .bind(&r.parent_id)
-            .bind(&r.name)
-            .bind(r.is_dir)
-            .bind(r.size)
-            .bind(r.modified_at)
-            .bind(&r.pick_code)
-            .bind(&r.sha1)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(rows.len())
+        crate::with_busy_retry(|| async {
+            let mut tx = self.begin_immediate().await?;
+            for r in rows {
+                sqlx::query(
+                    r#"INSERT INTO remote_file_cache
+                       (driver_name, parent_path, path, file_id, parent_id, name, is_dir, size, modified_at, pick_code, sha1, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(driver_name, path) DO UPDATE SET
+                         parent_path = excluded.parent_path,
+                         file_id = excluded.file_id,
+                         parent_id = excluded.parent_id,
+                         name = excluded.name,
+                         is_dir = excluded.is_dir,
+                         size = excluded.size,
+                         modified_at = excluded.modified_at,
+                         pick_code = excluded.pick_code,
+                         sha1 = excluded.sha1,
+                         updated_at = excluded.updated_at"#,
+                )
+                .bind(&r.driver_name)
+                .bind(&r.parent_path)
+                .bind(&r.path)
+                .bind(&r.file_id)
+                .bind(&r.parent_id)
+                .bind(&r.name)
+                .bind(r.is_dir)
+                .bind(r.size)
+                .bind(r.modified_at)
+                .bind(&r.pick_code)
+                .bind(&r.sha1)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+            tx.commit().await.map_err(db_err)?;
+            Ok(rows.len())
+        })
+        .await
     }
 
     // -------------------------------------------------------------------------
@@ -378,6 +432,57 @@ impl Store {
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
+    }
+
+    /// Reset an account's life-event sync cursor and advance its `binding_generation`, clearing
+    /// historical processed-event dedupe records and incremental baselines
+    /// (Go `StrmLifeEventStore.ResetCursorForGeneration` parity).
+    pub async fn reset_cursor_for_generation(
+        &self,
+        account_key: &str,
+        generation: i64,
+    ) -> Result<()> {
+        let account_key = account_key.trim();
+        if account_key.is_empty() {
+            return Ok(());
+        }
+        let effective_gen = generation.max(1);
+        let now = now_iso();
+        crate::with_busy_retry(|| async {
+            let mut tx = self.begin_immediate().await?;
+            sqlx::query("DELETE FROM strm_life_event_processed WHERE account_key = ?")
+                .bind(account_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query("DELETE FROM strm_incremental_baselines WHERE account_key = ?")
+                .bind(account_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query(
+                r#"INSERT INTO strm_life_event_state
+                   (account_key, binding_generation, cursor, init_mode, last_error,
+                    consecutive_failures, events_processed_total, updated_at)
+                   VALUES (?, ?, '', 'latest', '', 0, 0, ?)
+                   ON CONFLICT(account_key) DO UPDATE SET
+                     binding_generation = excluded.binding_generation,
+                     cursor = '',
+                     init_mode = 'latest',
+                     last_error = '',
+                     consecutive_failures = 0,
+                     updated_at = excluded.updated_at"#,
+            )
+            .bind(account_key)
+            .bind(effective_gen)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn upsert_life_event_state(
@@ -607,14 +712,64 @@ impl Store {
 
     pub async fn list_due_pending_deletions(&self, limit: i64) -> Result<Vec<PendingDeletionRow>> {
         let now = now_iso();
+        let effective_limit = if limit <= 0 {
+            500
+        } else {
+            limit.min(10_000)
+        };
         sqlx::query_as(
-            "SELECT * FROM pending_deletions WHERE status = 'pending' AND datetime(purge_after) <= datetime(?) ORDER BY id ASC LIMIT ?",
+            r#"SELECT * FROM pending_deletions
+               WHERE status = 'pending'
+                 AND purge_after <> ''
+                 AND datetime(purge_after) IS NOT NULL
+                 AND datetime(purge_after) <= datetime(?)
+               ORDER BY datetime(purge_after) ASC, id ASC
+               LIMIT ?"#,
         )
         .bind(&now)
-        .bind(limit.clamp(1, 500))
+        .bind(effective_limit)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    /// Count all currently due `pending_deletions` rows without any SQL `LIMIT`,
+    /// ensuring the deletion guard circuit breaker can never be hidden by batch pagination.
+    pub async fn count_due_pending_deletions(&self) -> Result<i64> {
+        let now = now_iso();
+        let (count,): (i64,) = sqlx::query_as(
+            r#"SELECT COUNT(*) FROM pending_deletions
+               WHERE status = 'pending'
+                 AND purge_after <> ''
+                 AND datetime(purge_after) IS NOT NULL
+                 AND datetime(purge_after) <= datetime(?)"#,
+        )
+        .bind(&now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(count)
+    }
+
+    /// Return `(total_due_files, total_due_bytes)` across all due `pending_deletions` rows
+    /// without SQL `LIMIT`, for accurate deletion-guard file-count & byte-volume circuit breaking.
+    pub async fn summarize_due_pending_deletions(&self) -> Result<(i64, i64)> {
+        let now = now_iso();
+        let (count, total_bytes): (i64, i64) = sqlx::query_as(
+            r#"SELECT
+                 COUNT(*),
+                 COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END), 0)
+               FROM pending_deletions
+               WHERE status = 'pending'
+                 AND purge_after <> ''
+                 AND datetime(purge_after) IS NOT NULL
+                 AND datetime(purge_after) <= datetime(?)"#,
+        )
+        .bind(&now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok((count, total_bytes))
     }
 
     // -------------------------------------------------------------------------

@@ -1,16 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
 use hexgate_core::budget::RequestPriority;
 use hexgate_core::{
-    build_ext_set, expected_strm_rel_path, normalize_cloud_path, relative_strm_path,
-    shorten_output_rel_path, EventBus, HexError, Result, StorageDriver, StrmConfig,
-    StrmTaskConfig, VfsFile, VfsKind,
+    build_ext_set, expected_strm_rel_path, normalize_cloud_path, normalize_strm_redirect_host,
+    relative_strm_path, shorten_output_rel_path, EventBus, HexError, HexgateConfig, Result,
+    StorageDriver, StrmConfig, StrmTaskConfig, VfsFile, VfsKind,
 };
-use hexgate_db::Store;
+use hexgate_db::{RemoteFileCacheRow, Store};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::watch;
@@ -23,6 +23,7 @@ use crate::baseline::{
 
 const SIDECAR_USER_AGENT: &str = "Hexgate-Rust/1.0";
 const NON_115_SIDECAR_CONCURRENCY: usize = 4;
+const REMOTE_CACHE_BATCH_SIZE: usize = 500;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -37,11 +38,14 @@ pub struct StrmRunReport {
     pub orphans_deleted: usize,
     pub orphan_guard_triggered: bool,
     pub pickcodes_cached: usize,
+    #[serde(default)]
+    pub remote_files_cached: usize,
     pub observed_files: Vec<ObservedFile>,
     pub errors: Vec<String>,
 }
 
-/// Optional execution controls for [`StrmGenerator::run_task_with_options`].
+/// Optional execution controls for [`StrmGenerator::run_task_with_options`] and
+/// [`StrmGenerator::apply_targeted_paths_with_options`].
 #[derive(Clone, Default)]
 pub struct StrmRunOptions {
     /// All configured STRM output directories across tasks (for shared/nested directory orphan protection).
@@ -53,12 +57,206 @@ pub struct StrmRunOptions {
     pub account_key: Option<String>,
     /// Optional explicit baseline key override; defaults to `task.name`.
     pub baseline_task_key: Option<String>,
+    /// Fallback host from `config.system.host` used via [`normalize_strm_redirect_host`] when
+    /// `global_cfg.redirect_host` is empty so `.strm` files never emit unplayable relative paths.
+    pub system_host: String,
+    /// Optional redirect port override (`0` defers to `task.effective_redirect_port()`, default `2083`).
+    pub redirect_port: u16,
 }
 
+/// Alias for [`StrmRunOptions`] for caller ergonomics.
+pub type StrmGenerateOptions = StrmRunOptions;
+
 impl StrmRunOptions {
+    pub fn with_all_output_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.all_output_dirs = dirs;
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn with_account_key(mut self, account_key: impl Into<String>) -> Self {
+        self.account_key = Some(account_key.into());
+        self
+    }
+
+    pub fn with_baseline_task_key(mut self, baseline_task_key: impl Into<String>) -> Self {
+        self.baseline_task_key = Some(baseline_task_key.into());
+        self
+    }
+
+    pub fn with_system_host(mut self, system_host: impl Into<String>) -> Self {
+        self.system_host = system_host.into();
+        self
+    }
+
+    pub fn with_redirect_port(mut self, redirect_port: u16) -> Self {
+        self.redirect_port = redirect_port;
+        self
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(|rx| *rx.borrow())
     }
+}
+
+/// Readiness check result matching Go `Config.CheckStrmReady()` for `/api/tasks/strm/check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrmReadyCheckResult {
+    pub ready: bool,
+    pub missing: Vec<String>,
+}
+
+/// A remote media file that does not yet have a corresponding local `.strm` file on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrmMissingEntry {
+    pub remote_path: String,
+    pub expected_strm_path: String,
+    pub file_id: String,
+    pub pick_code: String,
+    pub size: i64,
+}
+
+/// Read-only audit report for a single STRM task comparing remote cloud media files against
+/// local `.strm` files on disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StrmTaskCheckReport {
+    pub task_name: String,
+    pub total_remote_media: usize,
+    pub existing_strm: usize,
+    pub missing: Vec<StrmMissingEntry>,
+    pub orphans: Vec<String>,
+}
+
+/// Check whether system configuration is ready to run STRM generation (aligned with Go
+/// `Config.CheckStrmReady()`), returning exact user-facing `missing[]` items.
+pub fn check_strm_ready(cfg: &HexgateConfig, has_active_driver: bool) -> StrmReadyCheckResult {
+    let mut missing = Vec::new();
+    let has_host = !normalize_strm_redirect_host(&cfg.strm.redirect_host, &cfg.system.host, 0)
+        .is_empty();
+    if !has_host {
+        missing.push("服务器地址未填写（请在「配置」中填写本机 IP 或域名）".to_owned());
+    }
+    if !has_active_driver {
+        missing.push("没有可用的存储驱动（请启用 115 账号或 WebDAV/OpenList 网盘存储）".to_owned());
+    }
+    let has_enabled_task = cfg
+        .strm
+        .tasks
+        .iter()
+        .any(|t| t.enabled && !t.path.trim().is_empty());
+    if !has_enabled_task {
+        missing.push("还没有可用的 STRM 任务（请添加任务并填写网盘路径）".to_owned());
+    }
+    StrmReadyCheckResult {
+        ready: missing.is_empty(),
+        missing,
+    }
+}
+
+/// Read-only audit of a single STRM task: scans the remote directory tree and reports every
+/// remote media file whose expected local `.strm` file is missing (plus any local orphan `.strm`
+/// files, without deleting anything).
+pub async fn check_strm_task(
+    driver: Arc<dyn StorageDriver>,
+    global_cfg: &StrmConfig,
+    task: &StrmTaskConfig,
+) -> Result<StrmTaskCheckReport> {
+    check_strm_task_inner(driver, global_cfg, task, None).await
+}
+
+async fn check_strm_task_inner(
+    driver: Arc<dyn StorageDriver>,
+    global_cfg: &StrmConfig,
+    task: &StrmTaskConfig,
+    store: Option<&Store>,
+) -> Result<StrmTaskCheckReport> {
+    let root_path = normalize_cloud_path(&task.path);
+    let root_dir = driver.get_dir_by_path(&root_path).await?;
+    let strm_exts = build_ext_set(&global_cfg.strm_exts);
+    let file_type = if is_video_only_ext_set(&strm_exts) {
+        Some(4)
+    } else {
+        None
+    };
+    let (files, _dir_map) = driver
+        .list_flat_tree_with_dirs(&root_dir.id, &root_path, file_type)
+        .await?;
+
+    if let Some(st) = store {
+        let driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
+        let mut cache_inputs = Vec::with_capacity(files.len() + 1);
+        if !root_dir.id.trim().is_empty() {
+            let mut root_entry = root_dir.clone();
+            root_entry.path = root_path.clone();
+            root_entry.is_dir = true;
+            cache_inputs.push(root_entry);
+        }
+        cache_inputs.extend(files.iter().cloned());
+        if let Err(e) = cache_remote_files_chunked(st, &driver_name, &cache_inputs).await {
+            warn!(task = %task.name, error = %e, "failed to populate remote_file_cache during check_strm_task");
+        }
+    }
+
+    let output_root = PathBuf::from(effective_output_dir(task, global_cfg));
+    let mut expected_strm_paths = HashSet::new();
+    let mut report = StrmTaskCheckReport {
+        task_name: task.name.clone(),
+        ..Default::default()
+    };
+
+    for f in files {
+        if f.is_dir || f.path.trim().is_empty() {
+            continue;
+        }
+        let norm_path = normalize_cloud_path(&f.path);
+        let ext = Path::new(&f.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !strm_exts.contains(&ext) {
+            continue;
+        }
+        let Ok(Some((_rel, out_path))) =
+            resolve_strm_output_path(&output_root, &norm_path, &root_path, task.strip_prefix)
+        else {
+            continue;
+        };
+        report.total_remote_media += 1;
+        expected_strm_paths.insert(out_path.clone());
+        if fs::try_exists(&out_path).await.unwrap_or(false) {
+            report.existing_strm += 1;
+        } else {
+            report.missing.push(StrmMissingEntry {
+                remote_path: norm_path,
+                expected_strm_path: out_path.to_string_lossy().into_owned(),
+                file_id: f.id,
+                pick_code: f.pick_code,
+                size: f.size,
+            });
+        }
+    }
+
+    if fs::try_exists(&output_root).await.unwrap_or(false) {
+        let configured_dirs = collect_configured_output_dirs(global_cfg, &[]);
+        let (is_shared_dir, excluded_nested) =
+            collect_excluded_nested_roots(&output_root, &configured_dirs);
+        if !is_shared_dir {
+            let existing = collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+            for p in existing {
+                if !expected_strm_paths.contains(&p) {
+                    report.orphans.push(p.to_string_lossy().into_owned());
+                }
+            }
+            report.orphans.sort();
+        }
+    }
+
+    Ok(report)
 }
 
 #[derive(Clone)]
@@ -68,6 +266,7 @@ pub struct StrmGenerator {
     http: reqwest::Client,
     write_concurrency: usize,
     skip_existing_override: Option<bool>,
+    default_system_host: Arc<RwLock<String>>,
 }
 
 impl StrmGenerator {
@@ -82,6 +281,7 @@ impl StrmGenerator {
             http,
             write_concurrency: 16,
             skip_existing_override: None,
+            default_system_host: Arc::new(RwLock::new(String::new())),
         }
     }
 
@@ -90,12 +290,55 @@ impl StrmGenerator {
         self
     }
 
+    /// Configure a default fallback `system_host` (e.g. from `config.system.host`) used whenever
+    /// `global_cfg.redirect_host` and `StrmRunOptions::system_host` are empty.
+    pub fn with_system_host(self, system_host: impl Into<String>) -> Self {
+        self.set_system_host(system_host);
+        self
+    }
+
+    /// Update the generator's fallback `system_host` at runtime (e.g. on config hot-reload).
+    pub fn set_system_host(&self, system_host: impl Into<String>) {
+        let mut guard = self
+            .default_system_host
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = system_host.into();
+    }
+
+    /// Read the generator's current fallback `system_host`.
+    pub fn system_host(&self) -> String {
+        self.default_system_host
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn resolve_system_host(&self, override_host: &str) -> String {
+        let trimmed = override_host.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            self.system_host()
+        }
+    }
+
     /// Explicitly override per-task `task.mode` (`skip`/`overwrite`).
     /// When unset (default), [`StrmTaskConfig::is_skip_mode`] governs whether existing `.strm`
     /// files are skipped or overwritten.
     pub fn with_skip_existing(mut self, skip_existing: bool) -> Self {
         self.skip_existing_override = Some(skip_existing);
         self
+    }
+
+    /// Read-only audit for a single STRM task, also warming `remote_file_cache` in SQLite.
+    pub async fn check_task(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+    ) -> Result<StrmTaskCheckReport> {
+        check_strm_task_inner(driver, global_cfg, task, Some(&self.store)).await
     }
 
     /// Resolve an effective non-zero binding generation by querying SQLite's global high-water
@@ -208,11 +451,21 @@ impl StrmGenerator {
         let output_root = PathBuf::from(&output_dir_str);
         fs::create_dir_all(&output_root).await?;
 
-        // 1. Batch-cache path -> pick_code mappings in SQLite with real binding_generation
+        // 1. Batch-cache path -> pick_code mappings and remote_file_cache entries in SQLite
         let mut pickcode_pairs = Vec::with_capacity(files.len());
+        let mut cache_inputs = Vec::with_capacity(files.len() + 1);
+        if !root_dir.id.trim().is_empty() {
+            let mut root_entry = root_dir.clone();
+            root_entry.path = root_path.clone();
+            root_entry.is_dir = true;
+            cache_inputs.push(root_entry);
+        }
         for f in &files {
             if !f.is_dir && !f.pick_code.is_empty() && !f.path.is_empty() {
                 pickcode_pairs.push((normalize_cloud_path(&f.path), f.pick_code.clone()));
+            }
+            if !f.path.is_empty() {
+                cache_inputs.push(f.clone());
             }
         }
         if !pickcode_pairs.is_empty() {
@@ -221,8 +474,14 @@ impl StrmGenerator {
                 .upsert_path_pickcodes_batch(&pickcode_pairs, effective_gen)
                 .await?;
         }
+        if !cache_inputs.is_empty() {
+            let cache_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
+            report.remote_files_cached =
+                cache_remote_files_chunked(&self.store, &cache_driver_name, &cache_inputs).await?;
+        }
 
         // 2. Partition into STRM targets and optional metadata sidecars, and build incremental index
+        let effective_sys_host = self.resolve_system_host(&opts.system_host);
         let mut expected_strm_paths = HashSet::new();
         let mut strm_jobs: Vec<(PathBuf, String)> = Vec::new();
         let mut meta_jobs: Vec<(VfsFile, PathBuf)> = Vec::new();
@@ -263,7 +522,13 @@ impl StrmGenerator {
                 match resolve_strm_output_path(&output_root, &f.path, &root_path, task.strip_prefix)
                 {
                     Ok(Some((_rel, out_path))) => {
-                        let content = render_strm_content(&f, global_cfg, task);
+                        let content = render_strm_content_with_system_host(
+                            &f,
+                            global_cfg,
+                            task,
+                            &effective_sys_host,
+                            opts.redirect_port,
+                        );
                         expected_strm_paths.insert(out_path.clone());
                         report.observed_files.push(ObservedFile {
                             file_id: f.id.clone(),
@@ -332,66 +597,8 @@ impl StrmGenerator {
         //    - Non-115 drivers: bounded concurrency (4 workers) without 115's 1 QPS cap
         //    - 115 drivers: paced at <= 1 QPS with Background priority
         if task.download_metadata && !meta_jobs.is_empty() && !opts.is_cancelled() {
-            let is_115 = matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open);
-            if !is_115 && meta_jobs.len() > 1 {
-                let mut pending_meta = Vec::new();
-                for (file, out_path) in meta_jobs {
-                    if let Ok(meta) = fs::metadata(&out_path).await
-                        && meta.is_file()
-                        && meta.len() > 0
-                    {
-                        report.metadata_skipped += 1;
-                        continue;
-                    }
-                    pending_meta.push((file, out_path));
-                }
-                let dl_results: Vec<std::result::Result<(), String>> = stream::iter(pending_meta)
-                    .map(|(file, out_path)| {
-                        let this = self.clone();
-                        let drv = driver.clone();
-                        async move {
-                            this.download_sidecar(&drv, &file, &out_path)
-                                .await
-                                .map_err(|e| format!("sidecar {}: {e}", file.path))
-                        }
-                    })
-                    .buffer_unordered(NON_115_SIDECAR_CONCURRENCY)
-                    .collect()
-                    .await;
-                for res in dl_results {
-                    match res {
-                        Ok(()) => report.metadata_downloaded += 1,
-                        Err(e) => report.errors.push(e),
-                    }
-                }
-            } else {
-                let mut last_dl_at: Option<tokio::time::Instant> = None;
-                for (file, out_path) in meta_jobs {
-                    if opts.is_cancelled() {
-                        break;
-                    }
-                    if let Ok(meta) = fs::metadata(&out_path).await
-                        && meta.is_file()
-                        && meta.len() > 0
-                    {
-                        report.metadata_skipped += 1;
-                        continue;
-                    }
-                    if is_115
-                        && let Some(prev) = last_dl_at
-                    {
-                        let elapsed = prev.elapsed();
-                        if elapsed < std::time::Duration::from_secs(1) {
-                            tokio::time::sleep(std::time::Duration::from_secs(1) - elapsed).await;
-                        }
-                    }
-                    last_dl_at = Some(tokio::time::Instant::now());
-                    match self.download_sidecar(&driver, &file, &out_path).await {
-                        Ok(()) => report.metadata_downloaded += 1,
-                        Err(e) => report.errors.push(format!("sidecar {}: {e}", file.path)),
-                    }
-                }
-            }
+            self.download_meta_jobs(&driver, meta_jobs, opts.cancel.as_ref(), &mut report)
+                .await;
         }
 
         // 5. Safe orphan cleanup with multi-layer circuit breaker + multi-task shared/nested guards:
@@ -574,14 +781,38 @@ impl StrmGenerator {
         Ok(report)
     }
 
-    /// Generate or update a single `.strm` file (and upsert its `path -> pick_code` mapping)
-    /// without running a full cloud tree scan. Returns `Ok(true)` if the `.strm` file was written.
+    /// Generate or update a single `.strm` file (and upsert its `path -> pick_code` &
+    /// `remote_file_cache` mappings) without running a full cloud tree scan.
+    /// Returns `Ok(true)` if the `.strm` file was written.
     pub async fn apply_single_file(
         &self,
         global_cfg: &StrmConfig,
         task: &StrmTaskConfig,
         file: &VfsFile,
         binding_generation: i64,
+    ) -> Result<bool> {
+        let sys_host = self.system_host();
+        self.apply_single_file_with_system_host(
+            global_cfg,
+            task,
+            file,
+            binding_generation,
+            &sys_host,
+            0,
+        )
+        .await
+    }
+
+    /// Generate or update a single `.strm` file with an explicit fallback `system_host` and
+    /// optional `redirect_port` override (`0` defers to `task.effective_redirect_port()`).
+    pub async fn apply_single_file_with_system_host(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        file: &VfsFile,
+        binding_generation: i64,
+        system_host: &str,
+        redirect_port_override: u16,
     ) -> Result<bool> {
         if file.is_dir || file.name.trim().is_empty() || file.path.trim().is_empty() {
             return Ok(false);
@@ -607,6 +838,14 @@ impl StrmGenerator {
                 )
                 .await?;
         }
+        let mut normalized_file = file.clone();
+        normalized_file.path = norm_path.clone();
+        if !normalized_file.id.trim().is_empty() || !normalized_file.pick_code.trim().is_empty() {
+            let driver_name = effective_cache_driver_name(task, None);
+            if let Some(row) = vfs_file_to_remote_cache_row(&driver_name, &normalized_file) {
+                let _ = self.store.upsert_remote_file(&row).await;
+            }
+        }
 
         let output_root = PathBuf::from(effective_output_dir(task, global_cfg));
         fs::create_dir_all(&output_root).await?;
@@ -616,9 +855,14 @@ impl StrmGenerator {
         else {
             return Ok(false);
         };
-        let mut normalized_file = file.clone();
-        normalized_file.path = norm_path;
-        let content = render_strm_content(&normalized_file, global_cfg, task);
+        let eff_sys_host = self.resolve_system_host(system_host);
+        let content = render_strm_content_with_system_host(
+            &normalized_file,
+            global_cfg,
+            task,
+            &eff_sys_host,
+            redirect_port_override,
+        );
         let skip_existing = self.effective_skip_existing(task);
         write_strm_with_mode(&out_path, &content, skip_existing)
             .await
@@ -715,6 +959,9 @@ impl StrmGenerator {
 
     /// Targeted STRM refresh for a known set of newly organized/uploaded cloud paths without
     /// scanning the entire library tree (replaces full `run_task` in post-organizer pipelines).
+    /// When `task.download_metadata` is enabled, also downloads sibling sidecar metadata files
+    /// (`.srt`, `.ass`, `.nfo`, posters/fanart matching `global_cfg.metadata_exts`) from the same
+    /// remote directories.
     pub async fn apply_targeted_paths(
         &self,
         driver: Arc<dyn StorageDriver>,
@@ -723,25 +970,52 @@ impl StrmGenerator {
         cloud_paths: &[String],
         binding_generation: i64,
     ) -> Result<StrmRunReport> {
+        self.apply_targeted_paths_with_options(
+            driver,
+            global_cfg,
+            task,
+            cloud_paths,
+            binding_generation,
+            StrmRunOptions::default(),
+        )
+        .await
+    }
+
+    /// Targeted STRM refresh with explicit [`StrmRunOptions`] (`system_host`, `redirect_port`,
+    /// cooperative cancellation, baseline key) and automatic sibling sidecar metadata downloads
+    /// when `task.download_metadata` is enabled.
+    pub async fn apply_targeted_paths_with_options(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        cloud_paths: &[String],
+        binding_generation: i64,
+        opts: StrmRunOptions,
+    ) -> Result<StrmRunReport> {
         let effective_gen = self.resolve_binding_generation(binding_generation).await;
+        let effective_sys_host = self.resolve_system_host(&opts.system_host);
         let mut report = StrmRunReport {
             task_name: task.name.clone(),
             ..Default::default()
         };
         let root_path = normalize_cloud_path(&task.path);
+        let output_root = PathBuf::from(effective_output_dir(task, global_cfg));
         let strm_exts = build_ext_set(&global_cfg.strm_exts);
+        let meta_exts = build_ext_set(&global_cfg.metadata_exts);
         let mut dir_cache: HashMap<String, String> = HashMap::new();
+        let mut listed_dir_children: HashMap<String, Vec<VfsFile>> = HashMap::new();
+        let mut listed_parent_tried: HashSet<String> = HashSet::new();
+        let mut touched_parent_dirs: Vec<(String, String)> = Vec::new();
+        let mut touched_parent_seen: HashSet<String> = HashSet::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut updated_snapshot = if !task.name.trim().is_empty() {
-            load_baseline_snapshot(&self.store, &task.name)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let mut snap_dirty = false;
+        let mut cache_inputs: Vec<VfsFile> = Vec::new();
+        let mut explicit_meta_paths: Vec<(String, String, String)> = Vec::new();
 
+        // Pre-normalize incoming paths and count siblings per parent directory so multi-file
+        // directories or metadata-enabled runs list each directory once instead of N searches.
+        let mut normalized_targets: Vec<(String, String, String, bool)> = Vec::new();
+        let mut count_by_parent: HashMap<String, usize> = HashMap::new();
         for raw in cloud_paths {
             let Some(norm) = remap_entry_path_to_root(raw, &root_path) else {
                 continue;
@@ -760,7 +1034,9 @@ impl StrmGenerator {
                 .and_then(|e| e.to_str())
                 .map(|e| format!(".{}", e.to_ascii_lowercase()))
                 .unwrap_or_default();
-            if !strm_exts.contains(&ext) {
+            let is_media = strm_exts.contains(&ext);
+            let is_meta = !is_media && task.download_metadata && meta_exts.contains(&ext);
+            if !is_media && !is_meta {
                 continue;
             }
             let parent_path = if parent_raw.is_empty() {
@@ -768,12 +1044,43 @@ impl StrmGenerator {
             } else {
                 parent_raw.to_owned()
             };
+            let file_name_owned = file_name.to_owned();
+            *count_by_parent.entry(parent_path.clone()).or_insert(0) += 1;
+            normalized_targets.push((norm, parent_path, file_name_owned, is_media));
+        }
+
+        let baseline_key = opts
+            .baseline_task_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(task.name.trim());
+        let mut updated_snapshot = if !baseline_key.is_empty() {
+            load_baseline_snapshot(&self.store, baseline_key)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let mut snap_dirty = false;
+
+        for (norm, parent_path, file_name, is_media) in normalized_targets {
+            if opts.is_cancelled() {
+                break;
+            }
             let dir_id = if let Some(cached) = dir_cache.get(&parent_path) {
                 cached.clone()
             } else {
                 match driver.get_dir_by_path(&parent_path).await {
                     Ok(dir) => {
                         dir_cache.insert(parent_path.clone(), dir.id.clone());
+                        if !dir.id.trim().is_empty() {
+                            let mut dir_entry = dir.clone();
+                            dir_entry.path = parent_path.clone();
+                            dir_entry.is_dir = true;
+                            cache_inputs.push(dir_entry);
+                        }
                         if let Some(ref mut snap) = updated_snapshot {
                             snap.dir_map.insert(dir.id.clone(), parent_path.clone());
                             snap_dirty = true;
@@ -789,28 +1096,84 @@ impl StrmGenerator {
                 }
             };
 
-            let mut file = match driver.search_file_in_dir(&dir_id, file_name).await {
-                Ok(Some(f)) => f,
-                Ok(None) => {
-                    report
-                        .errors
-                        .push(format!("targeted file not found: {norm}"));
-                    continue;
+            if !is_media {
+                explicit_meta_paths.push((norm, parent_path, file_name));
+                continue;
+            }
+
+            if touched_parent_seen.insert(parent_path.clone()) {
+                touched_parent_dirs.push((parent_path.clone(), dir_id.clone()));
+            }
+
+            // When metadata download is enabled or >= 2 targeted entries share this directory,
+            // list the directory once to resolve both media files and sibling sidecars in 1 call.
+            let should_list_dir =
+                task.download_metadata || count_by_parent.get(&parent_path).copied().unwrap_or(0) >= 2;
+            if should_list_dir
+                && listed_parent_tried.insert(parent_path.clone())
+                && let Ok(mut children) = driver.list_dir(&dir_id).await
+            {
+                for ch in &mut children {
+                    if ch.path.trim().is_empty() && !ch.name.trim().is_empty() {
+                        ch.path = join_cloud_path(&parent_path, &ch.name);
+                    } else if !ch.path.trim().is_empty() {
+                        ch.path = normalize_cloud_path(&ch.path);
+                    }
+                    if ch.parent_id.trim().is_empty() {
+                        ch.parent_id = dir_id.clone();
+                    }
                 }
-                Err(e) => {
-                    report.errors.push(format!("lookup {norm}: {e}"));
-                    continue;
-                }
+                cache_inputs.extend(children.iter().cloned());
+                listed_dir_children.insert(parent_path.clone(), children);
+            }
+
+            let cached_file = listed_dir_children
+                .get(&parent_path)
+                .and_then(|children| {
+                    children
+                        .iter()
+                        .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(&file_name))
+                        .cloned()
+                });
+
+            let mut file = match cached_file {
+                Some(f) => f,
+                None => match driver.search_file_in_dir(&dir_id, &file_name).await {
+                    Ok(Some(f)) => f,
+                    Ok(None) => {
+                        report
+                            .errors
+                            .push(format!("targeted file not found: {norm}"));
+                        continue;
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("lookup {norm}: {e}"));
+                        continue;
+                    }
+                },
             };
             if file.path.is_empty() {
                 file.path = norm.clone();
+            } else {
+                file.path = normalize_cloud_path(&file.path);
             }
+            if file.parent_id.trim().is_empty() {
+                file.parent_id = dir_id.clone();
+            }
+            cache_inputs.push(file.clone());
             report.total_remote_files += 1;
             if !file.pick_code.is_empty() {
                 report.pickcodes_cached += 1;
             }
             match self
-                .apply_single_file(global_cfg, task, &file, effective_gen)
+                .apply_single_file_with_system_host(
+                    global_cfg,
+                    task,
+                    &file,
+                    effective_gen,
+                    &effective_sys_host,
+                    opts.redirect_port,
+                )
                 .await
             {
                 Ok(true) => report.strm_written += 1,
@@ -849,11 +1212,157 @@ impl StrmGenerator {
             report.observed_files.push(obs);
         }
 
+        // Download sibling metadata sidecars (.srt, .ass, .nfo, posters/fanart, etc.) in each
+        // targeted directory (and any explicitly passed sidecar paths), aligned with Go's
+        // `GenerateForEntries`.
+        if task.download_metadata && !meta_exts.is_empty() && !opts.is_cancelled() {
+            let mut meta_seen: HashSet<String> = HashSet::new();
+            let mut meta_jobs: Vec<(VfsFile, PathBuf)> = Vec::new();
+
+            for (parent_path, dir_id) in &touched_parent_dirs {
+                if opts.is_cancelled() {
+                    break;
+                }
+                if !listed_dir_children.contains_key(parent_path)
+                    && listed_parent_tried.insert(parent_path.clone())
+                    && let Ok(mut children) = driver.list_dir(dir_id).await
+                {
+                    for ch in &mut children {
+                        if ch.path.trim().is_empty() && !ch.name.trim().is_empty() {
+                            ch.path = join_cloud_path(parent_path, &ch.name);
+                        } else if !ch.path.trim().is_empty() {
+                            ch.path = normalize_cloud_path(&ch.path);
+                        }
+                        if ch.parent_id.trim().is_empty() {
+                            ch.parent_id = dir_id.clone();
+                        }
+                    }
+                    cache_inputs.extend(children.iter().cloned());
+                    listed_dir_children.insert(parent_path.clone(), children);
+                }
+                let Some(children) = listed_dir_children.get(parent_path) else {
+                    continue;
+                };
+                for ch in children {
+                    if ch.is_dir || ch.name.trim().is_empty() {
+                        continue;
+                    }
+                    let ext = Path::new(&ch.name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                        .unwrap_or_default();
+                    if !meta_exts.contains(&ext) {
+                        continue;
+                    }
+                    let ch_path = if ch.path.trim().is_empty() {
+                        join_cloud_path(parent_path, &ch.name)
+                    } else {
+                        normalize_cloud_path(&ch.path)
+                    };
+                    if !meta_seen.insert(ch_path.clone()) {
+                        continue;
+                    }
+                    match resolve_sidecar_output_path(
+                        &output_root,
+                        &ch_path,
+                        &root_path,
+                        task.strip_prefix,
+                    ) {
+                        Ok(Some((_rel, out_path))) => {
+                            let mut vf = ch.clone();
+                            vf.path = ch_path;
+                            if vf.parent_id.trim().is_empty() {
+                                vf.parent_id = dir_id.clone();
+                            }
+                            if let Some(ref mut snap) = updated_snapshot
+                                && !vf.id.is_empty()
+                            {
+                                snap.file_map.insert(
+                                    vf.id.clone(),
+                                    BaselineFileEntry {
+                                        path: vf.path.clone(),
+                                        pick_code: vf.pick_code.clone(),
+                                        name: vf.name.clone(),
+                                        size: vf.size,
+                                        sha1: vf.sha1.clone(),
+                                        is_media: false,
+                                    },
+                                );
+                                snap_dirty = true;
+                            }
+                            meta_jobs.push((vf, out_path));
+                        }
+                        Ok(None) => {}
+                        Err(e) => report
+                            .errors
+                            .push(format!("unsafe sidecar path {ch_path}: {e}")),
+                    }
+                }
+            }
+
+            // Also honor any metadata sidecar paths passed directly in `cloud_paths`
+            for (norm, parent_path, file_name) in explicit_meta_paths {
+                if opts.is_cancelled() || !meta_seen.insert(norm.clone()) {
+                    continue;
+                }
+                let Some(dir_id) = dir_cache.get(&parent_path).cloned() else {
+                    continue;
+                };
+                let found = listed_dir_children
+                    .get(&parent_path)
+                    .and_then(|children| {
+                        children
+                            .iter()
+                            .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(&file_name))
+                            .cloned()
+                    });
+                let file_opt = match found {
+                    Some(f) => Some(f),
+                    None => driver.search_file_in_dir(&dir_id, &file_name).await.ok().flatten(),
+                };
+                if let Some(mut vf) = file_opt {
+                    vf.path = norm.clone();
+                    if vf.parent_id.trim().is_empty() {
+                        vf.parent_id = dir_id;
+                    }
+                    cache_inputs.push(vf.clone());
+                    if let Ok(Some((_rel, out_path))) = resolve_sidecar_output_path(
+                        &output_root,
+                        &norm,
+                        &root_path,
+                        task.strip_prefix,
+                    ) {
+                        meta_jobs.push((vf, out_path));
+                    }
+                }
+            }
+
+            if !meta_jobs.is_empty() {
+                fs::create_dir_all(&output_root).await?;
+                self.download_meta_jobs(&driver, meta_jobs, opts.cancel.as_ref(), &mut report)
+                    .await;
+            }
+        }
+
+        if !cache_inputs.is_empty() {
+            let cache_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
+            report.remote_files_cached =
+                cache_remote_files_chunked(&self.store, &cache_driver_name, &cache_inputs).await?;
+        }
+
+        let account_key = opts
+            .account_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| driver.account_name());
+
         if snap_dirty
             && let Some(ref snap) = updated_snapshot
             && let Err(e) = save_baseline_snapshot(
                 &self.store,
-                driver.account_name(),
+                account_key,
                 &effective_output_dir(task, global_cfg),
                 effective_gen,
                 &snap.root_dir_id,
@@ -864,18 +1373,89 @@ impl StrmGenerator {
             warn!(task = %task.name, error = %e, "failed to update baseline after targeted STRM refresh");
         }
 
-        if report.strm_written > 0 {
+        if report.strm_written > 0 || report.metadata_downloaded > 0 {
             self.events.publish(
                 "strm.completed",
                 serde_json::json!({
                     "task_name": task.name,
                     "created": report.strm_written,
+                    "metadata_downloaded": report.metadata_downloaded,
                     "deleted": 0,
                     "targeted": true,
                 }),
             );
         }
         Ok(report)
+    }
+
+    async fn download_meta_jobs(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        meta_jobs: Vec<(VfsFile, PathBuf)>,
+        cancel: Option<&watch::Receiver<bool>>,
+        report: &mut StrmRunReport,
+    ) {
+        let is_cancelled = || cancel.is_some_and(|rx| *rx.borrow());
+        let is_115 = matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open);
+        if !is_115 && meta_jobs.len() > 1 {
+            let mut pending_meta = Vec::new();
+            for (file, out_path) in meta_jobs {
+                if let Ok(meta) = fs::metadata(&out_path).await
+                    && meta.is_file()
+                    && meta.len() > 0
+                {
+                    report.metadata_skipped += 1;
+                    continue;
+                }
+                pending_meta.push((file, out_path));
+            }
+            let dl_results: Vec<std::result::Result<(), String>> = stream::iter(pending_meta)
+                .map(|(file, out_path)| {
+                    let this = self.clone();
+                    let drv = driver.clone();
+                    async move {
+                        this.download_sidecar(&drv, &file, &out_path)
+                            .await
+                            .map_err(|e| format!("sidecar {}: {e}", file.path))
+                    }
+                })
+                .buffer_unordered(NON_115_SIDECAR_CONCURRENCY)
+                .collect()
+                .await;
+            for res in dl_results {
+                match res {
+                    Ok(()) => report.metadata_downloaded += 1,
+                    Err(e) => report.errors.push(e),
+                }
+            }
+        } else {
+            let mut last_dl_at: Option<tokio::time::Instant> = None;
+            for (file, out_path) in meta_jobs {
+                if is_cancelled() {
+                    break;
+                }
+                if let Ok(meta) = fs::metadata(&out_path).await
+                    && meta.is_file()
+                    && meta.len() > 0
+                {
+                    report.metadata_skipped += 1;
+                    continue;
+                }
+                if is_115
+                    && let Some(prev) = last_dl_at
+                {
+                    let elapsed = prev.elapsed();
+                    if elapsed < std::time::Duration::from_secs(1) {
+                        tokio::time::sleep(std::time::Duration::from_secs(1) - elapsed).await;
+                    }
+                }
+                last_dl_at = Some(tokio::time::Instant::now());
+                match self.download_sidecar(driver, &file, &out_path).await {
+                    Ok(()) => report.metadata_downloaded += 1,
+                    Err(e) => report.errors.push(format!("sidecar {}: {e}", file.path)),
+                }
+            }
+        }
     }
 
     async fn download_sidecar(
@@ -987,42 +1567,119 @@ fn is_video_only_ext_set(exts: &HashSet<String>) -> bool {
     !exts.is_empty() && exts.iter().all(|e| VIDEO_EXTS.contains(&e.as_str()))
 }
 
+pub(crate) fn effective_cache_driver_name(
+    task: &StrmTaskConfig,
+    driver: Option<&dyn StorageDriver>,
+) -> String {
+    let sname = task.storage_name.trim();
+    if !sname.is_empty() {
+        return sname.to_owned();
+    }
+    if let Some(drv) = driver {
+        let acct = drv.account_name().trim();
+        if !acct.is_empty() {
+            return acct.to_owned();
+        }
+    }
+    let stype = task.storage_type.trim();
+    if !stype.is_empty() {
+        return stype.to_owned();
+    }
+    "115".to_owned()
+}
+
+pub(crate) fn parent_cloud_path_for_cache(norm_path: &str) -> String {
+    let trimmed = norm_path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) | None => "/".to_owned(),
+        Some((parent, _)) => parent.to_owned(),
+    }
+}
+
+pub(crate) fn vfs_file_to_remote_cache_row(
+    driver_name: &str,
+    file: &VfsFile,
+) -> Option<RemoteFileCacheRow> {
+    if file.path.trim().is_empty() {
+        return None;
+    }
+    let norm_path = normalize_cloud_path(&file.path);
+    let parent_path = parent_cloud_path_for_cache(&norm_path);
+    let name = if !file.name.trim().is_empty() {
+        file.name.trim().to_owned()
+    } else {
+        norm_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Some(RemoteFileCacheRow {
+        id: 0,
+        driver_name: driver_name.to_owned(),
+        parent_path,
+        path: norm_path,
+        file_id: file.id.clone(),
+        parent_id: file.parent_id.clone(),
+        name,
+        is_dir: file.is_dir,
+        size: file.size,
+        modified_at: file.modified_at.map(|dt| dt.timestamp()).unwrap_or(0),
+        pick_code: file.pick_code.clone(),
+        sha1: file.sha1.clone(),
+        updated_at: String::new(),
+    })
+}
+
+pub(crate) async fn cache_remote_files_chunked(
+    store: &Store,
+    driver_name: &str,
+    files: &[VfsFile],
+) -> Result<usize> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let mut by_path: HashMap<String, RemoteFileCacheRow> = HashMap::with_capacity(files.len());
+    for f in files {
+        if let Some(row) = vfs_file_to_remote_cache_row(driver_name, f) {
+            by_path.insert(row.path.clone(), row);
+        }
+    }
+    if by_path.is_empty() {
+        return Ok(0);
+    }
+    let rows: Vec<RemoteFileCacheRow> = by_path.into_values().collect();
+    let mut total = 0usize;
+    for chunk in rows.chunks(REMOTE_CACHE_BATCH_SIZE) {
+        total += store.upsert_remote_files_batch(chunk).await?;
+    }
+    Ok(total)
+}
+
+fn join_cloud_path(dir_path: &str, name: &str) -> String {
+    let trimmed = dir_path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        format!("/{}", name.trim_start_matches('/'))
+    } else {
+        format!("{trimmed}/{}", name.trim_start_matches('/'))
+    }
+}
+
 /// Resolve the redirect host URL, appending `:{redirect_port}` when the host omits an explicit
 /// port (matching Go's `RedirectHostForPort` / `StandardSTRMHostForPort`).
 pub fn effective_redirect_host(redirect_host: &str, redirect_port: u16) -> String {
-    let trimmed = redirect_host.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https://", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http://", r)
-    } else {
-        ("http://", trimmed)
-    };
+    normalize_strm_redirect_host(redirect_host, "", redirect_port)
+}
 
-    let (authority, path_suffix) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if authority.is_empty() {
-        return String::new();
-    }
-
-    let has_port = if let Some(bracket_end) = authority.find(']') {
-        authority[bracket_end + 1..].starts_with(':')
-    } else if let Some((_h, p)) = authority.rsplit_once(':') {
-        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
-    } else {
-        false
-    };
-
-    if has_port || redirect_port == 0 {
-        format!("{scheme}{authority}{path_suffix}")
-    } else {
-        format!("{scheme}{authority}:{redirect_port}{path_suffix}")
-    }
+/// Resolve the effective redirect host URL, preferring explicit `redirect_host` and falling back
+/// to `http://<system_host>:<redirect_port>` (default port `2083`) via
+/// [`hexgate_core::normalize_strm_redirect_host`].
+pub fn effective_redirect_host_with_fallback(
+    redirect_host: &str,
+    system_host: &str,
+    redirect_port: u16,
+) -> String {
+    normalize_strm_redirect_host(redirect_host, system_host, redirect_port)
 }
 
 /// Render `.strm` file URL content aligned with Go's `internal/strm/generator.go`:
@@ -1034,7 +1691,31 @@ pub fn render_strm_content(
     global_cfg: &StrmConfig,
     task: &StrmTaskConfig,
 ) -> String {
-    let host = effective_redirect_host(&global_cfg.redirect_host, task.effective_redirect_port());
+    render_strm_content_with_system_host(file, global_cfg, task, "", 0)
+}
+
+/// Render `.strm` file URL content with fallback `system_host` and optional `redirect_port_override`
+/// (`0` uses `task.effective_redirect_port()`, default `2083`).
+pub fn render_strm_content_with_system_host(
+    file: &VfsFile,
+    global_cfg: &StrmConfig,
+    task: &StrmTaskConfig,
+    system_host: &str,
+    redirect_port_override: u16,
+) -> String {
+    let explicit_host = task
+        .extra
+        .get("redirect_host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&global_cfg.redirect_host);
+    let eff_port = if redirect_port_override > 0 {
+        redirect_port_override
+    } else {
+        task.effective_redirect_port()
+    };
+    let host = normalize_strm_redirect_host(explicit_host, system_host, eff_port);
     let norm_path = normalize_cloud_path(&file.path);
     let encoded_path = urlencoding::encode(&norm_path);
 
@@ -1889,5 +2570,342 @@ mod tests {
         assert_eq!(rep_123.metadata_downloaded, 1);
         assert_eq!(*resolved_key.lock().unwrap(), "pan123_fid_42");
         assert!(tmp_123.path().join("SciFi/Poster.jpg").exists());
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_system_host_and_populates_remote_file_cache_on_scan() {
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16))
+            .with_system_host("192.168.10.20");
+        let tmp = tempfile::tempdir().unwrap();
+
+        let driver = Arc::new(MockDriver {
+            files: vec![
+                VfsFile {
+                    id: "fid_dune_1".into(),
+                    parent_id: "100".into(),
+                    name: "Dune (2021).mkv".into(),
+                    path: "/Media/Movies/Dune (2021).mkv".into(),
+                    size: 42_000_000,
+                    is_dir: false,
+                    pick_code: "pc_dune_1".into(),
+                    sha1: "AABBCCDDEEFF00112233445566778899AABBCCDD".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "fid_dune_sub".into(),
+                    parent_id: "100".into(),
+                    name: "Dune (2021).srt".into(),
+                    path: "/Media/Movies/Dune (2021).srt".into(),
+                    size: 1234,
+                    is_dir: false,
+                    pick_code: "pc_dune_srt".into(),
+                    ..Default::default()
+                },
+            ],
+        });
+
+        // Empty redirect_host MUST fall back to system_host:2083 (never relative /strm/api/302?...)
+        let global = StrmConfig {
+            redirect_host: String::new(),
+            ..Default::default()
+        };
+        let task = StrmTaskConfig {
+            name: "movies-fallback".into(),
+            path: "/Media".into(),
+            output_dir: tmp.path().to_string_lossy().into_owned(),
+            storage_name: "115-main".into(),
+            storage_type: "115".into(),
+            strm_format: "pickcode".into(),
+            redirect_port: 2083,
+            ..Default::default()
+        };
+
+        // 1. Direct helper check with system_host fallback
+        let url_default = render_strm_content_with_system_host(
+            &driver.files[0],
+            &global,
+            &task,
+            "192.168.10.20",
+            0,
+        );
+        assert_eq!(
+            url_default,
+            "http://192.168.10.20:2083/strm/api/302?pickcode=pc_dune_1&path=%2FMedia%2FMovies%2FDune%20%282021%29.mkv"
+        );
+        assert!(url_default.starts_with("http://192.168.10.20:2083/"));
+
+        // 2. Full run with explicit StrmRunOptions::with_system_host
+        let opts = StrmRunOptions::default()
+            .with_system_host("nas.home.arpa")
+            .with_redirect_port(2099);
+        let rep = generator
+            .run_task_with_options(driver.clone(), &global, &task, 1, opts)
+            .await
+            .unwrap();
+        assert_eq!(rep.strm_written, 1);
+        assert!(rep.remote_files_cached >= 2);
+
+        let strm_path = tmp.path().join("Movies/Dune (2021).strm");
+        let written_url = tokio::fs::read_to_string(&strm_path).await.unwrap();
+        assert_eq!(
+            written_url,
+            "http://nas.home.arpa:2099/strm/api/302?pickcode=pc_dune_1&path=%2FMedia%2FMovies%2FDune%20%282021%29.mkv"
+        );
+
+        // 3. remote_file_cache was populated with real cloud file_id, pick_code, size, sha1
+        let cached = db
+            .store()
+            .get_remote_file_by_path("115-main", "/Media/Movies/Dune (2021).mkv")
+            .await
+            .unwrap()
+            .expect("scanned file must be cached in remote_file_cache");
+        assert_eq!(cached.file_id, "fid_dune_1");
+        assert_eq!(cached.parent_id, "100");
+        assert_eq!(cached.parent_path, "/Media/Movies");
+        assert_eq!(cached.pick_code, "pc_dune_1");
+        assert_eq!(cached.size, 42_000_000);
+        assert_eq!(cached.sha1, "AABBCCDDEEFF00112233445566778899AABBCCDD");
+
+        let resolved_fid = db
+            .store()
+            .resolve_remote_file_id_by_path("115-main", "/Media/Movies/Dune (2021).mkv")
+            .await
+            .unwrap();
+        assert_eq!(resolved_fid.as_deref(), Some("fid_dune_1"));
+    }
+
+    #[tokio::test]
+    async fn targeted_strm_downloads_sibling_sidecars_uses_system_host_and_checks_missing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let body: &[u8] = if req.contains("poster") {
+                        b"JPEG_BYTES"
+                    } else if req.contains(".nfo") {
+                        b"<episodedetails><title>Pilot</title></episodedetails>"
+                    } else {
+                        b"1\n00:00:01,000 --> 00:00:02,000\nSubtitle\n"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        struct TargetedDriver {
+            entries: Vec<VfsFile>,
+            base_url: String,
+        }
+
+        #[async_trait]
+        impl StorageDriver for TargetedDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::WebDav
+            }
+            fn account_name(&self) -> &str {
+                "dav-main"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: format!("dir:{path}"),
+                    name: path.rsplit('/').next().unwrap_or("root").into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(self.entries.clone())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.entries.clone())
+            }
+            async fn resolve_download(&self, key: &str, _ua: &str) -> Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: format!("{}{}", self.base_url, key),
+                    ..Default::default()
+                })
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("1".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16))
+            .with_system_host("10.0.0.8");
+        let tmp = tempfile::tempdir().unwrap();
+
+        let driver = Arc::new(TargetedDriver {
+            base_url: format!("http://{addr}"),
+            entries: vec![
+                VfsFile {
+                    id: "f_ep1".into(),
+                    parent_id: "dir:/TV/Show/S01".into(),
+                    name: "S01E01.mkv".into(),
+                    path: "/TV/Show/S01/S01E01.mkv".into(),
+                    size: 500_000,
+                    is_dir: false,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_ep2".into(),
+                    parent_id: "dir:/TV/Show/S01".into(),
+                    name: "S01E02.mkv".into(),
+                    path: "/TV/Show/S01/S01E02.mkv".into(),
+                    size: 600_000,
+                    is_dir: false,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_srt".into(),
+                    parent_id: "dir:/TV/Show/S01".into(),
+                    name: "S01E01.srt".into(),
+                    path: "/TV/Show/S01/S01E01.srt".into(),
+                    size: 100,
+                    is_dir: false,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_ass".into(),
+                    parent_id: "dir:/TV/Show/S01".into(),
+                    name: "S01E01.zh.ass".into(),
+                    path: "/TV/Show/S01/S01E01.zh.ass".into(),
+                    size: 120,
+                    is_dir: false,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_nfo".into(),
+                    parent_id: "dir:/TV/Show/S01".into(),
+                    name: "S01E01.nfo".into(),
+                    path: "/TV/Show/S01/S01E01.nfo".into(),
+                    size: 80,
+                    is_dir: false,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_poster".into(),
+                    parent_id: "dir:/TV/Show/S01".into(),
+                    name: "poster.jpg".into(),
+                    path: "/TV/Show/S01/poster.jpg".into(),
+                    size: 50,
+                    is_dir: false,
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let global = StrmConfig::default();
+        let task = StrmTaskConfig {
+            name: "tv".into(),
+            path: "/TV".into(),
+            output_dir: tmp.path().to_string_lossy().into_owned(),
+            storage_type: "webdav".into(),
+            storage_name: "dav-main".into(),
+            download_metadata: true,
+            ..Default::default()
+        };
+
+        // Targeted refresh for ONLY S01E01.mkv downloads all 4 sibling sidecars (.srt/.ass/.nfo/.jpg)
+        let rep = generator
+            .apply_targeted_paths(
+                driver.clone(),
+                &global,
+                &task,
+                &["/TV/Show/S01/S01E01.mkv".into()],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.strm_written, 1);
+        assert_eq!(rep.metadata_downloaded, 4);
+        assert!(rep.errors.is_empty());
+        assert!(rep.remote_files_cached >= 6);
+
+        let strm_body = tokio::fs::read_to_string(tmp.path().join("Show/S01/S01E01.strm"))
+            .await
+            .unwrap();
+        assert_eq!(
+            strm_body,
+            "http://10.0.0.8:2083/strm/api/302?storage=dav-main&path=%2FTV%2FShow%2FS01%2FS01E01.mkv"
+        );
+        assert!(tmp.path().join("Show/S01/S01E01.srt").exists());
+        assert!(tmp.path().join("Show/S01/S01E01.zh.ass").exists());
+        assert!(tmp.path().join("Show/S01/S01E01.nfo").exists());
+        assert!(tmp.path().join("Show/S01/poster.jpg").exists());
+
+        // Second targeted run skips already-downloaded sidecars
+        let rep2 = generator
+            .apply_targeted_paths(
+                driver.clone(),
+                &global,
+                &task,
+                &["/TV/Show/S01/S01E01.mkv".into()],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep2.metadata_downloaded, 0);
+        assert_eq!(rep2.metadata_skipped, 4);
+
+        // check_strm_task reports S01E02.mkv as missing and flags local orphan without deleting it
+        let orphan = tmp.path().join("Show/S01/Old.strm");
+        tokio::fs::write(&orphan, "stale").await.unwrap();
+        let audit = check_strm_task(driver, &global, &task).await.unwrap();
+        assert_eq!(audit.total_remote_media, 2);
+        assert_eq!(audit.existing_strm, 1);
+        assert_eq!(audit.missing.len(), 1);
+        assert_eq!(audit.missing[0].remote_path, "/TV/Show/S01/S01E02.mkv");
+        assert_eq!(audit.missing[0].file_id, "f_ep2");
+        assert_eq!(audit.orphans.len(), 1);
+        assert!(orphan.exists(), "check_strm_task must be read-only");
+
+        // check_strm_ready reports missing config items accurately
+        let mut full_cfg = HexgateConfig::default();
+        let not_ready = check_strm_ready(&full_cfg, false);
+        assert!(!not_ready.ready);
+        assert_eq!(not_ready.missing.len(), 3);
+
+        full_cfg.system.host = "10.0.0.8".into();
+        full_cfg.strm.tasks.push(task);
+        let ready = check_strm_ready(&full_cfg, true);
+        assert!(ready.ready);
+        assert!(ready.missing.is_empty());
     }
 }

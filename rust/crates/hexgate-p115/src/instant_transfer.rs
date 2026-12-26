@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use hexgate_core::vfs::{DownloadInfo, VfsFile};
 use hexgate_core::{HexError, Result};
@@ -13,7 +14,10 @@ use sha1::{Digest as _, Sha1};
 use tokio::sync::broadcast;
 
 use crate::coplay::clean_115_path;
-use crate::pool::compute_safe_cache_ttl;
+use crate::pool::{
+    DirectCacheEntry, compute_safe_cache_ttl, extract_cdn_host, hash_user_agent,
+    key_matches_pickcode, normalize_pickcode_filter,
+};
 use crate::sdk::UA_115_DISK;
 
 pub const PICKCODE_REF_PREFIX: &str = "pickcode:";
@@ -75,8 +79,10 @@ impl GuestAccountSpec {
             return false;
         }
         match self.vip_expire_at {
-            Some(exp) if exp > 0 => exp > now_unix,
-            _ => true,
+            // None => VIP status not yet queried (allow until synced, matching Go `!Known`).
+            None => true,
+            // Some(exp) => VIP status known: must be strictly in the future (Some(0) => non-VIP/expired).
+            Some(exp) => exp > now_unix,
         }
     }
 }
@@ -116,6 +122,11 @@ pub trait InstantTransferAdapter: Send + Sync {
 #[derive(Clone)]
 struct CachedInstantRedirect {
     result: InstantTransferResult,
+    source_pick_code: String,
+    user_agent: String,
+    created_at: DateTime<Utc>,
+    expires_at_utc: DateTime<Utc>,
+    ttl_seconds: u64,
     expires_at: Instant,
 }
 
@@ -191,6 +202,159 @@ impl InstantTransferManager {
 
     pub fn update_routing(&self, table: GuestRoutingTable) {
         *self.routing.lock() = table;
+    }
+
+    /// Update `vip_expire_at` for all matching guest entries in the routing table (matched by
+    /// `account_name` or shared `account_key`) so V2 guest VIP gating takes effect immediately.
+    pub fn update_guest_vip_expire(
+        &self,
+        account_name: &str,
+        account_key: &str,
+        vip_expire_at: Option<i64>,
+    ) -> bool {
+        let acct = account_name.trim();
+        let akey = account_key.trim();
+        if acct.is_empty() && akey.is_empty() {
+            return false;
+        }
+        let matches = |g: &GuestAccountSpec| -> bool {
+            (!acct.is_empty() && g.name.eq_ignore_ascii_case(acct))
+                || (!akey.is_empty() && g.account_key.eq_ignore_ascii_case(akey))
+        };
+        let mut updated = false;
+        let mut r_guard = self.routing.lock();
+        let r = &mut *r_guard;
+        for map in [
+            &mut r.personal_guests,
+            &mut r.group_bound_guests,
+            &mut r.group_public_guests,
+        ] {
+            for list in map.values_mut() {
+                for g in list.iter_mut() {
+                    if matches(g) {
+                        g.vip_expire_at = vip_expire_at;
+                        updated = true;
+                    }
+                }
+            }
+        }
+        for g in &mut r.public_guests {
+            if matches(g) {
+                g.vip_expire_at = vip_expire_at;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// List live non-expired entries from the instant-transfer redirect cache.
+    pub fn list_cached_direct_entries(&self) -> Vec<DirectCacheEntry> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for entry in self.redirect_cache.iter() {
+            let val = entry.value();
+            if now >= val.expires_at {
+                continue;
+            }
+            let remaining_seconds = val.expires_at.saturating_duration_since(now).as_secs();
+            let pc = if !val.source_pick_code.is_empty() {
+                val.source_pick_code.clone()
+            } else {
+                val.result.pick_code.clone()
+            };
+            out.push(DirectCacheEntry {
+                key: entry.key().clone(),
+                pick_code: pc,
+                url: val.result.target_url.clone(),
+                account_name: val.result.account_name.clone(),
+                file_name: val.result.file_name.clone(),
+                ua_hash: hash_user_agent(&val.user_agent),
+                user_agent: val.user_agent.clone(),
+                cdn_host: extract_cdn_host(&val.result.target_url),
+                driver_type: "115".to_owned(),
+                trace: val.result.trace.clone(),
+                created_at: val.created_at,
+                expires_at: val.expires_at_utc,
+                ttl_seconds: val.ttl_seconds,
+                remaining_seconds,
+            });
+        }
+        out
+    }
+
+    /// Evict a single exact key from the instant-transfer redirect cache.
+    pub fn evict_by_key(&self, key: &str) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.redirect_cache.remove(trimmed).is_some()
+    }
+
+    /// Evict all instant-transfer cache entries (`redirect_cache`, `source_info_cache`,
+    /// `source_dl_cache`) referencing `pick_code` (handles raw, `"pc:"`, and `"pickcode:"` forms).
+    pub fn evict_by_pickcode(&self, pick_code: &str) -> usize {
+        let clean_pc = normalize_pickcode_filter(pick_code);
+        if clean_pc.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+
+        let matching_redirects: Vec<String> = self
+            .redirect_cache
+            .iter()
+            .filter(|e| {
+                let v = e.value();
+                v.source_pick_code.eq_ignore_ascii_case(clean_pc)
+                    || v.result.pick_code.eq_ignore_ascii_case(clean_pc)
+                    || key_matches_pickcode(e.key(), clean_pc)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for k in matching_redirects {
+            if self.redirect_cache.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+
+        let matching_sources: Vec<String> = self
+            .source_info_cache
+            .iter()
+            .filter(|e| {
+                e.value().0.pick_code.eq_ignore_ascii_case(clean_pc)
+                    || key_matches_pickcode(e.key(), clean_pc)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for k in matching_sources {
+            if self.source_info_cache.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+
+        let matching_dls: Vec<String> = self
+            .source_dl_cache
+            .iter()
+            .filter(|e| {
+                e.value().0.pick_code.eq_ignore_ascii_case(clean_pc)
+                    || key_matches_pickcode(e.key(), clean_pc)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for k in matching_dls {
+            if self.source_dl_cache.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+
+        removed
+    }
+
+    /// Clear all instant-transfer redirect cache entries and return the number removed.
+    pub fn clear_redirect_cache(&self) -> usize {
+        let count = self.redirect_cache.len();
+        self.redirect_cache.clear();
+        count
     }
 
     pub fn set_target_dir(&self, dir: impl Into<String>) {
@@ -299,8 +463,18 @@ impl InstantTransferManager {
         Ok(info)
     }
 
-    fn insert_redirect_cache(&self, key: String, result: InstantTransferResult, ttl: Duration) {
+    fn insert_redirect_cache(
+        &self,
+        key: String,
+        result: InstantTransferResult,
+        source_pick_code: String,
+        user_agent: String,
+        ttl: Duration,
+    ) {
         let now = Instant::now();
+        let now_utc = Utc::now();
+        let ttl_secs = ttl.as_secs();
+        let expires_at_utc = now_utc + chrono::Duration::seconds(ttl_secs as i64);
         if self.redirect_cache.len() >= MAX_REDIRECT_CACHE_ENTRIES {
             self.redirect_cache.retain(|_, v| now < v.expires_at);
             if self.redirect_cache.len() >= MAX_REDIRECT_CACHE_ENTRIES {
@@ -319,6 +493,11 @@ impl InstantTransferManager {
             key,
             CachedInstantRedirect {
                 result,
+                source_pick_code,
+                user_agent,
+                created_at: now_utc,
+                expires_at_utc,
+                ttl_seconds: ttl_secs,
                 expires_at: now + ttl,
             },
         );
@@ -697,23 +876,31 @@ impl InstantTransferManager {
             cache_hit: false,
         };
 
-        self.insert_redirect_cache(cache_key.to_owned(), res.clone(), ttl);
+        self.insert_redirect_cache(
+            cache_key.to_owned(),
+            res.clone(),
+            source_file.pick_code.clone(),
+            user_agent.trim().to_owned(),
+            ttl,
+        );
         Ok(res)
     }
 }
 
 fn normalize_source_ref(source_path: &str) -> String {
     if let Some(pc) = cut_pickcode_ref(source_path) {
-        format!("{PICKCODE_REF_PREFIX}{pc}")
+        format!("pc:{pc}")
     } else {
         clean_115_path(source_path)
     }
 }
 
 pub fn cut_pickcode_ref(input: &str) -> Option<&str> {
-    input
-        .trim()
-        .strip_prefix(PICKCODE_REF_PREFIX)
+    let trimmed = input.trim();
+    trimmed
+        .strip_prefix("pc:")
+        .or_else(|| trimmed.strip_prefix(PICKCODE_REF_PREFIX))
+        .or_else(|| trimmed.strip_prefix("__pickcode:"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
@@ -990,5 +1177,16 @@ mod tests {
         assert_eq!(second.target_url, first.target_url);
         assert_eq!(adapter.get_info_calls.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.rapid_calls.load(Ordering::SeqCst), 3);
+
+        // Live inspection exposes the instant-transfer entry, and evicting by `"pc:<source_pc>"` removes it!
+        let entries = mgr.list_cached_direct_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].pick_code, "pc_src_1");
+        assert_eq!(entries[0].account_name, "guest_ok");
+        assert_eq!(entries[0].user_agent, "Infuse");
+
+        let removed = mgr.evict_by_pickcode("pc:pc_src_1");
+        assert!(removed >= 1);
+        assert!(mgr.list_cached_direct_entries().is_empty());
     }
 }

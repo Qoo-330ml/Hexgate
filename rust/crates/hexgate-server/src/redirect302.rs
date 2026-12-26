@@ -18,16 +18,20 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, LOCATION, RANGE, USER_AGENT, VARY,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    LOCATION, RANGE, USER_AGENT, VARY,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bytes::Bytes;
 use dashmap::DashMap;
 use hexgate_core::trusted_proxy::{is_ip_trusted, parse_trusted_proxy_prefixes};
 use hexgate_core::{StreamRequest, StreamResolution};
-use hexgate_db::ApiRequestLogEntry;
+use hexgate_db::{
+    ApiRequestLogEntry, PlaybackStatEvent, BINDING_GENERATION_GLOBAL_SCOPE,
+};
 use hexgate_p115::{Open115Client, PlaybackRouteContext};
 use parking_lot::Mutex;
 use reqwest::Url;
@@ -310,11 +314,45 @@ pub fn build_content_disposition(file_name: &str) -> String {
     format!("inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
 }
 
+/// Embedded fallback expired-account notice MP4 (matching Go `//go:embed expired_notice.mp4`).
+pub const EMBEDDED_EXPIRED_NOTICE_MP4: &[u8] = include_bytes!("../assets/expired_notice.mp4");
+
+/// Report whether serving the expired/banned notice video is enabled (P0 #5: defaults to `true`,
+/// disabled ONLY when explicitly configured `expired_notice_enabled: false`).
+pub fn is_expired_notice_enabled(state: &AppState) -> bool {
+    let cfg = state.config.read();
+    for map in [&cfg.emby.extra, &cfg.system.extra, &cfg.server.extra] {
+        if let Some(val) = map.get("expired_notice_enabled") {
+            if let Some(b) = val.as_bool() {
+                return b;
+            }
+            if let Some(s) = val.as_str() {
+                let low = s.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+                    return false;
+                }
+                if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
+                    return true;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Determine whether a resolved playback stream MUST be proxied through Hexgate instead of 302 redirected:
-/// - Any non-empty upstream request headers (`res.headers`, e.g. WebDAV/OpenList Authorization/Cookie)
+/// - Non-`User-Agent` upstream headers (`Authorization`, `Cookie`, `Referer`, etc.) OR an upstream
+///   pinned `User-Agent` differing from the client's `User-Agent` (`requires_proxy_for_client_ua`)
 /// - Or plugin instance explicitly configured with `stream_mode == "proxy"`
-pub fn should_proxy_stream(state: &AppState, storage: &str, res: &StreamResolution) -> bool {
-    if !res.headers.is_empty() {
+///
+/// P0 #1: NEVER forces proxy mode merely because `res.headers` contains a matching `User-Agent`!
+pub fn should_proxy_stream(
+    state: &AppState,
+    storage: &str,
+    res: &StreamResolution,
+    client_ua: &str,
+) -> bool {
+    if res.requires_proxy_for_client_ua(client_ua) {
         return true;
     }
     if state
@@ -499,10 +537,11 @@ async fn send_with_credential_safe_redirects(
 }
 
 /// Stream an upstream URL through Axum with `CdnOutboundGuard` rate/concurrency shaping,
-/// full `res.headers` forwarding, cross-origin credential stripping, and single self-healing
-/// retry on 403 `pmt` / `invalid signature` / `request expired`.
+/// full `res.headers` forwarding, cross-origin credential stripping, `insecure_tls` support,
+/// and single self-healing retry on 403 `pmt` / `invalid signature` / `request expired`.
 pub async fn stream_proxy_response<F, Fut>(
     state: &AppState,
+    storage: &str,
     method: &Method,
     client_headers: &HeaderMap,
     initial_res: &StreamResolution,
@@ -516,6 +555,15 @@ where
     let mut current_headers = initial_res.headers.clone();
     let mut file_name = initial_res.file_name.clone();
     let mut refreshed = false;
+
+    let use_insecure_tls = state.drivers.driver_insecure_tls(storage)
+        || (!initial_res.account_name.is_empty()
+            && state.drivers.driver_insecure_tls(&initial_res.account_name));
+    let http_client = if use_insecure_tls {
+        &state.cdn_http_insecure
+    } else {
+        &state.cdn_http
+    };
 
     let mut _permit = match state.cdn_guard.acquire(&current_url).await {
         Some(p) => p,
@@ -541,7 +589,7 @@ where
         );
 
         let resp = match send_with_credential_safe_redirects(
-            &state.cdn_http,
+            http_client,
             method,
             &current_url,
             out_headers,
@@ -721,11 +769,27 @@ pub(crate) async fn resolve_source_with_context(
 
     let is_115 = storage.is_empty() || storage.eq_ignore_ascii_case("115");
 
+    // P0 #15: Use real SQLite binding generation high-water mark instead of hardcoded `0`.
+    let binding_gen = if is_115 && !path.is_empty() {
+        state
+            .store
+            .get_binding_generation(BINDING_GENERATION_GLOBAL_SCOPE)
+            .await
+            .unwrap_or(1)
+            .max(1)
+    } else {
+        1
+    };
+
     // 1. Direct 115 pool resolution via Stage 2A `resolve_download_with_context`
     let mut resolved_pc = pick_code.filter(|s| !s.trim().is_empty());
     if resolved_pc.is_none() && is_115 && !path.is_empty() {
         let normalized = hexgate_core::normalize_cloud_path(path);
-        if let Ok(Some(pc)) = state.store.get_pickcode_by_path(&normalized, 0).await {
+        if let Ok(Some(pc)) = state
+            .store
+            .get_pickcode_by_path(&normalized, binding_gen)
+            .await
+        {
             resolved_pc = Some(pc);
         }
     }
@@ -775,7 +839,10 @@ pub(crate) async fn resolve_source_with_context(
                 if !pc_to_cache.is_empty() {
                     let _ = state
                         .store
-                        .upsert_path_pickcodes_batch(&[(normalized, pc_to_cache.to_owned())], 0)
+                        .upsert_path_pickcodes_batch(
+                            &[(normalized, pc_to_cache.to_owned())],
+                            binding_gen,
+                        )
                         .await;
                 }
                 Ok(res)
@@ -949,10 +1016,44 @@ fn rejection_to_response(rej: PlaybackAuthRejection) -> Response {
             })),
         )
             .into_response(),
+        PlaybackAuthRejection::Banned {
+            user_id,
+            user_name,
+            reason,
+        } => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "账号已被禁用，禁止播放",
+                "code": "banned",
+                "user_id": user_id,
+                "user_name": user_name,
+                "reason": reason,
+            })),
+        )
+            .into_response(),
     }
 }
 
-/// Locate an optional `expired_notice.mp4` file on disk for serving expired playback notices.
+/// Convert a playback auth rejection on streaming endpoints (`/strm/api/302`, `/d/*`) into either
+/// the Range-capable `expired_notice.mp4` video (for expired/banned users when enabled) or 401/403 JSON.
+async fn stream_rejection_to_response(
+    state: AppState,
+    method: Method,
+    headers: HeaderMap,
+    rej: PlaybackAuthRejection,
+) -> Response {
+    match rej {
+        PlaybackAuthRejection::Expired { .. } | PlaybackAuthRejection::Banned { .. }
+            if is_expired_notice_enabled(&state) =>
+        {
+            serve_expired_notice(State(state), method, headers).await
+        }
+        other => rejection_to_response(other),
+    }
+}
+
+/// Locate an optional custom `expired_notice.mp4` override file on disk.
+/// When absent, `serve_expired_notice` transparently falls back to `EMBEDDED_EXPIRED_NOTICE_MP4`.
 pub fn find_expired_notice_video(state: &AppState) -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("HEXGATE_EXPIRED_NOTICE_MP4") {
         let p = PathBuf::from(env_path.trim());
@@ -969,27 +1070,121 @@ pub fn find_expired_notice_video(state: &AppState) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Serve `/hexgate/expired-notice.mp4` if available on disk.
-pub async fn serve_expired_notice(State(state): State<AppState>, method: Method) -> Response {
-    let Some(path) = find_expired_notice_video(&state) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "expired notice video not available" })),
-        )
-            .into_response();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedByteRange {
+    Range(u64, u64),
+    Unsatisfiable,
+    Ignore,
+}
+
+fn parse_single_byte_range(header_val: &str, total: u64) -> ParsedByteRange {
+    let trimmed = header_val.trim();
+    let Some(spec) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return ParsedByteRange::Ignore;
     };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            let len = bytes.len();
+    let first = spec.split(',').next().unwrap_or("").trim();
+    let Some((start_s, end_s)) = first.split_once('-') else {
+        return ParsedByteRange::Ignore;
+    };
+    if total == 0 {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        // Suffix range: bytes=-N
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ParsedByteRange::Ignore;
+        };
+        if suffix == 0 {
+            return ParsedByteRange::Unsatisfiable;
+        }
+        let start = total.saturating_sub(suffix);
+        return ParsedByteRange::Range(start, total - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
+    };
+    if start >= total {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    if end_s.is_empty() {
+        return ParsedByteRange::Range(start, total - 1);
+    }
+    let Ok(end) = end_s.parse::<u64>() else {
+        return ParsedByteRange::Ignore;
+    };
+    if end < start {
+        return ParsedByteRange::Unsatisfiable;
+    }
+    ParsedByteRange::Range(start, end.min(total - 1))
+}
+
+/// Serve `/hexgate/expired-notice.mp4` with full HTTP `Range`/`206 Partial Content`, `200 OK`,
+/// and `HEAD` support (critical for Apple TV / iOS / Infuse). Falls back to the compiled-in
+/// `EMBEDDED_EXPIRED_NOTICE_MP4` whenever no disk override file exists.
+pub async fn serve_expired_notice(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let bytes: Bytes = if let Some(path) = find_expired_notice_video(&state) {
+        match tokio::fs::read(&path).await {
+            Ok(v) if !v.is_empty() => Bytes::from(v),
+            _ => Bytes::from_static(EMBEDDED_EXPIRED_NOTICE_MP4),
+        }
+    } else {
+        Bytes::from_static(EMBEDDED_EXPIRED_NOTICE_MP4)
+    };
+
+    let total = bytes.len() as u64;
+    let range_res = headers
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| parse_single_byte_range(raw, total))
+        .unwrap_or(ParsedByteRange::Ignore);
+
+    match range_res {
+        ParsedByteRange::Unsatisfiable => Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(CONTENT_RANGE, format!("bytes */{total}"))
+            .header(ACCEPT_RANGES, "bytes")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response()),
+        ParsedByteRange::Range(start, end) => {
+            let slice_len = end - start + 1;
             let resp = Response::builder()
-                .status(StatusCode::OK)
+                .status(StatusCode::PARTIAL_CONTENT)
                 .header(CONTENT_TYPE, "video/mp4")
+                .header(ACCEPT_RANGES, "bytes")
                 .header(CACHE_CONTROL, "no-store")
                 .header(
                     CONTENT_DISPOSITION,
                     build_content_disposition("账号过期提示.mp4"),
                 )
-                .header("content-length", len.to_string());
+                .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .header(CONTENT_LENGTH, slice_len.to_string());
+            if method == Method::HEAD {
+                resp.body(Body::empty())
+            } else {
+                resp.body(Body::from(bytes.slice(start as usize..=(end as usize))))
+            }
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        ParsedByteRange::Ignore => {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "video/mp4")
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CACHE_CONTROL, "no-store")
+                .header(
+                    CONTENT_DISPOSITION,
+                    build_content_disposition("账号过期提示.mp4"),
+                )
+                .header(CONTENT_LENGTH, total.to_string());
             if method == Method::HEAD {
                 resp.body(Body::empty())
             } else {
@@ -997,7 +1192,6 @@ pub async fn serve_expired_notice(State(state): State<AppState>, method: Method)
             }
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -1085,6 +1279,28 @@ pub(crate) async fn serve_resolved_playback(
         &user_agent,
     );
 
+    // P1 #5.1: Record 5-dimension deduplicated daily playback stats (skipping HEAD probes & direct Emby ffprobe).
+    if *method != Method::HEAD && identity.method != "direct_emby_server" {
+        let stat_store = state.store.clone();
+        let stat_ev = PlaybackStatEvent {
+            at: None,
+            source: if identity.method == "emby_proxy" {
+                "emby_proxy".into()
+            } else {
+                "redirect302".into()
+            },
+            session_id: String::new(),
+            user_id: identity.emby_user_id.clone(),
+            item_id: String::new(),
+            media_key: source_key.clone(),
+            client_ip: client_ip.to_owned(),
+            ttl_seconds: None,
+        };
+        tokio::spawn(async move {
+            let _ = stat_store.record_playback_stat(&stat_ev).await;
+        });
+    }
+
     state.emit_topic_event(
         "playback",
         json!({
@@ -1096,7 +1312,7 @@ pub(crate) async fn serve_resolved_playback(
         }),
     );
 
-    if should_proxy_stream(state, storage, &res) {
+    if should_proxy_stream(state, storage, &res, &user_agent) {
         let st_clone = state.clone();
         let storage_owned = storage.to_owned();
         let path_owned = path.to_owned();
@@ -1114,7 +1330,7 @@ pub(crate) async fn serve_resolved_playback(
                     .ok()
             }
         };
-        stream_proxy_response(state, method, headers, &res, Some(refresh)).await
+        stream_proxy_response(state, storage, method, headers, &res, Some(refresh)).await
     } else {
         build_302_response(&res)
     }
@@ -1165,7 +1381,7 @@ pub async fn redirect_by_pickcode(
     .await
     {
         Ok(id) => id,
-        Err(rej) => return rejection_to_response(rej),
+        Err(rej) => return stream_rejection_to_response(state, method, headers, rej).await,
     };
     let trusted = state.config.read().system.trusted_proxies.clone();
     let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
@@ -1217,7 +1433,7 @@ pub async fn redirect_by_storage_path(
     .await
     {
         Ok(id) => id,
-        Err(rej) => return rejection_to_response(rej),
+        Err(rej) => return stream_rejection_to_response(state, method, headers, rej).await,
     };
     let effective_path = identity
         .normalized_path
@@ -1277,7 +1493,7 @@ pub async fn redirect_legacy_strm_302(
     .await
     {
         Ok(id) => id,
-        Err(rej) => return rejection_to_response(rej),
+        Err(rej) => return stream_rejection_to_response(state, method, headers, rej).await,
     };
 
     let effective_path = identity
@@ -1532,6 +1748,34 @@ mod tests {
         assert_eq!(
             classify_cdn_403(br#"{"message":"access denied"}"#),
             CdnFailureKind::None
+        );
+    }
+
+    #[test]
+    fn byte_range_parser_handles_standard_open_suffix_and_invalid_ranges() {
+        assert_eq!(
+            parse_single_byte_range("bytes=0-15", 100),
+            ParsedByteRange::Range(0, 15)
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=50-", 100),
+            ParsedByteRange::Range(50, 99)
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-10", 100),
+            ParsedByteRange::Range(90, 99)
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=0-9999", 100),
+            ParsedByteRange::Range(0, 99)
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=100-120", 100),
+            ParsedByteRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=20-10", 100),
+            ParsedByteRange::Unsatisfiable
         );
     }
 }

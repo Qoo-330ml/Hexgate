@@ -371,11 +371,9 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
                     client_ip: "240e:3b4:1234:5678::1111".into(),
                     device_name: "Apple TV".into(),
                     client_name: "Infuse".into(),
-                    started_at: String::new(),
-                    last_seen_at: String::new(),
-                    last_seen_instant: None,
+                    ..Default::default()
                 },
-                1,
+                2,
             )
             .await
             .unwrap();
@@ -384,7 +382,7 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
     assert_eq!(rows.len(), 1, "repeated polls must NOT duplicate INSERT rows");
     assert!(rows[0].ended_at.is_none());
 
-    // 2. Second IPv6 in the SAME `/64` prefix counts as 1 network -> NO alert with threshold=1
+    // 2. Second IPv6 in the SAME `/64` prefix counts as 1 network -> NO alert with threshold=2
     let same_prefix = monitor
         .record_playback(
             ActivePlaybackSession {
@@ -396,17 +394,15 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
                 client_ip: "240e:3b4:1234:5678::9999".into(),
                 device_name: "iPad".into(),
                 client_name: "Infuse".into(),
-                started_at: String::new(),
-                last_seen_at: String::new(),
-                last_seen_instant: None,
+                ..Default::default()
             },
-            1,
+            2,
         )
         .await
         .unwrap();
     assert!(same_prefix.is_none(), "same IPv6 /64 prefix must coalesce into 1 network");
 
-    // 3. Different IPv6 `/64` prefix triggers multi-IP alert
+    // 3. Different IPv6 `/64` prefix triggers multi-IP alert at threshold=2 (2 >= 2)
     let diff_prefix = monitor
         .record_playback(
             ActivePlaybackSession {
@@ -418,11 +414,9 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
                 client_ip: "240e:3b4:1234:9999::1".into(),
                 device_name: "Phone".into(),
                 client_name: "VidHub".into(),
-                started_at: String::new(),
-                last_seen_at: String::new(),
-                last_seen_instant: None,
+                ..Default::default()
             },
-            1,
+            2,
         )
         .await
         .unwrap();
@@ -473,11 +467,9 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
                 client_ip: "1.1.1.1".into(),
                 device_name: "TV".into(),
                 client_name: "Kodi".into(),
-                started_at: String::new(),
-                last_seen_at: String::new(),
-                last_seen_instant: None,
+                ..Default::default()
             },
-            1,
+            2,
         )
         .await
         .unwrap();
@@ -495,9 +487,7 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
                 client_ip: "3.3.3.3".into(),
                 device_name: "Box".into(),
                 client_name: "Kodi 21".into(),
-                started_at: String::new(),
-                last_seen_at: String::new(),
-                last_seen_instant: None,
+                ..Default::default()
             },
             3,
         )
@@ -520,9 +510,7 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
                 client_ip: "3.3.3.3".into(),
                 device_name: "iPad".into(),
                 client_name: "Infuse".into(),
-                started_at: String::new(),
-                last_seen_at: String::new(),
-                last_seen_instant: None,
+                ..Default::default()
             },
             3,
         )
@@ -658,6 +646,9 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
             return (200, json!({ "status": "ok", "info": "refunded" }).to_string(), vec![]);
         }
         // Emby endpoints
+        if req.method == "GET" && (req.path == "/Users" || req.path == "/emby/Users") {
+            return (200, "[]".into(), vec![]);
+        }
         if req.method == "POST" && req.path.contains("/Users/New") {
             return (
                 200,
@@ -830,19 +821,7 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     );
     assert!(pay.handle_xorpay_notify(&bad_xor, "sec456").await.is_err());
 
-    // 5. Late-payment CAS: upstream reports `expire` so order closes, then a LATE valid paid callback arrives!
-    *remote_query_status.lock().unwrap() = "expire".into();
-    sqlx::query("UPDATE payment_orders SET expires_at = '2020-01-01T00:00:00Z' WHERE order_id = ?")
-        .bind(&new_order_id)
-        .execute(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(pay.expire_unpaid_orders(10).await.unwrap(), 1);
-    assert_eq!(
-        pay.get_order(&new_order_id).await.unwrap().unwrap().pay_status,
-        "closed"
-    );
-
+    // 5. Valid XorPay callback provisions Emby user, wipes provisioning_payload_enc, credits cashback
     let mut good_xor = BTreeMap::new();
     good_xor.insert("aoid".into(), "aoid_9001".into());
     good_xor.insert("order_id".into(), new_order_id.clone());
@@ -860,10 +839,9 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     );
     let notify_res = pay.handle_xorpay_notify(&good_xor, "sec456").await.unwrap();
     assert!(notify_res.transitioned);
-    assert!(notify_res.late_payment, "late payment on closed order must be flagged");
-    assert!(notify_res.granted, "late paid order must auto-grant Emby account");
+    assert!(notify_res.granted, "paid plan_new order must auto-grant Emby account");
 
-    // Verify Emby user provisioned, provisioning_payload_enc wiped, cashback credited, events recorded
+    // Verify Emby user provisioned, provisioning_payload_enc wiped, events recorded
     let final_ord = pay.get_order(&new_order_id).await.unwrap().unwrap();
     assert_eq!(final_ord.emby_user_id, "emby_new_42");
     let wiped_enc: (String,) =
@@ -874,8 +852,56 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
             .unwrap();
     assert!(wiped_enc.0.is_empty());
     let events = store.list_payment_events_by_order(&new_order_id).await.unwrap();
-    assert!(events.iter().any(|e| e.event_type == "late_paid"));
     assert!(events.iter().any(|e| e.event_type == "grant_succeeded"));
+
+    // 5b. Late-payment CAS on a closed `plan_renew` order transitions closed -> paid + auto-grants
+    pay.seed_default_products().await.unwrap();
+    let late_ord = pay
+        .create_order(&CreateOrderRequest {
+            product_id: "prod_month".into(),
+            emby_user_id: "u-renew".into(),
+            emby_user_name: "renewer".into(),
+            provider: "xorpay".into(),
+            pay_type: "alipay".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    *remote_query_status.lock().unwrap() = "expire".into();
+    sqlx::query("UPDATE payment_orders SET expires_at = '2020-01-01T00:00:00Z' WHERE order_id = ?")
+        .bind(&late_ord.order_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(pay.expire_unpaid_orders(10).await.unwrap(), 1);
+    assert_eq!(
+        pay.get_order(&late_ord.order_id).await.unwrap().unwrap().pay_status,
+        "closed"
+    );
+    let mut late_xor = BTreeMap::new();
+    late_xor.insert("aoid".into(), "aoid_late_1".into());
+    late_xor.insert("order_id".into(), late_ord.order_id.clone());
+    late_xor.insert("pay_price".into(), "15.00".into());
+    late_xor.insert("pay_time".into(), "2026-12-26 10:05:00".into());
+    late_xor.insert(
+        "sign".into(),
+        sign_xorpay_callback(
+            "aoid_late_1",
+            &late_ord.order_id,
+            "15.00",
+            "2026-12-26 10:05:00",
+            "sec456",
+        ),
+    );
+    let late_res = pay.handle_xorpay_notify(&late_xor, "sec456").await.unwrap();
+    assert!(late_res.transitioned);
+    assert!(late_res.late_payment, "late payment on closed order must be flagged");
+    assert!(late_res.granted, "late paid renew order must auto-grant");
+    let late_events = store
+        .list_payment_events_by_order(&late_ord.order_id)
+        .await
+        .unwrap();
+    assert!(late_events.iter().any(|e| e.event_type == "late_paid"));
 
     // 6. Partial then full refund via `refund_order_full` calling XorPay refund + Emby revoke + clawback
     let part_ref = pay
@@ -903,10 +929,9 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
         .await
         .unwrap();
     assert_eq!(full_ref.pay_status, "refunded");
-    assert_eq!(
-        pay.get_order(&new_order_id).await.unwrap().unwrap().pay_status,
-        "refunded"
-    );
+    let refunded_ord = pay.get_order(&new_order_id).await.unwrap().unwrap();
+    assert_eq!(refunded_ord.pay_status, "refunded");
+    assert_eq!(refunded_ord.grant_status, "revoked");
 
     // 7. `plan_new` Policy error MUST trigger Emby DELETE rollback
     fail_policy.store(1, Ordering::SeqCst);
@@ -1022,8 +1047,8 @@ async fn p0_12_economy_v2_non_destructive_seed_pbkdf2_portal_grace_worker_and_re
     assert_eq!(settings.unban_buffer_days, 3);
     eco.save_economy_settings(&settings).await.unwrap();
 
-    // 2. Non-destructive shop seeding preserves admin price edits
-    assert_eq!(eco.seed_default_shop_items().await.unwrap(), 4);
+    // 2. Non-destructive shop seeding preserves admin price edits (6 Go-parity defaults)
+    assert_eq!(eco.seed_default_shop_items().await.unwrap(), 6);
     sqlx::query("UPDATE points_shop_items SET cost_granules = 777 WHERE id = 'shop_renew_7d'")
         .execute(store.pool())
         .await
@@ -2122,4 +2147,796 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     );
     assert_eq!(sync_rep.created, 1);
     assert_eq!(insts[0].token, "valid=1");
+}
+
+// =============================================================================
+// 6. Stage 3C Wave 11 + Wave 12 Parity & Security Regression Tests
+// =============================================================================
+
+#[tokio::test]
+async fn wave11_economy_pbkdf2_redline_invites_checkin_conflict_shop_and_grace_stats() {
+    let db = Database::open_in_memory().await.unwrap();
+    let store = db.store();
+    let eco = EconomyService::new(store.clone());
+
+    // 1. PBKDF2 fallback security redline:
+    // - Active user (no ban, e.g. password changed on Emby) MUST be rejected
+    // - Manually banned user MUST be rejected
+    // - ONLY `expired_grace_exhausted` active ban is permitted
+    eco.ensure_user_account("u-active", "activeuser").await.unwrap();
+    eco.set_portal_password("u-active", "CachedPass!1").await.unwrap();
+    assert!(
+        eco.verify_portal_fallback_login("activeuser", "CachedPass!1")
+            .await
+            .unwrap()
+            .is_none(),
+        "active user with changed Emby password MUST NOT authenticate via cached PBKDF2 fallback"
+    );
+
+    eco.ensure_user_account("u-manban", "banneduser").await.unwrap();
+    eco.set_portal_password("u-manban", "CachedPass!2").await.unwrap();
+    sqlx::query(
+        "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at) VALUES ('u-manban', 'banneduser', 'admin_manual', 1, 'manual ban', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        eco.verify_portal_fallback_login("banneduser", "CachedPass!2")
+            .await
+            .unwrap()
+            .is_none(),
+        "manually banned user MUST NOT authenticate via cached PBKDF2 fallback"
+    );
+
+    eco.ensure_user_account("u-graceban", "graceonly").await.unwrap();
+    eco.set_portal_password("u-graceban", "CachedPass!3").await.unwrap();
+    sqlx::query(
+        "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at) VALUES ('u-graceban', 'graceonly', ?, 1, 'grace exhausted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(BAN_REASON_EXPIRED_GRACE)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let ok_fallback = eco
+        .verify_portal_fallback_login("graceonly", "CachedPass!3")
+        .await
+        .unwrap()
+        .expect("expired_grace_exhausted user MUST be allowed PBKDF2 fallback login");
+    assert_eq!(ok_fallback.emby_user_id, "u-graceban");
+    assert!(ok_fallback.via_fallback);
+    assert!(ok_fallback.is_grace_banned);
+
+    // 2. Checkin: default [5, 10] random base & distinct duplicate-checkin CheckinError::AlreadyCheckedIn
+    let first = eco
+        .daily_checkin_strict("u-active", "activeuser")
+        .await
+        .unwrap();
+    assert!((5..=10).contains(&first.base_reward));
+    let dup = eco.daily_checkin_strict("u-active", "activeuser").await;
+    assert!(matches!(
+        dup,
+        Err(crate::economy::CheckinError::AlreadyCheckedIn(ref r)) if r.already_checked_in
+    ));
+
+    // 3. Default shop items include `ip_boost_perm` and `unban_pack`
+    assert_eq!(eco.seed_default_shop_items().await.unwrap(), 6);
+    let shop = eco.list_shop_items(true).await.unwrap();
+    assert!(shop.iter().any(|i| i.item_type == "ip_boost_perm"));
+    assert!(shop.iter().any(|i| i.item_type == "unban_pack"));
+
+    // 4. Personal invite emits `/invite/{rawToken}` & `/my/invites` computes real rebate totals + invitee info
+    eco.admin_airdrop(&["u-active".into()], 1000, "seed", "admin")
+        .await
+        .unwrap();
+    let inv = eco
+        .create_personal_invite("u-active", "activeuser")
+        .await
+        .unwrap();
+    assert!(
+        inv.invite_path.starts_with("/invite/"),
+        "expected /invite/{{rawToken}}, got {}",
+        inv.invite_path
+    );
+    assert!(!inv.invite_path.starts_with("/register/"));
+    assert_eq!(inv.invite_path, format!("/invite/{}", inv.token));
+
+    // Register invitee using the raw token and simulate invitee first cash payment -> rebate credited!
+    let monitor = EmbyMonitorService::new(store.clone());
+    let invitee = monitor
+        .register_with_invite(&inv.token, "friend1")
+        .await
+        .unwrap();
+    let settled = eco
+        .on_order_fulfilled("ORD_FIRST_1", &invitee.emby_user_id, "friend1", 2000)
+        .await
+        .unwrap();
+    assert!(settled.invite_rebate_granules > 0);
+
+    let (summaries, total_rebate) = eco.list_user_invites("u-active").await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].invitee_emby_user_id, invitee.emby_user_id);
+    assert_eq!(summaries[0].invitee_emby_user_name, "friend1");
+    assert_eq!(summaries[0].rebate_granules, settled.invite_rebate_granules);
+    assert!(summaries[0].rebate_paid);
+    assert_eq!(total_rebate, settled.invite_rebate_granules);
+
+    // 5. GraceWorker live AtomicBool & stats
+    let gw = GraceWorker::new(eco, Duration::from_secs(3600));
+    assert!(!gw.is_running());
+    gw.set_running(true);
+    assert!(gw.is_running());
+    assert!(gw.status().running);
+    assert!(gw.running_flag().load(Ordering::Relaxed));
+    gw.set_running(false);
+    assert!(!gw.is_running());
+}
+
+#[tokio::test]
+async fn wave11_payment_guards_reserved_names_close_wipe_revoke_status_seed_and_reconciler() {
+    let (mock_url, _) = spawn_http_mock(Arc::new(|req| {
+        if req.method == "GET" && (req.path == "/Users" || req.path == "/emby/Users") {
+            return (
+                200,
+                json!([{ "Id": "emby-existing-1", "Name": "TakenOnEmby", "Policy": { "IsDisabled": false } }])
+                    .to_string(),
+                vec![],
+            );
+        }
+        if req.path.contains("/api/refund/") {
+            return (200, json!({ "status": "error", "message": "gateway rejected" }).to_string(), vec![]);
+        }
+        (200, "{}".into(), vec![])
+    }))
+    .await;
+
+    let db = Database::open_in_memory().await.unwrap();
+    let store = db.store();
+
+    // 1. Default PaymentConfig has enabled=false & refund_enabled=false -> MUST reject order creation
+    let pay_disabled = PaymentService::new(store.clone());
+    assert_eq!(pay_disabled.seed_default_products().await.unwrap(), 5);
+    let seeded = pay_disabled.list_products(true).await.unwrap();
+    assert!(seeded.iter().any(|p| p.product_type == "plan_renew"));
+    assert!(seeded.iter().any(|p| p.product_type == "permanent"));
+    assert!(seeded.iter().any(|p| p.product_type == "plan_new"));
+    assert!(!seeded.iter().any(|p| p.product_type == "renew"));
+
+    let disabled_err = pay_disabled
+        .create_order(&CreateOrderRequest {
+            product_id: "prod_month".into(),
+            emby_user_id: "u-1".into(),
+            emby_user_name: "alice".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(disabled_err.is_err(), "payment.enabled=false MUST reject order creation");
+
+    // 2. Enable payment (with refund_enabled=false) + Emby client for duplicate username check
+    let mut pcfg = PaymentConfig {
+        enabled: true,
+        refund_enabled: false,
+        provider: "xorpay".into(),
+        xorpay: PaymentXorPayConfig {
+            aid: "aid1".into(),
+            app_secret: "sec1".into(),
+            api_base: mock_url.clone(),
+            notify_base_url: "https://shop.example.com".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let emby_cfg = EmbyConfig {
+        url: mock_url.clone(),
+        api_key: "key1".into(),
+        ..Default::default()
+    };
+    let pay = PaymentService::with_config(
+        store.clone(),
+        pcfg.clone(),
+        Some(emby_cfg.clone()),
+        "https://shop.example.com",
+        b"secret-key-w11",
+    )
+    .unwrap();
+
+    // 3. `plan_new` rejects reserved usernames (`admin`, `root`, `system`, `administrator`, `emby`)
+    for reserved in ["admin", "Admin", "ROOT", "system", "administrator", "emby"] {
+        let res = pay
+            .create_order_full(&CreateOrderFullRequest {
+                product_id: "prod_new_month".into(),
+                emby_user_name: reserved.into(),
+                password: "Password123".into(),
+                client_ip: "198.51.100.1".into(),
+                provider: "xorpay".into(),
+                pay_type: "alipay".into(),
+                call_gateway: false,
+                ..Default::default()
+            })
+            .await;
+        assert!(res.is_err(), "reserved username '{reserved}' MUST be rejected on plan_new");
+    }
+
+    // 4. `plan_new` checks Emby for duplicate existing username BEFORE creating order
+    let dup_emby = pay
+        .create_order_full(&CreateOrderFullRequest {
+            product_id: "prod_new_month".into(),
+            emby_user_name: "takenonemby".into(),
+            password: "Password123".into(),
+            client_ip: "198.51.100.2".into(),
+            provider: "xorpay".into(),
+            pay_type: "alipay".into(),
+            call_gateway: false,
+            ..Default::default()
+        })
+        .await;
+    assert!(dup_emby.is_err(), "existing Emby username MUST be rejected before creating order");
+
+    // 5. Explicit close wipes `provisioning_payload_enc` immediately & sets status "closed" (NOT "expired")
+    let valid_new = pay
+        .create_order_full(&CreateOrderFullRequest {
+            product_id: "prod_new_month".into(),
+            emby_user_name: "freshuser99".into(),
+            password: "Password123".into(),
+            client_ip: "198.51.100.3".into(),
+            provider: "xorpay".into(),
+            pay_type: "alipay".into(),
+            call_gateway: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (enc_before,): (String,) =
+        sqlx::query_as("SELECT provisioning_payload_enc FROM payment_orders WHERE order_id = ?")
+            .bind(&valid_new.summary.order_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(!enc_before.is_empty());
+
+    assert!(pay
+        .close_order_with_reason(&valid_new.summary.order_id, "admin", "manual close")
+        .await
+        .unwrap());
+    let closed_ord = pay
+        .get_order(&valid_new.summary.order_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed_ord.pay_status, "closed");
+    let (enc_after,): (String,) =
+        sqlx::query_as("SELECT provisioning_payload_enc FROM payment_orders WHERE order_id = ?")
+            .bind(&valid_new.summary.order_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(
+        enc_after.is_empty(),
+        "close_order MUST immediately clear provisioning_payload_enc"
+    );
+
+    // 6. Refund disabled (`refund_enabled=false`) rejects refund; enabling it + gateway failure
+    //    MUST NOT fall back to silent local fake refund!
+    let renew_ord = pay
+        .create_order(&CreateOrderRequest {
+            product_id: "prod_month".into(),
+            emby_user_id: "u-r1".into(),
+            emby_user_name: "r1".into(),
+            provider: "xorpay".into(),
+            pay_type: "alipay".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    pay.mark_order_paid(&renew_ord.order_id, "aoid_fail_ref")
+        .await
+        .unwrap();
+    pay.grant_order(&renew_ord.order_id).await.unwrap();
+
+    assert!(
+        pay.refund_order(&renew_ord.order_id, "no refund allowed", "admin")
+            .await
+            .is_err(),
+        "refund_enabled=false MUST reject refund"
+    );
+
+    pcfg.refund_enabled = true;
+    pay.configure(pcfg, Some(emby_cfg), "https://shop.example.com", b"secret-key-w11")
+        .unwrap();
+
+    // Skipping gateway (`call_gateway=false`) MUST be rejected
+    assert!(
+        pay.refund_order_full(&RefundOrderRequest {
+            order_id: renew_ord.order_id.clone(),
+            call_gateway: false,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    // Gateway error MUST return explicit error and leave order `paid` (NO fake local refund!)
+    assert!(
+        pay.refund_order(&renew_ord.order_id, "gateway fails", "admin")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        pay.get_order(&renew_ord.order_id).await.unwrap().unwrap().pay_status,
+        "paid"
+    );
+
+    // 7. PaymentReconciler live running state handle
+    let rec = PaymentReconciler::new(pay);
+    assert!(!rec.is_running());
+    rec.set_running(true);
+    assert!(rec.is_running());
+    assert!(rec.status().running);
+    rec.set_running(false);
+    assert!(!rec.is_running());
+}
+
+#[tokio::test]
+async fn wave11_embymonitor_threshold_progress_preservation_title_and_oldest_kick() {
+    let db = Database::open_in_memory().await.unwrap();
+    let store = db.store();
+    let monitor = EmbyMonitorService::new(store.clone());
+
+    // 1. Live running flag
+    assert!(!monitor.is_running());
+    monitor.set_running(true);
+    assert!(monitor.is_running());
+    assert!(monitor.status().running);
+
+    // 2. Episode display title must NOT double-prefix series name
+    assert_eq!(
+        crate::embymonitor::format_episode_display_title("Severance", "Severance S01E01", 1, 1),
+        "Severance S01E01"
+    );
+    assert_eq!(
+        crate::embymonitor::format_episode_display_title("Severance", "Severance - Pilot", 0, 0),
+        "Severance - Pilot"
+    );
+    assert_eq!(
+        crate::embymonitor::format_episode_display_title("Severance", "Pilot", 1, 1),
+        "Severance S01E01"
+    );
+
+    // 3. Multi-IP threshold off-by-one: threshold=2 triggers at 2 concurrent IPs (NOT > 2)
+    let mcfg = EmbyMonitorConfig {
+        enabled: true,
+        max_concurrent_ips: 2,
+        action: "audit".into(),
+        concurrent_stream: ConcurrentStreamControlConfig {
+            enabled: true,
+            max_streams: 1,
+            risk_action: "stop_session".into(),
+            cooldown_seconds: 60,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    monitor.update_monitor_config(mcfg.clone());
+
+    let raw1 = crate::emby_client::EmbyRawSession {
+        id: "old-sess".into(),
+        user_id: "u-m1".into(),
+        user_name: "alice".into(),
+        client: "Infuse".into(),
+        device_name: "Apple TV".into(),
+        remote_end_point: "203.0.113.10:50000".into(),
+        now_playing_item_id: "ep-1".into(),
+        now_playing_item_name: "Severance S01E01".into(),
+        now_playing_series_name: "Severance".into(),
+        now_playing_season: 1,
+        now_playing_episode: 1,
+        position_ticks: 60_000_000_000,
+        runtime_ticks: 100_000_000_000,
+        has_now_playing: true,
+        play_method: "DirectPlay".into(),
+        ..Default::default()
+    };
+    let s1 = monitor
+        .process_polled_sessions(std::slice::from_ref(&raw1), &mcfg)
+        .await
+        .unwrap();
+    assert!(s1.alerts.is_empty(), "1 IP must NOT trigger threshold=2");
+    monitor.set_session_driver("old-sess", "115-main");
+
+    // Rich active session snapshot includes driver, progress, play_method, series_name, no double prefix
+    let snaps = monitor.active_session_snapshots();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].item_name, "Severance S01E01");
+    assert_eq!(snaps[0].series_name, "Severance");
+    assert_eq!(snaps[0].driver, "115-main");
+    assert_eq!(snaps[0].play_method, "DirectPlay");
+    assert!((snaps[0].progress - 60.0).abs() < 0.01);
+
+    // Ensure second session starts slightly later so old-sess is strictly older
+    let raw2 = crate::emby_client::EmbyRawSession {
+        id: "new-sess".into(),
+        user_id: "u-m1".into(),
+        user_name: "alice".into(),
+        client: "VidHub".into(),
+        device_name: "iPhone".into(),
+        remote_end_point: "198.51.100.20:50001".into(),
+        now_playing_item_id: "ep-2".into(),
+        now_playing_item_name: "Severance S01E02".into(),
+        now_playing_series_name: "Severance".into(),
+        now_playing_season: 1,
+        now_playing_episode: 2,
+        position_ticks: 25_000_000_000,
+        runtime_ticks: 100_000_000_000,
+        has_now_playing: true,
+        play_method: "DirectStream".into(),
+        ..Default::default()
+    };
+    // Record raw2 directly with a newer started_at so both concurrent_stream AND multi_ip evaluate!
+    let mut active2 = ActivePlaybackSession {
+        session_id: raw2.id.clone(),
+        user_id: raw2.user_id.clone(),
+        user_name: raw2.user_name.clone(),
+        item_id: raw2.now_playing_item_id.clone(),
+        item_name: raw2.now_playing_item_name.clone(),
+        series_name: raw2.now_playing_series_name.clone(),
+        client_ip: "198.51.100.20".into(),
+        device_name: raw2.device_name.clone(),
+        client_name: raw2.client.clone(),
+        play_method: raw2.play_method.clone(),
+        progress: 25.0,
+        started_at: (Utc::now() + ChronoDuration::seconds(10)).to_rfc3339(),
+        ..Default::default()
+    };
+    active2.last_seen_at = active2.started_at.clone();
+    let all_alerts = monitor.record_playback_all(active2, 2).await.unwrap();
+    assert!(
+        all_alerts.iter().any(|a| a.risk_type == "concurrent_stream"),
+        "concurrent_stream must fire"
+    );
+    assert!(
+        all_alerts.iter().any(|a| a.risk_type == "concurrent_ip_exceeded"),
+        "multi_ip must ALSO fire (no premature short-circuit) and trigger at 2 >= 2!"
+    );
+
+    // Oldest session (`old-sess`) must have been kicked FIRST (removed from active sessions),
+    // AND its ended DB row MUST preserve `last_progress_percent == 60.0` (NOT 0.0)!
+    assert!(
+        !monitor.active_session_ids().contains(&"old-sess".to_owned()),
+        "oldest session must be kicked first"
+    );
+    assert!(
+        monitor.active_session_ids().contains(&"new-sess".to_owned()),
+        "newer session remains active after oldest is kicked"
+    );
+    let persisted = monitor.list_playback_sessions(10).await.unwrap();
+    let ended_old = persisted.iter().find(|r| r.session_id == "old-sess").unwrap();
+    assert!(ended_old.ended_at.is_some());
+    assert!(
+        (ended_old.last_progress_percent - 60.0).abs() < 0.01,
+        "session close MUST preserve last_progress_percent (got {})",
+        ended_old.last_progress_percent
+    );
+}
+
+#[tokio::test]
+async fn wave11_notification_canonical_event_mapping_and_test_dispatch() {
+    let (mock_url, calls) = spawn_http_mock(Arc::new(|_| {
+        (200, json!({ "ok": true }).to_string(), vec![])
+    }))
+    .await;
+
+    // Default GoNotificationConfig contains Go's canonical event list
+    let default_cfg = GoNotificationConfig::default();
+    for ev in [
+        "media_arrival",
+        "115",
+        "115open",
+        "pt",
+        "subscription",
+        "emby",
+        "system",
+        "upload",
+        "organizer",
+        "strm",
+        "payment",
+        "payment.grant_failed",
+        "playback.start",
+        "library.new",
+    ] {
+        assert!(
+            is_notification_event_enabled(&default_cfg, ev),
+            "event '{ev}' MUST NOT be dropped against default canonical GoNotificationConfig.events"
+        );
+    }
+
+    // Specific canonical subset filtering still works accurately
+    let org_only = GoNotificationConfig {
+        events: vec!["organizer".into()],
+        ..Default::default()
+    };
+    assert!(is_notification_event_enabled(&org_only, "media_arrival"));
+    assert!(!is_notification_event_enabled(&org_only, "115"));
+    assert!(!is_notification_event_enabled(&org_only, "pt"));
+
+    let sub_only = GoNotificationConfig {
+        events: vec!["resource_subscriber".into()],
+        ..Default::default()
+    };
+    assert!(is_notification_event_enabled(&sub_only, "pt"));
+    assert!(is_notification_event_enabled(&sub_only, "subscription"));
+    assert!(!is_notification_event_enabled(&sub_only, "media_arrival"));
+
+    // Test notification supports `content` / compat `body` + optional `image` and returns human-readable message
+    let req_compat: crate::notification::TestNotificationRequest = serde_json::from_value(json!({
+        "title": "兼容性测试",
+        "body": "使用 body 字段发送",
+        "image": "https://img.example.com/poster.jpg"
+    }))
+    .unwrap();
+    assert_eq!(req_compat.content, "使用 body 字段发送");
+    assert_eq!(req_compat.image, "https://img.example.com/poster.jpg");
+
+    let cfg = GoNotificationConfig {
+        enabled: true,
+        channel_type: "bark".into(),
+        barks: vec![BarkNotificationConfig {
+            name: "test-bark".into(),
+            enabled: true,
+            url: format!("{mock_url}/bark"),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let svc = NotificationService::new();
+    let res = svc.send_test_notification(&cfg, &req_compat).await.unwrap();
+    assert_eq!(res.sent, 1);
+    assert!(res.message.contains("测试通知已发送"));
+    let rec = calls.lock().unwrap();
+    assert!(rec[0].body.contains("https://img.example.com/poster.jpg"));
+}
+
+#[tokio::test]
+async fn wave11_filemanager_prefix_stripping_and_insecure_tls() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry = DriverRegistry::new();
+    let uploaded = Arc::new(Mutex::new(Vec::new()));
+    registry.register_with_tls(
+        "openlist_1",
+        Arc::new(MockBridgeDriver {
+            download_url: "http://127.0.0.1:1/unused".into(),
+            uploaded,
+        }),
+        true,
+    );
+    let fm = FileManagerService::new(registry, db.store());
+
+    assert_eq!(crate::filemanager::normalize_storage_id("storage:openlist_1"), "openlist_1");
+    assert_eq!(crate::filemanager::normalize_storage_id("plugin:openlist_1"), "openlist_1");
+    assert_eq!(crate::filemanager::normalize_storage_id("STORAGE:PLUGIN:openlist_1"), "openlist_1");
+
+    // Listing via `storage:` and `plugin:` prefixes resolves cleanly!
+    let list_storage = fm.list("storage:openlist_1", "/").await.unwrap();
+    let list_plugin = fm.list("plugin:openlist_1", "/").await.unwrap();
+    assert_eq!(list_storage.len(), 1);
+    assert_eq!(list_plugin.len(), 1);
+    assert!(fm.is_storage_insecure_tls("storage:openlist_1"));
+    assert!(fm.is_storage_insecure_tls("plugin:openlist_1"));
+    assert!(!fm.is_storage_insecure_tls("nonexistent"));
+}
+
+#[tokio::test]
+async fn wave11_mediasegments_emby_hot_reload_and_manual_recheck_preserves_rows_on_error() {
+    let upstream_fail = Arc::new(AtomicUsize::new(1));
+    let fail_flag = upstream_fail.clone();
+
+    let (mock_url, _) = spawn_http_mock(Arc::new(move |req| {
+        if req.path.starts_with("/Items") || req.path.starts_with("/emby/Items") {
+            return (
+                200,
+                json!({
+                    "Items": [{
+                        "Id": "ep-keep-1",
+                        "Type": "Episode",
+                        "Name": "E01",
+                        "SeriesId": "ser-1",
+                        "SeriesName": "Andor",
+                        "ParentIndexNumber": 1,
+                        "IndexNumber": 1,
+                        "ProviderIds": { "Imdb": "tt9253284", "Tmdb": "83867" }
+                    }]
+                })
+                .to_string(),
+                vec![],
+            );
+        }
+        if req.path.starts_with("/introdb/segments") {
+            if fail_flag.load(Ordering::SeqCst) > 0 {
+                return (500, r#"{"error":"upstream timeout"}"#.into(), vec![]);
+            }
+            return (
+                200,
+                json!({ "intro": { "start_sec": 20.0, "end_sec": 85.0, "confidence": 0.99 } })
+                    .to_string(),
+                vec![],
+            );
+        }
+        (404, String::new(), vec![])
+    }))
+    .await;
+
+    let db = Database::open_in_memory().await.unwrap();
+    let store = db.store();
+    let seg_cfg = MediaSegmentsConfig {
+        enabled: true,
+        introdb_enabled: true,
+        introdb_base_url: format!("{mock_url}/introdb"),
+        todb_enabled: false,
+        ..Default::default()
+    };
+    let svc = MediaSegmentsService::new(store.clone()).with_config(seg_cfg, None);
+    assert!(svc.emby_config().is_none());
+
+    // Hot-reload Emby config via `&self`
+    svc.update_emby_config(EmbyConfig {
+        url: mock_url.clone(),
+        api_key: "reloaded-key".into(),
+        ..Default::default()
+    });
+    assert_eq!(svc.emby_config().unwrap().api_key, "reloaded-key");
+
+    // Seed existing valid segment row
+    svc.save_manual_segment(&MediaSegmentRow {
+        id: 0,
+        item_id: "ep-keep-1".into(),
+        segment_type: "intro".into(),
+        series_id: "ser-1".into(),
+        series_key: "tmdb:83867".into(),
+        series_name: "Andor".into(),
+        episode_name: "E01".into(),
+        imdb_id: "tt9253284".into(),
+        tmdb_id: 83867,
+        season_number: 1,
+        episode_number: 1,
+        start_ms: 5_000,
+        end_ms: 65_000,
+        source: "introdb".into(),
+        confidence: 0.9,
+        status: "ok".into(),
+        anomaly_reason: String::new(),
+        checked_at: Utc::now().to_rfc3339(),
+        created_at: Utc::now().to_rfc3339(),
+        updated_at: Utc::now().to_rfc3339(),
+    })
+    .await
+    .unwrap();
+
+    let meta = SegmentItemMeta {
+        item_id: "ep-keep-1".into(),
+        imdb_id: "tt9253284".into(),
+        tmdb_id: 83867,
+        season_number: 1,
+        episode_number: 1,
+        ..Default::default()
+    };
+
+    // When upstream fails (500), manual_recheck returns Err AND preserves existing DB rows!
+    assert!(svc.manual_recheck(&meta).await.is_err());
+    let preserved = store.get_media_segments("ep-keep-1").await.unwrap();
+    assert_eq!(preserved.len(), 1);
+    assert_eq!((preserved[0].start_ms, preserved[0].end_ms), (5_000, 65_000));
+
+    // When upstream recovers (200), manual_recheck atomically replaces rows with fresh upstream data!
+    upstream_fail.store(0, Ordering::SeqCst);
+    svc.reset_circuit_persistent(SOURCE_INTRODB).await.unwrap();
+    let outcome = svc.manual_recheck(&meta).await.unwrap();
+    assert_eq!(outcome.saved_segments, 1);
+    let updated = store.get_media_segments("ep-keep-1").await.unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!((updated[0].start_ms, updated[0].end_ms), (20_000, 85_000));
+}
+
+#[tokio::test]
+async fn wave11_hexpool_ws_connected_and_emby_client_jellyfin_primary_image_tag() {
+    // 1. HexPoolService::ws_connected() toggles live on tunnel connect / disconnect
+    let db = Database::open_in_memory().await.unwrap();
+    let hp = HexPoolService::new(db.store(), Pool115::new(AccountBudgetRegistry::new()));
+    assert!(!hp.ws_connected());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let hp_obs = hp.clone();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // Wait briefly for client to set ws_connected = true
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(hp_obs.ws_connected(), "ws_connected() must be true while tunnel is connected");
+        // Verify ping/pong responsiveness alongside a spawned challenge_req
+        let chal = serde_json::to_string(&WsMessage {
+            msg_type: WS_TYPE_CHALLENGE_REQ.into(),
+            request_id: "req-async-1".into(),
+            sha1: "C".repeat(40),
+            sign_check: "0-511".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ping = serde_json::to_string(&WsMessage {
+            msg_type: WS_TYPE_PING.into(),
+            ts: 999,
+            ..Default::default()
+        })
+        .unwrap();
+        ws.send(WsFrame::Text(chal.into())).await.unwrap();
+        ws.send(WsFrame::Text(ping.into())).await.unwrap();
+        let mut saw_pong = false;
+        let mut saw_chal = false;
+        for _ in 0..2 {
+            let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let msg: WsMessage = serde_json::from_str(&txt).unwrap();
+            if msg.msg_type == WS_TYPE_PONG {
+                saw_pong = true;
+            } else if msg.msg_type == WS_TYPE_CHALLENGE_RESP {
+                saw_chal = true;
+            }
+        }
+        assert!(saw_pong && saw_chal);
+        let _ = ws.close(None).await;
+    });
+
+    let tunnel = HexPoolTunnelClient::new(hp.clone(), &format!("http://{ws_addr}"), "tok-1")
+        .unwrap()
+        .with_timings(
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        );
+    let (_tx, mut rx) = watch::channel(false);
+    let _ = tunnel.run_once(&mut rx).await;
+    server_task.await.unwrap();
+    assert!(!hp.ws_connected(), "ws_connected() must reset to false after disconnect");
+
+    // 2. EmbyHttpClient Jellyfin-compatible path joining, X-Emby-Token header, PrimaryImageTag
+    assert_eq!(
+        crate::emby_client::join_emby_endpoint("http://jellyfin:8096", "/Users"),
+        "http://jellyfin:8096/Users"
+    );
+    assert_eq!(
+        crate::emby_client::join_emby_endpoint("http://emby:8096/emby", "/Users"),
+        "http://emby:8096/emby/Users"
+    );
+    assert_eq!(
+        crate::emby_client::join_emby_endpoint("http://emby:8096/emby", "/emby/Users"),
+        "http://emby:8096/emby/Users"
+    );
+
+    let (jf_url, jf_calls) = spawn_http_mock(Arc::new(|req| {
+        assert!(
+            !req.path.contains("api_key="),
+            "API key must be passed via X-Emby-Token header, NOT ?api_key= query string"
+        );
+        assert_eq!(
+            req.headers.get("x-emby-token").map(String::as_str),
+            Some("jf-secret-token")
+        );
+        if req.path == "/Users" {
+            return (
+                200,
+                json!([{
+                    "Id": "u-jf-1",
+                    "Name": "jellyuser",
+                    "PrimaryImageTag": "tag_abc_123",
+                    "Policy": { "IsDisabled": false }
+                }])
+                .to_string(),
+                vec![],
+            );
+        }
+        (404, String::new(), vec![])
+    }))
+    .await;
+
+    let jf_client = crate::emby_client::EmbyHttpClient::new(&jf_url, "jf-secret-token");
+    let users = jf_client.list_users().await.unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].primary_image_tag, "tag_abc_123");
+    assert_eq!(jf_calls.lock().unwrap()[0].path, "/Users");
 }

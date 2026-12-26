@@ -68,6 +68,22 @@ pub struct DownloadInfo {
     pub headers: HashMap<String, String>,
 }
 
+impl DownloadInfo {
+    /// Report whether `headers` carries non-`User-Agent` upstream headers (such as
+    /// `Authorization`, `Cookie`, or `Referer`) that cannot be forwarded through an HTTP 302
+    /// redirect and therefore require reverse-proxying.
+    pub fn requires_proxy_headers(&self) -> bool {
+        headers_require_proxy(&self.headers)
+    }
+
+    /// Report whether proxying is required for a given client `User-Agent` — true when
+    /// [`Self::requires_proxy_headers`] is true OR when `headers` specifies a pinned
+    /// `User-Agent` that differs from `client_ua`.
+    pub fn requires_proxy_for_client_ua(&self, client_ua: &str) -> bool {
+        headers_require_proxy_for_ua(&self.headers, client_ua)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpaceInfo {
     pub total_bytes: u64,
@@ -107,6 +123,38 @@ pub struct StreamResolution {
     pub trace: String,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+}
+
+impl StreamResolution {
+    /// Report whether `headers` carries non-`User-Agent` upstream headers (such as
+    /// `Authorization`, `Cookie`, or `Referer`) that require reverse-proxying instead of 302.
+    pub fn requires_proxy_headers(&self) -> bool {
+        headers_require_proxy(&self.headers)
+    }
+
+    /// Report whether proxying is required for a given client `User-Agent`.
+    pub fn requires_proxy_for_client_ua(&self, client_ua: &str) -> bool {
+        headers_require_proxy_for_ua(&self.headers, client_ua)
+    }
+}
+
+fn headers_require_proxy(headers: &HashMap<String, String>) -> bool {
+    headers.iter().any(|(k, v)| {
+        let key = k.trim();
+        !key.is_empty() && !v.trim().is_empty() && !key.eq_ignore_ascii_case("user-agent")
+    })
+}
+
+fn headers_require_proxy_for_ua(headers: &HashMap<String, String>, client_ua: &str) -> bool {
+    if headers_require_proxy(headers) {
+        return true;
+    }
+    let client = client_ua.trim();
+    headers.iter().any(|(k, v)| {
+        k.trim().eq_ignore_ascii_case("user-agent")
+            && !v.trim().is_empty()
+            && v.trim() != client
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -261,4 +309,41 @@ pub trait StorageDriver: Send + Sync {
 
     async fn list_changes(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>>;
     async fn space_info(&self) -> Result<SpaceInfo>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_header_detection_distinguishes_auth_and_pinned_ua() {
+        let mut dl = DownloadInfo {
+            url: "https://cdn.example.com/file.mkv".into(),
+            file_name: "file.mkv".into(),
+            file_size: 1024,
+            pick_code: "pc1".into(),
+            headers: HashMap::new(),
+        };
+        assert!(!dl.requires_proxy_headers());
+        assert!(!dl.requires_proxy_for_client_ua("Infuse/8.0"));
+
+        // Matching User-Agent alone does not force proxy mode.
+        dl.headers.insert("User-Agent".into(), "Infuse/8.0".into());
+        assert!(!dl.requires_proxy_headers());
+        assert!(!dl.requires_proxy_for_client_ua("Infuse/8.0"));
+        assert!(dl.requires_proxy_for_client_ua("VLC/3.0"));
+
+        // Auth/Cookie/Referer headers always require proxy mode.
+        dl.headers
+            .insert("Authorization".into(), "Basic abc".into());
+        assert!(dl.requires_proxy_headers());
+        assert!(dl.requires_proxy_for_client_ua("Infuse/8.0"));
+
+        let sr = StreamResolution {
+            headers: dl.headers.clone(),
+            ..Default::default()
+        };
+        assert!(sr.requires_proxy_headers());
+        assert!(sr.requires_proxy_for_client_ua("Infuse/8.0"));
+    }
 }

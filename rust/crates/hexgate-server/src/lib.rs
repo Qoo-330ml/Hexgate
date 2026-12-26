@@ -244,7 +244,12 @@ where
     let _ = state.shutdown_tx.send(true);
     shutdown_trigger.abort();
     state.services.playbackstate.cancel_all_detail_preheats();
-    scheduler_handle.abort();
+    if tokio::time::timeout(Duration::from_secs(10), scheduler_handle.shutdown())
+        .await
+        .is_err()
+    {
+        warn!("background scheduler did not converge within 10s during graceful shutdown");
+    }
 
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         for task in aux_tasks {
@@ -420,6 +425,7 @@ mod tests {
         let utoken = ujson["token"].as_str().unwrap().to_owned();
 
         let checkin = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -433,7 +439,25 @@ mod tests {
         assert_eq!(checkin.status(), StatusCode::OK);
         let cbytes = axum::body::to_bytes(checkin.into_body(), 65536).await.unwrap();
         let cjson: serde_json::Value = serde_json::from_slice(&cbytes).unwrap();
-        assert_eq!(cjson["reward_granules"], 10);
+        let reward = cjson["reward_granules"].as_i64().unwrap();
+        assert!(
+            (5..=10).contains(&reward),
+            "default daily checkin reward should be within Go's [5, 10] range, got {reward}"
+        );
+
+        // Second check-in on the same day must be rejected with 409 Conflict (Wave 11 parity)
+        let dup_checkin = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/my/checkin")
+                    .header(header::AUTHORIZATION, format!("Bearer {utoken}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_checkin.status(), StatusCode::CONFLICT);
     }
 
     async fn send_json(
@@ -881,6 +905,15 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        // With payment.enabled=false (default), public products returns empty list & pay_enabled=false
+        let (st, disabled_prods) =
+            send_json(&app, "GET", "/api/public/pay/products", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(disabled_prods["pay_enabled"], false);
+        assert!(disabled_prods["data"].as_array().unwrap().is_empty());
+
+        // Enable payment -> public catalog exposes seeded products
+        state.config.write().payment.enabled = true;
         let (st, pay_prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
         assert_eq!(st, StatusCode::OK);
         let prod_id = pay_prods["data"].as_array().unwrap()[0]["id"]
@@ -1446,6 +1479,23 @@ mod tests {
             .ensure_user_account("u-pay-form", "FormUser")
             .await
             .unwrap();
+        // Order creation must fail closed while payment.enabled == false (Wave 11 parity)
+        assert!(state
+            .services
+            .payment
+            .create_order(&hexgate_services::CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-pay-form".into(),
+                emby_user_name: "FormUser".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+
+        state.config.write().payment.enabled = true;
+        state.sync_runtime_from_config().unwrap();
         let order = state
             .services
             .payment
@@ -1583,7 +1633,7 @@ mod tests {
             let mut cfg = state.config.write();
             cfg.server.media_dir = media_dir.to_string_lossy().into_owned();
             cfg.system.webhook_api_key = "hook-secret-w4".into();
-            cfg.emby_monitor.max_concurrent_ips = 1;
+            cfg.emby_monitor.max_concurrent_ips = 2;
         }
         state.sync_runtime_from_config().unwrap();
 
@@ -1865,7 +1915,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(job.status, "done");
+        assert_eq!(job.status, "succeeded");
     }
 
     // =========================================================================
@@ -2080,7 +2130,8 @@ mod tests {
         );
         assert_eq!(ok_resp.headers().get(header::VARY).unwrap(), "User-Agent");
 
-        // 5. Valid HMAC signature for EXPIRED user is blocked with 403
+        // 5. Valid HMAC signature for EXPIRED user serves embedded expired_notice.mp4 by default
+        //    (supporting HTTP Range 206 for Apple TV/iOS/Infuse), and returns 403 when disabled.
         let signed_exp = crate::auth::sign_playback_url(
             &state.strm_sign_secret_bytes(),
             "/strm/api/302?storage=alist&path=%2FMovies%2FDune.mkv",
@@ -2089,10 +2140,36 @@ mod tests {
         );
         let exp_resp = playback_app
             .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&signed_exp)
+                    .header(header::RANGE, "bytes=0-15")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(exp_resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(exp_resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+
+        // Explicitly disabling expired_notice_enabled restores 403 Forbidden
+        state.config.write().emby.extra.insert(
+            "expired_notice_enabled".into(),
+            serde_yaml_ng::Value::Bool(false),
+        );
+        let exp_disabled = playback_app
+            .clone()
             .oneshot(Request::builder().uri(&signed_exp).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(exp_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(exp_disabled.status(), StatusCode::FORBIDDEN);
+        state
+            .config
+            .write()
+            .emby
+            .extra
+            .remove("expired_notice_enabled");
 
         // 6. Valid Emby api_key for BANNED user is blocked with 403; active user succeeds with 200 on /api/v1/resolve
         let ban_resp = playback_app
@@ -2863,9 +2940,31 @@ mod tests {
             .await
             .unwrap();
 
-        let app = build_playback_router(state);
+        let app = build_playback_router(state.clone());
 
-        // 1. Expired user requesting Emby /Videos/item-cloud/stream.mkv -> 403 Forbidden
+        // 1a. Expired user with default expired_notice_enabled=true receives embedded MP4 notice
+        let resp_notice = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Videos/item-cloud/stream.mkv?api_key=emby-key&UserId=u-old")
+                    .header(header::RANGE, "bytes=0-63")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_notice.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_notice.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
+
+        // 1b. With expired_notice_enabled=false, expired user receives 403 Forbidden
+        state.config.write().emby.extra.insert(
+            "expired_notice_enabled".into(),
+            serde_yaml_ng::Value::Bool(false),
+        );
         let resp_exp = app
             .clone()
             .oneshot(

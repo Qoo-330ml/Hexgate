@@ -570,6 +570,29 @@ fn io_err(e: io::Error) -> HexError {
     HexError::Other(e.to_string())
 }
 
+/// Strip leading `storage:` and `plugin:` prefixes cleanly (case-insensitive) when resolving
+/// storage/driver identifiers from frontend storage pool routes.
+pub fn normalize_storage_id(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(s, "storage:") {
+            s = rest.trim();
+        } else if let Some(rest) = strip_prefix_ignore_ascii_case(s, "plugin:") {
+            s = rest.trim();
+        } else {
+            return s;
+        }
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 // =============================================================================
 // Unified FileManagerService
 // =============================================================================
@@ -581,6 +604,7 @@ pub struct FileManagerService {
     pool115: Arc<RwLock<Option<Pool115>>>,
     local: LocalFileManager,
     http: reqwest::Client,
+    http_insecure: reqwest::Client,
     list_cache: Arc<DashMap<String, (Vec<VfsFile>, Instant)>>,
 }
 
@@ -590,12 +614,18 @@ impl FileManagerService {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
+        let http_insecure = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap_or_default();
         Self {
             drivers,
             store,
             pool115: Arc::new(RwLock::new(None)),
             local: LocalFileManager::default(),
             http,
+            http_insecure,
             list_cache: Arc::new(DashMap::new()),
         }
     }
@@ -620,8 +650,30 @@ impl FileManagerService {
         &self.local
     }
 
-    /// Resolve a storage driver by name, supporting registered drivers AND multi-115 accounts
-    /// (`"115:<account>"` or `"<account>"` from `Pool115`).
+    /// Returns whether the target storage/driver is configured with `insecure_tls = true`
+    /// in `DriverRegistry` (stripping leading `storage:`/`plugin:` prefixes).
+    pub fn is_storage_insecure_tls(&self, storage: &str) -> bool {
+        let trimmed = storage.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.drivers.driver_insecure_tls(trimmed) {
+            return true;
+        }
+        let clean = normalize_storage_id(trimmed);
+        clean != trimmed && self.drivers.driver_insecure_tls(clean)
+    }
+
+    fn http_client_for_storage(&self, storage: &str) -> &reqwest::Client {
+        if self.is_storage_insecure_tls(storage) {
+            &self.http_insecure
+        } else {
+            &self.http
+        }
+    }
+
+    /// Resolve a storage driver by name, cleanly stripping leading `storage:` / `plugin:` prefixes
+    /// and supporting registered drivers AND multi-115 accounts (`"115:<account>"` or `"<account>"`).
     fn resolve_driver(&self, storage_name: &str) -> Result<Arc<dyn StorageDriver>> {
         let trimmed = storage_name.trim();
         if trimmed.is_empty() {
@@ -645,10 +697,38 @@ impl FileManagerService {
             return Ok(d);
         }
 
-        let pool_name = trimmed
-            .strip_prefix("115:")
-            .or_else(|| trimmed.strip_prefix("p115:"))
-            .unwrap_or(trimmed);
+        let clean = normalize_storage_id(trimmed);
+        if clean.is_empty() {
+            if let Some(d) = self.drivers.default_115() {
+                return Ok(d);
+            }
+            if let Some(drv) = self
+                .pool115
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(Pool115::primary_driver))
+            {
+                return Ok(drv);
+            }
+            return Err(HexError::NotFound(
+                "no default storage driver configured".into(),
+            ));
+        }
+        if clean != trimmed
+            && let Some(d) = self.drivers.get(clean)
+        {
+            return Ok(d);
+        }
+
+        let pool_name = strip_prefix_ignore_ascii_case(clean, "115:")
+            .or_else(|| strip_prefix_ignore_ascii_case(clean, "p115:"))
+            .unwrap_or(clean)
+            .trim();
+        if pool_name != clean
+            && let Some(d) = self.drivers.get(pool_name)
+        {
+            return Ok(d);
+        }
         if let Some(drv) = self
             .pool115
             .read()
@@ -657,14 +737,18 @@ impl FileManagerService {
         {
             return Ok(drv);
         }
-        if trimmed.eq_ignore_ascii_case("115")
-            && let Some(drv) = self
+        if clean.eq_ignore_ascii_case("115") {
+            if let Some(d) = self.drivers.default_115() {
+                return Ok(d);
+            }
+            if let Some(drv) = self
                 .pool115
                 .read()
                 .ok()
                 .and_then(|g| g.as_ref().and_then(Pool115::primary_driver))
-        {
-            return Ok(drv);
+            {
+                return Ok(drv);
+            }
         }
 
         Err(HexError::NotFound(format!(
@@ -679,11 +763,11 @@ impl FileManagerService {
             .ok()
             .and_then(|g| g.clone())
             .ok_or_else(|| HexError::Config("115 account pool not attached to FileManagerService".into()))?;
-        let trimmed = account_name.trim();
-        let clean = trimmed
-            .strip_prefix("115:")
-            .or_else(|| trimmed.strip_prefix("p115:"))
-            .unwrap_or(trimmed);
+        let stripped = normalize_storage_id(account_name);
+        let clean = strip_prefix_ignore_ascii_case(stripped, "115:")
+            .or_else(|| strip_prefix_ignore_ascii_case(stripped, "p115:"))
+            .unwrap_or(stripped)
+            .trim();
         if clean.is_empty() || clean.eq_ignore_ascii_case("115") {
             pool.primary_driver()
                 .ok_or_else(|| HexError::NotFound("no primary 115 driver available".into()))
@@ -713,7 +797,7 @@ impl FileManagerService {
     }
 
     fn cache_storage_prefix(storage: &str) -> String {
-        let s = storage.trim();
+        let s = normalize_storage_id(storage);
         if s.is_empty() {
             "default|".to_owned()
         } else {
@@ -1034,6 +1118,7 @@ impl FileManagerService {
                 let part_abs = dst_dir.join(format!(".{name}.hgpart-{}", Uuid::now_v7().simple()));
                 let bytes = self
                     .stream_download_to_file(
+                        src_storage,
                         &dl.url,
                         &dl.headers,
                         &part_abs,
@@ -1181,6 +1266,7 @@ impl FileManagerService {
 
                 let dl_res = self
                     .stream_download_to_file(
+                        src_storage,
                         &dl.url,
                         &dl.headers,
                         &stage_file,
@@ -1256,6 +1342,7 @@ impl FileManagerService {
     #[allow(clippy::too_many_arguments)]
     async fn stream_download_to_file<F>(
         &self,
+        storage: &str,
         url: &str,
         headers: &HashMap<String, String>,
         dest_file: &Path,
@@ -1267,7 +1354,7 @@ impl FileManagerService {
     where
         F: FnMut(TransferProgress),
     {
-        let mut req = self.http.get(url);
+        let mut req = self.http_client_for_storage(storage).get(url);
         for (k, v) in headers {
             req = req.header(k, v);
         }

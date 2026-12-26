@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -37,20 +38,100 @@ const USER_HANDLED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const MAX_MULTI_EPISODE_SPAN: i64 = 50;
 const SHADOW_SYNC_STATE_NAME: &str = "emby_shadow_episodes";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActivePlaybackSession {
     pub session_id: String,
     pub user_id: String,
     pub user_name: String,
     pub item_id: String,
     pub item_name: String,
+    #[serde(default)]
+    pub series_name: String,
+    #[serde(default, alias = "ip")]
     pub client_ip: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
     pub device_name: String,
+    #[serde(default, alias = "client")]
     pub client_name: String,
+    #[serde(default)]
+    pub play_method: String,
+    #[serde(default, alias = "progress_percent")]
+    pub progress: f64,
+    #[serde(default)]
+    pub position_ticks: i64,
+    #[serde(default)]
+    pub runtime_ticks: i64,
+    #[serde(default)]
     pub started_at: String,
+    #[serde(default)]
     pub last_seen_at: String,
     #[serde(skip)]
     pub last_seen_instant: Option<Instant>,
+}
+
+/// Rich active session snapshot serialized for `/api/emby/monitor/status` and Dashboard cards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActiveSessionSnapshot {
+    pub session_id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub item_id: String,
+    pub item_name: String,
+    pub series_name: String,
+    pub ip: String,
+    pub ip_type: String,
+    pub network: String,
+    pub location: String,
+    pub driver: String,
+    pub progress: f64,
+    pub position_ticks: i64,
+    pub runtime_ticks: i64,
+    pub device_name: String,
+    pub client: String,
+    pub play_method: String,
+    pub started_at: String,
+    pub last_seen_at: String,
+}
+
+impl From<&ActivePlaybackSession> for ActiveSessionSnapshot {
+    fn from(s: &ActivePlaybackSession) -> Self {
+        let ip = extract_ip(&s.client_ip);
+        let ip_type = if ip.contains(':') {
+            "IPv6"
+        } else if !ip.is_empty() {
+            "IPv4"
+        } else {
+            ""
+        }
+        .to_owned();
+        Self {
+            session_id: s.session_id.clone(),
+            user_id: s.user_id.clone(),
+            user_name: s.user_name.clone(),
+            item_id: s.item_id.clone(),
+            item_name: s.item_name.clone(),
+            series_name: s.series_name.clone(),
+            ip,
+            ip_type,
+            network: s.network.clone(),
+            location: s.location.clone(),
+            driver: s.driver.clone(),
+            progress: s.progress,
+            position_ticks: s.position_ticks,
+            runtime_ticks: s.runtime_ticks,
+            device_name: s.device_name.clone(),
+            client: s.client_name.clone(),
+            play_method: s.play_method.clone(),
+            started_at: s.started_at.clone(),
+            last_seen_at: s.last_seen_at.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,9 +211,11 @@ pub struct EmbyInviteRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorStatus {
+    pub running: bool,
     pub active_sessions: usize,
     pub active_users: usize,
     pub sessions: Vec<ActivePlaybackSession>,
+    pub snapshots: Vec<ActiveSessionSnapshot>,
 }
 
 /// Summary returned by a single `poll_sessions_once()` cycle.
@@ -164,6 +247,7 @@ pub struct EmbyMonitorService {
     handled_users: Arc<DashMap<String, Instant>>,
     handled_risks: Arc<DashMap<String, Instant>>,
     stop_verify_delay: Duration,
+    running: Arc<AtomicBool>,
 }
 
 impl EmbyMonitorService {
@@ -178,7 +262,61 @@ impl EmbyMonitorService {
             handled_users: Arc::new(DashMap::new()),
             handled_risks: Arc::new(DashMap::new()),
             stop_verify_delay: Duration::from_millis(500),
+            running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
+    }
+
+    pub fn running_flag(&self) -> Arc<AtomicBool> {
+        self.running.clone()
+    }
+
+    /// Associate a resolved storage/115 driver label with an active playback session.
+    pub fn set_session_driver(&self, session_id: &str, driver: &str) {
+        let sid = session_id.trim();
+        let drv = driver.trim();
+        if sid.is_empty() || drv.is_empty() {
+            return;
+        }
+        if let Some(mut entry) = self.sessions.get_mut(sid) {
+            entry.driver = drv.to_owned();
+        }
+    }
+
+    /// Associate a resolved storage/115 driver label with any active session matching `(user_id, item_id)`.
+    pub fn update_session_driver_for_item(&self, user_id: &str, item_id: &str, driver: &str) {
+        let uid = user_id.trim();
+        let iid = item_id.trim();
+        let drv = driver.trim();
+        if iid.is_empty() || drv.is_empty() {
+            return;
+        }
+        for mut entry in self.sessions.iter_mut() {
+            let sess = entry.value_mut();
+            if sess.item_id == iid && (uid.is_empty() || sess.user_id == uid) {
+                sess.driver = drv.to_owned();
+            }
+        }
+    }
+
+    /// Return rich active session snapshots sorted by `started_at` ascending (matching Go `Monitor.Status`).
+    pub fn active_session_snapshots(&self) -> Vec<ActiveSessionSnapshot> {
+        self.gc_stale_sessions();
+        let mut sessions: Vec<ActivePlaybackSession> =
+            self.sessions.iter().map(|e| e.value().clone()).collect();
+        sessions.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        sessions.iter().map(ActiveSessionSnapshot::from).collect()
     }
 
     pub fn with_monitor_config(self, cfg: EmbyMonitorConfig) -> Self {
@@ -408,22 +546,58 @@ impl EmbyMonitorService {
 
     /// Record or heartbeat a playback session using Stage 1B `start_or_update_playback_session`
     /// (zero duplicate INSERTs across polls) and 5-dimension `record_playback_stat`.
-    /// Evaluates IPv6 `/64`-grouped multi-IP risk, `concurrent_stream`, and `client_control` policies.
+    /// Evaluates ALL applicable risk rules (`client_control`, `concurrent_stream`, and IPv6 `/64`
+    /// multi-IP `>= threshold`) without premature short-circuiting.
     pub async fn record_playback(
+        &self,
+        session: ActivePlaybackSession,
+        ip_threshold: usize,
+    ) -> Result<Option<RiskAlert>> {
+        let alerts = self.record_playback_all(session, ip_threshold).await?;
+        Ok(alerts.into_iter().next())
+    }
+
+    /// Record or heartbeat a playback session and return ALL triggered risk alerts across all
+    /// applicable rules (`client_control`, `concurrent_stream`, `multi_ip`).
+    pub async fn record_playback_all(
         &self,
         mut session: ActivePlaybackSession,
         ip_threshold: usize,
-    ) -> Result<Option<RiskAlert>> {
+    ) -> Result<Vec<RiskAlert>> {
         let cfg = self.monitor_config();
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
 
-        let prev_started = self
-            .sessions
-            .get(&session.session_id)
-            .map(|s| s.started_at.clone());
+        let prev_snapshot = self.sessions.get(&session.session_id).map(|s| s.clone());
         if session.started_at.is_empty() {
-            session.started_at = prev_started.unwrap_or_else(|| now_iso.clone());
+            session.started_at = prev_snapshot
+                .as_ref()
+                .map(|s| s.started_at.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| now_iso.clone());
+        }
+        let same_item = prev_snapshot
+            .as_ref()
+            .is_some_and(|p| p.item_id == session.item_id);
+        if same_item && let Some(ref prev) = prev_snapshot {
+            if session.driver.trim().is_empty() && !prev.driver.trim().is_empty() {
+                session.driver = prev.driver.clone();
+            }
+            if session.series_name.trim().is_empty() && !prev.series_name.trim().is_empty() {
+                session.series_name = prev.series_name.clone();
+            }
+            if session.play_method.trim().is_empty() && !prev.play_method.trim().is_empty() {
+                session.play_method = prev.play_method.clone();
+            }
+            if session.progress <= 0.0 && prev.progress > 0.0 {
+                session.progress = prev.progress;
+            }
+            if session.position_ticks <= 0 && prev.position_ticks > 0 {
+                session.position_ticks = prev.position_ticks;
+            }
+            if session.runtime_ticks <= 0 && prev.runtime_ticks > 0 {
+                session.runtime_ticks = prev.runtime_ticks;
+            }
         }
         session.last_seen_at = now_iso.clone();
         session.last_seen_instant = Some(Instant::now());
@@ -435,10 +609,41 @@ impl EmbyMonitorService {
             cfg.ipv6_prefix_length
         };
         let network = network_key(&clean_ip, ipv6_prefix);
-        let location = self.resolve_ip_location_label(&clean_ip).await;
+        let location = if !session.location.trim().is_empty() {
+            session.location.trim().to_owned()
+        } else if let Some(prev_loc) = prev_snapshot
+            .as_ref()
+            .filter(|p| extract_ip(&p.client_ip) == clean_ip && !p.location.trim().is_empty())
+            .map(|p| p.location.clone())
+        {
+            prev_loc
+        } else {
+            self.resolve_ip_location_label(&clean_ip).await
+        };
+        session.network = network.clone();
+        session.location = location.clone();
 
         self.sessions
             .insert(session.session_id.clone(), session.clone());
+
+        // Preserve any existing DB `last_progress_percent` if current update carries 0.0.
+        let effective_progress = if session.progress > 0.0 {
+            session.progress.clamp(0.0, 100.0)
+        } else {
+            self.store
+                .get_active_playback_session(&session.session_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.last_progress_percent)
+                .unwrap_or(0.0)
+        };
+        if effective_progress > 0.0
+            && let Some(mut entry) = self.sessions.get_mut(&session.session_id)
+            && entry.progress <= 0.0
+        {
+            entry.progress = effective_progress;
+        }
 
         // P0-11: Idempotent update of active session row (never duplicates on repeated polls).
         let db_row = DbPlaybackSessionRow {
@@ -449,7 +654,7 @@ impl EmbyMonitorService {
             item_id: session.item_id.clone(),
             media: session.item_name.clone(),
             source: "emby_monitor".into(),
-            driver: String::new(),
+            driver: session.driver.clone(),
             ip: clean_ip.clone(),
             network: network.clone(),
             location: location.clone(),
@@ -458,7 +663,7 @@ impl EmbyMonitorService {
             started_at: session.started_at.clone(),
             ended_at: None,
             duration_seconds: 0,
-            last_progress_percent: 0.0,
+            last_progress_percent: effective_progress,
             created_at: now_iso.clone(),
             updated_at: now_iso.clone(),
         };
@@ -481,13 +686,33 @@ impl EmbyMonitorService {
 
         // Whitelisted users bypass all risk rules.
         if self.is_whitelisted(&cfg, &session.user_id, &session.user_name) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
-        // 1. Client Control rule evaluation (when enabled)
+        let mut alerts: Vec<RiskAlert> = Vec::new();
+
+        // Snapshot distinct networks BEFORE any kick removes a session, so multi-IP rule still
+        // observes the true concurrent network count even when multiple rules fire together!
+        let distinct_networks: HashSet<String> = self
+            .sessions
+            .iter()
+            .filter(|e| {
+                e.value().user_id == session.user_id && !e.value().client_ip.trim().is_empty()
+            })
+            .map(|e| {
+                let ip = extract_ip(&e.value().client_ip);
+                network_key(&ip, ipv6_prefix)
+            })
+            .filter(|n| !n.is_empty())
+            .collect();
+
+        // 1. Client Control rule evaluation (when enabled; does NOT short-circuit other rules)
         if cfg.client_control.enabled
-            && let Some(rule) =
-                match_client_control_violation(&cfg.client_control.rules, &session.client_name, &session.device_name)
+            && let Some(rule) = match_client_control_violation(
+                &cfg.client_control.rules,
+                &session.client_name,
+                &session.device_name,
+            )
         {
             let cooldown = Duration::from_secs(cfg.client_control.cooldown_seconds.max(1));
             let risk_key = format!(
@@ -532,7 +757,7 @@ impl EmbyMonitorService {
                         item_id: session.item_id.clone(),
                         media: session.item_name.clone(),
                         source: "emby_monitor".into(),
-                        driver: String::new(),
+                        driver: session.driver.clone(),
                         ip: clean_ip.clone(),
                         network: network.clone(),
                         location: location.clone(),
@@ -547,39 +772,62 @@ impl EmbyMonitorService {
                             "device": session.device_name,
                         })
                         .to_string(),
-                        created_at: now_iso,
+                        created_at: now_iso.clone(),
                     })
                     .await?;
-                return Ok(Some(alert));
+                alerts.push(alert);
             }
         }
 
-        // 2. Concurrent Stream limit evaluation (when enabled)
+        // 2. Concurrent Stream limit evaluation (kicks OLDEST session first; does NOT short-circuit)
         if cfg.concurrent_stream.enabled {
             let max_streams = cfg.concurrent_stream.max_streams.max(1);
-            let active_streams: Vec<String> = self
+            let mut active_user_sessions: Vec<ActivePlaybackSession> = self
                 .sessions
                 .iter()
                 .filter(|e| e.value().user_id == session.user_id)
-                .map(|e| e.key().clone())
+                .map(|e| e.value().clone())
                 .collect();
-            if active_streams.len() > max_streams {
+            if active_user_sessions.len() > max_streams {
+                // Sort ascending by started_at so the OLDEST session is kicked first!
+                active_user_sessions.sort_by(|a, b| {
+                    a.started_at
+                        .cmp(&b.started_at)
+                        .then_with(|| a.session_id.cmp(&b.session_id))
+                });
+                let total_streams = active_user_sessions.len();
+                let excess_count = total_streams - max_streams;
+                let active_ids: Vec<String> = active_user_sessions
+                    .iter()
+                    .map(|s| s.session_id.clone())
+                    .collect();
                 let cooldown = Duration::from_secs(cfg.concurrent_stream.cooldown_seconds.max(1));
-                let risk_key = format!("concurrent_stream:{}", session.user_id);
-                if !self.check_and_mark_cooldown(&risk_key, cooldown) {
+
+                for victim in active_user_sessions.into_iter().take(excess_count) {
+                    let risk_key = format!(
+                        "concurrent_stream:{}:{}",
+                        victim.user_id, victim.session_id
+                    );
+                    if self.check_and_mark_cooldown(&risk_key, cooldown) {
+                        continue;
+                    }
+                    let victim_ip = extract_ip(&victim.client_ip);
+                    let victim_net = if victim.network.is_empty() {
+                        network_key(&victim_ip, ipv6_prefix)
+                    } else {
+                        victim.network.clone()
+                    };
                     let detail = format!(
-                        "user {} exceeded concurrent streams ({} > {})",
-                        session.user_name,
-                        active_streams.len(),
-                        max_streams
+                        "user {} exceeded concurrent streams ({} > {}), targeting oldest session {}",
+                        victim.user_name, total_streams, max_streams, victim.session_id
                     );
                     let (action_used, result_str) = if cfg.enabled {
                         self.execute_risk_action(
                             &cfg.concurrent_stream.risk_action,
                             "concurrent_stream",
-                            &session.user_id,
-                            &session.user_name,
-                            &session.session_id,
+                            &victim.user_id,
+                            &victim.user_name,
+                            &victim.session_id,
                             &detail,
                         )
                         .await
@@ -587,11 +835,11 @@ impl EmbyMonitorService {
                         ("audit", "alerted".to_owned())
                     };
                     let alert = RiskAlert {
-                        user_id: session.user_id.clone(),
-                        user_name: session.user_name.clone(),
+                        user_id: victim.user_id.clone(),
+                        user_name: victim.user_name.clone(),
                         risk_type: "concurrent_stream".into(),
                         detail: detail.clone(),
-                        distinct_ips: active_streams.len(),
+                        distinct_ips: total_streams,
                         threshold: max_streams,
                     };
                     self.store
@@ -600,31 +848,31 @@ impl EmbyMonitorService {
                             rule_type: "concurrent_stream".into(),
                             action: action_used.into(),
                             result: result_str,
-                            emby_user_id: session.user_id.clone(),
-                            emby_user_name: session.user_name.clone(),
-                            session_id: session.session_id.clone(),
-                            item_id: session.item_id.clone(),
-                            media: session.item_name.clone(),
+                            emby_user_id: victim.user_id.clone(),
+                            emby_user_name: victim.user_name.clone(),
+                            session_id: victim.session_id.clone(),
+                            item_id: victim.item_id.clone(),
+                            media: victim.item_name.clone(),
                             source: "emby_monitor".into(),
-                            driver: String::new(),
-                            ip: clean_ip.clone(),
-                            network: network.clone(),
-                            location: location.clone(),
-                            client: session.client_name.clone(),
-                            device: session.device_name.clone(),
-                            active_count: active_streams.len() as i64,
+                            driver: victim.driver.clone(),
+                            ip: victim_ip,
+                            network: victim_net,
+                            location: victim.location.clone(),
+                            client: victim.client_name.clone(),
+                            device: victim.device_name.clone(),
+                            active_count: total_streams as i64,
                             threshold: max_streams as i64,
                             message: detail,
-                            details: serde_json::to_string(&active_streams).unwrap_or_default(),
-                            created_at: now_iso,
+                            details: serde_json::to_string(&active_ids).unwrap_or_default(),
+                            created_at: now_iso.clone(),
                         })
                         .await?;
-                    return Ok(Some(alert));
+                    alerts.push(alert);
                 }
             }
         }
 
-        // 3. Multi-IP / IPv6 `/64` network-grouped concurrency check
+        // 3. Multi-IP / IPv6 `/64` network-grouped concurrency check (`>= threshold` matching Go!)
         let account_threshold = self
             .get_user_by_id(&session.user_id)
             .await
@@ -633,20 +881,10 @@ impl EmbyMonitorService {
             .map(|a| a.ip_threshold)
             .filter(|&t| t > 0)
             .map(|t| t as usize);
-        let threshold = account_threshold.unwrap_or_else(|| ip_threshold.max(1));
+        let default_threshold = if ip_threshold == 0 { 2 } else { ip_threshold };
+        let threshold = account_threshold.unwrap_or(default_threshold);
 
-        let distinct_networks: HashSet<String> = self
-            .sessions
-            .iter()
-            .filter(|e| e.value().user_id == session.user_id && !e.value().client_ip.trim().is_empty())
-            .map(|e| {
-                let ip = extract_ip(&e.value().client_ip);
-                network_key(&ip, ipv6_prefix)
-            })
-            .filter(|n| !n.is_empty())
-            .collect();
-
-        if distinct_networks.len() > threshold {
+        if distinct_networks.len() >= threshold {
             let cooldown_hit = cfg.enabled && self.check_and_mark_user_handled(&session.user_id);
             if !cooldown_hit {
                 let alert = RiskAlert {
@@ -688,7 +926,7 @@ impl EmbyMonitorService {
                         item_id: session.item_id.clone(),
                         media: session.item_name.clone(),
                         source: "emby_monitor".into(),
-                        driver: String::new(),
+                        driver: session.driver.clone(),
                         ip: clean_ip,
                         network,
                         location,
@@ -701,11 +939,11 @@ impl EmbyMonitorService {
                         created_at: now_iso,
                     })
                     .await?;
-                return Ok(Some(alert));
+                alerts.push(alert);
             }
         }
 
-        Ok(None)
+        Ok(alerts)
     }
 
     /// Poll live sessions from the configured Emby server once, updating active rows idempotently,
@@ -727,7 +965,11 @@ impl EmbyMonitorService {
     ) -> Result<PollSessionsSummary> {
         let mut summary = PollSessionsSummary::default();
         let mut live_ids = HashSet::new();
-        let ip_threshold = cfg.max_concurrent_ips.max(1);
+        let ip_threshold = if cfg.max_concurrent_ips == 0 {
+            2
+        } else {
+            cfg.max_concurrent_ips
+        };
 
         for dto in raw_sessions {
             if !dto.has_now_playing {
@@ -745,15 +987,12 @@ impl EmbyMonitorService {
                 0.0
             };
 
-            let media_name = if !dto.now_playing_series_name.trim().is_empty() {
-                format!(
-                    "{} - {}",
-                    dto.now_playing_series_name.trim(),
-                    dto.now_playing_item_name.trim()
-                )
-            } else {
-                dto.now_playing_item_name.clone()
-            };
+            let media_name = format_episode_display_title(
+                &dto.now_playing_series_name,
+                &dto.now_playing_item_name,
+                dto.now_playing_season,
+                dto.now_playing_episode,
+            );
 
             let active = ActivePlaybackSession {
                 session_id: dto.id.clone(),
@@ -761,17 +1000,24 @@ impl EmbyMonitorService {
                 user_name: dto.user_name.clone(),
                 item_id: dto.now_playing_item_id.clone(),
                 item_name: media_name,
+                series_name: dto.now_playing_series_name.clone(),
                 client_ip: extract_ip(&dto.remote_end_point),
+                network: String::new(),
+                location: String::new(),
+                driver: String::new(),
                 device_name: dto.device_name.clone(),
                 client_name: dto.client.clone(),
+                play_method: dto.play_method.clone(),
+                progress,
+                position_ticks: dto.position_ticks,
+                runtime_ticks: dto.runtime_ticks,
                 started_at: String::new(),
                 last_seen_at: String::new(),
                 last_seen_instant: None,
             };
 
-            if let Some(alert) = self.record_playback(active, ip_threshold).await? {
-                summary.alerts.push(alert);
-            }
+            let alerts = self.record_playback_all(active, ip_threshold).await?;
+            summary.alerts.extend(alerts);
             if progress > 0.0 {
                 let _ = sqlx::query(
                     "UPDATE emby_playback_sessions SET last_progress_percent = ? WHERE session_id = ? AND ended_at IS NULL",
@@ -799,16 +1045,28 @@ impl EmbyMonitorService {
     }
 
     /// Synchronous removal for backward compatibility with sync route callers;
-    /// also triggers best-effort async `end_playback_session` when inside a Tokio runtime.
+    /// preserves existing `last_progress_percent` when persisting session end.
     pub fn stop_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.remove(session_id);
         if let Some((_, sess)) = removed {
             let store = self.store.clone();
             let sid = session_id.to_owned();
             let dur = compute_duration_secs(&sess.started_at);
+            let mem_progress = sess.progress;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ = store.end_playback_session(&sid, None, dur, 0.0).await;
+                    let preserved = if mem_progress > 0.0 {
+                        mem_progress
+                    } else {
+                        store
+                            .get_active_playback_session(&sid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|r| r.last_progress_percent)
+                            .unwrap_or(0.0)
+                    };
+                    let _ = store.end_playback_session(&sid, None, dur, preserved).await;
                 });
             }
             true
@@ -817,18 +1075,33 @@ impl EmbyMonitorService {
         }
     }
 
-    /// Deterministically remove an active playback session and backfill `ended_at` + real `duration_seconds`
-    /// in SQLite via Stage 1B `Store::end_playback_session`.
+    /// Deterministically remove an active playback session and backfill `ended_at` + real
+    /// `duration_seconds` in SQLite via Stage 1B `Store::end_playback_session`, strictly
+    /// preserving the last recorded `last_progress_percent` (NEVER clobbering it with `0.0`).
     pub async fn stop_session_and_persist(&self, session_id: &str) -> Result<bool> {
         let removed = self.sessions.remove(session_id);
         let duration_secs = removed
             .as_ref()
             .map(|(_, sess)| compute_duration_secs(&sess.started_at))
-            .unwrap_or_else(|| 0);
+            .unwrap_or(0);
+        let mem_progress = removed.as_ref().map(|(_, sess)| sess.progress).unwrap_or(0.0);
+        let db_progress = self
+            .store
+            .get_active_playback_session(session_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.last_progress_percent)
+            .unwrap_or(0.0);
+        let preserved_progress = if mem_progress > 0.0 {
+            mem_progress.max(db_progress)
+        } else {
+            db_progress
+        };
         let now_iso = Utc::now().to_rfc3339();
         let affected = self
             .store
-            .end_playback_session(session_id, Some(&now_iso), duration_secs, 0.0)
+            .end_playback_session(session_id, Some(&now_iso), duration_secs, preserved_progress)
             .await?;
         Ok(removed.is_some() || affected > 0)
     }
@@ -851,7 +1124,7 @@ impl EmbyMonitorService {
     pub fn gc_stale_sessions(&self) -> usize {
         let now = Instant::now();
         let before = self.sessions.len();
-        let expired: Vec<(String, String)> = self
+        let expired: Vec<(String, String, f64)> = self
             .sessions
             .iter()
             .filter(|e| {
@@ -859,15 +1132,32 @@ impl EmbyMonitorService {
                     .last_seen_instant
                     .is_some_and(|t| now.saturating_duration_since(t) >= self.session_ttl)
             })
-            .map(|e| (e.key().clone(), e.value().started_at.clone()))
+            .map(|e| {
+                (
+                    e.key().clone(),
+                    e.value().started_at.clone(),
+                    e.value().progress,
+                )
+            })
             .collect();
-        for (sid, started_at) in expired {
+        for (sid, started_at, mem_progress) in expired {
             self.sessions.remove(&sid);
             let store = self.store.clone();
             let dur = compute_duration_secs(&started_at);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ = store.end_playback_session(&sid, None, dur, 0.0).await;
+                    let preserved = if mem_progress > 0.0 {
+                        mem_progress
+                    } else {
+                        store
+                            .get_active_playback_session(&sid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|r| r.last_progress_percent)
+                            .unwrap_or(0.0)
+                    };
+                    let _ = store.end_playback_session(&sid, None, dur, preserved).await;
                 });
             }
         }
@@ -876,13 +1166,22 @@ impl EmbyMonitorService {
 
     pub fn status(&self) -> MonitorStatus {
         self.gc_stale_sessions();
-        let sessions: Vec<ActivePlaybackSession> =
+        let mut sessions: Vec<ActivePlaybackSession> =
             self.sessions.iter().map(|e| e.value().clone()).collect();
+        sessions.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         let users: HashSet<&str> = sessions.iter().map(|s| s.user_id.as_str()).collect();
+        let snapshots: Vec<ActiveSessionSnapshot> =
+            sessions.iter().map(ActiveSessionSnapshot::from).collect();
         MonitorStatus {
+            running: self.is_running(),
             active_sessions: sessions.len(),
             active_users: users.len(),
             sessions,
+            snapshots,
         }
     }
 
@@ -1555,6 +1854,45 @@ impl EmbyMonitorService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
         Ok(res.rows_affected())
+    }
+}
+
+/// Format an Emby episode/item display title without ever double-prefixing the series name
+/// when `item_name` already starts with `series_name` (e.g. `"Severance S01E01"`).
+pub fn format_episode_display_title(
+    series_name: &str,
+    item_name: &str,
+    season: i64,
+    episode: i64,
+) -> String {
+    let series = series_name.trim();
+    let item = item_name.trim();
+    if series.is_empty() {
+        return item.to_owned();
+    }
+    if !item.is_empty() {
+        let item_lower = item.to_ascii_lowercase();
+        let series_lower = series.to_ascii_lowercase();
+        if item_lower == series_lower {
+            if season > 0 || episode > 0 {
+                return format!("{series} S{season:02}E{episode:02}");
+            }
+            return item.to_owned();
+        }
+        if let Some(rest) = item_lower.strip_prefix(&series_lower)
+            && rest.chars().next().is_some_and(|ch| {
+                ch.is_whitespace() || matches!(ch, '-' | ':' | '/' | '·' | '(' | '[' | '—' | '–')
+            })
+        {
+            return item.to_owned();
+        }
+    }
+    if season > 0 || episode > 0 {
+        format!("{series} S{season:02}E{episode:02}")
+    } else if !item.is_empty() {
+        format!("{series} - {item}")
+    } else {
+        series.to_owned()
     }
 }
 

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 pub struct PathPickCodeRow {
     pub id: i64,
     pub path: String,
@@ -12,7 +12,7 @@ pub struct PathPickCodeRow {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 pub struct RemoteFileCacheRow {
     pub id: i64,
     pub driver_name: String,
@@ -1143,4 +1143,8 @@ pub struct CleanupReport {
     pub emby_playback_sessions: u64,
     pub emby_risk_events: u64,
     pub total_deleted: u64,
+    #[serde(default)]
+    pub failed_tables: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }

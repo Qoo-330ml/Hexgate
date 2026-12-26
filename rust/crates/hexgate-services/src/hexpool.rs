@@ -10,6 +10,7 @@
 //! - Target 115 driver routing by `published.driver_name` + short-lived `DownloadURLCache`.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1023,6 +1024,7 @@ pub struct HexPoolService {
     assist_limiter: AssistLimiter,
     dl_cache: DownloadUrlCache,
     config: Arc<RwLock<Option<HexPoolConfig>>>,
+    ws_connected: Arc<AtomicBool>,
 }
 
 impl HexPoolService {
@@ -1038,6 +1040,7 @@ impl HexPoolService {
             assist_limiter: AssistLimiter::default_limits(),
             dl_cache: DownloadUrlCache::new(DEFAULT_DOWNLOAD_URL_CACHE_TTL),
             config: Arc::new(RwLock::new(None)),
+            ws_connected: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1053,6 +1056,19 @@ impl HexPoolService {
             config: Arc::new(RwLock::new(Some(cfg))),
             ..self
         }
+    }
+
+    /// Live WebSocket reverse-tunnel connectivity flag toggled by `HexPoolTunnelClient`.
+    pub fn ws_connected(&self) -> bool {
+        self.ws_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ws_connected(&self, connected: bool) {
+        self.ws_connected.store(connected, Ordering::SeqCst);
+    }
+
+    pub fn ws_connected_flag(&self) -> Arc<AtomicBool> {
+        self.ws_connected.clone()
     }
 
     pub async fn update_config(&self, cfg: HexPoolConfig) {
@@ -1736,8 +1752,22 @@ impl HexPoolTunnelClient {
         &self.ws_url
     }
 
+    pub fn ws_connected(&self) -> bool {
+        self.service.ws_connected()
+    }
+
     /// Connect once and process messages until disconnection or shutdown signal.
+    /// Toggles `HexPoolService::ws_connected()` via an RAII guard so every disconnect/error/abort
+    /// accurately clears connectivity, and spawns incoming `challenge_req` handling asynchronously
+    /// so slow Range SHA-1 calculations NEVER stall heartbeats or ping/pong responses.
     pub async fn run_once(&self, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
+        struct WsConnectedGuard(Arc<AtomicBool>);
+        impl Drop for WsConnectedGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
         let mut req = self
             .ws_url
             .as_str()
@@ -1752,7 +1782,11 @@ impl HexPoolTunnelClient {
         let (ws_stream, _) = tokio_tungstenite::connect_async(req)
             .await
             .map_err(|e| HexError::Network(format!("hexpool ws connect failed: {e}")))?;
+        self.service.set_ws_connected(true);
+        let _connected_guard = WsConnectedGuard(self.service.ws_connected_flag());
+
         let (mut write, mut read) = ws_stream.split();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WsFrame>(64);
         let mut ping_ticker = tokio::time::interval(self.ping_interval);
         ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume immediate first tick so first ping fires after `ping_interval`.
@@ -1776,6 +1810,11 @@ impl HexPoolTunnelClient {
                         && let Err(e) = write.send(WsFrame::Text(txt.into())).await
                     {
                         return Err(HexError::Network(format!("hexpool ws ping failed: {e}")));
+                    }
+                }
+                Some(outbound) = out_rx.recv() => {
+                    if let Err(e) = write.send(outbound).await {
+                        return Err(HexError::Network(format!("hexpool ws send resp failed: {e}")));
                     }
                 }
                 incoming = read.next() => {
@@ -1806,23 +1845,26 @@ impl HexPoolTunnelClient {
                                         pick_code: String::new(),
                                         requester: "ws_tunnel".into(),
                                     };
-                                    let resp = self.service.handle_challenge_protocol(&chal_req).await;
-                                    let reply = WsMessage {
-                                        msg_type: WS_TYPE_CHALLENGE_RESP.to_owned(),
-                                        ts: Utc::now().timestamp(),
-                                        request_id: resp.request_id,
-                                        sha1: resp.sha1,
-                                        sign_check: resp.sign_check,
-                                        deadline_unix: 0,
-                                        ok: resp.ok,
-                                        sign_val: resp.sign_val,
-                                        error_code: resp.error_code,
-                                        error_msg: resp.error_msg,
-                                    };
-                                    let out = serde_json::to_string(&reply)
-                                        .map_err(|e| HexError::Serialization(e.to_string()))?;
-                                    write.send(WsFrame::Text(out.into())).await
-                                        .map_err(|e| HexError::Network(format!("hexpool ws send resp failed: {e}")))?;
+                                    let service = self.service.clone();
+                                    let reply_tx = out_tx.clone();
+                                    tokio::spawn(async move {
+                                        let resp = service.handle_challenge_protocol(&chal_req).await;
+                                        let reply = WsMessage {
+                                            msg_type: WS_TYPE_CHALLENGE_RESP.to_owned(),
+                                            ts: Utc::now().timestamp(),
+                                            request_id: resp.request_id,
+                                            sha1: resp.sha1,
+                                            sign_check: resp.sign_check,
+                                            deadline_unix: 0,
+                                            ok: resp.ok,
+                                            sign_val: resp.sign_val,
+                                            error_code: resp.error_code,
+                                            error_msg: resp.error_msg,
+                                        };
+                                        if let Ok(out) = serde_json::to_string(&reply) {
+                                            let _ = reply_tx.send(WsFrame::Text(out.into())).await;
+                                        }
+                                    });
                                 }
                                 _ => {}
                             }

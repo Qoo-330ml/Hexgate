@@ -3,8 +3,8 @@
 //! full qBittorrent & Transmission downloader management (15+ routes),
 //! admin-protected OpenAPI 3.1, and MCP JSON-RPC.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -15,19 +15,20 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
-use hexgate_core::config::{HexPoolConfig, PluginInstanceConfig, PtCookieSyncConfig};
-use hexgate_core::HexError;
+use hexgate_core::config::{DownloaderPathMapping, HexPoolConfig, PluginInstanceConfig};
+use hexgate_core::{HexError, StorageDriver};
 use hexgate_db::{CustomPtAdapterRow, HexPoolPublishedFileRow};
 use hexgate_services::{
-    build_ws_url, builtin_pt_site_catalog, fetch_cookiecloud, sync_cookies_to_pt_instances,
-    verify_webhook_signature, ApplyNodeRequest, ApplyStatusRequest, BrowseQuery as HpBrowseQuery,
-    ChallengeRequest, CookieCloudItem, CookieCloudPayload, HexPoolGatewayClient, ReceiveItemInput,
+    build_ws_url, builtin_pt_site_catalog, fetch_cookiecloud, find_pt_preset_by_id,
+    match_pt_preset_by_host, sync_cookies_to_pt_instances, verify_webhook_signature,
+    ApplyNodeRequest, ApplyStatusRequest, BrowseQuery as HpBrowseQuery, ChallengeRequest,
+    CookieCloudItem, CookieCloudPayload, HexPoolGatewayClient, ReceiveItemInput,
     RegisterNodeRequest, ResourceMetadata, HEXPOOL_HEADER_SIGNATURE, HEXPOOL_HEADER_TIMESTAMP,
 };
 use hexgate_sources::downloaders::{
-    detect_path_mapping, AddTorrentOptions, DownloaderLimits, DownloaderQueueAction,
-    DownloaderShareLimits, DownloaderTaskLimits, DownloaderTaskOptions, PathDetectOptions,
-    TagUpdateMode, TrackerAction,
+    detect_path_mapping, AddTorrentOptions, DownloaderClient, DownloaderLimits,
+    DownloaderQueueAction, DownloaderShareLimits, DownloaderTaskLimits, DownloaderTaskOptions,
+    PathDetectOptions, QBittorrentClient, TagUpdateMode, TrackerAction, TransmissionClient,
 };
 use hexgate_sources::pt::{PtSource, PtSourceConfig};
 use hexgate_sources::ptadapter::{
@@ -40,10 +41,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, extract_bearer_header, AdminAuth};
-use crate::routes::{api_err, api_ok, load_stored_token};
+use crate::routes::{api_err, api_ok};
 use crate::state::AppState;
 
 static HEXPOOL_RECEIVE_TASKS: LazyLock<DashMap<String, Value>> = LazyLock::new(DashMap::new);
+static LAST_PT_COOKIE_SYNC: LazyLock<parking_lot::RwLock<Option<Value>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(None));
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -100,6 +103,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/pt/sites/catalog", get(pt_site_catalog))
         .route(
             "/api/pt/cookie-sync/config",
+            get(get_pt_cookie_sync_config).put(put_pt_cookie_sync_config),
+        )
+        .route(
+            "/api/cookiesync/config",
             get(get_pt_cookie_sync_config).put(put_pt_cookie_sync_config),
         )
         .route("/api/pt/cookie-sync/run", post(run_pt_cookie_sync))
@@ -204,6 +211,7 @@ pub fn routes() -> Router<AppState> {
             "/api/downloaders/detect-path",
             post(downloader_detect_path_body),
         )
+        .route("/api/downloaders/submit", post(downloader_submit_body))
         .route("/api/downloaders/{id}/status", get(downloader_status))
         .route("/api/downloaders/{id}/free-space", get(downloader_free_space))
         .route(
@@ -373,28 +381,261 @@ async fn hexpool_challenge(
     Json(resp).into_response()
 }
 
-async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let masked_hp = state.config.read().masked_for_api().hexpool;
-    let raw_hp = state.config.read().hexpool.clone();
-    let stats = match state.services.hexpool.stats().await {
-        Ok(s) => s,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let pub_stats = state
-        .store
-        .count_hexpool_published_stats()
+fn build_hexpool_accounts_115(state: &AppState, cfg: &hexgate_core::HexgateConfig) -> Vec<Value> {
+    let mut accounts_115 = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for (idx, c) in cfg.cookies.main_cookies.iter().enumerate() {
+        if !c.enabled || c.cookie.trim().is_empty() {
+            continue;
+        }
+        let name = if c.name.trim().is_empty() {
+            format!("主账号 #{}", idx + 1)
+        } else {
+            c.name.trim().to_owned()
+        };
+        let uid = c.uid().map(|u| u.to_string()).unwrap_or_default();
+        if !seen_ids.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        accounts_115.push(json!({
+            "id": name,
+            "name": name,
+            "role": "admin",
+            "uid": uid,
+            "cookie_count": 1,
+            "aliases": [name],
+        }));
+    }
+
+    for (idx, c) in cfg.cookies.guest_cookies.iter().enumerate() {
+        if !c.enabled || c.cookie.trim().is_empty() {
+            continue;
+        }
+        let name = if c.name.trim().is_empty() {
+            format!("访客账号 #{}", idx + 1)
+        } else {
+            c.name.trim().to_owned()
+        };
+        let uid = c.uid().map(|u| u.to_string()).unwrap_or_default();
+        if !seen_ids.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        accounts_115.push(json!({
+            "id": name,
+            "name": name,
+            "role": "guest",
+            "uid": uid,
+            "cookie_count": 1,
+            "aliases": [name],
+        }));
+    }
+
+    for (idx, acc) in cfg.open_platform.accounts.iter().enumerate() {
+        if !acc.enabled
+            || (acc.access_token.trim().is_empty() && acc.refresh_token.trim().is_empty())
+        {
+            continue;
+        }
+        let name = if acc.name.trim().is_empty() {
+            format!("Open115 #{}", idx + 1)
+        } else {
+            acc.name.trim().to_owned()
+        };
+        if !seen_ids.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let role = if acc.role.trim().is_empty() {
+            "open"
+        } else {
+            acc.role.trim()
+        };
+        let uid = acc
+            .extra
+            .get("uid")
+            .or_else(|| acc.extra.get("user_id"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .unwrap_or_default();
+        accounts_115.push(json!({
+            "id": name,
+            "name": name,
+            "role": role,
+            "uid": uid,
+            "cookie_count": 0,
+            "aliases": [name],
+        }));
+    }
+
+    // Include any enabled 115 plugin instances or primary runtime pool account not yet represented
+    for inst in cfg.plugins.instances.iter().filter(|i| {
+        i.enabled
+            && matches!(
+                i.plugin_type.trim().to_ascii_lowercase().as_str(),
+                "115" | "p115"
+            )
+    }) {
+        let name = if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else {
+            inst.id.trim().to_owned()
+        };
+        if !name.is_empty() && seen_ids.insert(name.to_ascii_lowercase()) {
+            accounts_115.push(json!({
+                "id": if inst.id.trim().is_empty() { name.clone() } else { inst.id.trim().to_owned() },
+                "name": name,
+                "role": "admin",
+                "uid": "",
+                "cookie_count": usize::from(!inst.token.trim().is_empty()),
+                "aliases": [name],
+            }));
+        }
+    }
+
+    if let Some(primary) = state.pool115.primary_driver() {
+        let name = primary.account_name().trim().to_owned();
+        if !name.is_empty() && seen_ids.insert(name.to_ascii_lowercase()) {
+            accounts_115.push(json!({
+                "id": name,
+                "name": name,
+                "role": "admin",
+                "uid": "",
+                "cookie_count": 1,
+                "aliases": [name],
+            }));
+        }
+    }
+
+    accounts_115
+}
+
+fn build_hexpool_share_scopes(cfg: &hexgate_core::HexgateConfig) -> (Vec<Value>, Vec<Value>) {
+    let excludes: Vec<String> = cfg
+        .hexpool
+        .exclude_dirs
+        .iter()
+        .map(|s| hexgate_core::normalize_cloud_path(s))
+        .filter(|s| s != "/")
+        .collect();
+
+    let mut share_scopes = Vec::new();
+    let mut excluded_scopes = Vec::new();
+    for (idx, task) in cfg.strm.tasks.iter().enumerate() {
+        let st = task.storage_type.trim();
+        let sn = task.storage_name.trim();
+        let is_115 = (st.is_empty()
+            || st.eq_ignore_ascii_case("115")
+            || st.eq_ignore_ascii_case("p115"))
+            && (sn.is_empty()
+                || sn.eq_ignore_ascii_case("115")
+                || sn.eq_ignore_ascii_case("p115")
+                || cfg
+                    .cookies
+                    .main_cookies
+                    .iter()
+                    .chain(cfg.cookies.guest_cookies.iter())
+                    .any(|c| c.name.trim().eq_ignore_ascii_case(sn)));
+        let norm_path = hexgate_core::normalize_cloud_path(&task.path);
+        if !is_115 || task.path.trim().is_empty() {
+            continue;
+        }
+        let is_excluded = excludes.iter().any(|ex| {
+            norm_path == *ex || norm_path.starts_with(&format!("{ex}/"))
+        });
+        let driver_name = if !sn.is_empty() {
+            sn.to_owned()
+        } else {
+            "115".to_owned()
+        };
+        let scope = json!({
+            "task_index": idx,
+            "task_name": task.name,
+            "task_enabled": task.enabled,
+            "excluded": is_excluded,
+            "driver_name": driver_name,
+            "path": norm_path,
+        });
+        if is_excluded {
+            excluded_scopes.push(scope);
+        } else {
+            share_scopes.push(scope);
+        }
+    }
+    (share_scopes, excluded_scopes)
+}
+
+async fn build_hexpool_status_bundle(state: &AppState) -> Result<(Value, Value, Vec<Value>, Value), String> {
+    let cfg = state.config.read().clone();
+    let mut masked_hp = cfg.masked_for_api().hexpool;
+    masked_hp.assist_enabled = true;
+    let raw_hp = &cfg.hexpool;
+    let stats = state
+        .services
+        .hexpool
+        .stats()
         .await
-        .ok();
+        .map_err(|e| e.to_string())?;
+    let pub_stats = state.store.count_hexpool_published_stats().await.ok();
     let quota = state.services.hexpool.assist_quota_snapshot().await;
+    let ws_connected = state.services.hexpool.ws_connected();
     let has_node_token = !raw_hp.node_token.trim().is_empty();
     let has_callback_secret = !raw_hp.callback_secret.trim().is_empty();
     let has_apply_secret = !raw_hp.apply_secret.trim().is_empty();
-    let connected = !raw_hp.pool_url.trim().is_empty() && has_node_token;
     let ws_url = build_ws_url(&raw_hp.pool_url).unwrap_or_default();
 
-    let payload = json!({
+    let today_start = Utc::now().format("%Y-%m-%dT00:00:00").to_string();
+    let today_assists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = 'assist' AND created_at >= ?",
+    )
+    .bind(&today_start)
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap_or(0);
+
+    let (share_scopes, excluded_scopes) = build_hexpool_share_scopes(&cfg);
+    let accounts_115 = build_hexpool_accounts_115(state, &cfg);
+    let auto_sync_interval_min = if raw_hp.auto_sync_interval_min == 0 {
+        360
+    } else {
+        raw_hp.auto_sync_interval_min
+    };
+    let user_disabled_count = pub_stats
+        .as_ref()
+        .map(|s| s.user_disabled_count)
+        .unwrap_or(0);
+
+    let status_obj = json!({
         "enabled": raw_hp.enabled,
-        "connected": connected,
+        "pool_url": masked_hp.pool_url,
+        "node_id": masked_hp.node_id,
+        "node_name": masked_hp.node_name,
+        "approval_status": masked_hp.approval_status,
+        "ws_connected": ws_connected,
+        "connected": ws_connected,
+        "published_count": stats.published_enabled,
+        "user_disabled_count": user_disabled_count,
+        "today_assists": today_assists,
+        "assist_enabled": true,
+        "assist_quota": quota,
+        "auto_sync_interval_min": auto_sync_interval_min,
+        "share_scopes": share_scopes,
+        "excluded_scopes": excluded_scopes,
+        "sync_running": false,
+        "published_total": stats.published_total,
+        "published_enabled": stats.published_enabled,
+        "assist_logs": stats.assist_logs,
+        "receive_logs": stats.receive_logs,
+    });
+
+    let config_val = serde_json::to_value(&masked_hp).unwrap_or_else(|_| json!({}));
+
+    let legacy_data = json!({
+        "enabled": raw_hp.enabled,
+        "connected": ws_connected,
+        "ws_connected": ws_connected,
         "pool_url": masked_hp.pool_url,
         "node_id": masked_hp.node_id,
         "node_name": masked_hp.node_name,
@@ -412,8 +653,8 @@ async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Resp
         "min_file_size_mb": raw_hp.min_file_size_mb,
         "exclude_samples": raw_hp.exclude_samples,
         "only_recognized_media": raw_hp.only_recognized_media,
-        "auto_sync_interval_min": raw_hp.auto_sync_interval_min,
-        "assist_enabled": raw_hp.assist_enabled,
+        "auto_sync_interval_min": auto_sync_interval_min,
+        "assist_enabled": true,
         "assist_max_qps": raw_hp.assist_max_qps,
         "assist_max_per_hour": raw_hp.assist_max_per_hour,
         "assist_max_per_day": raw_hp.assist_max_per_day,
@@ -421,31 +662,68 @@ async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Resp
         "receive_driver": raw_hp.receive_driver,
         "receive_dir": raw_hp.receive_dir,
         "auto_pipeline": raw_hp.auto_pipeline,
-        "config": masked_hp,
+        "config": config_val,
         "stats": stats,
         "published_stats": pub_stats,
         "assist_quota": quota,
         "tunnel": {
             "ws_url": ws_url,
-            "configured": connected && raw_hp.enabled,
-            "assist_enabled": raw_hp.assist_enabled,
+            "ws_connected": ws_connected,
+            "configured": has_node_token && !raw_hp.pool_url.trim().is_empty() && raw_hp.enabled,
+            "assist_enabled": true,
         },
-        // Top-level backwards-compatible stats fields
         "published_total": stats.published_total,
         "published_enabled": stats.published_enabled,
         "assist_logs": stats.assist_logs,
         "receive_logs": stats.receive_logs,
     });
 
-    api_ok(json!({
-        "data": payload,
-        "enabled": raw_hp.enabled,
-        "connected": connected,
-        "published_total": stats.published_total,
-        "published_enabled": stats.published_enabled,
-        "assist_logs": stats.assist_logs,
-        "receive_logs": stats.receive_logs,
-    }))
+    Ok((status_obj, config_val, accounts_115, legacy_data))
+}
+
+async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    match build_hexpool_status_bundle(&state).await {
+        Ok((status_obj, config_val, accounts_115, legacy_data)) => {
+            let ws_connected = status_obj
+                .get("ws_connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let enabled = status_obj
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let published_total = status_obj
+                .get("published_total")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let published_enabled = status_obj
+                .get("published_enabled")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let assist_logs = status_obj
+                .get("assist_logs")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let receive_logs = status_obj
+                .get("receive_logs")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            api_ok(json!({
+                "status": status_obj,
+                "config": config_val,
+                "accounts_115": accounts_115,
+                "data": legacy_data,
+                "enabled": enabled,
+                "ws_connected": ws_connected,
+                "connected": ws_connected,
+                "published_total": published_total,
+                "published_enabled": published_enabled,
+                "assist_logs": assist_logs,
+                "receive_logs": receive_logs,
+            }))
+        }
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn hexpool_stats(_auth: AdminAuth, State(state): State<AppState>) -> Response {
@@ -509,7 +787,18 @@ async fn hexpool_update_config(
     match state.persist_config(None, next) {
         Ok(rev) => {
             state.services.hexpool.update_config(hp_for_svc).await;
-            api_ok(json!({ "saved": true, "revision": rev, "data": masked }))
+            let status_obj = build_hexpool_status_bundle(&state)
+                .await
+                .map(|(st, _, _, _)| st)
+                .unwrap_or_else(|_| json!({}));
+            api_ok(json!({
+                "saved": true,
+                "revision": rev,
+                "message": "HexPool 配置已保存",
+                "config": masked,
+                "status": status_obj,
+                "data": masked,
+            }))
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -523,10 +812,21 @@ async fn hexpool_disconnect(_auth: AdminAuth, State(state): State<AppState>) -> 
     next.hexpool.apply_secret.clear();
     next.hexpool.approval_status.clear();
     let hp_for_svc = next.hexpool.clone();
+    let masked = next.masked_for_api().hexpool;
     match state.persist_config(None, next) {
         Ok(rev) => {
             state.services.hexpool.update_config(hp_for_svc).await;
-            api_ok(json!({ "ok": true, "disconnected": true, "revision": rev }))
+            let status_obj = build_hexpool_status_bundle(&state)
+                .await
+                .map(|(st, _, _, _)| st)
+                .unwrap_or_else(|_| json!({}));
+            api_ok(json!({
+                "ok": true,
+                "disconnected": true,
+                "revision": rev,
+                "config": masked,
+                "status": status_obj,
+            }))
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1319,20 +1619,29 @@ async fn hexpool_tunnel_status(_auth: AdminAuth, State(state): State<AppState>) 
     let hp_cfg = state.config.read().hexpool.clone();
     let ws_url = build_ws_url(&hp_cfg.pool_url).unwrap_or_default();
     let has_token = !hp_cfg.node_token.trim().is_empty();
+    let ws_connected = state.services.hexpool.ws_connected();
     let quota = state.services.hexpool.assist_quota_snapshot().await;
+    let ready = hp_cfg.enabled && has_token && !ws_url.is_empty();
     let payload = json!({
         "enabled": hp_cfg.enabled,
         "assist_enabled": hp_cfg.assist_enabled,
         "pool_url": hp_cfg.pool_url,
         "ws_url": ws_url,
+        "ws_connected": ws_connected,
+        "connected": ws_connected,
         "node_id": hp_cfg.node_id,
         "has_node_token": has_token,
         "callback_url": hp_cfg.callback_url,
         "has_callback_secret": !hp_cfg.callback_secret.trim().is_empty(),
-        "ready": hp_cfg.enabled && has_token && !ws_url.is_empty(),
+        "ready": ready,
         "assist_quota": quota,
     });
-    api_ok(json!({ "data": payload, "ready": hp_cfg.enabled && has_token && !ws_url.is_empty() }))
+    api_ok(json!({
+        "data": payload,
+        "ready": ready,
+        "ws_connected": ws_connected,
+        "connected": ws_connected,
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1458,7 +1767,428 @@ fn build_pt_source_from_instance(
     PtSource::from_config(cfg).ok()
 }
 
-async fn pt_keepalive_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+#[derive(Clone)]
+struct ResolvedPtKeepalivePolicy {
+    site_id: String,
+    site_name: String,
+    keepalive_mode: String,
+    keepalive_path: String,
+    keepalive_enabled: bool,
+    keepalive_interval_days: i64,
+    auto_checkin: bool,
+    checkin_supported: bool,
+    checkin_risk_note: String,
+    inactivity_days: i64,
+    manual_login_remind_days: i64,
+}
+
+fn pt_extra_str(inst: &PluginInstanceConfig, key: &str) -> String {
+    inst.extra
+        .get(key)
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn pt_extra_bool(inst: &PluginInstanceConfig, key: &str, default: bool) -> bool {
+    inst.extra
+        .get(key)
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+            })
+        })
+        .unwrap_or(default)
+}
+
+fn pt_extra_i64(inst: &PluginInstanceConfig, key: &str, default: i64) -> i64 {
+    inst.extra
+        .get(key)
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+                .or_else(|| v.as_f64().map(|f| f as i64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .unwrap_or(default)
+}
+
+fn resolve_pt_keepalive_policy(
+    inst: &PluginInstanceConfig,
+    builtin_presets: &[ptcatalog::SitePreset],
+) -> ResolvedPtKeepalivePolicy {
+    let raw_sid = pt_extra_str(inst, "site_id").to_ascii_lowercase();
+    let driver = pt_extra_str(inst, "driver").to_ascii_lowercase();
+    let preset = (!raw_sid.is_empty())
+        .then(|| ptcatalog::find_builtin_by_id(&raw_sid))
+        .flatten()
+        .or_else(|| ptcatalog::match_preset_by_host(builtin_presets, &inst.base_url));
+
+    let mut site_id = if !raw_sid.is_empty() {
+        raw_sid
+    } else if let Some(ref p) = preset {
+        p.id.clone()
+    } else {
+        inst.id.clone()
+    };
+    if site_id == "m-team" {
+        site_id = "mteam".to_owned();
+    }
+
+    let site_name = if !inst.name.trim().is_empty() {
+        inst.name.trim().to_owned()
+    } else if let Some(ref p) = preset {
+        p.name.clone()
+    } else {
+        inst.id.clone()
+    };
+
+    let mut keepalive_mode = preset
+        .as_ref()
+        .map(|p| p.effective_keepalive_mode().to_owned())
+        .unwrap_or_else(|| ptcatalog::KEEPALIVE_MODE_WEB_VISIT.to_owned());
+    let mut keepalive_path = preset
+        .as_ref()
+        .map(|p| p.effective_keepalive_path())
+        .unwrap_or_else(|| "/index.php".to_owned());
+    let mut inactivity_days = preset
+        .as_ref()
+        .map(|p| i64::from(p.effective_inactivity_days()))
+        .unwrap_or(60);
+    let mut checkin_supported = preset.as_ref().is_some_and(|p| p.supports_checkin());
+    let mut checkin_risk_note = preset
+        .as_ref()
+        .and_then(|p| p.checkin.as_ref())
+        .map(|c| c.risk_note.trim().to_owned())
+        .unwrap_or_default();
+
+    if driver == ptcatalog::DRIVER_MTEAM_API || site_id == "mteam" {
+        keepalive_mode = ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY.to_owned();
+        checkin_supported = false;
+        inactivity_days = preset
+            .as_ref()
+            .map(|p| i64::from(p.effective_inactivity_days()))
+            .unwrap_or(40);
+        if checkin_risk_note.is_empty() {
+            checkin_risk_note =
+                "M-Team 使用 API-Key 且严禁脚本保活，仅建议浏览器定期手动登录".to_owned();
+        }
+    }
+
+    let custom_inactivity = pt_extra_i64(inst, "inactivity_days", 0);
+    if custom_inactivity > 0 {
+        inactivity_days = custom_inactivity.clamp(7, 365);
+    }
+
+    let keepalive_interval_days = pt_extra_i64(inst, "keepalive_interval_days", 2).clamp(1, 30);
+    let default_remind = if inactivity_days <= 30 {
+        (inactivity_days - 7).max(5)
+    } else {
+        25
+    };
+    let max_remind = (inactivity_days - 3).max(5);
+    let manual_login_remind_days =
+        pt_extra_i64(inst, "manual_login_remind_days", default_remind).clamp(5, max_remind);
+
+    let (keepalive_enabled, auto_checkin) =
+        if keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY {
+            keepalive_path.clear();
+            if checkin_risk_note.is_empty() {
+                checkin_risk_note =
+                    "该站点仅支持人工登录提醒，不执行脚本保活或签到".to_owned();
+            }
+            (false, false)
+        } else {
+            let ka_en = pt_extra_bool(inst, "keepalive_enabled", true);
+            let auto_ck = checkin_supported && pt_extra_bool(inst, "auto_checkin", false);
+            if !checkin_supported && checkin_risk_note.is_empty() {
+                checkin_risk_note =
+                    "该站点不支持标准无验证码签到，仅建议使用网页保活".to_owned();
+            }
+            (ka_en, auto_ck)
+        };
+
+    ResolvedPtKeepalivePolicy {
+        site_id,
+        site_name,
+        keepalive_mode,
+        keepalive_path,
+        keepalive_enabled,
+        keepalive_interval_days,
+        auto_checkin,
+        checkin_supported,
+        checkin_risk_note,
+        inactivity_days,
+        manual_login_remind_days,
+    }
+}
+
+fn days_since_iso(now: chrono::DateTime<Utc>, iso: &str) -> Option<i64> {
+    let trimmed = iso.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dt = hexgate_db::parse_compat_timestamp(trimmed)?;
+    Some(((now - dt).num_hours() / 24).max(0))
+}
+
+fn keepalive_health_sort_priority(health: &str) -> u8 {
+    match health {
+        "cookie_expired" => 0,
+        "challenge" => 1,
+        "overdue" => 2,
+        "manual_due" => 3,
+        "no_cookie" | "warning" => 4,
+        "unrecorded" => 5,
+        "ok" => 6,
+        _ => 7,
+    }
+}
+
+async fn build_pt_keepalive_site_view(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+    policy: &ResolvedPtKeepalivePolicy,
+    snap: Option<&hexgate_sources::pt::PtSiteKeepaliveSnapshot>,
+    now: chrono::DateTime<Utc>,
+) -> Value {
+    let manual_login_at = state
+        .store
+        .get_user_preference("pt_manual_login", &inst.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_str::<Value>(&r.value_json).ok())
+        .and_then(|v| {
+            v.get("recorded_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let cookie_updated_at = state
+        .store
+        .get_user_preference("pt_cookie_updated", &inst.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_str::<Value>(&r.value_json).ok())
+        .and_then(|v| {
+            v.get("updated_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
+    let last_ka = snap.and_then(|s| s.last_keepalive.as_ref());
+    let last_ck = snap.and_then(|s| s.last_checkin.as_ref());
+
+    let last_ka_at = last_ka.map(|k| k.checked_at.clone()).unwrap_or_default();
+    let last_ka_status = last_ka.map(|k| k.status.clone()).unwrap_or_default();
+    let last_ka_msg = last_ka.map(|k| k.message.clone()).unwrap_or_default();
+
+    let last_ck_at = last_ck.map(|c| c.checked_at.clone()).unwrap_or_default();
+    let last_ck_status = last_ck.map(|c| c.status.clone()).unwrap_or_default();
+    let last_ck_msg = last_ck.map(|c| c.message.clone()).unwrap_or_default();
+    let checkin_streak = last_ck.map(|c| c.consecutive_signin).unwrap_or(0);
+    let last_points_delta = last_ck.map(|c| c.points_delta).unwrap_or(0);
+
+    let has_cookie = !inst.token.trim().is_empty();
+    let days_since_manual = days_since_iso(now, &manual_login_at);
+
+    let active_ts = if policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY {
+        hexgate_db::parse_compat_timestamp(&manual_login_at)
+    } else {
+        let mut candidates = Vec::new();
+        if let Some(dt) = hexgate_db::parse_compat_timestamp(&manual_login_at) {
+            candidates.push(dt);
+        }
+        if let Some(dt) = hexgate_db::parse_compat_timestamp(&cookie_updated_at) {
+            candidates.push(dt);
+        }
+        if last_ka_status == "ok"
+            && let Some(dt) = hexgate_db::parse_compat_timestamp(&last_ka_at)
+        {
+            candidates.push(dt);
+        }
+        if matches!(last_ck_status.as_str(), "ok" | "already_signed")
+            && let Some(dt) = hexgate_db::parse_compat_timestamp(&last_ck_at)
+        {
+            candidates.push(dt);
+        }
+        candidates.into_iter().max()
+    };
+
+    let days_since_active = active_ts.map(|dt| ((now - dt).num_hours() / 24).max(0));
+    let days_until_inactivity = days_since_active.map(|d| policy.inactivity_days - d);
+
+    let (health, health_reason) = if !inst.enabled {
+        ("disabled", "该 PT 实例已禁用".to_owned())
+    } else if last_ka_status == "cookie_expired" || last_ck_status == "cookie_expired" {
+        (
+            "cookie_expired",
+            "Cookie 已失效，需重新在浏览器登录并同步 Cookie".to_owned(),
+        )
+    } else if last_ka_status == "challenge" || last_ck_status == "challenge" {
+        (
+            "challenge",
+            "触发验证码或 Cloudflare 防护，需手动打开浏览器处理".to_owned(),
+        )
+    } else if policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT && !has_cookie {
+        ("no_cookie", "未配置 Cookie，无法执行网页保活".to_owned())
+    } else if policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY {
+        match days_since_manual {
+            None => (
+                "unrecorded",
+                format!(
+                    "尚未记录浏览器手动登录时间（建议每 {} 天登录一次并打卡）",
+                    policy.manual_login_remind_days
+                ),
+            ),
+            Some(d) => {
+                let overdue_threshold =
+                    (policy.inactivity_days - 5).max(policy.manual_login_remind_days);
+                if d >= overdue_threshold {
+                    (
+                        "overdue",
+                        format!(
+                            "距上次手动登录已 {d} 天，临近 {} 天不活跃删号红线",
+                            policy.inactivity_days
+                        ),
+                    )
+                } else if d >= policy.manual_login_remind_days {
+                    (
+                        "manual_due",
+                        format!("距上次手动登录已 {d} 天，建议近期使用浏览器登录一次"),
+                    )
+                } else {
+                    (
+                        "ok",
+                        format!(
+                            "距上次手动登录 {d} 天，距 {} 天红线还剩 {} 天",
+                            policy.inactivity_days,
+                            policy.inactivity_days - d
+                        ),
+                    )
+                }
+            }
+        }
+    } else if let Some(d) = days_since_active
+        && d >= (policy.inactivity_days - 5).max(policy.manual_login_remind_days)
+    {
+        (
+            "overdue",
+            format!(
+                "已 {d} 天未检测到有效保活或登录，临近 {} 天不活跃红线",
+                policy.inactivity_days
+            ),
+        )
+    } else if !policy.keepalive_enabled
+        && let Some(d) = days_since_active
+        && d >= policy.manual_login_remind_days
+    {
+        (
+            "manual_due",
+            format!("已关闭自动保活且 {d} 天未登录，建议手动打开站点"),
+        )
+    } else if matches!(
+        last_ka_status.as_str(),
+        "announcement_pending" | "error" | "rate_limited"
+    ) {
+        (
+            "warning",
+            if last_ka_msg.is_empty() {
+                "最近一次网页保活未成功".to_owned()
+            } else {
+                last_ka_msg.clone()
+            },
+        )
+    } else if !policy.keepalive_enabled {
+        if days_since_active.is_none() {
+            (
+                "unrecorded",
+                "已关闭自动保活，且尚未记录手动登录时间".to_owned(),
+            )
+        } else {
+            ("ok", "已关闭自动保活，按手动登录倒计时追踪".to_owned())
+        }
+    } else if last_ka_at.is_empty() {
+        (
+            "ok",
+            format!(
+                "已开启网页保活（每 {} 天随机访问），等待首次巡检",
+                policy.keepalive_interval_days
+            ),
+        )
+    } else {
+        ("ok", "网页保活正常".to_owned())
+    };
+
+    let instance_name = if inst.name.trim().is_empty() {
+        policy.site_name.clone()
+    } else {
+        inst.name.trim().to_owned()
+    };
+
+    let mut obj = json!({
+        "instance_id": inst.id,
+        "instance_name": instance_name,
+        "name": instance_name,
+        "site_id": policy.site_id,
+        "site_name": policy.site_name,
+        "base_url": inst.base_url.trim(),
+        "enabled": inst.enabled,
+        "has_cookie": has_cookie,
+        "has_credential": has_cookie,
+        "keepalive_mode": policy.keepalive_mode,
+        "mode": policy.keepalive_mode,
+        "keepalive_path": policy.keepalive_path,
+        "keepalive_enabled": policy.keepalive_enabled,
+        "keepalive_interval_days": policy.keepalive_interval_days,
+        "auto_checkin": policy.auto_checkin,
+        "checkin_supported": policy.checkin_supported,
+        "checkin_risk_note": policy.checkin_risk_note,
+        "inactivity_days": policy.inactivity_days,
+        "manual_login_remind_days": policy.manual_login_remind_days,
+        "health": health,
+        "health_reason": health_reason,
+        "last_keepalive_at": last_ka_at,
+        "last_keepalive_status": last_ka_status,
+        "last_keepalive_message": last_ka_msg,
+        "last_checkin_at": last_ck_at,
+        "last_checkin_status": last_ck_status,
+        "last_checkin_message": last_ck_msg,
+        "checkin_streak": checkin_streak,
+        "last_points_delta": last_points_delta,
+        "last_manual_login_at": manual_login_at,
+        "last_cookie_updated_at": cookie_updated_at,
+        "last_keepalive": last_ka,
+        "last_checkin": last_ck,
+    });
+    if let Some(m) = obj.as_object_mut() {
+        if let Some(d) = days_since_active {
+            m.insert("days_since_active".into(), json!(d));
+        }
+        if let Some(d) = days_until_inactivity {
+            m.insert("days_until_inactivity".into(), json!(d));
+        }
+        if let Some(d) = days_since_manual {
+            m.insert("days_since_manual_login".into(), json!(d));
+        }
+    }
+    obj
+}
+
+async fn build_pt_keepalive_status_payload(state: &AppState) -> (Value, Vec<Value>) {
     let snapshots = state.pt_keepalive.snapshots();
     let snap_map: HashMap<String, _> = snapshots
         .into_iter()
@@ -1467,70 +2197,104 @@ async fn pt_keepalive_status(_auth: AdminAuth, State(state): State<AppState>) ->
 
     let instances = state.config.read().plugins.instances.clone();
     let builtin_presets = ptcatalog::builtin_presets();
-    let mut sites = Vec::new();
+    let now = Utc::now();
+
+    let mut items = Vec::new();
     for inst in instances.iter().filter(|i| {
         matches!(
             i.plugin_type.trim().to_ascii_lowercase().as_str(),
             "pt" | "torznab"
         )
     }) {
-        let snap = snap_map.get(&inst.id);
-        let site_id = inst
-            .extra
-            .get("site_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&inst.id);
-        let preset = ptcatalog::find_builtin_by_id(site_id)
-            .or_else(|| ptcatalog::match_preset_by_host(&builtin_presets, &inst.base_url));
-        let manual_login = state
-            .store
-            .get_user_preference("pt_manual_login", &inst.id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|r| serde_json::from_str::<Value>(&r.value_json).ok());
-        sites.push(json!({
-            "instance_id": inst.id,
-            "name": inst.name,
-            "enabled": inst.enabled,
-            "site_id": preset.as_ref().map(|p| p.id.as_str()).unwrap_or(site_id),
-            "site_name": preset.as_ref().map(|p| p.name.as_str()).unwrap_or(&inst.name),
-            "base_url": inst.base_url,
-            "has_credential": !inst.token.trim().is_empty(),
-            "mode": snap
-                .map(|s| s.mode.clone())
-                .or_else(|| preset.as_ref().map(|p| p.effective_keepalive_mode().to_owned()))
-                .unwrap_or_else(|| "web_visit".into()),
-            "inactivity_days": snap
-                .map(|s| s.inactivity_days)
-                .or_else(|| preset.as_ref().map(|p| p.effective_inactivity_days()))
-                .unwrap_or(30),
-            "checkin_supported": snap
-                .map(|s| s.checkin_supported)
-                .or_else(|| preset.as_ref().map(|p| p.supports_checkin()))
-                .unwrap_or(false),
-            "last_keepalive": snap.and_then(|s| s.last_keepalive.clone()),
-            "last_checkin": snap.and_then(|s| s.last_checkin.clone()),
-            "last_manual_login": manual_login,
-        }));
+        let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
+        let view =
+            build_pt_keepalive_site_view(state, inst, &policy, snap_map.get(&inst.id), now).await;
+        items.push(view);
     }
 
-    // Include any runtime snapshots not present in current config (e.g., dynamically triggered)
-    for (id, snap) in snap_map {
-        if !sites
-            .iter()
-            .any(|s| s.get("instance_id").and_then(Value::as_str) == Some(id.as_str()))
+    items.sort_by(|a, b| {
+        let pa = keepalive_health_sort_priority(
+            a.get("health").and_then(Value::as_str).unwrap_or(""),
+        );
+        let pb = keepalive_health_sort_priority(
+            b.get("health").and_then(Value::as_str).unwrap_or(""),
+        );
+        pa.cmp(&pb).then_with(|| {
+            let na = a
+                .get("instance_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let nb = b
+                .get("instance_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            na.cmp(&nb)
+        })
+    });
+
+    let mut enabled = 0usize;
+    let mut ok = 0usize;
+    let mut need_attention = 0usize;
+    let mut expired_or_challenge = 0usize;
+    let mut manual_only = 0usize;
+    let mut auto_checkin_enabled = 0usize;
+
+    for it in &items {
+        if it.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+            enabled += 1;
+        }
+        if it.get("keepalive_mode").and_then(Value::as_str)
+            == Some(ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY)
         {
-            sites.push(serde_json::to_value(snap).unwrap_or_else(|_| json!({})));
+            manual_only += 1;
+        }
+        if it
+            .get("auto_checkin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            auto_checkin_enabled += 1;
+        }
+        match it.get("health").and_then(Value::as_str).unwrap_or("") {
+            "ok" => ok += 1,
+            "cookie_expired" | "challenge" => {
+                expired_or_challenge += 1;
+                need_attention += 1;
+            }
+            "overdue" | "manual_due" | "no_cookie" | "unrecorded" | "warning" => {
+                need_attention += 1;
+            }
+            _ => {}
         }
     }
 
+    let summary = json!({
+        "total": items.len(),
+        "enabled": enabled,
+        "ok": ok,
+        "need_attention": need_attention,
+        "expired_or_challenge": expired_or_challenge,
+        "manual_only": manual_only,
+        "auto_checkin_enabled": auto_checkin_enabled,
+    });
+    (summary, items)
+}
+
+async fn pt_keepalive_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let (summary, items) = build_pt_keepalive_status_payload(&state).await;
     api_ok(json!({
+        "summary": summary,
+        "items": items,
         "enabled": true,
-        "sites": sites,
-        "data": { "enabled": true, "sites": sites },
+        "sites": items,
+        "data": {
+            "summary": summary,
+            "items": items,
+            "enabled": true,
+            "sites": items,
+        },
     }))
 }
 
@@ -1540,6 +2304,8 @@ struct PtKeepaliveRunReq {
     instance_id: String,
     #[serde(default)]
     site_id: String,
+    #[serde(default)]
+    mode: String,
     #[serde(default)]
     include_checkin: bool,
 }
@@ -1551,34 +2317,54 @@ async fn pt_keepalive_run(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let instances = state.config.read().plugins.instances.clone();
+    let builtin_presets = ptcatalog::builtin_presets();
     let mut results = Vec::new();
     let mut checkin_results = Vec::new();
 
     for inst in instances.iter().filter(|i| i.enabled) {
+        if !matches!(
+            inst.plugin_type.trim().to_ascii_lowercase().as_str(),
+            "pt" | "torznab"
+        ) {
+            continue;
+        }
         if !req.instance_id.trim().is_empty() && inst.id != req.instance_id.trim() {
             continue;
         }
         if !req.site_id.trim().is_empty() {
-            let sid = inst
-                .extra
-                .get("site_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let sid = pt_extra_str(inst, "site_id");
             if !sid.eq_ignore_ascii_case(req.site_id.trim())
                 && !inst.id.eq_ignore_ascii_case(req.site_id.trim())
             {
                 continue;
             }
         }
+        let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
+        if policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_WEB_VISIT
+            || !policy.keepalive_enabled
+            || inst.token.trim().is_empty()
+        {
+            continue;
+        }
         let Some(src) = build_pt_source_from_instance(&state, inst) else {
             continue;
         };
         let ka = state.pt_keepalive.run_keepalive(&src).await;
+        let ka_blocks_checkin = !ka.ok
+            || matches!(
+                ka.status.as_str(),
+                "cookie_expired" | "challenge" | "no_cookie"
+            );
         results.push(json!({
             "instance_id": inst.id,
             "result": ka,
         }));
-        if req.include_checkin && src.preset().supports_checkin() {
+        // Strictly respect per-site `auto_checkin`: never force checkin when disabled!
+        if req.include_checkin
+            && policy.auto_checkin
+            && policy.checkin_supported
+            && !ka_blocks_checkin
+        {
             let ck = state.pt_keepalive.run_checkin(&src).await;
             checkin_results.push(json!({
                 "instance_id": inst.id,
@@ -1588,18 +2374,39 @@ async fn pt_keepalive_run(
     }
 
     let snapshots = state.pt_keepalive.snapshots();
+    let (summary, items) = build_pt_keepalive_status_payload(&state).await;
+    let ok_cnt = summary.get("ok").and_then(Value::as_u64).unwrap_or(0);
+    let attn_cnt = summary
+        .get("need_attention")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let msg = format!(
+        "已完成 PT 站点巡检，本次执行 {} 个网页保活站点（正常 {} · 需关注 {}）",
+        results.len(),
+        ok_cnt,
+        attn_cnt
+    );
     state.emit_topic_event(
         "subscriptions",
         json!({ "action": "pt_keepalive_run", "count": results.len() }),
     );
     api_ok(json!({
         "ok": true,
+        "executed": results.len(),
         "count": results.len(),
+        "message": msg,
+        "summary": summary,
+        "items": items,
         "results": results,
         "checkin_results": checkin_results,
         "snapshots": snapshots,
         "data": {
+            "ok": true,
+            "executed": results.len(),
             "count": results.len(),
+            "message": msg,
+            "summary": summary,
+            "items": items,
             "results": results,
             "checkin_results": checkin_results,
             "snapshots": snapshots,
@@ -1613,7 +2420,15 @@ async fn pt_keepalive_run_single(
     Path(instance_id): Path<String>,
     body: Option<Json<PtKeepaliveRunReq>>,
 ) -> Response {
-    let include_checkin = body.map(|b| b.include_checkin).unwrap_or(false);
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let mode = req.mode.trim().to_ascii_lowercase();
+    if !mode.is_empty() && !matches!(mode.as_str(), "keepalive" | "checkin" | "auto") {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "mode 仅支持 keepalive / checkin / auto",
+        );
+    }
+
     let inst = state
         .config
         .read()
@@ -1628,24 +2443,163 @@ async fn pt_keepalive_run_single(
             format!("PT instance not found: {instance_id}"),
         );
     };
+    let builtin_presets = ptcatalog::builtin_presets();
+    let policy = resolve_pt_keepalive_policy(&inst, &builtin_presets);
     let Some(src) = build_pt_source_from_instance(&state, &inst) else {
         return api_err(
             StatusCode::BAD_REQUEST,
             format!("instance {instance_id} is not a valid PT source"),
         );
     };
-    let ka = state.pt_keepalive.run_keepalive(&src).await;
-    let ck = if include_checkin && src.preset().supports_checkin() {
-        Some(state.pt_keepalive.run_checkin(&src).await)
+
+    let eff_mode = if mode.is_empty() {
+        if req.include_checkin {
+            "auto"
+        } else {
+            "keepalive"
+        }
+    } else {
+        mode.as_str()
+    };
+
+    if eff_mode == "keepalive" && policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY {
+        let now = Utc::now();
+        let snap = state
+            .pt_keepalive
+            .snapshots()
+            .into_iter()
+            .find(|s| s.instance_id == inst.id);
+        let item =
+            build_pt_keepalive_site_view(&state, &inst, &policy, snap.as_ref(), now).await;
+        let msg = format!(
+            "站点 {} 为仅人工登录模式，已跳过自动脚本保活；请在浏览器手动登录后点击「已登录打卡」",
+            policy.site_name
+        );
+        return api_ok(json!({
+            "ok": true,
+            "instance_id": instance_id,
+            "data": {
+                "ok": true,
+                "message": msg,
+                "keepalive_status": "manual_only",
+                "item": item,
+            }
+        }));
+    }
+
+    if eff_mode == "checkin" && !policy.checkin_supported {
+        let now = Utc::now();
+        let snap = state
+            .pt_keepalive
+            .snapshots()
+            .into_iter()
+            .find(|s| s.instance_id == inst.id);
+        let item =
+            build_pt_keepalive_site_view(&state, &inst, &policy, snap.as_ref(), now).await;
+        let msg = format!(
+            "站点 {} 不支持自动签到：{}",
+            policy.site_name, policy.checkin_risk_note
+        );
+        return api_ok(json!({
+            "ok": false,
+            "instance_id": instance_id,
+            "data": {
+                "ok": false,
+                "message": msg,
+                "checkin_status": "unsupported",
+                "checkin_message": policy.checkin_risk_note,
+                "item": item,
+            }
+        }));
+    }
+
+    let do_keepalive = eff_mode == "keepalive"
+        || (eff_mode == "auto"
+            && policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT
+            && policy.keepalive_enabled);
+    // In `auto` / default trigger mode, strictly respect per-site `auto_checkin`!
+    // Explicit `mode == "checkin"` only runs if the site supports checkin and is not manual_only.
+    let mut do_checkin = match eff_mode {
+        "checkin" => {
+            policy.checkin_supported
+                && policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY
+        }
+        "auto" => policy.auto_checkin && policy.checkin_supported,
+        _ => false,
+    };
+
+    let mut messages = Vec::new();
+    let mut overall_ok = true;
+
+    let ka = if do_keepalive {
+        let res = state.pt_keepalive.run_keepalive(&src).await;
+        if !res.ok {
+            overall_ok = false;
+        }
+        if !res.message.trim().is_empty() {
+            messages.push(res.message.clone());
+        }
+        if !res.ok
+            || matches!(
+                res.status.as_str(),
+                "cookie_expired" | "challenge" | "no_cookie"
+            )
+        {
+            do_checkin = false;
+        }
+        Some(res)
     } else {
         None
     };
+
+    let ck = if do_checkin {
+        let res = state.pt_keepalive.run_checkin(&src).await;
+        if !res.ok {
+            overall_ok = false;
+        }
+        if !res.message.trim().is_empty() {
+            messages.push(res.message.clone());
+        }
+        Some(res)
+    } else {
+        None
+    };
+
+    let now = Utc::now();
+    let snap = state
+        .pt_keepalive
+        .snapshots()
+        .into_iter()
+        .find(|s| s.instance_id == inst.id);
+    let item = build_pt_keepalive_site_view(&state, &inst, &policy, snap.as_ref(), now).await;
+    let msg = if !messages.is_empty() {
+        messages.join("；")
+    } else {
+        item.get("health_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("已完成巡检")
+            .to_owned()
+    };
+
     api_ok(json!({
-        "ok": ka.ok,
+        "ok": overall_ok,
         "instance_id": instance_id,
         "result": ka,
         "checkin": ck,
-        "data": { "instance_id": instance_id, "keepalive": ka, "checkin": ck },
+        "data": {
+            "ok": overall_ok,
+            "message": msg,
+            "instance_id": instance_id,
+            "keepalive_ran": ka.is_some(),
+            "keepalive_status": ka.as_ref().map(|k| k.status.as_str()).unwrap_or(""),
+            "keepalive_message": ka.as_ref().map(|k| k.message.as_str()).unwrap_or(""),
+            "checkin_ran": ck.is_some(),
+            "checkin_status": ck.as_ref().map(|c| c.status.as_str()).unwrap_or(""),
+            "checkin_message": ck.as_ref().map(|c| c.message.as_str()).unwrap_or(""),
+            "keepalive": ka,
+            "checkin": ck,
+            "item": item,
+        },
     }))
 }
 
@@ -1654,27 +2608,73 @@ async fn pt_keepalive_manual_login(
     State(state): State<AppState>,
     Path(instance_id): Path<String>,
 ) -> Response {
-    let now = Utc::now().to_rfc3339();
-    let record = json!({ "instance_id": instance_id, "recorded_at": now });
-    match state
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339();
+    let record = json!({ "instance_id": instance_id, "recorded_at": now_iso });
+    if let Err(e) = state
         .store
         .put_user_preference("pt_manual_login", &instance_id, &record.to_string())
         .await
     {
-        Ok(()) => api_ok(json!({ "ok": true, "data": record })),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    let inst = state
+        .config
+        .read()
+        .plugins
+        .instances
+        .iter()
+        .find(|i| i.id == instance_id)
+        .cloned();
+    let (item, msg) = if let Some(inst) = inst {
+        let builtin_presets = ptcatalog::builtin_presets();
+        let policy = resolve_pt_keepalive_policy(&inst, &builtin_presets);
+        let snap = state
+            .pt_keepalive
+            .snapshots()
+            .into_iter()
+            .find(|s| s.instance_id == inst.id);
+        let view = build_pt_keepalive_site_view(&state, &inst, &policy, snap.as_ref(), now).await;
+        let msg = format!(
+            "已记录站点「{}」手动登录时间，不活跃倒计时已重置（{} 天红线）",
+            policy.site_name, policy.inactivity_days
+        );
+        (Some(view), msg)
+    } else {
+        (None, "已记录手动登录时间".to_owned())
+    };
+    api_ok(json!({
+        "ok": true,
+        "data": {
+            "ok": true,
+            "instance_id": instance_id,
+            "recorded_at": now_iso,
+            "message": msg,
+            "item": item,
+        }
+    }))
+}
+
+fn read_pt_extension_token_from_config(state: &AppState) -> Option<String> {
+    let cfg = state.config.read();
+    let top = cfg.pt_cookie_sync.extension_sync_token.trim();
+    if !top.is_empty() {
+        return Some(top.to_owned());
+    }
+    cfg.subscription
+        .pt_cookie_sync
+        .as_ref()
+        .map(|s| s.extension_sync_token.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 async fn verify_pt_extension_token(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let expected = match load_stored_token(state, "pt_extension", "token").await? {
-        Some(tok) => tok,
-        None => {
-            return Err(api_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "PT browser extension token is not configured",
-            ));
-        }
+    let Some(expected) = read_pt_extension_token_from_config(state) else {
+        return Err(api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PT browser extension token is not configured",
+        ));
     };
     let presented = headers
         .get("x-sync-token")
@@ -1700,8 +2700,10 @@ async fn pt_ext_ping(State(state): State<AppState>, headers: HeaderMap) -> Respo
     }
     api_ok(json!({
         "ok": true,
+        "app": "Hexgate",
         "engine": "hexgate-rs",
         "version": env!("CARGO_PKG_VERSION"),
+        "time": Utc::now().to_rfc3339(),
     }))
 }
 
@@ -1715,11 +2717,37 @@ async fn pt_ext_sites(State(state): State<AppState>, headers: HeaderMap) -> Resp
         .list_custom_pt_adapters()
         .await
         .unwrap_or_default();
-    let configured: Vec<Value> = state
-        .config
-        .read()
-        .plugins
-        .instances
+    let (instances, ext_auto_create) = {
+        let cfg = state.config.read();
+        (
+            cfg.plugins.instances.clone(),
+            cfg.pt_cookie_sync.extension_auto_create,
+        )
+    };
+    let sites_views: Vec<Value> = builtin
+        .iter()
+        .filter(|p| p.supports_cookie())
+        .map(|p| {
+            let inst = instances.iter().find(|i| {
+                i.plugin_type.eq_ignore_ascii_case("pt")
+                    && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(&p.id)
+                        || match_pt_preset_by_host(&i.base_url).is_some_and(|m| m.id == p.id))
+            });
+            json!({
+                "id": p.id,
+                "site_id": p.id,
+                "name": p.name,
+                "base_url": p.base_url,
+                "domains": p.effective_domains(),
+                "configured": inst.is_some(),
+                "instance_id": inst.map(|i| i.id.as_str()).unwrap_or(""),
+                "enabled": inst.is_some_and(|i| i.enabled),
+                "has_token": inst.is_some_and(|i| !i.token.trim().is_empty()),
+                "auto_create_ok": ext_auto_create,
+            })
+        })
+        .collect();
+    let configured: Vec<Value> = instances
         .iter()
         .filter(|i| matches!(i.plugin_type.to_ascii_lowercase().as_str(), "pt" | "torznab"))
         .map(|i| {
@@ -1728,20 +2756,91 @@ async fn pt_ext_sites(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 "name": i.name,
                 "base_url": i.base_url,
                 "enabled": i.enabled,
-                "site_id": i.extra.get("site_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "site_id": pt_extra_str(i, "site_id"),
             })
         })
         .collect();
     api_ok(json!({
-        "sites": builtin,
+        "sites": sites_views,
         "configured_instances": configured,
         "custom_adapters": custom,
     }))
 }
 
+fn push_site_entry_into_cookie_data(
+    site: &Value,
+    cookie_data: &mut BTreeMap<String, Vec<CookieCloudItem>>,
+    item_ua: &mut Option<String>,
+) {
+    if item_ua.is_none()
+        && let Some(ua) = site
+            .get("user_agent")
+            .or_else(|| site.get("userAgent"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        *item_ua = Some(ua.to_owned());
+    }
+
+    let site_id = site
+        .get("site_id")
+        .or_else(|| site.get("siteId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let mut domain = site
+        .get("domain")
+        .or_else(|| site.get("host"))
+        .or_else(|| site.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if domain.is_empty() && !site_id.is_empty()
+        && let Some(preset) = find_pt_preset_by_id(site_id)
+    {
+        domain = preset.base_url;
+    }
+
+    if let Some(arr) = site.get("cookies").and_then(Value::as_array) {
+        for item_val in arr {
+            if let Ok(mut ci) = serde_json::from_value::<CookieCloudItem>(item_val.clone()) {
+                if ci.domain.trim().is_empty() {
+                    ci.domain = domain.clone();
+                }
+                let bucket = if ci.domain.trim().is_empty() {
+                    domain.clone()
+                } else {
+                    ci.domain.clone()
+                };
+                if !bucket.is_empty() && !ci.name.trim().is_empty() {
+                    cookie_data.entry(bucket).or_default().push(ci);
+                }
+            }
+        }
+    }
+    if let Some(hdr) = site
+        .get("cookie_header")
+        .or_else(|| site.get("cookie"))
+        .and_then(Value::as_str)
+    {
+        let items = parse_cookie_header_string(hdr, &domain);
+        if !items.is_empty() && !domain.is_empty() {
+            cookie_data.entry(domain).or_default().extend(items);
+        }
+    }
+}
+
 /// Convert diverse browser-extension JSON payloads into a canonical `CookieCloudPayload`.
+/// Supports:
+/// - Browser extension `items: [{ site_id?, domain?, url?, cookie?, cookies?, user_agent? }]`
+/// - Native CookieCloudPayload (`{ cookie_data: { "hdsky.me": [ ... ] } }`)
+/// - `{ sites: [ ... ] }`
+/// - Flat single-site `{ site_id?, domain?, url?, cookies?, cookie_header?/cookie? }`
 fn parse_extension_cookie_payload(raw: &Value) -> (CookieCloudPayload, Option<String>, Option<bool>) {
-    let user_agent = raw
+    let mut user_agent = raw
         .get("user_agent")
         .or_else(|| raw.get("userAgent"))
         .and_then(Value::as_str)
@@ -1762,87 +2861,22 @@ fn parse_extension_cookie_payload(raw: &Value) -> (CookieCloudPayload, Option<St
 
     let mut cookie_data: BTreeMap<String, Vec<CookieCloudItem>> = BTreeMap::new();
 
-    // Format 2: `{ sites: [ { domain/url, cookies: [...], cookie_header/cookie: "a=1; b=2" } ] }`
-    if let Some(sites) = raw.get("sites").and_then(Value::as_array) {
-        for site in sites {
-            let domain = site
-                .get("domain")
-                .or_else(|| site.get("host"))
-                .or_else(|| site.get("url"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            if let Some(arr) = site.get("cookies").and_then(Value::as_array) {
-                for item_val in arr {
-                    if let Ok(mut ci) = serde_json::from_value::<CookieCloudItem>(item_val.clone()) {
-                        if ci.domain.trim().is_empty() {
-                            ci.domain = domain.clone();
-                        }
-                        let bucket = if ci.domain.trim().is_empty() {
-                            domain.clone()
-                        } else {
-                            ci.domain.clone()
-                        };
-                        if !bucket.is_empty() && !ci.name.trim().is_empty() {
-                            cookie_data.entry(bucket).or_default().push(ci);
-                        }
-                    }
-                }
-            }
-            if let Some(hdr) = site
-                .get("cookie_header")
-                .or_else(|| site.get("cookie"))
-                .and_then(Value::as_str)
-            {
-                let items = parse_cookie_header_string(hdr, &domain);
-                if !items.is_empty() && !domain.is_empty() {
-                    cookie_data.entry(domain).or_default().extend(items);
-                }
-            }
+    // Format 2: Browser extension `{ items: [ { site_id?, domain?, url?, cookie?, cookies?, user_agent? } ] }`
+    if let Some(items) = raw.get("items").and_then(Value::as_array) {
+        for item in items {
+            push_site_entry_into_cookie_data(item, &mut cookie_data, &mut user_agent);
         }
     }
 
-    // Format 3: Flat `{ domain?, url?, cookies: [...], cookie_header?/cookie? }`
-    let fallback_domain = raw
-        .get("domain")
-        .or_else(|| raw.get("host"))
-        .or_else(|| raw.get("url"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    if let Some(arr) = raw.get("cookies").and_then(Value::as_array) {
-        for item_val in arr {
-            if let Ok(mut ci) = serde_json::from_value::<CookieCloudItem>(item_val.clone()) {
-                if ci.domain.trim().is_empty() {
-                    ci.domain = fallback_domain.clone();
-                }
-                let bucket = if ci.domain.trim().is_empty() {
-                    fallback_domain.clone()
-                } else {
-                    ci.domain.clone()
-                };
-                if !bucket.is_empty() && !ci.name.trim().is_empty() {
-                    cookie_data.entry(bucket).or_default().push(ci);
-                }
-            }
+    // Format 3: `{ sites: [ { domain/url, cookies: [...], cookie_header/cookie: "a=1; b=2" } ] }`
+    if let Some(sites) = raw.get("sites").and_then(Value::as_array) {
+        for site in sites {
+            push_site_entry_into_cookie_data(site, &mut cookie_data, &mut user_agent);
         }
     }
-    if let Some(hdr) = raw
-        .get("cookie_header")
-        .or_else(|| raw.get("cookie"))
-        .and_then(Value::as_str)
-        && !fallback_domain.is_empty()
-    {
-        let items = parse_cookie_header_string(hdr, &fallback_domain);
-        if !items.is_empty() {
-            cookie_data
-                .entry(fallback_domain)
-                .or_default()
-                .extend(items);
-        }
-    }
+
+    // Format 4: Flat `{ site_id?, domain?, url?, cookies: [...], cookie_header?/cookie? }`
+    push_site_entry_into_cookie_data(raw, &mut cookie_data, &mut user_agent);
 
     (
         CookieCloudPayload {
@@ -1877,6 +2911,128 @@ fn parse_cookie_header_string(header: &str, domain: &str) -> Vec<CookieCloudItem
     out
 }
 
+fn build_pt_cookie_sync_report_json(
+    source: &str,
+    dry_run: bool,
+    before_instances: &[PluginInstanceConfig],
+    after_instances: &[PluginInstanceConfig],
+    report: &hexgate_services::PtCookieSyncReport,
+    payload: &CookieCloudPayload,
+) -> Value {
+    let before_map: HashMap<&str, &str> = before_instances
+        .iter()
+        .filter(|i| i.plugin_type.eq_ignore_ascii_case("pt"))
+        .map(|i| (i.id.as_str(), i.token.trim()))
+        .collect();
+    let mut items = Vec::new();
+    let mut actual_updated = 0usize;
+    let mut unchanged = 0usize;
+    let mut created = 0usize;
+
+    for inst in after_instances
+        .iter()
+        .filter(|i| i.plugin_type.eq_ignore_ascii_case("pt"))
+    {
+        let sid = pt_extra_str(inst, "site_id");
+        let name = if inst.name.trim().is_empty() {
+            inst.id.clone()
+        } else {
+            inst.name.clone()
+        };
+        match before_map.get(inst.id.as_str()) {
+            None => {
+                created += 1;
+                let cnt = inst.token.split(';').filter(|s| !s.trim().is_empty()).count();
+                items.push(json!({
+                    "site_id": sid,
+                    "site_name": name,
+                    "instance_id": inst.id,
+                    "action": "created",
+                    "cookie_count": cnt,
+                    "message": format!("已自动创建站点实例（{cnt} 项 Cookie）"),
+                }));
+            }
+            Some(&prev_tok) => {
+                if inst.token.trim() != prev_tok {
+                    actual_updated += 1;
+                    let cnt = inst.token.split(';').filter(|s| !s.trim().is_empty()).count();
+                    items.push(json!({
+                        "site_id": sid,
+                        "site_name": name,
+                        "instance_id": inst.id,
+                        "action": "updated",
+                        "cookie_count": cnt,
+                        "message": format!("已更新 {cnt} 项 Cookie"),
+                    }));
+                } else if report
+                    .matched_sites
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&sid) || m.eq_ignore_ascii_case(&inst.id))
+                {
+                    unchanged += 1;
+                    let cnt = inst.token.split(';').filter(|s| !s.trim().is_empty()).count();
+                    items.push(json!({
+                        "site_id": sid,
+                        "site_name": name,
+                        "instance_id": inst.id,
+                        "action": "unchanged",
+                        "cookie_count": cnt,
+                        "message": "Cookie 无变化",
+                    }));
+                }
+            }
+        }
+    }
+
+    let skipped = report.skipped_api_key + report.skipped_empty;
+    let summary = format!(
+        "更新 {actual_updated} 站、新建 {created} 站、无变化 {unchanged} 站、跳过 {skipped} 站"
+    );
+    json!({
+        "source": source,
+        "dry_run": dry_run,
+        "synced_at": Utc::now().to_rfc3339(),
+        "domains": payload.cookie_data.len(),
+        "updated": actual_updated,
+        "created": created,
+        "unchanged": unchanged,
+        "skipped": skipped,
+        "skipped_api_key": report.skipped_api_key,
+        "skipped_empty": report.skipped_empty,
+        "matched_sites": report.matched_sites,
+        "summary": summary,
+        "items": items,
+    })
+}
+
+async fn mark_pt_cookies_updated(state: &AppState, before: &[PluginInstanceConfig], after: &[PluginInstanceConfig]) {
+    let before_map: HashMap<&str, &str> = before
+        .iter()
+        .filter(|i| i.plugin_type.eq_ignore_ascii_case("pt"))
+        .map(|i| (i.id.as_str(), i.token.trim()))
+        .collect();
+    let now_iso = Utc::now().to_rfc3339();
+    for inst in after
+        .iter()
+        .filter(|i| i.plugin_type.eq_ignore_ascii_case("pt"))
+    {
+        let changed = match before_map.get(inst.id.as_str()) {
+            None => true,
+            Some(&prev) => prev != inst.token.trim(),
+        };
+        if changed {
+            let _ = state
+                .store
+                .put_user_preference(
+                    "pt_cookie_updated",
+                    &inst.id,
+                    &json!({ "updated_at": now_iso }).to_string(),
+                )
+                .await;
+        }
+    }
+}
+
 /// Real PT browser extension cookie sync: writes filtered cookie headers directly into PT
 /// plugin `inst.token` via `sync_cookies_to_pt_instances` and persists/hot-reloads config.
 async fn pt_ext_push_cookies(
@@ -1889,6 +3045,14 @@ async fn pt_ext_push_cookies(
     }
 
     let (cc_payload, user_agent, req_auto_create) = parse_extension_cookie_payload(&payload);
+    if cc_payload.cookie_data.is_empty() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "请至少提供一条站点 Cookie 同步记录",
+        );
+    }
+
+    let before_instances = state.config.read().plugins.instances.clone();
     let mut next = state.config.read().clone();
     let auto_create = req_auto_create.unwrap_or(next.pt_cookie_sync.extension_auto_create);
 
@@ -1900,32 +3064,45 @@ async fn pt_ext_push_cookies(
         None,
     );
 
-    if (report.updated > 0 || report.created > 0)
-        && let Err(e) = state.persist_config(None, next)
-    {
-        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let after_instances = next.plugins.instances.clone();
+    let summary = build_pt_cookie_sync_report_json(
+        "extension",
+        false,
+        &before_instances,
+        &after_instances,
+        &report,
+        &cc_payload,
+    );
+    let actual_changed = summary
+        .get("updated")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + summary
+            .get("created")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+        > 0;
+
+    if actual_changed {
+        if let Err(e) = state.persist_config(None, next) {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        mark_pt_cookies_updated(&state, &before_instances, &after_instances).await;
     }
 
-    let summary = json!({
-        "synced": true,
-        "domains": cc_payload.cookie_data.len(),
-        "updated": report.updated,
-        "created": report.created,
-        "skipped_api_key": report.skipped_api_key,
-        "skipped_empty": report.skipped_empty,
-        "matched_sites": report.matched_sites,
-        "synced_at": Utc::now().to_rfc3339(),
-    });
+    *LAST_PT_COOKIE_SYNC.write() = Some(summary.clone());
     let _ = state
         .store
         .put_user_preference("pt_extension", "last_sync", &summary.to_string())
         .await;
     state.emit_topic_event("subscriptions", summary.clone());
 
+    let updated = summary.get("updated").and_then(Value::as_u64).unwrap_or(0);
+    let created = summary.get("created").and_then(Value::as_u64).unwrap_or(0);
     api_ok(json!({
         "synced": true,
-        "updated": report.updated,
-        "created": report.created,
+        "updated": updated,
+        "created": created,
         "skipped_api_key": report.skipped_api_key,
         "skipped_empty": report.skipped_empty,
         "matched_sites": report.matched_sites,
@@ -2320,9 +3497,80 @@ async fn delete_custom_pt_adapter(
     }
 }
 
+fn mask_secret_preview(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= 8 {
+        return "****".to_owned();
+    }
+    format!("{}****{}", &s[..4], &s[s.len() - 4..])
+}
+
+fn build_pt_cookie_sync_config_view(cfg: &hexgate_core::HexgateConfig) -> Value {
+    let sc = &cfg.pt_cookie_sync;
+    let masked = cfg.masked_for_api().pt_cookie_sync;
+    let last_sync = LAST_PT_COOKIE_SYNC.read().clone();
+    json!({
+        "cookiecloud_enabled": sc.cookiecloud_enabled,
+        "cookiecloud_url": sc.cookiecloud_url,
+        "cookiecloud_uuid": sc.cookiecloud_uuid,
+        "cookiecloud_password": masked.cookiecloud_password,
+        "cookiecloud_has_password": !sc.cookiecloud_password.trim().is_empty(),
+        "cookiecloud_interval_min": sc.effective_cookiecloud_interval_min(),
+        "cookiecloud_auto_create": sc.cookiecloud_auto_create,
+        "cookiecloud_user_agent": sc.cookiecloud_user_agent,
+        "extension_sync_token": masked.extension_sync_token,
+        "extension_has_token": !sc.extension_sync_token.trim().is_empty(),
+        "extension_token_preview": mask_secret_preview(&sc.extension_sync_token),
+        "extension_auto_create": sc.extension_auto_create,
+        "pt_search_mode": cfg.subscription.effective_pt_search_mode(),
+        "pt_fallback_24h_enabled": cfg.subscription.pt_fallback_24h_enabled,
+        "pt_verify_rss_metadata": cfg.subscription.effective_pt_verify_rss_metadata(),
+        "feed_poll_interval_minutes": cfg.subscription.effective_feed_poll_interval_minutes(),
+        "extension_endpoints": {
+            "ping": "/api/pt/extension/ping",
+            "sites": "/api/pt/extension/sites",
+            "cookies": "/api/pt/extension/cookies",
+        },
+        "last_sync": last_sync,
+    })
+}
+
 async fn get_pt_cookie_sync_config(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
-    let masked = state.config.read().masked_for_api().pt_cookie_sync;
-    Json(json!({ "data": masked }))
+    let cfg = state.config.read().clone();
+    Json(json!({ "data": build_pt_cookie_sync_config_view(&cfg) }))
+}
+
+#[derive(Deserialize, Default)]
+struct PutPtCookieSyncConfigReq {
+    #[serde(default)]
+    cookiecloud_enabled: Option<bool>,
+    #[serde(default)]
+    cookiecloud_url: Option<String>,
+    #[serde(default)]
+    cookiecloud_uuid: Option<String>,
+    #[serde(default)]
+    cookiecloud_password: Option<String>,
+    #[serde(default)]
+    cookiecloud_interval_min: Option<u64>,
+    #[serde(default)]
+    cookiecloud_auto_create: Option<bool>,
+    #[serde(default)]
+    cookiecloud_user_agent: Option<String>,
+    #[serde(default)]
+    extension_auto_create: Option<bool>,
+    #[serde(default)]
+    extension_sync_token: Option<String>,
+    #[serde(default)]
+    pt_search_mode: Option<String>,
+    #[serde(default)]
+    pt_fallback_24h_enabled: Option<bool>,
+    #[serde(default)]
+    pt_verify_rss_metadata: Option<bool>,
+    #[serde(default)]
+    feed_poll_interval_minutes: Option<u64>,
 }
 
 async fn put_pt_cookie_sync_config(
@@ -2334,7 +3582,7 @@ async fn put_pt_cookie_sync_config(
         Some(inner) if inner.is_object() => inner.clone(),
         _ => raw,
     };
-    let cfg_patch: PtCookieSyncConfig = match serde_json::from_value(payload) {
+    let req: PutPtCookieSyncConfigReq = match serde_json::from_value(payload) {
         Ok(c) => c,
         Err(e) => {
             return api_err(
@@ -2343,27 +3591,135 @@ async fn put_pt_cookie_sync_config(
             );
         }
     };
-    let existing = state.config.read().clone();
-    let mut next = existing.clone();
-    next.pt_cookie_sync = cfg_patch.clone();
-    next.subscription.pt_cookie_sync = Some(cfg_patch);
-    next.merge_secrets_from(&existing);
-    let masked = next.masked_for_api().pt_cookie_sync;
+    let mut next = state.config.read().clone();
+    {
+        let sc = &mut next.pt_cookie_sync;
+        if let Some(v) = req.cookiecloud_enabled {
+            sc.cookiecloud_enabled = v;
+        }
+        if let Some(v) = req.cookiecloud_url {
+            sc.cookiecloud_url = v.trim().trim_end_matches('/').to_owned();
+        }
+        if let Some(v) = req.cookiecloud_uuid {
+            sc.cookiecloud_uuid = v.trim().to_owned();
+        }
+        if let Some(v) = req.cookiecloud_password {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed != hexgate_core::config::MASKED_SECRET_SENTINEL {
+                sc.cookiecloud_password = trimmed.to_owned();
+            }
+        }
+        if let Some(v) = req.cookiecloud_interval_min {
+            sc.cookiecloud_interval_min = v;
+            sc.cookiecloud_interval_min = sc.effective_cookiecloud_interval_min();
+        }
+        if let Some(v) = req.cookiecloud_auto_create {
+            sc.cookiecloud_auto_create = v;
+        }
+        if let Some(v) = req.cookiecloud_user_agent {
+            sc.cookiecloud_user_agent = v.trim().to_owned();
+        }
+        if let Some(v) = req.extension_auto_create {
+            sc.extension_auto_create = v;
+        }
+        if let Some(v) = req.extension_sync_token {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed != hexgate_core::config::MASKED_SECRET_SENTINEL {
+                sc.extension_sync_token = trimmed.to_owned();
+            }
+        }
+    }
+    // Preserve all 4 PT strategy fields on `config.subscription` matching Go `putPTCookieSyncConfigHandler`.
+    if let Some(mode) = req.pt_search_mode {
+        next.subscription.pt_search_mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "initial_then_rss" => "initial_then_rss".to_owned(),
+            "rss_only" => "rss_only".to_owned(),
+            "always_active" => "always_active".to_owned(),
+            _ => "initial_then_rss".to_owned(),
+        };
+    }
+    if let Some(v) = req.pt_fallback_24h_enabled {
+        next.subscription.pt_fallback_24h_enabled = v;
+    }
+    if let Some(v) = req.pt_verify_rss_metadata {
+        next.subscription.pt_verify_rss_metadata = Some(v);
+    }
+    if let Some(iv) = req.feed_poll_interval_minutes
+        && iv > 0
+    {
+        next.subscription.feed_poll_interval_minutes = iv.min(1440);
+    }
+    next.subscription.pt_cookie_sync = Some(next.pt_cookie_sync.clone());
+
+    let view = build_pt_cookie_sync_config_view(&next);
     match state.persist_config(None, next) {
-        Ok(rev) => api_ok(json!({ "saved": true, "revision": rev, "data": masked })),
+        Ok(rev) => api_ok(json!({
+            "saved": true,
+            "revision": rev,
+            "message": "PT 同步与找种策略已保存",
+            "data": view,
+        })),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
-async fn run_pt_cookie_sync(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+#[derive(Deserialize, Default)]
+struct RunPtCookieSyncReq {
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    auto_create: Option<bool>,
+    #[serde(default, alias = "url")]
+    cookiecloud_url: String,
+    #[serde(default, alias = "uuid")]
+    cookiecloud_uuid: String,
+    #[serde(default, alias = "password")]
+    cookiecloud_password: String,
+    #[serde(default, alias = "user_agent")]
+    cookiecloud_user_agent: String,
+}
+
+async fn run_pt_cookie_sync(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    body: Option<Json<RunPtCookieSyncReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
     let (sync_cfg, proxy) = {
         let cfg = state.config.read();
         (cfg.pt_cookie_sync.clone(), cfg.system.proxy.clone())
     };
+
+    let cc_url = if !req.cookiecloud_url.trim().is_empty() {
+        req.cookiecloud_url.trim().to_owned()
+    } else {
+        sync_cfg.cookiecloud_url.trim().to_owned()
+    };
+    let cc_uuid = if !req.cookiecloud_uuid.trim().is_empty() {
+        req.cookiecloud_uuid.trim().to_owned()
+    } else {
+        sync_cfg.cookiecloud_uuid.trim().to_owned()
+    };
+    let cc_password = if !req.cookiecloud_password.trim().is_empty()
+        && req.cookiecloud_password.trim() != hexgate_core::config::MASKED_SECRET_SENTINEL
+    {
+        req.cookiecloud_password.trim().to_owned()
+    } else {
+        sync_cfg.cookiecloud_password.trim().to_owned()
+    };
+    let ua_override = if !req.cookiecloud_user_agent.trim().is_empty() {
+        Some(req.cookiecloud_user_agent.trim().to_owned())
+    } else if !sync_cfg.cookiecloud_user_agent.trim().is_empty() {
+        Some(sync_cfg.cookiecloud_user_agent.trim().to_owned())
+    } else {
+        None
+    };
+    let auto_create = req.auto_create.unwrap_or(sync_cfg.cookiecloud_auto_create);
+
     let payload = match fetch_cookiecloud(
-        &sync_cfg.cookiecloud_url,
-        &sync_cfg.cookiecloud_uuid,
-        &sync_cfg.cookiecloud_password,
+        &cc_url,
+        &cc_uuid,
+        &cc_password,
         (!proxy.trim().is_empty()).then_some(proxy.as_str()),
     )
     .await
@@ -2372,43 +3728,60 @@ async fn run_pt_cookie_sync(_auth: AdminAuth, State(state): State<AppState>) -> 
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
 
-    let mut next = state.config.read().clone();
+    let before_instances = state.config.read().plugins.instances.clone();
+    let mut simulated = state.config.read().clone();
     let report = sync_cookies_to_pt_instances(
-        &mut next.plugins.instances,
+        &mut simulated.plugins.instances,
         &payload,
-        sync_cfg.cookiecloud_auto_create,
-        None,
+        auto_create,
+        ua_override.as_deref(),
         None,
     );
 
-    if (report.updated > 0 || report.created > 0)
-        && let Err(e) = state.persist_config(None, next)
-    {
-        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let after_instances = simulated.plugins.instances.clone();
+    let summary = build_pt_cookie_sync_report_json(
+        "cookiecloud",
+        req.dry_run,
+        &before_instances,
+        &after_instances,
+        &report,
+        &payload,
+    );
+    let actual_changed = summary
+        .get("updated")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + summary
+            .get("created")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+        > 0;
+
+    // Strictly honor `dry_run: true` as preview: NEVER mutate or persist `config.yaml`!
+    if !req.dry_run {
+        if actual_changed {
+            if let Err(e) = state.persist_config(None, simulated) {
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+            mark_pt_cookies_updated(&state, &before_instances, &after_instances).await;
+        }
+        *LAST_PT_COOKIE_SYNC.write() = Some(summary.clone());
+        let _ = state
+            .store
+            .put_user_preference("pt_cookie_sync", "last_run", &summary.to_string())
+            .await;
     }
 
     let domain_count = payload.cookie_data.len();
-    let summary = json!({
-        "synced": true,
-        "domains": domain_count,
-        "update_time": payload.update_time,
-        "updated": report.updated,
-        "created": report.created,
-        "skipped_api_key": report.skipped_api_key,
-        "skipped_empty": report.skipped_empty,
-        "updated_instances": report.matched_sites,
-        "report": report,
-    });
-    let _ = state
-        .store
-        .put_user_preference("pt_cookie_sync", "last_run", &summary.to_string())
-        .await;
+    let updated = summary.get("updated").and_then(Value::as_u64).unwrap_or(0);
+    let created = summary.get("created").and_then(Value::as_u64).unwrap_or(0);
     api_ok(json!({
-        "synced": true,
+        "synced": !req.dry_run,
+        "dry_run": req.dry_run,
         "domains": domain_count,
         "update_time": payload.update_time,
-        "updated": report.updated,
-        "created": report.created,
+        "updated": updated,
+        "created": created,
         "updated_instances": report.matched_sites,
         "report": report,
         "data": summary,
@@ -2416,24 +3789,32 @@ async fn run_pt_cookie_sync(_auth: AdminAuth, State(state): State<AppState>) -> 
 }
 
 async fn rotate_pt_ext_token(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let tok = format!("hxpt_{}", Uuid::new_v4().simple());
-    match state
-        .store
-        .put_user_preference("pt_extension", "token", &json!({ "token": tok }).to_string())
-        .await
-    {
-        Ok(()) => api_ok(json!({ "token": tok, "data": { "token": tok } })),
+    let tok = format!("hgpt_{}", Uuid::new_v4().simple());
+    let mut next = state.config.read().clone();
+    next.pt_cookie_sync.extension_sync_token = tok.clone();
+    next.subscription.pt_cookie_sync = Some(next.pt_cookie_sync.clone());
+    match state.persist_config(None, next) {
+        Ok(_) => {
+            let preview = mask_secret_preview(&tok);
+            api_ok(json!({
+                "token": tok,
+                "token_preview": preview,
+                "data": { "token": tok, "token_preview": preview },
+            }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
 async fn revoke_pt_ext_token(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    match state
-        .store
-        .delete_user_preference("pt_extension", "token")
-        .await
-    {
-        Ok(_) => api_ok(json!({ "revoked": true })),
+    let mut next = state.config.read().clone();
+    next.pt_cookie_sync.extension_sync_token.clear();
+    next.subscription.pt_cookie_sync = Some(next.pt_cookie_sync.clone());
+    match state.persist_config(None, next) {
+        Ok(_) => api_ok(json!({
+            "revoked": true,
+            "message": "浏览器扩展同步令牌已吊销",
+        })),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2501,20 +3882,66 @@ struct DownloaderTasksQuery {
     q: String,
 }
 
+fn normalize_downloader_task_json(t: &hexgate_sources::downloaders::DownloaderTask) -> Value {
+    let mut val = serde_json::to_value(t).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        let info_hash = if !t.info_hash.trim().is_empty() {
+            t.info_hash.clone()
+        } else {
+            t.hash.clone()
+        };
+        obj.insert("info_hash".into(), json!(info_hash));
+        if t.download_speed == 0 && t.dlspeed > 0 {
+            obj.insert("download_speed".into(), json!(t.dlspeed));
+        }
+        if t.upload_speed == 0 && t.upspeed > 0 {
+            obj.insert("upload_speed".into(), json!(t.upspeed));
+        }
+        if t.downloaded_bytes == 0 && t.downloaded > 0 {
+            obj.insert("downloaded_bytes".into(), json!(t.downloaded));
+        }
+    }
+    val
+}
+
+fn resolve_downloader_name(state: &AppState, dl_id: &str) -> String {
+    state
+        .config
+        .read()
+        .plugins
+        .instances
+        .iter()
+        .find(|i| i.id.eq_ignore_ascii_case(dl_id))
+        .map(|i| {
+            if i.name.trim().is_empty() {
+                i.id.clone()
+            } else {
+                i.name.trim().to_owned()
+            }
+        })
+        .unwrap_or_else(|| dl_id.to_owned())
+}
+
 async fn list_all_downloader_tasks(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Query(q): Query<DownloaderTasksQuery>,
 ) -> Response {
     let mut tasks_out = Vec::new();
+    let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let downloaders: Vec<_> = state
         .downloaders
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
+    let target_filter = q.downloader_id.trim();
     for (dl_id, dl) in downloaders {
-        if !q.downloader_id.trim().is_empty() && dl_id != q.downloader_id.trim() {
+        let dl_name = resolve_downloader_name(&state, &dl_id);
+        if !target_filter.is_empty()
+            && !dl_id.eq_ignore_ascii_case(target_filter)
+            && !dl_name.eq_ignore_ascii_case(target_filter)
+        {
             continue;
         }
         match dl.list_tasks().await {
@@ -2523,15 +3950,17 @@ async fn list_all_downloader_tasks(
                     if !matches_task_filter(&t, &q) {
                         continue;
                     }
-                    let mut val = serde_json::to_value(&t).unwrap_or_else(|_| json!({}));
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("downloader_id".into(), json!(dl_id));
-                        obj.insert("downloader_kind".into(), json!(dl.kind()));
-                    }
-                    tasks_out.push(val);
+                    let task_val = normalize_downloader_task_json(&t);
+                    tasks_out.push(json!({
+                        "downloader_id": dl_id,
+                        "downloader_name": dl_name,
+                        "downloader_kind": dl.kind(),
+                        "task": task_val,
+                    }));
                 }
             }
             Err(e) => {
+                warnings.push(format!("{dl_name}: {e}"));
                 errors.push(json!({ "downloader_id": dl_id, "error": e.to_string() }));
             }
         }
@@ -2539,8 +3968,9 @@ async fn list_all_downloader_tasks(
     api_ok(json!({
         "tasks": tasks_out,
         "items": tasks_out,
+        "warnings": warnings,
         "errors": errors,
-        "data": { "tasks": tasks_out, "errors": errors },
+        "data": { "tasks": tasks_out, "warnings": warnings, "errors": errors },
     }))
 }
 
@@ -2555,9 +3985,10 @@ async fn list_single_downloader_tasks(
     };
     match dl.list_tasks().await {
         Ok(list) => {
-            let filtered: Vec<_> = list
-                .into_iter()
+            let filtered: Vec<Value> = list
+                .iter()
                 .filter(|t| matches_task_filter(t, &q))
+                .map(normalize_downloader_task_json)
                 .collect();
             api_ok(json!({
                 "id": id,
@@ -2774,8 +4205,14 @@ async fn downloader_set_limits(
         Ok(applied) => api_ok(json!({
             "updated": true,
             "id": id,
+            "download_bps": applied.download_bps,
+            "upload_bps": applied.upload_bps,
             "dl_limit": applied.download_bps.unwrap_or(0),
             "up_limit": applied.upload_bps.unwrap_or(0),
+            "alt_speed": applied.alt_speed,
+            "max_active_downloads": applied.max_active_downloads,
+            "max_active_uploads": applied.max_active_uploads,
+            "max_active_torrents": applied.max_active_torrents,
             "data": applied,
         })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -2784,8 +4221,22 @@ async fn downloader_set_limits(
 
 #[derive(Deserialize, Default)]
 struct DetectPathReq {
-    #[serde(default)]
+    #[serde(default, alias = "instance_id", alias = "id")]
     downloader_id: String,
+    #[serde(default, rename = "type", alias = "plugin_type", alias = "kind")]
+    plugin_type: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    insecure_tls: bool,
+    #[serde(default)]
+    extra: BTreeMap<String, Value>,
     #[serde(default)]
     remote_save_path: String,
     #[serde(default)]
@@ -2800,6 +4251,137 @@ struct DetectPathReq {
     max_probe_dirs: usize,
     #[serde(default)]
     disable_active_probe: bool,
+    #[serde(default)]
+    auto_save: bool,
+}
+
+fn json_extra_str(map: &BTreeMap<String, Value>, key: &str) -> String {
+    map.get(key)
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ephemeral_downloader_client(
+    id: &str,
+    plugin_type: &str,
+    base_url: &str,
+    username: &str,
+    password: &str,
+    default_save_path: String,
+    default_category: String,
+    insecure_tls: bool,
+) -> Result<Arc<dyn DownloaderClient>, String> {
+    let kind = plugin_type.trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "qbittorrent" | "qb" => Ok(Arc::new(
+            QBittorrentClient::new(id, base_url, username, password).with_defaults(
+                default_save_path,
+                default_category,
+                insecure_tls,
+            ),
+        )),
+        "transmission" | "tr" => Ok(Arc::new(
+            TransmissionClient::new(id, base_url, username, password)
+                .with_defaults(default_save_path, insecure_tls),
+        )),
+        "" => Err("下载器类型不能为空".to_owned()),
+        other => Err(format!("不支持的下载器类型: {other}")),
+    }
+}
+
+fn persist_learned_downloader_path_mapping(
+    state: &AppState,
+    downloader_id: &str,
+    remote_prefix: &str,
+    local_prefix: &str,
+    same_path: bool,
+) -> Result<bool, String> {
+    let dl_id = downloader_id.trim();
+    let rp = remote_prefix.trim().trim_end_matches('/');
+    let lp = local_prefix.trim().trim_end_matches('/');
+    if rp.is_empty() || (lp.is_empty() && !same_path) {
+        return Ok(false);
+    }
+    let effective_lp = if lp.is_empty() { rp } else { lp };
+    let mut next = state.config.read().clone();
+    let mut updated_instance = false;
+
+    if !dl_id.is_empty() {
+        for inst in &mut next.plugins.instances {
+            let is_dl = inst.normalized_category() == "downloader"
+                || matches!(
+                    inst.plugin_type.trim().to_ascii_lowercase().as_str(),
+                    "qbittorrent" | "qb" | "transmission" | "tr"
+                );
+            if !is_dl {
+                continue;
+            }
+            if !inst.id.trim().eq_ignore_ascii_case(dl_id)
+                && !inst.name.trim().eq_ignore_ascii_case(dl_id)
+            {
+                continue;
+            }
+            let cur_remote = pt_extra_str(inst, "default_save_path")
+                .trim_end_matches('/')
+                .to_owned();
+            if cur_remote.is_empty() || cur_remote.eq_ignore_ascii_case(rp) {
+                if cur_remote.is_empty() {
+                    inst.extra.insert(
+                        "default_save_path".into(),
+                        serde_yaml_ng::Value::String(rp.to_owned()),
+                    );
+                }
+                if same_path || effective_lp.eq_ignore_ascii_case(rp) {
+                    inst.extra.remove("local_save_path");
+                } else {
+                    inst.extra.insert(
+                        "local_save_path".into(),
+                        serde_yaml_ng::Value::String(effective_lp.to_owned()),
+                    );
+                }
+                updated_instance = true;
+            }
+            break;
+        }
+    }
+
+    if !updated_instance {
+        let mut found = false;
+        for m in &mut next.subscription.downloader_path_mappings {
+            if m.downloader_id.trim().eq_ignore_ascii_case(dl_id)
+                && m.remote_prefix
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(rp)
+            {
+                m.local_prefix = effective_lp.to_owned();
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            next.subscription
+                .downloader_path_mappings
+                .push(DownloaderPathMapping {
+                    downloader_id: dl_id.to_owned(),
+                    remote_prefix: rp.to_owned(),
+                    local_prefix: effective_lp.to_owned(),
+                    extra: BTreeMap::new(),
+                });
+        }
+    }
+
+    state
+        .persist_config(None, next)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 async fn downloader_detect_path_body(
@@ -2808,9 +4390,6 @@ async fn downloader_detect_path_body(
     Json(req): Json<DetectPathReq>,
 ) -> Response {
     let id = req.downloader_id.trim().to_owned();
-    if id.is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "downloader_id is required");
-    }
     run_detect_path(state, id, req).await
 }
 
@@ -2823,15 +4402,156 @@ async fn downloader_detect_path_by_id(
     run_detect_path(state, id, body.map(|b| b.0).unwrap_or_default()).await
 }
 
-async fn run_detect_path(state: AppState, id: String, req: DetectPathReq) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
-        return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
+async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPathReq) -> Response {
+    let cfg = state.config.read().clone();
+    let saved_inst = if !target_id.is_empty() {
+        cfg.plugins
+            .instances
+            .iter()
+            .find(|inst| {
+                (inst.normalized_category() == "downloader"
+                    || matches!(
+                        inst.plugin_type.trim().to_ascii_lowercase().as_str(),
+                        "qbittorrent" | "qb" | "transmission" | "tr"
+                    ))
+                    && (inst.id.trim().eq_ignore_ascii_case(&target_id)
+                        || inst.name.trim().eq_ignore_ascii_case(&target_id))
+            })
+            .cloned()
+    } else {
+        None
     };
+    if let Some(ref inst) = saved_inst {
+        target_id = inst.id.clone();
+    }
+
+    let mut remote_save_path = req.remote_save_path.trim().to_owned();
+    let mut hint_local_dirs = req.hint_local_dirs.clone();
+    if remote_save_path.is_empty() {
+        let s = json_extra_str(&req.extra, "default_save_path");
+        if !s.is_empty() {
+            remote_save_path = s;
+        }
+    }
+    let draft_local = json_extra_str(&req.extra, "local_save_path");
+    if !draft_local.is_empty() && !hint_local_dirs.contains(&draft_local) {
+        hint_local_dirs.push(draft_local);
+    }
+    if let Some(ref inst) = saved_inst {
+        if remote_save_path.is_empty() {
+            let s = pt_extra_str(inst, "default_save_path");
+            if !s.is_empty() {
+                remote_save_path = s;
+            }
+        }
+        let saved_local = pt_extra_str(inst, "local_save_path");
+        if !saved_local.is_empty() && !hint_local_dirs.contains(&saved_local) {
+            hint_local_dirs.push(saved_local);
+        }
+    }
+
+    let mut exclude_paths = req.exclude_paths.clone();
+    let data_dir_str = state.data_dir().to_string_lossy().into_owned();
+    if !data_dir_str.is_empty() && !exclude_paths.contains(&data_dir_str) {
+        exclude_paths.push(data_dir_str);
+    }
+    for st in &cfg.strm.tasks {
+        let d = st.output_dir.trim();
+        if !d.is_empty() && !exclude_paths.iter().any(|p| p == d) {
+            exclude_paths.push(d.to_owned());
+        }
+    }
+
+    // Build ephemeral client when caller passes an unsaved draft `base_url`,
+    // otherwise resolve the registered or configured downloader instance.
+    let dl: Arc<dyn DownloaderClient> = if !req.base_url.trim().is_empty() {
+        let plugin_type = if !req.plugin_type.trim().is_empty() {
+            req.plugin_type.trim().to_owned()
+        } else if let Some(ref inst) = saved_inst {
+            inst.plugin_type.clone()
+        } else {
+            String::new()
+        };
+        let password = if req.password.is_empty()
+            || req.password == hexgate_core::config::MASKED_SECRET_SENTINEL
+        {
+            saved_inst
+                .as_ref()
+                .map(|i| i.password.clone())
+                .unwrap_or_default()
+        } else {
+            req.password.clone()
+        };
+        let default_cat = {
+            let c = json_extra_str(&req.extra, "default_category");
+            if !c.is_empty() {
+                c
+            } else {
+                saved_inst
+                    .as_ref()
+                    .map(|i| pt_extra_str(i, "default_category"))
+                    .unwrap_or_default()
+            }
+        };
+        let ephemeral_id = if !target_id.is_empty() {
+            target_id.as_str()
+        } else if !req.name.trim().is_empty() {
+            req.name.trim()
+        } else {
+            "draft-downloader"
+        };
+        match build_ephemeral_downloader_client(
+            ephemeral_id,
+            &plugin_type,
+            req.base_url.trim(),
+            req.username.trim(),
+            &password,
+            remote_save_path.clone(),
+            default_cat,
+            req.insecure_tls,
+        ) {
+            Ok(client) => client,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+        }
+    } else if let Some(registered) = (!target_id.is_empty())
+        .then(|| state.downloaders.get(&target_id).map(|e| e.value().clone()))
+        .flatten()
+    {
+        registered
+    } else if let Some(ref inst) = saved_inst {
+        if inst.base_url.trim().is_empty() {
+            return api_err(StatusCode::BAD_REQUEST, "下载器连接地址未配置");
+        }
+        match build_ephemeral_downloader_client(
+            &inst.id,
+            &inst.plugin_type,
+            inst.base_url.trim(),
+            inst.username.trim(),
+            &inst.password,
+            remote_save_path.clone(),
+            pt_extra_str(inst, "default_category"),
+            inst.insecure_tls,
+        ) {
+            Ok(client) => client,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+        }
+    } else if target_id.is_empty() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "请提供下载器连接地址或有效的 instance_id",
+        );
+    } else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("downloader not found: {target_id}"),
+        );
+    };
+
     let opts = PathDetectOptions {
-        remote_save_path: req.remote_save_path,
-        hint_local_dirs: req.hint_local_dirs,
+        remote_save_path,
+        hint_local_dirs,
         mount_roots: req.mount_roots,
-        exclude_paths: req.exclude_paths,
+        exclude_paths,
         max_depth: if req.max_depth == 0 { 4 } else { req.max_depth },
         max_probe_dirs: if req.max_probe_dirs == 0 {
             32
@@ -2841,16 +4561,48 @@ async fn run_detect_path(state: AppState, id: String, req: DetectPathReq) -> Res
         disable_active_probe: req.disable_active_probe,
         ..Default::default()
     };
+
     match detect_path_mapping(dl.as_ref(), &opts).await {
-        Ok(res) => api_ok(json!({ "ok": true, "id": id, "data": res, "result": res })),
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        Ok(res) => {
+            let mut saved = false;
+            if req.auto_save
+                && res.detected
+                && !target_id.is_empty()
+                && let Ok(ok) = persist_learned_downloader_path_mapping(
+                    &state,
+                    &target_id,
+                    &res.remote_save_path,
+                    &res.local_save_path,
+                    res.same_path,
+                )
+            {
+                saved = ok;
+            }
+            api_ok(json!({
+                "ok": true,
+                "id": target_id,
+                "saved": saved,
+                "data": res,
+                "result": res,
+            }))
+        }
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("路径自动检测失败: {e}")),
     }
 }
 
 #[derive(Deserialize, Default)]
 struct AddTorrentJsonReq {
+    #[serde(default, alias = "instance_id")]
+    downloader_id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    kind: String,
     #[serde(default, alias = "magnet")]
     url: String,
+    #[serde(default, alias = "urls")]
+    magnets: Vec<String>,
+    #[serde(default)]
+    payload_token: String,
     #[serde(default, alias = "payload_b64", alias = "torrent")]
     torrent_base64: String,
     #[serde(default)]
@@ -2871,12 +4623,85 @@ struct AddTorrentJsonReq {
     download_limit: Option<i64>,
 }
 
+fn redeem_submitted_url(state: &AppState, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("hexgate-payload://") {
+        state
+            .resolve_payload_token(trimmed)
+            .ok_or_else(|| "PT 下载令牌已过期或无效，请重新搜索获取".to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn clean_opt_nonempty(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    })
+}
+
+fn clean_opt_positive(v: Option<i64>) -> Option<i64> {
+    v.filter(|&n| n > 0)
+}
+
+async fn downloader_submit_body(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let parsed_id = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("downloader_id")
+                .or_else(|| v.get("instance_id"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+        })
+        .filter(|s| !s.is_empty());
+
+    let id = match parsed_id {
+        Some(id) => id,
+        None => {
+            let def = state
+                .config
+                .read()
+                .subscription
+                .default_downloader_id
+                .trim()
+                .to_owned();
+            if !def.is_empty() && state.downloaders.contains_key(&def) {
+                def
+            } else if let Some(first) = state.downloaders.iter().next() {
+                first.key().clone()
+            } else {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    "downloader_id is required (no active downloader configured)",
+                );
+            }
+        }
+    };
+    downloader_add_torrent_inner(state, id, headers, body).await
+}
+
 /// Add a torrent via either `multipart/form-data` (`.torrent` binary file upload) or
-/// `application/json` (base64 `.torrent` payload or magnet/HTTP URL).
+/// `application/json` (base64 `.torrent` payload, batch `magnets`, single `url`/`magnet`,
+/// or `hexgate-payload://` PT payload token).
 async fn downloader_add_torrent(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    downloader_add_torrent_inner(state, id, headers, body).await
+}
+
+async fn downloader_add_torrent_inner(
+    state: AppState,
+    id: String,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -2889,7 +4714,7 @@ async fn downloader_add_torrent(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let (torrent_bytes, url, opts) = if content_type
+    let (torrent_bytes, urls_raw, is_batch, opts) = if content_type
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
@@ -2925,29 +4750,46 @@ async fn downloader_add_torrent(
             matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
         });
         let opts = AddTorrentOptions {
-            save_path: fields.get("save_path").filter(|s| !s.is_empty()).cloned(),
-            category: fields.get("category").filter(|s| !s.is_empty()).cloned(),
+            save_path: clean_opt_nonempty(fields.get("save_path").cloned()),
+            category: clean_opt_nonempty(fields.get("category").cloned()),
             tags,
             paused,
-            content_layout: fields
-                .get("content_layout")
-                .filter(|s| !s.is_empty())
-                .cloned(),
+            content_layout: clean_opt_nonempty(fields.get("content_layout").cloned()),
             auto_tmm,
-            upload_limit: fields.get("upload_limit").and_then(|s| s.parse().ok()),
-            download_limit: fields.get("download_limit").and_then(|s| s.parse().ok()),
+            upload_limit: clean_opt_positive(
+                fields.get("upload_limit").and_then(|s| s.parse().ok()),
+            ),
+            download_limit: clean_opt_positive(
+                fields.get("download_limit").and_then(|s| s.parse().ok()),
+            ),
         };
-        let url = fields
+        let mut urls = Vec::new();
+        if let Some(u) = fields
             .get("url")
             .or_else(|| fields.get("magnet"))
-            .cloned()
-            .unwrap_or_default();
-        (file_bytes, url, opts)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            urls.push(u.to_owned());
+        }
+        if let Some(ptok) = fields
+            .get("payload_token")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if ptok.starts_with("hexgate-payload://") {
+                urls.push(ptok.to_owned());
+            } else {
+                urls.push(format!("hexgate-payload://{ptok}"));
+            }
+        }
+        (file_bytes, urls, false, opts)
     } else {
         let req: AddTorrentJsonReq = match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
         };
+        let _ = &req.downloader_id;
         let decoded = if !req.torrent_base64.trim().is_empty() {
             match decode_base64_bytes(req.torrent_base64.trim()) {
                 Ok(b) => Some(b),
@@ -2957,61 +4799,136 @@ async fn downloader_add_torrent(
             None
         };
         let opts = AddTorrentOptions {
-            save_path: req.save_path,
-            category: req.category,
+            save_path: clean_opt_nonempty(req.save_path),
+            category: clean_opt_nonempty(req.category),
             tags: req.tags,
             paused: req.paused,
-            content_layout: req.content_layout,
+            content_layout: clean_opt_nonempty(req.content_layout),
             auto_tmm: req.auto_tmm,
-            upload_limit: req.upload_limit,
-            download_limit: req.download_limit,
+            upload_limit: clean_opt_positive(req.upload_limit),
+            download_limit: clean_opt_positive(req.download_limit),
         };
-        (decoded, req.url, opts)
+        let has_batch_magnets = !req.magnets.is_empty();
+        let mut urls = Vec::new();
+        for m in req.magnets {
+            let t = m.trim();
+            if !t.is_empty() {
+                urls.push(t.to_owned());
+            }
+        }
+        if !req.url.trim().is_empty() {
+            urls.push(req.url.trim().to_owned());
+        }
+        if !req.payload_token.trim().is_empty() {
+            let ptok = req.payload_token.trim();
+            if ptok.starts_with("hexgate-payload://") {
+                urls.push(ptok.to_owned());
+            } else {
+                urls.push(format!("hexgate-payload://{ptok}"));
+            }
+        }
+        (decoded, urls, has_batch_magnets, opts)
     };
 
     if let Some(bytes) = torrent_bytes {
-        match dl.add_torrent_bytes(&bytes, &opts).await {
+        return match dl.add_torrent_bytes(&bytes, &opts).await {
             Ok(res) => api_ok(json!({
-                "submitted": true,
+                "ok": true,
+                "submitted": 1,
                 "id": id,
                 "info_hash": res.info_hash,
                 "name": res.name,
                 "already_exists": res.already_exists,
+                "result": res,
                 "data": res,
             })),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-        }
-    } else if !url.trim().is_empty() {
-        match dl.add_url_with_options(url.trim(), &opts).await {
-            Ok(res) => api_ok(json!({
-                "submitted": true,
-                "id": id,
-                "info_hash": res.info_hash,
-                "name": res.name,
-                "already_exists": res.already_exists,
-                "data": res,
-            })),
-            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-        }
-    } else {
-        api_err(
+        };
+    }
+
+    if urls_raw.is_empty() {
+        return api_err(
             StatusCode::BAD_REQUEST,
-            "either torrent file/torrent_base64 or url/magnet is required",
-        )
+            "either torrent file/torrent_base64 or url/magnet/magnets is required",
+        );
+    }
+
+    // Batch mode when `magnets` array (or multiple URLs) was supplied
+    if is_batch || urls_raw.len() > 1 {
+        let mut results = Vec::with_capacity(urls_raw.len());
+        let mut errors = Vec::new();
+        for raw in urls_raw {
+            let resolved = match redeem_submitted_url(&state, &raw) {
+                Ok(u) => u,
+                Err(msg) => {
+                    errors.push(msg);
+                    continue;
+                }
+            };
+            match dl.add_url_with_options(&resolved, &opts).await {
+                Ok(res) => results.push(res),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        if results.is_empty() && !errors.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": errors[0], "errors": errors })),
+            )
+                .into_response();
+        }
+        let first = results.first().cloned();
+        return api_ok(json!({
+            "ok": true,
+            "submitted": results.len(),
+            "id": id,
+            "info_hash": first.as_ref().map(|r| r.info_hash.as_str()).unwrap_or(""),
+            "name": first.as_ref().map(|r| r.name.as_str()).unwrap_or(""),
+            "result": first,
+            "results": results,
+            "errors": errors,
+            "data": results,
+        }));
+    }
+
+    // Single URL / magnet / hexgate-payload:// token submission
+    let resolved = match redeem_submitted_url(&state, &urls_raw[0]) {
+        Ok(u) => u,
+        Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+    };
+    match dl.add_url_with_options(&resolved, &opts).await {
+        Ok(res) => api_ok(json!({
+            "ok": true,
+            "submitted": 1,
+            "id": id,
+            "info_hash": res.info_hash,
+            "name": res.name,
+            "already_exists": res.already_exists,
+            "result": res,
+            "data": res,
+        })),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize, Default)]
 struct TaskDetailQuery {
-    #[serde(default = "default_true")]
-    files: bool,
-    #[serde(default = "default_true")]
-    trackers: bool,
-    #[serde(default = "default_true")]
-    peers: bool,
+    #[serde(default, alias = "files")]
+    include_files: Option<String>,
+    #[serde(default, alias = "trackers")]
+    include_trackers: Option<String>,
+    #[serde(default, alias = "peers")]
+    include_peers: Option<String>,
 }
-fn default_true() -> bool {
-    true
+
+fn parse_query_bool(raw: &Option<String>, default: bool) -> bool {
+    match raw.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        _ => default,
+    }
 }
 
 async fn downloader_task_detail(
@@ -3023,8 +4940,17 @@ async fn downloader_task_detail(
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.get_task_detail(&hash, q.files, q.trackers, q.peers).await {
-        Ok(Some(task)) => api_ok(json!({ "id": id, "task": task, "data": task })),
+    let inc_files = parse_query_bool(&q.include_files, true);
+    let inc_trackers = parse_query_bool(&q.include_trackers, true);
+    let inc_peers = parse_query_bool(&q.include_peers, true);
+    match dl
+        .get_task_detail(&hash, inc_files, inc_trackers, inc_peers)
+        .await
+    {
+        Ok(Some(task)) => {
+            let norm = normalize_downloader_task_json(&task);
+            api_ok(json!({ "id": id, "task": norm, "data": norm }))
+        }
         Ok(None) => api_err(
             StatusCode::NOT_FOUND,
             format!("task not found: {hash}"),
@@ -3033,8 +4959,34 @@ async fn downloader_task_detail(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+struct HashQuery {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+}
+
+fn normalize_request_hashes(single_body: &str, single_query: &str, list: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(list.len() + 2);
+    let mut out = Vec::with_capacity(list.len() + 2);
+    let mut add = |raw: &str| {
+        let h = raw.trim().to_ascii_lowercase();
+        if !h.is_empty() && seen.insert(h.clone()) {
+            out.push(h);
+        }
+    };
+    add(single_body);
+    add(single_query);
+    for item in list {
+        add(item);
+    }
+    out
+}
+
+#[derive(Deserialize, Default)]
 struct DownloaderHashesReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     #[serde(default)]
     delete_files: bool,
@@ -3044,13 +4996,18 @@ async fn downloader_pause_tasks(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.pause(&req.hashes).await {
-        Ok(()) => api_ok(json!({ "paused": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.pause(&hashes).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "paused": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -3059,13 +5016,18 @@ async fn downloader_resume_tasks(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.resume(&req.hashes).await {
-        Ok(()) => api_ok(json!({ "resumed": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.resume(&hashes).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "resumed": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -3074,13 +5036,18 @@ async fn downloader_delete_tasks(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.delete(&req.hashes, req.delete_files).await {
-        Ok(()) => api_ok(json!({ "deleted": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.delete(&hashes, req.delete_files).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "deleted": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -3089,13 +5056,18 @@ async fn downloader_recheck_tasks(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.recheck(&req.hashes).await {
-        Ok(()) => api_ok(json!({ "ok": true, "rechecked": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.recheck(&hashes).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "rechecked": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -3104,19 +5076,29 @@ async fn downloader_reannounce_tasks(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.reannounce(&req.hashes).await {
-        Ok(()) => api_ok(json!({ "ok": true, "reannounced": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.reannounce(&hashes).await {
+        Ok(()) => {
+            api_ok(json!({ "ok": true, "count": hashes.len(), "reannounced": hashes.len() }))
+        }
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderMoveReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     #[serde(alias = "location")]
     save_path: String,
@@ -3126,6 +5108,7 @@ async fn downloader_move_tasks(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderMoveReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
@@ -3134,16 +5117,20 @@ async fn downloader_move_tasks(
     if req.save_path.trim().is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "save_path is required");
     }
-    match dl.move_location(&req.hashes, req.save_path.trim()).await {
-        Ok(()) => api_ok(json!({ "ok": true, "moved": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.move_location(&hashes, req.save_path.trim()).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "moved": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderFilesReq {
-    #[serde(default)]
-    hash: String,
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
     #[serde(default, alias = "file_indices", alias = "indices")]
     selected_indices: Vec<usize>,
 }
@@ -3152,12 +5139,18 @@ async fn downloader_set_files_body(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderFilesReq>,
 ) -> Response {
-    if req.hash.trim().is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "hash is required");
+    let hash = if !req.info_hash.trim().is_empty() {
+        req.info_hash.trim().to_owned()
+    } else {
+        q.info_hash.trim().to_owned()
+    };
+    if hash.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash is required");
     }
-    set_files_impl(state, id, req.hash, req.selected_indices).await
+    set_files_impl(state, id, hash, req.selected_indices).await
 }
 
 async fn downloader_set_files_by_hash(
@@ -3186,6 +5179,9 @@ async fn set_files_impl(
 
 #[derive(Deserialize)]
 struct DownloaderCategoryReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     #[serde(default)]
     category: String,
@@ -3195,19 +5191,27 @@ async fn downloader_set_category(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderCategoryReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.set_category(&req.hashes, req.category.trim()).await {
-        Ok(()) => api_ok(json!({ "ok": true, "updated": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.set_category(&hashes, req.category.trim()).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "updated": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderTagsReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     #[serde(default)]
     tags: Vec<String>,
@@ -3222,19 +5226,27 @@ async fn downloader_update_tags(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderTagsReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.update_tags(&req.hashes, &req.tags, req.mode).await {
-        Ok(()) => api_ok(json!({ "ok": true, "updated": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.update_tags(&hashes, &req.tags, req.mode).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "updated": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderTaskLimitsReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     #[serde(default, alias = "dl_limit", alias = "download_limit")]
     download_bps: Option<i64>,
@@ -3246,23 +5258,31 @@ async fn downloader_set_task_limits(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderTaskLimitsReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
     let limits = DownloaderTaskLimits {
         download_bps: req.download_bps.map(|v| v.max(0)),
         upload_bps: req.upload_bps.map(|v| v.max(0)),
     };
-    match dl.set_task_limits(&req.hashes, &limits).await {
-        Ok(()) => api_ok(json!({ "ok": true, "updated": req.hashes.len() })),
+    match dl.set_task_limits(&hashes, &limits).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "updated": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderTaskOptionsReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     #[serde(default)]
     force_start: Option<bool>,
@@ -3280,11 +5300,16 @@ async fn downloader_set_task_options(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderTaskOptionsReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
     let opts = DownloaderTaskOptions {
         force_start: req.force_start,
         sequential_download: req.sequential_download,
@@ -3292,14 +5317,17 @@ async fn downloader_set_task_options(
         super_seeding: req.super_seeding,
         auto_tmm: req.auto_tmm,
     };
-    match dl.set_task_options(&req.hashes, &opts).await {
-        Ok(()) => api_ok(json!({ "ok": true, "updated": req.hashes.len() })),
+    match dl.set_task_options(&hashes, &opts).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "updated": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderQueueReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     action: DownloaderQueueAction,
 }
@@ -3308,19 +5336,27 @@ async fn downloader_queue_action(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderQueueReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    match dl.queue_action(&req.hashes, req.action).await {
-        Ok(()) => api_ok(json!({ "ok": true, "updated": req.hashes.len() })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
+    match dl.queue_action(&hashes, req.action).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "updated": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderShareLimitsReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
+    #[serde(default)]
     hashes: Vec<String>,
     #[serde(default)]
     ratio_limit: Option<f64>,
@@ -3332,25 +5368,30 @@ async fn downloader_set_share_limits(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderShareLimitsReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    if hashes.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash or hashes is required");
+    }
     let limits = DownloaderShareLimits {
         ratio_limit: req.ratio_limit,
         seeding_time_limit_min: req.seeding_time_limit_min,
     };
-    match dl.set_share_limits(&req.hashes, &limits).await {
-        Ok(()) => api_ok(json!({ "ok": true, "updated": req.hashes.len() })),
+    match dl.set_share_limits(&hashes, &limits).await {
+        Ok(()) => api_ok(json!({ "ok": true, "count": hashes.len(), "updated": hashes.len() })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
 #[derive(Deserialize)]
 struct DownloaderManageTrackersReq {
-    #[serde(default)]
-    hash: String,
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
     action: String,
     #[serde(default)]
     urls: Vec<String>,
@@ -3364,12 +5405,17 @@ async fn downloader_manage_trackers_body(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderManageTrackersReq>,
 ) -> Response {
-    if req.hash.trim().is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "hash is required");
+    let hash = if !req.info_hash.trim().is_empty() {
+        req.info_hash.trim().to_owned()
+    } else {
+        q.info_hash.trim().to_owned()
+    };
+    if hash.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "info_hash is required");
     }
-    let hash = req.hash.clone();
     manage_trackers_impl(state, id, hash, req).await
 }
 
@@ -3413,6 +5459,8 @@ async fn manage_trackers_impl(
 
 #[derive(Deserialize)]
 struct DownloaderReplaceTrackersReq {
+    #[serde(default, alias = "hash", alias = "id")]
+    info_hash: String,
     #[serde(default)]
     hashes: Vec<String>,
     find: String,
@@ -3423,6 +5471,7 @@ async fn downloader_replace_trackers(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderReplaceTrackersReq>,
 ) -> Response {
     let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
@@ -3431,8 +5480,17 @@ async fn downloader_replace_trackers(
     if req.find.trim().is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "find pattern is required");
     }
-    match dl.replace_trackers(&req.hashes, &req.find, &req.replace).await {
-        Ok(res) => api_ok(json!({ "ok": true, "data": res, "result": res })),
+    let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
+    match dl.replace_trackers(&hashes, &req.find, &req.replace).await {
+        Ok(res) => api_ok(json!({
+            "ok": true,
+            "matched_tasks": res.matched_tasks,
+            "updated_trackers": res.updated_trackers,
+            "updated_tracks": res.updated_trackers,
+            "skipped_tasks": res.skipped_tasks,
+            "data": res,
+            "result": res,
+        })),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }

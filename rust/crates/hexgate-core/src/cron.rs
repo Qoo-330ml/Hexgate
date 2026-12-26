@@ -1,4 +1,5 @@
-//! Pure-Rust 5-field (standard) and 6-field (`robfig/cron` second-precision) Cron parser & evaluator.
+//! Pure-Rust 5-field (standard), 6-field (`robfig/cron` second-precision), and `@every <duration>`
+//! Cron parser & evaluator.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 
@@ -16,26 +17,45 @@ impl CronField {
     }
 }
 
-/// Parsed 5-field (`min hour dom month dow`) or 6-field (`sec min hour dom month dow`) Cron schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScheduleKind {
+    Cron {
+        seconds: CronField,
+        minutes: CronField,
+        hours: CronField,
+        dom: CronField,
+        months: CronField,
+        dow: CronField,
+        has_seconds_field: bool,
+    },
+    Every {
+        interval_secs: i64,
+    },
+}
+
+/// Parsed 5-field (`min hour dom month dow`), 6-field (`sec min hour dom month dow`),
+/// standard descriptor (`@hourly`, `@daily`, ...), or `@every <duration>` Cron schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronSchedule {
     expr: String,
-    seconds: CronField,
-    minutes: CronField,
-    hours: CronField,
-    dom: CronField,
-    months: CronField,
-    dow: CronField,
-    has_seconds_field: bool,
+    kind: ScheduleKind,
 }
 
 impl CronSchedule {
-    /// Parse a 5-field, 6-field, or standard descriptor (`@hourly`, `@daily`, `@midnight`,
-    /// `@weekly`, `@monthly`, `@yearly`, `@annually`) Cron expression.
+    /// Parse a 5-field, 6-field, standard descriptor (`@hourly`, `@daily`, `@midnight`,
+    /// `@weekly`, `@monthly`, `@yearly`, `@annually`), or `@every <duration>` Cron expression.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(HexError::Parse("cron expression is empty".into()));
+        }
+
+        if let Some(rest) = strip_every_prefix(trimmed) {
+            let interval_secs = parse_go_every_duration(rest, raw)?;
+            return Ok(Self {
+                expr: trimmed.to_owned(),
+                kind: ScheduleKind::Every { interval_secs },
+            });
         }
 
         let normalized = match trimmed.to_ascii_lowercase().as_str() {
@@ -72,13 +92,15 @@ impl CronSchedule {
 
         Ok(Self {
             expr: trimmed.to_owned(),
-            seconds,
-            minutes,
-            hours,
-            dom,
-            months,
-            dow,
-            has_seconds_field,
+            kind: ScheduleKind::Cron {
+                seconds,
+                minutes,
+                hours,
+                dom,
+                months,
+                dow,
+                has_seconds_field,
+            },
         })
     }
 
@@ -87,29 +109,83 @@ impl CronSchedule {
     }
 
     pub fn has_seconds_field(&self) -> bool {
-        self.has_seconds_field
+        match &self.kind {
+            ScheduleKind::Cron {
+                has_seconds_field, ..
+            } => *has_seconds_field,
+            ScheduleKind::Every { interval_secs } => *interval_secs % 60 != 0,
+        }
+    }
+
+    /// Report whether this schedule was parsed from an `@every <duration>` descriptor.
+    pub fn is_every(&self) -> bool {
+        matches!(self.kind, ScheduleKind::Every { .. })
+    }
+
+    /// Return the interval in whole seconds if this schedule is an `@every <duration>` descriptor.
+    pub fn interval_seconds(&self) -> Option<i64> {
+        match self.kind {
+            ScheduleKind::Every { interval_secs } => Some(interval_secs),
+            ScheduleKind::Cron { .. } => None,
+        }
     }
 
     /// Report whether `dt` matches this schedule (second-accurate; 5-field expressions match at second `0`).
     pub fn matches<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> bool {
-        self.matches_naive(dt.naive_local())
+        match &self.kind {
+            ScheduleKind::Cron { .. } => self.matches_naive(dt.naive_local()),
+            ScheduleKind::Every { interval_secs } => {
+                dt.timestamp().rem_euclid(*interval_secs) == 0
+            }
+        }
     }
 
     /// Report whether `dt` matches at minute granularity (ignoring seconds).
     pub fn matches_minute<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> bool {
-        let naive = dt.naive_local();
-        self.months.contains(naive.month())
-            && self.day_matches(naive.day(), naive.weekday().num_days_from_sunday())
-            && self.hours.contains(naive.hour())
-            && self.minutes.contains(naive.minute())
+        match &self.kind {
+            ScheduleKind::Cron {
+                minutes,
+                hours,
+                dom,
+                months,
+                dow,
+                ..
+            } => {
+                let naive = dt.naive_local();
+                months.contains(naive.month())
+                    && day_matches(dom, dow, naive.day(), naive.weekday().num_days_from_sunday())
+                    && hours.contains(naive.hour())
+                    && minutes.contains(naive.minute())
+            }
+            ScheduleKind::Every { interval_secs } => {
+                let minute_start = dt.timestamp().div_euclid(60) * 60;
+                let rem = minute_start.rem_euclid(*interval_secs);
+                rem == 0 || (*interval_secs - rem) < 60
+            }
+        }
     }
 
     pub fn matches_naive(&self, dt: NaiveDateTime) -> bool {
-        self.months.contains(dt.month())
-            && self.day_matches(dt.day(), dt.weekday().num_days_from_sunday())
-            && self.hours.contains(dt.hour())
-            && self.minutes.contains(dt.minute())
-            && self.seconds.contains(dt.second())
+        match &self.kind {
+            ScheduleKind::Cron {
+                seconds,
+                minutes,
+                hours,
+                dom,
+                months,
+                dow,
+                ..
+            } => {
+                months.contains(dt.month())
+                    && day_matches(dom, dow, dt.day(), dt.weekday().num_days_from_sunday())
+                    && hours.contains(dt.hour())
+                    && minutes.contains(dt.minute())
+                    && seconds.contains(dt.second())
+            }
+            ScheduleKind::Every { interval_secs } => {
+                dt.and_utc().timestamp().rem_euclid(*interval_secs) == 0
+            }
+        }
     }
 
     /// Compute the earliest UTC timestamp strictly after `after` matching this schedule.
@@ -121,55 +197,235 @@ impl CronSchedule {
     /// Compute the earliest `NaiveDateTime` strictly after `after` matching this schedule.
     pub fn next_after_naive(&self, after: NaiveDateTime) -> Option<NaiveDateTime> {
         let base = after.with_nanosecond(0)?;
-        let mut t = base + Duration::seconds(1);
-        let max_year = after.year() + 5;
+        match &self.kind {
+            ScheduleKind::Every { interval_secs } => {
+                base.checked_add_signed(Duration::seconds(*interval_secs))
+            }
+            ScheduleKind::Cron {
+                seconds,
+                minutes,
+                hours,
+                dom,
+                months,
+                dow,
+                ..
+            } => {
+                let mut t = base + Duration::seconds(1);
+                let max_year = after.year() + 5;
 
-        while t.year() <= max_year {
-            if !self.months.contains(t.month()) {
-                let (ny, nm) = if t.month() == 12 {
-                    (t.year() + 1, 1)
-                } else {
-                    (t.year(), t.month() + 1)
-                };
-                t = NaiveDate::from_ymd_opt(ny, nm, 1)?.and_hms_opt(0, 0, 0)?;
-                continue;
+                while t.year() <= max_year {
+                    if !months.contains(t.month()) {
+                        let (ny, nm) = if t.month() == 12 {
+                            (t.year() + 1, 1)
+                        } else {
+                            (t.year(), t.month() + 1)
+                        };
+                        t = NaiveDate::from_ymd_opt(ny, nm, 1)?.and_hms_opt(0, 0, 0)?;
+                        continue;
+                    }
+                    if !day_matches(dom, dow, t.day(), t.weekday().num_days_from_sunday()) {
+                        let next_day = t.date().succ_opt()?;
+                        t = next_day.and_hms_opt(0, 0, 0)?;
+                        continue;
+                    }
+                    if !hours.contains(t.hour()) {
+                        let next_hour = (t + Duration::hours(1))
+                            .with_minute(0)?
+                            .with_second(0)?;
+                        t = next_hour;
+                        continue;
+                    }
+                    if !minutes.contains(t.minute()) {
+                        let next_min = (t + Duration::minutes(1)).with_second(0)?;
+                        t = next_min;
+                        continue;
+                    }
+                    if !seconds.contains(t.second()) {
+                        t += Duration::seconds(1);
+                        continue;
+                    }
+                    return Some(t);
+                }
+                None
             }
-            if !self.day_matches(t.day(), t.weekday().num_days_from_sunday()) {
-                let next_day = t.date().succ_opt()?;
-                t = next_day.and_hms_opt(0, 0, 0)?;
-                continue;
-            }
-            if !self.hours.contains(t.hour()) {
-                let next_hour = (t + Duration::hours(1))
-                    .with_minute(0)?
-                    .with_second(0)?;
-                t = next_hour;
-                continue;
-            }
-            if !self.minutes.contains(t.minute()) {
-                let next_min = (t + Duration::minutes(1)).with_second(0)?;
-                t = next_min;
-                continue;
-            }
-            if !self.seconds.contains(t.second()) {
-                t += Duration::seconds(1);
-                continue;
-            }
-            return Some(t);
         }
+    }
+}
+
+fn day_matches(dom: &CronField, dow: &CronField, day: u32, dow_sun0: u32) -> bool {
+    match (dom.is_wildcard, dow.is_wildcard) {
+        (true, true) => true,
+        (false, true) => dom.contains(day),
+        (true, false) => dow.contains(dow_sun0),
+        // Standard Vixie / robfig/cron semantics: when both dom and dow are restricted,
+        // either matching fires the schedule.
+        (false, false) => dom.contains(day) || dow.contains(dow_sun0),
+    }
+}
+
+/// Extract `<duration>` from `@every <duration>` (case-insensitive prefix followed by whitespace).
+fn strip_every_prefix(trimmed: &str) -> Option<&str> {
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("@every") {
+        return None;
+    }
+    let rest = &trimmed[6..];
+    if rest.is_empty() {
+        return Some("");
+    }
+    let first = rest.chars().next()?;
+    if first.is_whitespace() {
+        Some(rest.trim())
+    } else {
         None
     }
+}
 
-    fn day_matches(&self, dom: u32, dow_sun0: u32) -> bool {
-        match (self.dom.is_wildcard, self.dow.is_wildcard) {
-            (true, true) => true,
-            (false, true) => self.dom.contains(dom),
-            (true, false) => self.dow.contains(dow_sun0),
-            // Standard Vixie / robfig/cron semantics: when both dom and dow are restricted,
-            // either matching fires the schedule.
-            (false, false) => self.dom.contains(dom) || self.dow.contains(dow_sun0),
-        }
+/// Parse a Go `time.ParseDuration`-compatible positive duration string for `@every <duration>`
+/// (`ns`, `us`/`µs`/`μs`, `ms`, `s`, `m`, `h` and combinations like `1h30m`, `2m30s`, `1.5h`),
+/// returning whole seconds with a 1-second floor matching `robfig/cron`'s `Every(duration)`.
+fn parse_go_every_duration(spec: &str, raw_expr: &str) -> Result<i64> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Err(HexError::Parse(format!(
+            "invalid @every expression {raw_expr:?}: missing duration"
+        )));
     }
+    if s.chars().any(char::is_whitespace) {
+        return Err(HexError::Parse(format!(
+            "invalid @every expression {raw_expr:?}: unexpected whitespace in duration"
+        )));
+    }
+    if s.starts_with('-') {
+        return Err(HexError::Parse(format!(
+            "invalid @every expression {raw_expr:?}: duration must be positive"
+        )));
+    }
+    let s = s.strip_prefix('+').unwrap_or(s);
+    if s.is_empty() {
+        return Err(HexError::Parse(format!(
+            "invalid @every expression {raw_expr:?}: missing duration"
+        )));
+    }
+
+    const MAX_NS: u128 = (i64::MAX as u128) / 2;
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let mut total_ns: u128 = 0;
+
+    while pos < bytes.len() {
+        // Parse integer part and optional fractional part.
+        let num_start = pos;
+        let mut has_int_digits = false;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            has_int_digits = true;
+            pos += 1;
+        }
+        let int_str = &s[num_start..pos];
+
+        let mut frac_str = "";
+        if pos < bytes.len() && bytes[pos] == b'.' {
+            pos += 1;
+            let frac_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            frac_str = &s[frac_start..pos];
+        }
+
+        if !has_int_digits && frac_str.is_empty() {
+            return Err(HexError::Parse(format!(
+                "invalid @every duration {spec:?} in {raw_expr:?}"
+            )));
+        }
+
+        // Parse unit identifier (letters / micro sign).
+        let unit_start = pos;
+        while pos < bytes.len() {
+            let ch = s[pos..].chars().next().unwrap();
+            if ch.is_ascii_digit() || ch == '.' {
+                break;
+            }
+            pos += ch.len_utf8();
+        }
+        let unit = &s[unit_start..pos];
+        let unit_ns: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3_600 * 1_000_000_000,
+            "" => {
+                return Err(HexError::Parse(format!(
+                    "missing unit in @every duration {spec:?} ({raw_expr:?})"
+                )));
+            }
+            other => {
+                return Err(HexError::Parse(format!(
+                    "unknown unit {other:?} in @every duration {spec:?} ({raw_expr:?})"
+                )));
+            }
+        };
+
+        let int_val: u128 = if int_str.is_empty() {
+            0
+        } else {
+            int_str.parse::<u128>().map_err(|_| {
+                HexError::Parse(format!(
+                    "duration overflow in @every expression {raw_expr:?}"
+                ))
+            })?
+        };
+        let int_ns = int_val.checked_mul(unit_ns).ok_or_else(|| {
+            HexError::Parse(format!(
+                "duration overflow in @every expression {raw_expr:?}"
+            ))
+        })?;
+
+        let mut frac_ns: u128 = 0;
+        if !frac_str.is_empty() {
+            // Up to 9 fractional digits suffice for nanosecond precision; compute exact integer scale.
+            let mut scale: u128 = 1;
+            let mut frac_val: u128 = 0;
+            for b in frac_str.bytes().take(9) {
+                scale *= 10;
+                frac_val = frac_val * 10 + u128::from(b - b'0');
+            }
+            frac_ns = frac_val
+                .checked_mul(unit_ns)
+                .map(|v| v / scale)
+                .ok_or_else(|| {
+                    HexError::Parse(format!(
+                        "duration overflow in @every expression {raw_expr:?}"
+                    ))
+                })?;
+        }
+
+        total_ns = total_ns
+            .checked_add(int_ns)
+            .and_then(|v| v.checked_add(frac_ns))
+            .filter(|&v| v <= MAX_NS)
+            .ok_or_else(|| {
+                HexError::Parse(format!(
+                    "duration overflow in @every expression {raw_expr:?}"
+                ))
+            })?;
+    }
+
+    if total_ns == 0 {
+        return Err(HexError::Parse(format!(
+            "invalid @every expression {raw_expr:?}: duration must be > 0"
+        )));
+    }
+
+    // Match robfig/cron's `Every(duration)`: truncate sub-second remainder, floor at 1 second.
+    let secs = (total_ns / 1_000_000_000).max(1);
+    i64::try_from(secs).map_err(|_| {
+        HexError::Parse(format!(
+            "duration overflow in @every expression {raw_expr:?}"
+        ))
+    })
 }
 
 /// Quick validation check for 5- or 6-field Cron expressions.
@@ -396,5 +652,71 @@ mod tests {
         assert!(!is_valid_cron("60 * * * *"));
         assert!(!is_valid_cron("0 10-5 * * *"));
         assert!(!is_valid_cron("0 0 32 * *"));
+    }
+
+    #[test]
+    fn parses_every_durations_and_evaluates_schedule() {
+        let s30 = CronSchedule::parse("@every 30s").unwrap();
+        assert!(s30.is_every());
+        assert_eq!(s30.interval_seconds(), Some(30));
+        assert!(s30.has_seconds_field());
+        assert!(s30.matches(&utc(2026, 6, 15, 12, 0, 0)));
+        assert!(s30.matches(&utc(2026, 6, 15, 12, 0, 30)));
+        assert!(!s30.matches(&utc(2026, 6, 15, 12, 0, 15)));
+        assert!(s30.matches_minute(&utc(2026, 6, 15, 12, 1, 17)));
+        assert_eq!(
+            s30.next_after(utc(2026, 6, 15, 12, 0, 10)),
+            Some(utc(2026, 6, 15, 12, 0, 40))
+        );
+
+        let m5 = CronSchedule::parse("@every 5m").unwrap();
+        assert_eq!(m5.interval_seconds(), Some(300));
+        assert!(!m5.has_seconds_field());
+        assert!(m5.matches_minute(&utc(2026, 6, 15, 12, 5, 42)));
+        assert!(!m5.matches_minute(&utc(2026, 6, 15, 12, 6, 0)));
+        assert_eq!(
+            m5.next_after(utc(2026, 6, 15, 12, 2, 15)),
+            Some(utc(2026, 6, 15, 12, 7, 15))
+        );
+
+        let combo = CronSchedule::parse("@EVERY  1h30m").unwrap();
+        assert_eq!(combo.interval_seconds(), Some(5400));
+        assert_eq!(
+            combo.next_after(utc(2026, 6, 15, 10, 0, 0)),
+            Some(utc(2026, 6, 15, 11, 30, 0))
+        );
+        assert!(combo.matches_minute(&utc(2026, 6, 15, 1, 30, 10)));
+        assert!(!combo.matches_minute(&utc(2026, 6, 15, 1, 31, 0)));
+
+        let full = CronSchedule::parse("@every 2h15m45s").unwrap();
+        assert_eq!(full.interval_seconds(), Some(2 * 3600 + 15 * 60 + 45));
+
+        let frac = CronSchedule::parse("@every 1.5h").unwrap();
+        assert_eq!(frac.interval_seconds(), Some(5400));
+
+        let subsec = CronSchedule::parse("@every 500ms").unwrap();
+        assert_eq!(subsec.interval_seconds(), Some(1));
+
+        // 90s interval fires in minutes 0 (at 0s) and 1 (at 90s), skips minute 2 (120..180)
+        let s90 = CronSchedule::parse("@every 90s").unwrap();
+        assert!(s90.matches_minute(&Utc.timestamp_opt(0, 0).unwrap()));
+        assert!(s90.matches_minute(&Utc.timestamp_opt(60, 0).unwrap()));
+        assert!(!s90.matches_minute(&Utc.timestamp_opt(120, 0).unwrap()));
+        assert!(s90.matches_minute(&Utc.timestamp_opt(180, 0).unwrap()));
+
+        // Reject invalid @every expressions
+        for bad in [
+            "@every",
+            "@every   ",
+            "@every 0s",
+            "@every -5m",
+            "@every 30",
+            "@every 5d",
+            "@every 5m extra",
+            "@everywhere 5m",
+            "@every abc",
+        ] {
+            assert!(!is_valid_cron(bad), "expected {bad:?} to be rejected");
+        }
     }
 }

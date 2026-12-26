@@ -27,11 +27,11 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
@@ -92,29 +92,6 @@ pub(crate) fn verify_webhook_or_admin(
     match presented {
         Some(k) if crate::auth::constant_time_eq(k.as_bytes(), expected.as_bytes()) => Ok(()),
         _ => Err(api_err(StatusCode::UNAUTHORIZED, "invalid or missing API key")),
-    }
-}
-
-/// Load a JSON-stored integration token from `user_preferences(scope, key)` (`{"token":"..."}`).
-pub(crate) async fn load_stored_token(
-    state: &AppState,
-    scope: &str,
-    key: &str,
-) -> Result<Option<String>, Response> {
-    match state.store.get_user_preference(scope, key).await {
-        Ok(Some(row)) => {
-            let parsed: Value =
-                serde_json::from_str(&row.value_json).unwrap_or(Value::Null);
-            let tok = parsed
-                .get("token")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            Ok(tok)
-        }
-        Ok(None) => Ok(None),
-        Err(e) => Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
 }
 
@@ -331,6 +308,14 @@ pub fn build_router(state: AppState) -> Router {
 ///
 /// Includes Gzip compression (skipping `text/event-stream`), SPA `Cache-Control` headers,
 /// and graceful-shutdown-aware SSE termination.
+///
+/// Auth note: All management route authentication in `hexgate-server` is extractor-based
+/// (`AdminAuth` / `UserAuth`) rather than router-layer middleware.
+/// - Public Emby image proxy routes (`/api/emby/fanart`, `/api/emby/user-avatar/{user_id}`,
+///   `/api/emby/monitor/poster/{item_id}`) are mounted by `emby_segments::routes()` without
+///   `AdminAuth` so `<img>` tags & notification cards never 401.
+/// - Unified scheduler routes (`GET /api/tasks/scheduler`, `POST /api/tasks/scheduler/{id}/run`)
+///   are registered here statically so they take precedence over `/api/tasks/{task_type}`.
 pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> Router {
     let mut router = Router::new()
         .merge(auth_sys::routes())
@@ -341,6 +326,12 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
         .merge(economy_pay::routes())
         .merge(hexpool_pt_mcp::routes())
         .merge(plugins::routes())
+        // P0 #24: Unified scheduler routes (admin-authed inside handlers via `AdminAuth`)
+        .route("/api/tasks/scheduler", get(p115_strm::list_scheduler_tasks))
+        .route(
+            "/api/tasks/scheduler/{id}/run",
+            post(p115_strm::run_scheduler_task),
+        )
         .route(
             "/hexgate/expired-notice.mp4",
             get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),

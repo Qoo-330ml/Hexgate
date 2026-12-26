@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use hexgate_core::{
-    normalize_dir_rule_list, normalize_ext_list, HexError, Result, UploadTaskConfig,
+    normalize_dir_rule_list, normalize_ext_list, HexError, Result, StorageDriver, UploadTaskConfig,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch};
@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::manifest::is_manifest_file;
-use crate::queue::UploadFilterRules;
+use crate::queue::{UploadFilterRules, UploadQueue, UploadRunOptions};
 
 /// Default quiet debounce period before triggering watched uploads (aligned with Go 10s coalesce).
 pub const DEFAULT_WATCH_DEBOUNCE: Duration = Duration::from_secs(10);
@@ -248,13 +248,26 @@ impl Default for UploadWatcherConfig {
 pub struct WatchTriggerBatch {
     pub task_index: usize,
     pub task_name: String,
+    pub generate_strm: bool,
+    /// Target STRM task index (`>= 0` explicit task, `-1` auto-match by remote path).
+    pub strm_task_index: i64,
     pub paths: Vec<PathBuf>,
+}
+
+impl WatchTriggerBatch {
+    /// Return explicit STRM task index if `strm_task_index >= 0`, or `None` for `-1` (auto-match).
+    pub fn explicit_strm_task_index(&self) -> Option<usize> {
+        usize::try_from(self.strm_task_index).ok()
+    }
 }
 
 #[derive(Debug, Clone)]
 struct WatchedTaskSpec {
     index: usize,
     name: String,
+    generate_strm: bool,
+    strm_task_index: i64,
+    config: UploadTaskConfig,
     root_dir: PathBuf,
     canon_root: PathBuf,
     include_exts: HashSet<String>,
@@ -292,6 +305,9 @@ impl WatchedTaskSpec {
         Some(Self {
             index,
             name: task.name.clone(),
+            generate_strm: task.generate_strm,
+            strm_task_index: task.strm_task_index,
+            config: task.clone(),
             root_dir,
             canon_root,
             include_exts,
@@ -445,25 +461,37 @@ impl UploadWatcherController {
                             stabilized.push(more);
                         }
                         let specs = task_specs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let mut grouped: BTreeMap<usize, (String, BTreeSet<PathBuf>)> = BTreeMap::new();
+                        let mut grouped: BTreeMap<usize, (String, bool, i64, BTreeSet<PathBuf>)> =
+                            BTreeMap::new();
                         for p in stabilized {
                             for spec in &specs {
                                 if spec.matches_path(&p, &filters) {
                                     grouped
                                         .entry(spec.index)
-                                        .or_insert_with(|| (spec.name.clone(), BTreeSet::new()))
-                                        .1
+                                        .or_insert_with(|| {
+                                            (
+                                                spec.name.clone(),
+                                                spec.generate_strm,
+                                                spec.strm_task_index,
+                                                BTreeSet::new(),
+                                            )
+                                        })
+                                        .3
                                         .insert(p.clone());
                                 }
                             }
                         }
-                        for (task_index, (task_name, set)) in grouped {
+                        for (task_index, (task_name, generate_strm, strm_task_index, set)) in
+                            grouped
+                        {
                             let paths: Vec<PathBuf> = set.into_iter().collect();
                             if !paths.is_empty() {
                                 let _ = batch_tx
                                     .send(WatchTriggerBatch {
                                         task_index,
                                         task_name,
+                                        generate_strm,
+                                        strm_task_index,
                                         paths,
                                     })
                                     .await;
@@ -567,6 +595,73 @@ impl UploadWatcherController {
                             break;
                         };
                         (handler)(batch).await;
+                    }
+                }
+            }
+        });
+        Ok(controller)
+    }
+
+    /// Start watching `tasks` and automatically enqueue stabilized file batches into `queue` with
+    /// each task's real `task_index` and `strm_task_index: i64` (supporting `-1` auto-match),
+    /// ensuring `RapidUploadProber`, per-task progress tracking, and `PostUploadHook`s all fire.
+    pub fn start_with_queue<R>(
+        tasks: Vec<UploadTaskConfig>,
+        config: UploadWatcherConfig,
+        queue: UploadQueue,
+        resolve_driver: R,
+    ) -> Result<Self>
+    where
+        R: Fn(&UploadTaskConfig) -> Option<Arc<dyn StorageDriver>> + Send + Sync + 'static,
+    {
+        let (controller, mut rx) = Self::start(tasks, config)?;
+        let specs_ref = controller.tasks.clone();
+        let resolve_driver = Arc::new(resolve_driver);
+        let mut stop_rx = controller.stop_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_batch = rx.recv() => {
+                        let Some(batch) = maybe_batch else {
+                            break;
+                        };
+                        let task_opt = {
+                            let specs = specs_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            specs
+                                .iter()
+                                .find(|s| s.index == batch.task_index)
+                                .or_else(|| specs.iter().find(|s| s.name == batch.task_name))
+                                .map(|s| s.config.clone())
+                        };
+                        let Some(task) = task_opt else {
+                            continue;
+                        };
+                        let Some(driver) = (resolve_driver)(&task) else {
+                            warn!(
+                                task_index = batch.task_index,
+                                task = %task.name,
+                                "upload watcher triggered but driver resolver returned None"
+                            );
+                            continue;
+                        };
+                        let opts = UploadRunOptions::default().with_task_index(batch.task_index);
+                        if let Err(e) = queue
+                            .run_task_for_paths_with_options(driver, &task, &batch.paths, 0, opts)
+                            .await
+                        {
+                            warn!(
+                                task_index = batch.task_index,
+                                task = %task.name,
+                                error = %e,
+                                "watched upload batch execution failed"
+                            );
+                        }
                     }
                 }
             }
@@ -772,9 +867,171 @@ mod tests {
             .expect("channel open");
         assert_eq!(batch.task_name, "task-b");
         assert_eq!(batch.task_index, 0);
+        assert_eq!(batch.strm_task_index, -1);
+        assert_eq!(batch.explicit_strm_task_index(), None);
         assert!(batch.paths.iter().any(|p| p.ends_with("fresh.mkv")));
 
         controller.stop().await;
         assert!(!controller.is_running());
+    }
+
+    #[tokio::test]
+    async fn watcher_start_with_queue_preserves_real_task_index_auto_strm_and_fires_post_hook() {
+        use async_trait::async_trait;
+        use hexgate_core::{
+            BehaviorEvent, DownloadInfo, EventBus, SpaceInfo, UploadOutcome, VfsFile, VfsKind,
+        };
+        use hexgate_db::Database;
+
+        use crate::queue::{PostUploadEvent, PostUploadHook};
+
+        struct HookSink(Arc<Mutex<Vec<PostUploadEvent>>>);
+        #[async_trait]
+        impl PostUploadHook for HookSink {
+            async fn on_upload_completed(&self, event: PostUploadEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        struct SimpleDriver;
+        #[async_trait]
+        impl StorageDriver for SimpleDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "watch-drv"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: format!("cid:{path}"),
+                    name: "dir".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("cid:{n}"))
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                let len = tokio::fs::metadata(local_path).await?.len() as i64;
+                Ok(UploadOutcome {
+                    rapid: false,
+                    file_name: remote_name.to_owned(),
+                    file_size: len,
+                    sha1: String::new(),
+                    remote_dir_id: remote_dir_id.to_owned(),
+                    pick_code: Some("pc_w".into()),
+                })
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2)
+            .with_post_upload_hook(Arc::new(HookSink(sink.clone())));
+
+        let dir_inactive = tempfile::tempdir().unwrap();
+        let dir_active = tempfile::tempdir().unwrap();
+
+        let tasks = vec![
+            UploadTaskConfig {
+                name: "disabled-task-0".into(),
+                local_dir: dir_inactive.path().to_string_lossy().into_owned(),
+                remote_dir: "/Disabled".into(),
+                enabled: false,
+                watch: false,
+                ..Default::default()
+            },
+            UploadTaskConfig {
+                name: "watched-task-1".into(),
+                local_dir: dir_active.path().to_string_lossy().into_owned(),
+                remote_dir: "/Watched".into(),
+                enabled: true,
+                watch: true,
+                generate_strm: true,
+                strm_task_index: -1,
+                ..Default::default()
+            },
+        ];
+
+        let cfg = UploadWatcherConfig {
+            debounce: Duration::from_millis(120),
+            stability_probe: Duration::from_millis(50),
+            filters: UploadFilterRules::default(),
+        };
+        let drv: Arc<dyn StorageDriver> = Arc::new(SimpleDriver);
+        let controller = UploadWatcherController::start_with_queue(
+            tasks,
+            cfg,
+            queue.clone(),
+            move |_| Some(drv.clone()),
+        )
+        .unwrap();
+
+        tokio::fs::write(dir_active.path().join("dropped.mkv"), b"watched-video")
+            .await
+            .unwrap();
+
+        let mut received = None;
+        for _ in 0..40 {
+            if let Some(ev) = sink.lock().unwrap().first().cloned() {
+                received = Some(ev);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let ev = received.expect("watcher should trigger upload and PostUploadHook");
+        assert_eq!(ev.task_index, 1, "must pass real upload task index (1), not 0");
+        assert_eq!(ev.task_name, "watched-task-1");
+        assert!(ev.generate_strm);
+        assert_eq!(ev.strm_task_index, -1);
+        assert_eq!(ev.explicit_strm_task_index(), None);
+        assert_eq!(ev.uploaded_files.len(), 1);
+
+        let prog = queue
+            .task_progress(1)
+            .expect("progress must be keyed by real task_index=1");
+        assert_eq!(prog.task_index, 1);
+        assert_eq!(prog.uploaded_files, 1);
+        assert!(!prog.running);
+
+        controller.stop().await;
     }
 }

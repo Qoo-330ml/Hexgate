@@ -5,15 +5,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hexgate_core::{
-    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
-    VfsFile, VfsKind, normalize_cloud_path,
+    BehaviorEvent, DownloadInfo, HexError, PluginInstanceConfig, Result, SpaceInfo, StorageDriver,
+    UploadOutcome, VfsFile, VfsKind, normalize_cloud_path,
 };
 use serde_json::{Value, json};
 
 use crate::dual115::sort_rename_keys_deepest_first;
 use crate::util::{
-    TtlMap, build_http_client, escape_url_path_segments, parse_flexible_datetime, stream_file_body,
-    validate_entry_name,
+    TtlMap, build_http_client, escape_url_path_segments, extra_map_json, json_param_bool,
+    parse_flexible_datetime, resolve_plugin_root_path, stream_file_body, validate_entry_name,
 };
 
 const OPENLIST_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -41,6 +41,29 @@ impl Default for OpenListConfig {
             token: String::new(),
             stream_mode: "auto".to_owned(),
             insecure_tls: false,
+        }
+    }
+}
+
+impl OpenListConfig {
+    /// Construct an `OpenListConfig` from a `PluginInstanceConfig` (honoring `insecure_tls`
+    /// from either top-level or `extra.insecure_tls`).
+    pub fn from_plugin_instance(inst: &PluginInstanceConfig) -> Self {
+        let extra = extra_map_json(inst);
+        let name = if inst.name.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            inst.name.trim().to_owned()
+        };
+        Self {
+            name,
+            base_url: inst.base_url.trim().to_owned(),
+            root_path: resolve_plugin_root_path(inst, &extra),
+            username: inst.username.clone(),
+            password: inst.password.clone(),
+            token: inst.token.clone(),
+            stream_mode: inst.stream_mode.clone(),
+            insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
         }
     }
 }
@@ -545,7 +568,7 @@ impl StorageDriver for OpenListDriver {
         Ok(out)
     }
 
-    async fn resolve_download(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo> {
+    async fn resolve_download(&self, pick_code: &str, _user_agent: &str) -> Result<DownloadInfo> {
         let rel = normalize_cloud_path(pick_code);
         let data = self.fs_get(&rel).await?;
         if data.get("is_dir").and_then(Value::as_bool).unwrap_or(false) {
@@ -554,7 +577,9 @@ impl StorageDriver for OpenListDriver {
             )));
         }
 
-        // Parse optional `data.header` (object or ignored string `""` / null)
+        // Parse optional `data.header` (object or ignored string `""` / null).
+        // Only preserve genuine upstream headers returned by OpenList (e.g. Referer / pinned UA /
+        // Authorization); do NOT stuff the caller's bare User-Agent so clean 302 links stay direct.
         let mut headers = HashMap::new();
         if let Some(obj) = data.get("header").and_then(Value::as_object) {
             for (k, v) in obj {
@@ -564,12 +589,6 @@ impl StorageDriver for OpenListDriver {
                     headers.insert(kt.to_owned(), vt.to_owned());
                 }
             }
-        }
-        let has_ua = headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("user-agent"));
-        if !has_ua && !user_agent.trim().is_empty() {
-            headers.insert("User-Agent".into(), user_agent.trim().to_owned());
         }
 
         let mut raw_url = data
@@ -1003,20 +1022,27 @@ mod tests {
         assert_eq!(login_calls.load(Ordering::SeqCst), 2);
 
         // 2. resolve_download /d fallback when raw_url is empty (and string header "" ignored)
+        // Must NOT stuff bare User-Agent so clean 302 links stay direct!
         let dl1 = drv.resolve_download("/NoRaw.mkv", "TestUA").await.unwrap();
         assert_eq!(
             dl1.url,
             format!("{}/d/media/NoRaw.mkv?sign=sig123", server.base_url)
         );
         assert_eq!(dl1.file_size, 2048);
+        assert!(dl1.headers.is_empty());
+        assert!(!dl1.requires_proxy_headers());
+        assert!(!dl1.requires_proxy_for_client_ua("TestUA"));
+        assert!(!dl1.requires_proxy_for_client_ua("OtherPlayer/1.0"));
 
-        // 3. resolve_download resolves relative raw_url and passes through data.header
+        // 3. resolve_download resolves relative raw_url and passes through genuine upstream data.header
         let dl2 = drv.resolve_download("/RelRaw.mkv", "TestUA").await.unwrap();
         assert_eq!(dl2.url, format!("{}/p/rel.mkv", server.base_url));
         assert_eq!(
             dl2.headers.get("Referer").map(String::as_str),
             Some("https://ref.example")
         );
+        assert!(!dl2.headers.contains_key("User-Agent"));
+        assert!(dl2.requires_proxy_headers());
 
         // 4. Streaming upload encodes File-Path per segment (preserving `/`) and checks JSON code
         let tmp = tempfile::tempdir().unwrap();
@@ -1041,5 +1067,20 @@ mod tests {
         let hits = drv.search_files("Found", "/").await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "/Movies/Found.mkv");
+    }
+
+    #[test]
+    fn openlist_config_from_plugin_instance_exposes_insecure_tls() {
+        let inst = PluginInstanceConfig {
+            id: "ol-selfsigned".into(),
+            name: "SelfSigned".into(),
+            base_url: "https://192.168.1.5:5244".into(),
+            insecure_tls: true,
+            ..Default::default()
+        };
+        let cfg = OpenListConfig::from_plugin_instance(&inst);
+        assert!(cfg.insecure_tls);
+        let drv = OpenListDriver::new_with_config(cfg);
+        assert!(drv.insecure_tls());
     }
 }

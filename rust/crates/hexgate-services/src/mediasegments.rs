@@ -300,10 +300,25 @@ impl MediaSegmentsService {
     }
 
     pub fn with_emby_config(self, cfg: EmbyConfig) -> Self {
+        self.update_emby_config(cfg);
+        self
+    }
+
+    /// Hot-reload Emby connection config without rebuilding `MediaSegmentsService`.
+    pub fn update_emby_config(&self, cfg: EmbyConfig) {
         if let Ok(mut g) = self.emby_cfg.write() {
             *g = Some(cfg);
         }
-        self
+    }
+
+    pub fn clear_emby_config(&self) {
+        if let Ok(mut g) = self.emby_cfg.write() {
+            *g = None;
+        }
+    }
+
+    pub fn emby_config(&self) -> Option<EmbyConfig> {
+        self.emby_cfg.read().ok().and_then(|g| g.clone())
     }
 
     pub fn update_config(&self, cfg: MediaSegmentsConfig, proxy_url: Option<&str>) {
@@ -1124,6 +1139,138 @@ impl MediaSegmentsService {
         }
     }
 
+    /// Perform a safe manual recheck for an item:
+    /// 1. Refreshes episode/series metadata from Emby (when configured) to repair stale IDs.
+    /// 2. Queries IntroDB / TheIntroDB upstream FIRST without deleting existing DB rows.
+    /// 3. Replaces existing DB rows ONLY AFTER upstream fetch succeeds cleanly — if upstream
+    ///    times out, errors, or is circuit-broken, all existing DB rows are preserved intact!
+    pub async fn manual_recheck(&self, meta: &SegmentItemMeta) -> Result<BackfillRunOutcome> {
+        let item_id = meta.item_id.trim();
+        if item_id.is_empty() {
+            return Err(HexError::InvalidInput("item_id is required".into()));
+        }
+        let mut effective = meta.clone();
+        if let Some(emby) = self.emby_client()
+            && let Ok(Some(detail)) = emby.item_detail_metadata(item_id).await
+        {
+            if !detail.item_type.is_empty() {
+                effective.item_type = detail.item_type;
+            }
+            if !detail.series_id.is_empty() {
+                effective.series_id = detail.series_id;
+            }
+            if !detail.series_name.is_empty() {
+                effective.series_name = detail.series_name;
+            }
+            if !detail.name.is_empty() {
+                effective.episode_name = detail.name;
+            }
+            if !detail.imdb_id.is_empty() {
+                effective.imdb_id = normalize_imdb_id(&detail.imdb_id);
+            }
+            if detail.tmdb_id > 0 {
+                effective.tmdb_id = detail.tmdb_id;
+            }
+            if detail.tvdb_id > 0 {
+                effective.tvdb_id = detail.tvdb_id;
+            }
+            if detail.season_number > 0 {
+                effective.season_number = detail.season_number;
+            }
+            if detail.episode_number > 0 {
+                effective.episode_number = detail.episode_number;
+            }
+            if detail.run_time_ms > 0 {
+                effective.run_time_ms = detail.run_time_ms;
+            }
+            effective.series_key = effective.canonical_series_key();
+        }
+
+        if !effective.can_fetch_external() {
+            return Err(HexError::InvalidInput(
+                "insufficient external ids (imdb/tmdb/tvdb + season/episode) for manual recheck"
+                    .into(),
+            ));
+        }
+
+        // Query upstream FIRST — NEVER delete/clear existing rows beforehand!
+        let fetch_res = self.fetch_episode_segments(&effective).await;
+        if let Some(err_msg) = fetch_res.transient_error {
+            return Err(HexError::Upstream {
+                code: 502,
+                message: format!("upstream segment recheck failed (existing rows preserved): {err_msg}"),
+            });
+        }
+        if fetch_res.segments.is_empty() && fetch_res.tried_sources.is_empty() {
+            return Err(HexError::Upstream {
+                code: 503,
+                message: "no segment source available for recheck (disabled or circuit open; existing rows preserved)".into(),
+            });
+        }
+
+        // Only replace DB rows if upstream returned segments, OR if upstream cleanly returned 404
+        // and there are no existing valid `ok` rows to accidentally destroy.
+        if !fetch_res.segments.is_empty() {
+            let (saved, wrote_missing) = self.persist_fetch_result(&effective, &fetch_res).await?;
+            return Ok(BackfillRunOutcome {
+                item_id: item_id.to_owned(),
+                status: if saved { "done" } else { "unchanged" }.into(),
+                saved_segments: fetch_res.segments.len(),
+                wrote_missing,
+                error: String::new(),
+            });
+        }
+
+        let existing = self.store.get_media_segments(item_id).await?;
+        let has_existing_ok = existing
+            .iter()
+            .any(|r| r.status == STATUS_OK && r.end_ms > r.start_ms);
+        if has_existing_ok {
+            return Ok(BackfillRunOutcome {
+                item_id: item_id.to_owned(),
+                status: "preserved".into(),
+                saved_segments: 0,
+                wrote_missing: false,
+                error: String::new(),
+            });
+        }
+
+        // No valid ok rows existed (e.g. only anomaly/missing/empty); atomically replace with fresh missing row.
+        let now_iso = Utc::now().to_rfc3339();
+        let sentinel = MediaSegmentRow {
+            id: 0,
+            item_id: item_id.to_owned(),
+            segment_type: TYPE_INTRO.to_owned(),
+            series_id: effective.series_id.clone(),
+            series_key: effective.canonical_series_key(),
+            series_name: effective.series_name.clone(),
+            episode_name: effective.episode_name.clone(),
+            imdb_id: normalize_imdb_id(&effective.imdb_id),
+            tmdb_id: effective.tmdb_id,
+            season_number: effective.season_number,
+            episode_number: effective.episode_number,
+            start_ms: 0,
+            end_ms: 0,
+            source: "none".into(),
+            confidence: 0.0,
+            status: STATUS_MISSING.to_owned(),
+            anomaly_reason: String::new(),
+            checked_at: now_iso.clone(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
+        };
+        self.store
+            .replace_item_media_segments(item_id, &[sentinel])
+            .await?;
+        Ok(BackfillRunOutcome {
+            item_id: item_id.to_owned(),
+            status: "done".into(),
+            saved_segments: 0,
+            wrote_missing: true,
+            error: String::new(),
+        })
+    }
+
     pub async fn clear_item_segments(&self, item_id: &str) -> Result<u64> {
         let res = sqlx::query("DELETE FROM media_segments WHERE item_id = ?")
             .bind(item_id)
@@ -1279,37 +1426,74 @@ impl MediaSegmentBackfillWorker {
             run_time_ms: 0,
         };
 
-        // Enrich missing external IDs or runtime from Emby when configured.
-        if (!meta.can_fetch_external() || meta.run_time_ms <= 0 || meta.tvdb_id <= 0)
+        // Enrich missing external IDs or runtime from Emby when configured; on `manual_recheck`,
+        // always refresh Series-level ProviderIds from Emby to repair stale episode-level IDs.
+        let is_manual_recheck = job.reason.eq_ignore_ascii_case("manual_recheck");
+        if (is_manual_recheck
+            || !meta.can_fetch_external()
+            || meta.series_name.is_empty()
+            || meta.run_time_ms <= 0
+            || meta.tvdb_id <= 0)
             && let Some(emby) = self.service.emby_client()
             && let Ok(Some(detail)) = emby.item_detail_metadata(&meta.item_id).await
         {
-            if meta.imdb_id.is_empty() {
-                meta.imdb_id = detail.imdb_id;
-            }
-            if meta.tmdb_id <= 0 {
-                meta.tmdb_id = detail.tmdb_id;
-            }
-            if meta.tvdb_id <= 0 {
-                meta.tvdb_id = detail.tvdb_id;
-            }
-            if meta.season_number <= 0 {
-                meta.season_number = detail.season_number;
-            }
-            if meta.episode_number <= 0 {
-                meta.episode_number = detail.episode_number;
-            }
-            if meta.run_time_ms <= 0 {
-                meta.run_time_ms = detail.run_time_ms;
-            }
-            if meta.series_id.is_empty() {
-                meta.series_id = detail.series_id;
-            }
-            if meta.series_name.is_empty() {
-                meta.series_name = detail.series_name;
-            }
-            if meta.episode_name.is_empty() {
-                meta.episode_name = detail.name;
+            if is_manual_recheck {
+                if !detail.imdb_id.is_empty() {
+                    meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
+                }
+                if detail.tmdb_id > 0 {
+                    meta.tmdb_id = detail.tmdb_id;
+                }
+                if detail.tvdb_id > 0 {
+                    meta.tvdb_id = detail.tvdb_id;
+                }
+                if detail.season_number > 0 {
+                    meta.season_number = detail.season_number;
+                }
+                if detail.episode_number > 0 {
+                    meta.episode_number = detail.episode_number;
+                }
+                if detail.run_time_ms > 0 {
+                    meta.run_time_ms = detail.run_time_ms;
+                }
+                if !detail.series_id.is_empty() {
+                    meta.series_id = detail.series_id;
+                }
+                if !detail.series_name.is_empty() {
+                    meta.series_name = detail.series_name;
+                }
+                if !detail.name.is_empty() {
+                    meta.episode_name = detail.name;
+                }
+                meta.series_key = meta.canonical_series_key();
+            } else {
+                if meta.imdb_id.is_empty() {
+                    meta.imdb_id = detail.imdb_id;
+                }
+                if meta.tmdb_id <= 0 {
+                    meta.tmdb_id = detail.tmdb_id;
+                }
+                if meta.tvdb_id <= 0 {
+                    meta.tvdb_id = detail.tvdb_id;
+                }
+                if meta.season_number <= 0 {
+                    meta.season_number = detail.season_number;
+                }
+                if meta.episode_number <= 0 {
+                    meta.episode_number = detail.episode_number;
+                }
+                if meta.run_time_ms <= 0 {
+                    meta.run_time_ms = detail.run_time_ms;
+                }
+                if meta.series_id.is_empty() {
+                    meta.series_id = detail.series_id;
+                }
+                if meta.series_name.is_empty() {
+                    meta.series_name = detail.series_name;
+                }
+                if meta.episode_name.is_empty() {
+                    meta.episode_name = detail.name;
+                }
             }
         }
 

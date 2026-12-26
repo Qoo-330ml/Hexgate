@@ -89,11 +89,30 @@ pub fn extract_imdb_id(text: &str) -> Option<String> {
         .map(|m| m.as_str().to_owned())
 }
 
+fn douban_cache_put<T>(
+    map: &DashMap<String, DoubanCacheEntry<T>>,
+    key: String,
+    value: T,
+    ttl: Duration,
+) {
+    if map.len() >= MAX_DOUBAN_CACHE_ENTRIES {
+        let now = Instant::now();
+        map.retain(|_, v| now < v.expires_at);
+        if map.len() >= MAX_DOUBAN_CACHE_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert(key, DoubanCacheEntry::new(value, ttl));
+}
+
 pub struct DoubanClient {
     base_url: String,
+    proxy_url: String,
     http: reqwest::Client,
     search_cache: DashMap<String, DoubanCacheEntry<Vec<DoubanSubject>>>,
     detail_cache: DashMap<String, DoubanCacheEntry<Option<DoubanSubject>>>,
+    imdb_cache: DashMap<String, DoubanCacheEntry<Option<String>>>,
+    imdb_subject_cache: DashMap<String, DoubanCacheEntry<Option<DoubanSubject>>>,
 }
 
 impl Default for DoubanClient {
@@ -108,21 +127,36 @@ impl DoubanClient {
     }
 
     pub fn with_proxy(proxy_url: Option<&str>) -> Self {
+        let proxy_norm = proxy_url.map(str::trim).unwrap_or("").to_owned();
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .pool_max_idle_per_host(6);
-        if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(p) = reqwest::Proxy::all(proxy)
+        if !proxy_norm.is_empty()
+            && let Ok(p) = reqwest::Proxy::all(&proxy_norm)
         {
             builder = builder.proxy(p);
         }
         let http = builder.build().unwrap_or_default();
         Self {
             base_url: DEFAULT_DOUBAN_BASE_URL.to_owned(),
+            proxy_url: proxy_norm,
             http,
             search_cache: DashMap::new(),
             detail_cache: DashMap::new(),
+            imdb_cache: DashMap::new(),
+            imdb_subject_cache: DashMap::new(),
         }
+    }
+
+    pub fn matches_config(&self, proxy_url: Option<&str>) -> bool {
+        self.proxy_url == proxy_url.map(str::trim).unwrap_or("")
+    }
+
+    pub fn clear_caches(&self) {
+        self.search_cache.clear();
+        self.detail_cache.clear();
+        self.imdb_cache.clear();
+        self.imdb_subject_cache.clear();
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -277,15 +311,7 @@ impl DoubanClient {
         } else {
             DOUBAN_FRESH_TTL
         };
-        if self.search_cache.len() >= MAX_DOUBAN_CACHE_ENTRIES {
-            let now = Instant::now();
-            self.search_cache.retain(|_, v| now < v.expires_at);
-            if self.search_cache.len() >= MAX_DOUBAN_CACHE_ENTRIES {
-                self.search_cache.clear();
-            }
-        }
-        self.search_cache
-            .insert(cache_key, DoubanCacheEntry::new(results.clone(), ttl));
+        douban_cache_put(&self.search_cache, cache_key, results.clone(), ttl);
         Ok(results)
     }
 
@@ -424,15 +450,86 @@ impl DoubanClient {
             overview,
             cast_cn,
         });
-        if self.detail_cache.len() >= MAX_DOUBAN_CACHE_ENTRIES {
-            let now = Instant::now();
-            self.detail_cache.retain(|_, v| now < v.expires_at);
-        }
-        self.detail_cache.insert(
+        douban_cache_put(
+            &self.detail_cache,
             cache_key,
-            DoubanCacheEntry::new(subj.clone(), DOUBAN_FRESH_TTL),
+            subj.clone(),
+            DOUBAN_FRESH_TTL,
         );
         Ok(subj)
+    }
+
+    /// Resolve an IMDb ID (`tt...`) for a title via Douban search + detail with cross-request TTL caching.
+    pub async fn lookup_imdb_id(&self, query: &str, media_type: &str) -> Result<Option<String>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let mt = media_type.trim().to_ascii_lowercase();
+        let cache_key = format!("{mt}|{}", q.to_lowercase());
+        if let Some(hit) = self
+            .imdb_cache
+            .get(&cache_key)
+            .filter(|e| e.is_fresh())
+            .map(|e| e.value.clone())
+        {
+            return Ok(hit);
+        }
+
+        let mut imdb: Option<String> = None;
+        if let Some(subj) = self.search_subject(q, &mt).await? {
+            if !subj.imdb_id.trim().is_empty() {
+                imdb = Some(subj.imdb_id);
+            } else if !subj.id.trim().is_empty()
+                && let Some(detail) = self.get_subject_detail(&subj.id, &subj.media_type).await?
+                && !detail.imdb_id.trim().is_empty()
+            {
+                imdb = Some(detail.imdb_id);
+            }
+        }
+
+        let ttl = if imdb.is_some() {
+            DOUBAN_FRESH_TTL
+        } else {
+            DOUBAN_NEGATIVE_TTL
+        };
+        douban_cache_put(&self.imdb_cache, cache_key, imdb.clone(), ttl);
+        Ok(imdb)
+    }
+
+    /// Lookup a Douban subject by IMDb ID (`tt...`) with cross-request TTL caching.
+    pub async fn find_by_imdb_id(&self, imdb_id: &str) -> Result<Option<DoubanSubject>> {
+        let Some(clean_imdb) = extract_imdb_id(imdb_id) else {
+            return Ok(None);
+        };
+        let cache_key = clean_imdb.to_ascii_lowercase();
+        if let Some(hit) = self
+            .imdb_subject_cache
+            .get(&cache_key)
+            .filter(|e| e.is_fresh())
+            .map(|e| e.value.clone())
+        {
+            return Ok(hit);
+        }
+
+        let mut found = self.search_subject(&clean_imdb, "").await?;
+        if let Some(ref mut subj) = found {
+            if subj.imdb_id.is_empty() {
+                subj.imdb_id = clean_imdb.clone();
+            }
+            if !subj.id.is_empty()
+                && let Ok(Some(detail)) = self.get_subject_detail(&subj.id, &subj.media_type).await
+            {
+                *subj = detail;
+            }
+        }
+        let ttl = if found.is_some() {
+            DOUBAN_FRESH_TTL
+        } else {
+            DOUBAN_NEGATIVE_TTL
+        };
+        douban_cache_put(&self.imdb_subject_cache, cache_key, found.clone(), ttl);
+        Ok(found)
     }
 }
 
@@ -525,6 +622,120 @@ mod tests {
             .unwrap();
         assert_eq!(detail.imdb_id, "tt1375666");
         assert_eq!(detail.cast_cn, vec!["莱昂纳多·迪卡普里奥"]);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn caches_douban_search_detail_and_imdb_lookups_with_type_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = hits.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_req = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    hits_req.fetch_add(1, Ordering::SeqCst);
+
+                    let body = if path.starts_with("/search") && path.contains("type=tv") {
+                        serde_json::json!({
+                            "subjects": {
+                                "items": [{
+                                    "target_type": "tv",
+                                    "target": {
+                                        "id": "99001",
+                                        "title": "人生切割术",
+                                        "original_title": "Severance",
+                                        "year": "2022"
+                                    }
+                                }]
+                            }
+                        })
+                        .to_string()
+                    } else if path.starts_with("/search") {
+                        serde_json::json!({
+                            "subjects": {
+                                "items": [{
+                                    "target_type": "movie",
+                                    "target": {
+                                        "id": "3541415",
+                                        "title": "盗梦空间",
+                                        "original_title": "Inception",
+                                        "year": "2010"
+                                    }
+                                }]
+                            }
+                        })
+                        .to_string()
+                    } else if path.starts_with("/movie/3541415") {
+                        serde_json::json!({
+                            "id": "3541415",
+                            "title": "盗梦空间",
+                            "original_title": "Inception",
+                            "year": "2010",
+                            "imdb_id": "tt1375666"
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "id": "99001",
+                            "title": "人生切割术",
+                            "original_title": "Severance",
+                            "year": "2022",
+                            "imdb_id": "tt11280740"
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = DoubanClient::with_proxy(None).with_base_url(format!("http://{addr}"));
+        assert!(client.matches_config(None));
+        assert!(!client.matches_config(Some("http://127.0.0.1:7890")));
+
+        // 1. lookup_imdb_id caches search + detail + imdb result
+        let imdb1 = client.lookup_imdb_id("盗梦空间", "movie").await.unwrap();
+        assert_eq!(imdb1.as_deref(), Some("tt1375666"));
+        let hits_after_movie = hits.load(Ordering::SeqCst);
+        let imdb2 = client.lookup_imdb_id("盗梦空间", "movie").await.unwrap();
+        assert_eq!(imdb2.as_deref(), Some("tt1375666"));
+        assert_eq!(hits.load(Ordering::SeqCst), hits_after_movie);
+
+        // 2. Different media_type ("tv") is isolated in cache
+        let tv_imdb = client.lookup_imdb_id("人生切割术", "tv").await.unwrap();
+        assert_eq!(tv_imdb.as_deref(), Some("tt11280740"));
+        assert!(hits.load(Ordering::SeqCst) > hits_after_movie);
+
+        // 3. find_by_imdb_id hits TTL cache on second call
+        let by_imdb1 = client.find_by_imdb_id("tt1375666").await.unwrap().unwrap();
+        assert_eq!(by_imdb1.id, "3541415");
+        let hits_after_imdb = hits.load(Ordering::SeqCst);
+        let by_imdb2 = client.find_by_imdb_id("tt1375666").await.unwrap().unwrap();
+        assert_eq!(by_imdb2.id, "3541415");
+        assert_eq!(hits.load(Ordering::SeqCst), hits_after_imdb);
+
+        client.clear_caches();
+        let _ = client.lookup_imdb_id("盗梦空间", "movie").await.unwrap();
+        assert!(hits.load(Ordering::SeqCst) > hits_after_imdb);
 
         handle.abort();
     }

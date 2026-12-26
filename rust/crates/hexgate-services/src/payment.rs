@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,62 @@ pub const EVENT_ECONOMY_SETTLED: &str = "economy_settled";
 pub const EVENT_REFUNDED: &str = "refunded";
 pub const EVENT_PARTIAL_REFUNDED: &str = "partial_refunded";
 pub const EVENT_REFUND_FAILED: &str = "refund_failed";
+pub const EVENT_ENTITLEMENT_REVOKED: &str = "entitlement_revoked";
+
+/// Built-in reserved usernames blocked on `plan_new` registration (case-insensitive).
+pub const DEFAULT_RESERVED_USERNAMES: &[&str] = &[
+    "admin",
+    "administrator",
+    "root",
+    "system",
+    "emby",
+    "jellyfin",
+    "hexgate",
+    "guest",
+    "anonymous",
+    "support",
+    "staff",
+    "moderator",
+    "mod",
+    "superadmin",
+    "owner",
+    "operator",
+    "null",
+    "undefined",
+];
+
+/// Returns true if `username` matches a built-in or configured reserved username (case-insensitive).
+pub fn is_reserved_username(username: &str, extra_reserved: &[String]) -> bool {
+    let u = username.trim();
+    if u.is_empty() {
+        return true;
+    }
+    if DEFAULT_RESERVED_USERNAMES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(u))
+    {
+        return true;
+    }
+    extra_reserved
+        .iter()
+        .any(|r| !r.trim().is_empty() && r.trim().eq_ignore_ascii_case(u))
+}
+
+/// Validate `plan_new` username characters & length matching Go `UsernamePattern` (`2..=40` chars,
+/// ASCII letters/digits, `.`, `_`, `-`, or CJK unified ideographs).
+pub fn is_valid_plan_new_username(username: &str) -> bool {
+    let u = username.trim();
+    let char_count = u.chars().count();
+    if !(2..=40).contains(&char_count) {
+        return false;
+    }
+    u.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '_' | '-')
+            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+    })
+}
 
 // =============================================================================
 // AES-256-GCM Provisioning Crypto (Go crypto.go 1:1 parity)
@@ -990,7 +1047,7 @@ pub struct NotifyHandleResult {
     pub ignored_status: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefundOrderRequest {
     pub order_id: String,
     /// `<= 0` defaults to full remaining refundable amount.
@@ -1000,10 +1057,23 @@ pub struct RefundOrderRequest {
     pub reason: String,
     #[serde(default = "default_true_flag")]
     pub revoke_entitlement: bool,
-    #[serde(default)]
+    #[serde(default = "default_true_flag")]
     pub call_gateway: bool,
     #[serde(default)]
     pub operator: String,
+}
+
+impl Default for RefundOrderRequest {
+    fn default() -> Self {
+        Self {
+            order_id: String::new(),
+            amount_cents: 0,
+            reason: String::new(),
+            revoke_entitlement: true,
+            call_gateway: true,
+            operator: String::new(),
+        }
+    }
 }
 
 fn default_true_flag() -> bool {
@@ -1137,6 +1207,7 @@ struct PaymentRuntimeConfig {
     payment_cfg: PaymentConfig,
     emby_cfg: Option<EmbyConfig>,
     notify_base_url: String,
+    reserved_usernames: Vec<String>,
     provisioning_key: [u8; 32],
     order_limiter: SlidingWindowLimiter,
     refresh_limiter: SlidingWindowLimiter,
@@ -1156,6 +1227,7 @@ impl Default for PaymentRuntimeConfig {
             payment_cfg,
             emby_cfg: None,
             notify_base_url: String::new(),
+            reserved_usernames: Vec::new(),
             provisioning_key: fallback_key,
         }
     }
@@ -1219,6 +1291,19 @@ impl PaymentService {
         if let Ok(mut rt) = self.runtime.write() {
             rt.emby_cfg = Some(emby_cfg);
         }
+    }
+
+    pub fn set_reserved_usernames(&self, names: Vec<String>) {
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.reserved_usernames = names;
+        }
+    }
+
+    pub fn payment_config(&self) -> PaymentConfig {
+        self.runtime
+            .read()
+            .map(|r| r.payment_cfg.clone())
+            .unwrap_or_default()
     }
 
     pub fn store(&self) -> &Store {
@@ -1400,31 +1485,85 @@ impl PaymentService {
         Ok(res.rows_affected())
     }
 
-    /// Non-destructive product seeding (`INSERT OR IGNORE`).
+    /// Non-destructive product seeding (`INSERT OR IGNORE`) matching Go's 5 starter products:
+    /// 3 `plan_renew` tiers + `permanent` + `plan_new`.
     pub async fn seed_default_products(&self) -> Result<usize> {
         let defaults = [
-            ("prod_month", "月度观影会员", "30天全库4K直连播放", "renew", 1500, 30, "热门"),
-            ("prod_quarter", "季度观影会员", "90天全库4K直连播放", "renew", 4000, 90, "超值"),
-            ("prod_year", "年度观影会员", "365天全库4K直连播放", "renew", 12800, 365, "推荐"),
+            (
+                "prod_month",
+                "月度观影会员",
+                "30天全库4K直连播放，到期日自动顺延累加",
+                "plan_renew",
+                1500_i64,
+                30_i64,
+                "热门",
+                r#"["有效期 +30 天","到期日自动顺延累加","付款后秒级生效"]"#,
+                10_i64,
+            ),
+            (
+                "prod_quarter",
+                "季度观影会员",
+                "90天畅享，折合日均更划算",
+                "plan_renew",
+                4000_i64,
+                90_i64,
+                "超值",
+                r#"["有效期 +90 天","约合 ¥0.44 / 天","支持在剩余时长上顺延"]"#,
+                20_i64,
+            ),
+            (
+                "prod_year",
+                "年度观影会员",
+                "全年无忧续期，最超值年卡方案",
+                "plan_renew",
+                12800_i64,
+                365_i64,
+                "推荐",
+                r#"["有效期 +365 天","约合 ¥0.35 / 天","全年免频繁续费"]"#,
+                30_i64,
+            ),
+            (
+                "prod_permanent",
+                "永久观影会员",
+                "一次买断，账号永久有效不再到期",
+                "permanent",
+                39800_i64,
+                0_i64,
+                "买断",
+                r#"["账号标记为永久有效","免去到期停用烦恼","立即可用"]"#,
+                40_i64,
+            ),
+            (
+                "prod_new_month",
+                "新用户开号 · 月度",
+                "自动创建全新 Emby 账号并附带 30 天初始时长",
+                "plan_new",
+                1500_i64,
+                30_i64,
+                "新客",
+                r#"["全程免登录自助开号","付款后自动创建账号","含 30 天初始有效期"]"#,
+                50_i64,
+            ),
         ];
         let now = Utc::now().to_rfc3339();
         let mut inserted = 0usize;
-        for (idx, (id, name, desc, kind, price, days, badge)) in defaults.iter().enumerate() {
+        for (id, name, desc, kind, price, days, badge, features_json, sort_order) in defaults {
             let res = sqlx::query(
                 r#"INSERT OR IGNORE INTO payment_products
                    (id, name, description, product_type, price_cents, currency, duration_days,
                     group_id, library_scope, badge, features_json, enabled, sort_order, stock,
                     reserved, sold, per_user_limit, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, 'CNY', ?, '', 'all', ?, '["115 302 直连","4K 原盘流畅播"]', 1, ?, 0, 0, 0, 0, ?, ?)"#,
+                   VALUES (?, ?, ?, ?, ?, 'CNY', ?, '', 'all', ?, ?, 1, ?, 0, 0, 0, 0, ?, ?)"#,
             )
-            .bind(*id)
-            .bind(*name)
-            .bind(*desc)
-            .bind(*kind)
-            .bind(*price)
-            .bind(*days)
-            .bind(*badge)
-            .bind(idx as i64)
+            .bind(id)
+            .bind(name)
+            .bind(desc)
+            .bind(kind)
+            .bind(price)
+            .bind(days)
+            .bind(badge)
+            .bind(features_json)
+            .bind(sort_order)
             .bind(&now)
             .bind(&now)
             .execute(self.store.pool())
@@ -1555,7 +1694,7 @@ impl PaymentService {
             return Err(HexError::InvalidInput("product_id is required".into()));
         }
 
-        let (payment_cfg, prov_key, order_limiter) = {
+        let (payment_cfg, prov_key, order_limiter, reserved_usernames) = {
             let rt = self
                 .runtime
                 .read()
@@ -1564,8 +1703,13 @@ impl PaymentService {
                 rt.payment_cfg.clone(),
                 rt.provisioning_key,
                 rt.order_limiter.clone(),
+                rt.reserved_usernames.clone(),
             )
         };
+
+        if !payment_cfg.enabled {
+            return Err(HexError::InvalidInput("在线支付暂未开启".into()));
+        }
 
         let client_ip = req.client_ip.trim();
         if enforce_governance {
@@ -1612,6 +1756,54 @@ impl PaymentService {
         }
 
         let (discount_rate, max_discount_pct) = self.effective_discount_policy(100).await;
+
+        // Pre-check product type & `plan_new` username availability (reserved names + remote Emby)
+        // BEFORE acquiring the SQLite write transaction so we never hold a DB lock across HTTP I/O.
+        let pre_product_type: Option<String> = sqlx::query_scalar(
+            "SELECT product_type FROM payment_products WHERE id = ? AND deleted_at IS NULL AND enabled = 1",
+        )
+        .bind(product_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if let Some(ref ptype) = pre_product_type
+            && matches!(ptype.trim().to_ascii_lowercase().as_str(), "plan_new" | "new")
+        {
+            let candidate_name = if !req.emby_user_name.trim().is_empty() {
+                req.emby_user_name.trim()
+            } else {
+                req.emby_user_id.trim()
+            };
+            if !is_valid_plan_new_username(candidate_name) {
+                return Err(HexError::InvalidInput(
+                    "用户名需为 2-40 位字母、数字、中文或 ._- 字符".into(),
+                ));
+            }
+            if is_reserved_username(candidate_name, &reserved_usernames) {
+                return Err(HexError::InvalidInput(
+                    "该用户名已被保留或占用，请更换用户名".into(),
+                ));
+            }
+            if req.password.trim().len() < 6 || req.password.trim().len() > 128 {
+                return Err(HexError::InvalidInput(
+                    "密码长度需在 6-128 位之间".into(),
+                ));
+            }
+            if let Some(client) = self.emby_client() {
+                let remote_users = client.list_users().await.map_err(|e| HexError::Upstream {
+                    code: 502,
+                    message: format!("检查 Emby 用户名可用性失败: {e}"),
+                })?;
+                if remote_users
+                    .iter()
+                    .any(|u| u.name.trim().eq_ignore_ascii_case(candidate_name))
+                {
+                    return Err(HexError::InvalidInput(
+                        "该用户名已被占用，请更换用户名".into(),
+                    ));
+                }
+            }
+        }
 
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
@@ -1665,9 +1857,14 @@ impl PaymentService {
 
         let mut provisioning_payload_enc = String::new();
         if is_plan_new {
-            if emby_user_name.len() < 2 || emby_user_name.len() > 40 {
+            if !is_valid_plan_new_username(emby_user_name) {
                 return Err(HexError::InvalidInput(
-                    "用户名需为 2-40 个字符".into(),
+                    "用户名需为 2-40 位字母、数字、中文或 ._- 字符".into(),
+                ));
+            }
+            if is_reserved_username(emby_user_name, &reserved_usernames) {
+                return Err(HexError::InvalidInput(
+                    "该用户名已被保留或占用，请更换用户名".into(),
                 ));
             }
             if req.password.trim().len() < 6 || req.password.trim().len() > 128 {
@@ -2962,6 +3159,26 @@ impl PaymentService {
             .await
     }
 
+    pub async fn close_order_with_reason(
+        &self,
+        order_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        let eff_actor = if actor.trim().is_empty() {
+            "admin"
+        } else {
+            actor.trim()
+        };
+        let eff_reason = if reason.trim().is_empty() {
+            "管理员手动关闭订单"
+        } else {
+            reason.trim()
+        };
+        self.transition_unpaid_to_terminal(order_id, "closed", EVENT_CLOSED, eff_actor, eff_reason)
+            .await
+    }
+
     pub async fn expire_order(&self, order_id: &str, actor: &str, reason: &str) -> Result<bool> {
         self.transition_unpaid_to_terminal(order_id, "expired", EVENT_EXPIRED, actor, reason)
             .await
@@ -2999,9 +3216,11 @@ impl PaymentService {
             return Ok(false);
         };
 
+        // Immediately wipe `provisioning_payload_enc` on close or expire so credentials never linger.
         let res = sqlx::query(
             r#"UPDATE payment_orders
                SET pay_status = ?,
+                   provisioning_payload_enc = '',
                    stock_reserved = 0,
                    points_held = 0,
                    last_error = ?,
@@ -3122,7 +3341,7 @@ impl PaymentService {
                 amount_cents: 0,
                 reason: reason.to_owned(),
                 revoke_entitlement: true,
-                call_gateway: false,
+                call_gateway: true,
                 operator: operator.to_owned(),
             })
             .await?;
@@ -3133,6 +3352,16 @@ impl PaymentService {
         &self,
         req: &RefundOrderRequest,
     ) -> Result<RefundOrderOutput> {
+        let payment_cfg = self.payment_config();
+        if !payment_cfg.refund_enabled {
+            return Err(HexError::InvalidInput("系统未开启退款功能".into()));
+        }
+        if !req.call_gateway {
+            return Err(HexError::InvalidInput(
+                "禁止跳过支付通道执行本地假退款".into(),
+            ));
+        }
+
         let order_id = req.order_id.trim();
         let now = Utc::now().to_rfc3339();
         let operator = if req.operator.trim().is_empty() {
@@ -3213,6 +3442,11 @@ impl PaymentService {
                 "refund amount {refund_amt} exceeds remaining refundable {remaining}"
             )));
         }
+        if provider_order_id.trim().is_empty() {
+            return Err(HexError::InvalidInput(
+                "订单缺少渠道交易号 (aoid)，无法发起线上退款".into(),
+            ));
+        }
 
         let refund_id = generate_refund_id();
         sqlx::query(
@@ -3235,20 +3469,15 @@ impl PaymentService {
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        // Call external gateway refund when requested and configured
-        let mut gateway_called = false;
-        let mut provider_raw = String::new();
-        if req.call_gateway && provider.eq_ignore_ascii_case("xorpay") {
+        // Strictly require a real upstream gateway refund — NEVER fall back to a silent local fake refund!
+        let (gateway_called, provider_raw) = if provider.eq_ignore_ascii_case("xorpay") {
             let Some(client) = self.xorpay_client() else {
                 self.mark_refund_failed(&refund_id, order_id, operator, "XorPay 未配置", "")
                     .await;
-                return Err(HexError::Config("XorPay 未配置".into()));
+                return Err(HexError::Config("XorPay 未配置，无法发起线上退款".into()));
             };
             match client.refund(&provider_order_id, refund_amt).await {
-                Ok(resp) => {
-                    gateway_called = true;
-                    provider_raw = resp.raw;
-                }
+                Ok(resp) => (true, resp.raw),
                 Err(e) => {
                     let msg = e.to_string();
                     self.mark_refund_failed(&refund_id, order_id, operator, &msg, "")
@@ -3256,7 +3485,12 @@ impl PaymentService {
                     return Err(e);
                 }
             }
-        }
+        } else {
+            let msg = format!("支付通道 '{provider}' 不支持线上退款，已拒绝本地假退款");
+            self.mark_refund_failed(&refund_id, order_id, operator, &msg, "")
+                .await;
+            return Err(HexError::Unsupported(msg));
+        };
 
         // Revoke entitlement if requested and order was previously granted
         let revoke_res = if req.revoke_entitlement
@@ -3274,12 +3508,13 @@ impl PaymentService {
         } else {
             None
         };
+        let revoke_done = revoke_res.is_some();
         let revoke_json = revoke_res
             .as_ref()
             .and_then(|r| serde_json::to_string(r).ok())
             .unwrap_or_default();
 
-        // Atomic CAS update of payment_orders & payment_refunds
+        // Atomic CAS update of payment_orders & payment_refunds (setting grant_status = 'revoked' on revoke)
         let mut tx = self.store.begin_immediate().await?;
         let next_refunded = already_refunded + refund_amt;
         let full_refund = next_refunded >= amount_cents;
@@ -3290,19 +3525,35 @@ impl PaymentService {
         };
         let done_ts = Utc::now().to_rfc3339();
 
-        let cas = sqlx::query(
-            r#"UPDATE payment_orders
-               SET pay_status = ?, refunded_cents = ?, updated_at = ?
-               WHERE order_id = ? AND pay_status IN ('paid', 'partial_refunded') AND refunded_cents = ?"#,
-        )
-        .bind(next_pay_status)
-        .bind(next_refunded)
-        .bind(&done_ts)
-        .bind(order_id)
-        .bind(already_refunded)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+        let cas = if revoke_done {
+            sqlx::query(
+                r#"UPDATE payment_orders
+                   SET pay_status = ?, refunded_cents = ?, grant_status = 'revoked', updated_at = ?
+                   WHERE order_id = ? AND pay_status IN ('paid', 'partial_refunded') AND refunded_cents = ?"#,
+            )
+            .bind(next_pay_status)
+            .bind(next_refunded)
+            .bind(&done_ts)
+            .bind(order_id)
+            .bind(already_refunded)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+        } else {
+            sqlx::query(
+                r#"UPDATE payment_orders
+                   SET pay_status = ?, refunded_cents = ?, updated_at = ?
+                   WHERE order_id = ? AND pay_status IN ('paid', 'partial_refunded') AND refunded_cents = ?"#,
+            )
+            .bind(next_pay_status)
+            .bind(next_refunded)
+            .bind(&done_ts)
+            .bind(order_id)
+            .bind(already_refunded)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+        };
         if cas.rows_affected() == 0 {
             return Err(HexError::InvalidInput(
                 "concurrent refund conflict on order".into(),
@@ -3353,6 +3604,16 @@ impl PaymentService {
             &revoke_json,
         )
         .await;
+        if revoke_done {
+            self.record_event(
+                order_id,
+                EVENT_ENTITLEMENT_REVOKED,
+                operator,
+                "已同步回收订单对应权益",
+                &revoke_json,
+            )
+            .await;
+        }
 
         Ok(RefundOrderOutput {
             refund_id,
@@ -4069,11 +4330,11 @@ impl PaymentService {
 #[derive(Clone)]
 pub struct PaymentReconciler {
     service: PaymentService,
+    running: Arc<AtomicBool>,
     state: Arc<Mutex<ReconcilerInner>>,
 }
 
 struct ReconcilerInner {
-    running: bool,
     interval_seconds: u64,
     last_run_at: Option<String>,
     last_duration_ms: i64,
@@ -4087,8 +4348,8 @@ impl PaymentReconciler {
     pub fn new(service: PaymentService) -> Self {
         Self {
             service,
+            running: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(ReconcilerInner {
-                running: false,
                 interval_seconds: 60,
                 last_run_at: None,
                 last_duration_ms: 0,
@@ -4097,6 +4358,25 @@ impl PaymentReconciler {
                 stop_tx: None,
                 handle: None,
             })),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn running_flag(&self) -> Arc<AtomicBool> {
+        self.running.clone()
+    }
+
+    /// Update live running state (e.g. when driven externally by an `AppState` scheduler loop).
+    pub fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
+    }
+
+    pub fn set_interval_seconds(&self, secs: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.interval_seconds = secs.max(15);
         }
     }
 
@@ -4109,11 +4389,11 @@ impl PaymentReconciler {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if st.running {
+        if self.running.load(Ordering::SeqCst) {
             return;
         }
         let (tx, mut rx) = watch::channel(false);
-        st.running = true;
+        self.running.store(true, Ordering::SeqCst);
         st.interval_seconds = interval.as_secs();
         st.stop_tx = Some(tx);
         let rec = self.clone();
@@ -4132,6 +4412,7 @@ impl PaymentReconciler {
                     }
                 }
             }
+            rec.running.store(false, Ordering::SeqCst);
         });
         st.handle = Some(handle);
     }
@@ -4141,7 +4422,7 @@ impl PaymentReconciler {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            st.running = false;
+            self.running.store(false, Ordering::SeqCst);
             if let Some(tx) = st.stop_tx.take() {
                 let _ = tx.send(true);
             }
@@ -4153,11 +4434,16 @@ impl PaymentReconciler {
     }
 
     pub fn status(&self) -> ReconcilerStatus {
+        let running = self.running.load(Ordering::Relaxed);
         let Ok(st) = self.state.lock() else {
-            return ReconcilerStatus::default();
+            return ReconcilerStatus {
+                running,
+                interval_seconds: 60,
+                ..Default::default()
+            };
         };
         ReconcilerStatus {
-            running: st.running,
+            running,
             interval_seconds: st.interval_seconds,
             last_run_at: st.last_run_at.clone(),
             last_duration_ms: st.last_duration_ms,

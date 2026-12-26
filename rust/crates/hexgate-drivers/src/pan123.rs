@@ -6,16 +6,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hexgate_core::{
-    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
-    VfsFile, VfsKind, normalize_cloud_path,
+    BehaviorEvent, DownloadInfo, HexError, PluginInstanceConfig, Result, SpaceInfo, StorageDriver,
+    UploadOutcome, VfsFile, VfsKind, normalize_cloud_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::util::{
-    TtlMap, build_http_client, hash_file_md5_hex, hash_file_range_md5, load_json_state,
-    parse_flexible_datetime, save_json_state, state_key_hash, stream_file_range_body,
-    validate_entry_name,
+    TtlMap, build_http_client, extra_map_json, hash_file_md5_hex, hash_file_range_md5,
+    json_param_bool, json_param_str, load_json_state, parse_flexible_datetime,
+    resolve_plugin_access_token, resolve_plugin_root_path, save_json_state, state_key_hash,
+    stream_file_range_body, validate_entry_name,
 };
 
 pub const DEFAULT_PAN123_API: &str = "https://open-api.123pan.com";
@@ -72,6 +73,37 @@ impl Default for Pan123Config {
             on_token_refresh: None,
             upload_poll_interval: Duration::from_secs(1),
         }
+    }
+}
+
+impl Pan123Config {
+    /// Build a `Pan123Config` from a `PluginInstanceConfig` (reading `extra.access_token`
+    /// fallback, `extra.client_id`, `extra.client_secret`, and `extra.use_direct_link`).
+    pub fn from_plugin_instance(inst: &PluginInstanceConfig, state_dir: Option<PathBuf>) -> Self {
+        let extra = extra_map_json(inst);
+        let name = if inst.name.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            inst.name.trim().to_owned()
+        };
+        let mut cfg = Self {
+            id: inst.id.trim().to_owned(),
+            name,
+            client_id: json_param_str(&extra, "client_id"),
+            client_secret: json_param_str(&extra, "client_secret"),
+            access_token: resolve_plugin_access_token(inst, &extra),
+            root_path: resolve_plugin_root_path(inst, &extra),
+            root_folder_id: json_param_str(&extra, "root_folder_id"),
+            use_direct_link: json_param_bool(&extra, "use_direct_link", false),
+            stream_mode: inst.stream_mode.clone(),
+            insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            state_dir,
+            ..Default::default()
+        };
+        if !inst.base_url.trim().is_empty() {
+            cfg.base_url = inst.base_url.trim().to_owned();
+        }
+        cfg
     }
 }
 
@@ -693,6 +725,41 @@ impl Pan123Driver {
         Ok(out)
     }
 
+    /// Submit an HTTP/HTTPS offline download task (`POST /api/v1/offline/download`),
+    /// returning the numeric 123pan `taskID` (matches Go `drivers/123pan/driver.go`).
+    pub async fn offline_download(
+        &self,
+        url: &str,
+        dir_id: Option<&str>,
+        file_name: Option<&str>,
+    ) -> Result<i64> {
+        let raw_url = url.trim();
+        if raw_url.is_empty() {
+            return Err(HexError::InvalidInput("123pan offline url is empty".into()));
+        }
+        let mut body = json!({ "url": raw_url });
+        if let Some(fname) = file_name.map(str::trim).filter(|s| !s.is_empty()) {
+            body["fileName"] = json!(fname);
+        }
+        if let Some(raw_dir) = dir_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved = self.resolve_ref_to_id(raw_dir).await?;
+            if resolved > 0 {
+                body["dirID"] = json!(resolved);
+            }
+        }
+        let val = self.api_post("/api/v1/offline/download", body).await?;
+        let task_id = val
+            .pointer("/data/taskID")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        Ok(task_id)
+    }
+
+    /// Query 123pan offline download task progress (`GET /api/v1/offline/download/process`).
+    pub async fn offline_status(&self, task_id: i64) -> Result<Pan123OfflineStatus> {
+        self.offline_download_status(task_id).await
+    }
+
     /// Query 123pan offline download task progress (`GET /api/v1/offline/download/process`).
     pub async fn offline_download_status(&self, task_id: i64) -> Result<Pan123OfflineStatus> {
         let val = self
@@ -1019,22 +1086,8 @@ impl StorageDriver for Pan123Driver {
     }
 
     async fn add_offline_download(&self, url: &str, target_dir_id: &str) -> Result<String> {
-        let raw_url = url.trim();
-        if raw_url.is_empty() {
-            return Err(HexError::InvalidInput("123pan offline url is empty".into()));
-        }
-        let mut body = json!({ "url": raw_url });
-        if !target_dir_id.trim().is_empty()
-            && let Ok(dir_id) = self.resolve_ref_to_id(target_dir_id).await
-            && dir_id > 0
-        {
-            body["dirID"] = json!(dir_id);
-        }
-        let val = self.api_post("/api/v1/offline/download", body).await?;
-        let task_id = val
-            .pointer("/data/taskID")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let dir = (!target_dir_id.trim().is_empty()).then_some(target_dir_id);
+        let task_id = self.offline_download(url, dir, None).await?;
         Ok(task_id.to_string())
     }
 
@@ -1429,5 +1482,59 @@ mod tests {
         assert!(!out.rapid);
         assert_eq!(out.pick_code.as_deref(), Some("777"));
         assert_eq!(slice_uploads.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn pan123_offline_download_and_status_public_methods_work() {
+        let seen_body = Arc::new(std::sync::Mutex::new(Value::Null));
+        let sb = seen_body.clone();
+        let server = MockServer::start(move |req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match path_only {
+                "/api/v1/offline/download" => {
+                    *sb.lock().unwrap() = serde_json::from_slice(&req.body).unwrap_or_default();
+                    MockResponse::json(200, json!({ "code": 0, "data": { "taskID": 4242 } }))
+                }
+                "/api/v1/offline/download/process" => MockResponse::json(
+                    200,
+                    json!({ "code": 0, "data": { "status": 2, "process": 100.0 } }),
+                ),
+                _ => MockResponse::json(404, json!({ "code": 404 })),
+            }
+        })
+        .await;
+
+        let inst: PluginInstanceConfig = serde_json::from_value(json!({
+            "id": "p123-1",
+            "type": "123pan",
+            "name": "My123",
+            "base_url": server.base_url,
+            "extra": {
+                "access_token": "static-123-at"
+            }
+        }))
+        .unwrap();
+        let cfg = Pan123Config::from_plugin_instance(&inst, None);
+        assert_eq!(cfg.access_token, "static-123-at");
+        let drv = Pan123Driver::new_with_config(cfg);
+
+        let tid = drv
+            .offline_download(
+                "https://example.com/file.mkv",
+                Some("55"),
+                Some("Renamed.mkv"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tid, 4242);
+        let body = seen_body.lock().unwrap().clone();
+        assert_eq!(body["url"], "https://example.com/file.mkv");
+        assert_eq!(body["dirID"], 55);
+        assert_eq!(body["fileName"], "Renamed.mkv");
+
+        let st = drv.offline_status(4242).await.unwrap();
+        assert_eq!(st.task_id, 4242);
+        assert_eq!(st.status, 2);
+        assert_eq!(st.process, 100.0);
     }
 }

@@ -4,6 +4,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use hexgate_core::budget::{AccountBudgetRegistry, RequestPriority, SharedPacerRegistry};
@@ -25,8 +26,8 @@ use crate::coplay::{CoPlayManager, DEFAULT_COPLAY_COPY_DIR};
 use crate::driver::Driver115;
 use crate::instant_transfer::{
     DEFAULT_INSTANT_TARGET_DIR, GuestAccountSpec, GuestRoutingTable, InstantTransferAdapter,
-    InstantTransferManager, InstantTransferOptions, PICKCODE_REF_PREFIX, RapidTransferOutcome,
-    cut_pickcode_ref, sha1_range_from_download_url,
+    InstantTransferManager, InstantTransferOptions, RapidTransferOutcome, cut_pickcode_ref,
+    sha1_range_from_download_url,
 };
 use crate::sdk::CookieFailureHook;
 
@@ -277,6 +278,7 @@ struct PoolEntry {
     runtime_disabled_until: RwLock<Option<Instant>>,
     permanently_disabled: AtomicBool,
     disabled_reason: RwLock<Option<String>>,
+    vip_expire_at: RwLock<Option<i64>>,
     cleanup_enabled: bool,
     cleanup_low: u32,
     cleanup_high: u32,
@@ -317,7 +319,115 @@ impl PoolEntry {
 #[derive(Clone)]
 struct CachedDownload {
     resolution: StreamResolution,
+    user_agent: String,
+    created_at_utc: DateTime<Utc>,
+    expires_at_utc: DateTime<Utc>,
+    ttl_seconds: u64,
     expires_at: Instant,
+}
+
+/// Live direct-link cache entry snapshot returned by `Pool115::list_direct_cache_entries`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectCacheEntry {
+    pub key: String,
+    pub pick_code: String,
+    pub url: String,
+    pub account_name: String,
+    pub file_name: String,
+    pub user_agent: String,
+    pub ua_hash: String,
+    pub cdn_host: String,
+    pub driver_type: String,
+    pub trace: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub ttl_seconds: u64,
+    pub remaining_seconds: u64,
+}
+
+/// Event emitted when `Pool115` auto-disables a failing account (drained via
+/// `Pool115::drain_disabled_accounts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisabledAccountEvent {
+    pub account_name: String,
+    pub reason: String,
+    pub is_guest: bool,
+    pub temporary: bool,
+}
+
+/// Format the canonical unified `"pc:"`-prefixed cache key used by `Pool115::url_cache`.
+pub fn direct_cache_key(account_name: &str, pick_code: &str, user_agent: &str) -> String {
+    let clean_pc = normalize_pickcode_filter(pick_code);
+    format!(
+        "pc:{}|{}|{}",
+        clean_pc,
+        account_name.trim(),
+        normalize_ua(user_agent)
+    )
+}
+
+pub(crate) fn normalize_pickcode_filter(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("__pickcode:")
+        .or_else(|| trimmed.strip_prefix("pickcode:"))
+        .or_else(|| trimmed.strip_prefix("pc:"))
+        .unwrap_or(trimmed)
+        .trim();
+    // Handle `pc:<storage>:<pick_code>` format used by `emby_proxy` / `emby_segments`.
+    if trimmed.starts_with("pc:")
+        && let Some((_storage, pc)) = stripped.rsplit_once(':')
+        && !pc.trim().is_empty()
+    {
+        return pc.trim();
+    }
+    stripped
+}
+
+pub(crate) fn key_matches_pickcode(cache_key: &str, clean_pc: &str) -> bool {
+    if clean_pc.is_empty() {
+        return false;
+    }
+    let trimmed = cache_key.trim();
+    if trimmed.eq_ignore_ascii_case(clean_pc) {
+        return true;
+    }
+    let pc_prefixed = format!("pc:{clean_pc}");
+    let legacy_prefixed = format!("pickcode:{clean_pc}");
+    let double_prefixed = format!("__pickcode:{clean_pc}");
+    for seg in trimmed.split('|') {
+        let s = seg.trim();
+        if s.eq_ignore_ascii_case(clean_pc)
+            || s.eq_ignore_ascii_case(&pc_prefixed)
+            || s.eq_ignore_ascii_case(&legacy_prefixed)
+            || s.eq_ignore_ascii_case(&double_prefixed)
+        {
+            return true;
+        }
+        if let Some(rest) = s.strip_prefix("pc:")
+            && let Some((_stor, pc)) = rest.rsplit_once(':')
+            && pc.trim().eq_ignore_ascii_case(clean_pc)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn hash_user_agent(ua: &str) -> String {
+    let trimmed = ua.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+pub(crate) fn extract_cdn_host(raw_url: &str) -> String {
+    Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -380,7 +490,7 @@ pub fn open115_binding_fingerprint(access_token: &str, refresh_token: &str) -> S
 struct PoolHookTarget {
     entries: Arc<RwLock<Vec<Arc<PoolEntry>>>>,
     disable_lock: Arc<Mutex<()>>,
-    pending_disabled: Arc<Mutex<Vec<String>>>,
+    pending_disabled: Arc<Mutex<Vec<DisabledAccountEvent>>>,
     url_cache: Arc<DashMap<String, CachedDownload>>,
     sticky_map: Arc<DashMap<String, StickyBinding>>,
     instant_transfer: InstantTransferManager,
@@ -433,6 +543,7 @@ impl PoolHookTarget {
         }
         drop(entries);
 
+        let temporary = duration.is_some();
         match duration {
             Some(dur) => target.mark_runtime_disabled(dur, reason),
             None => target.mark_permanently_disabled(reason),
@@ -442,8 +553,21 @@ impl PoolHookTarget {
             .fetch_add(1, Ordering::Relaxed);
         {
             let mut pending = self.pending_disabled.lock();
-            if !pending.iter().any(|n| n.eq_ignore_ascii_case(&target.name)) {
-                pending.push(target.name.clone());
+            if let Some(existing) = pending
+                .iter_mut()
+                .find(|ev| ev.account_name.eq_ignore_ascii_case(&target.name))
+            {
+                existing.reason = reason.to_owned();
+                if !temporary {
+                    existing.temporary = false;
+                }
+            } else {
+                pending.push(DisabledAccountEvent {
+                    account_name: target.name.clone(),
+                    reason: reason.to_owned(),
+                    is_guest: target.is_guest,
+                    temporary,
+                });
             }
         }
         self.purge_account_caches(&target.name);
@@ -455,9 +579,11 @@ impl PoolHookTarget {
         if acct.is_empty() {
             return;
         }
-        self.url_cache.retain(|k, _| {
-            k.split_once('|')
-                .is_none_or(|(a, _)| !a.eq_ignore_ascii_case(acct))
+        self.url_cache.retain(|k, v| {
+            if !v.resolution.account_name.trim().is_empty() {
+                return !v.resolution.account_name.eq_ignore_ascii_case(acct);
+            }
+            !k.split('|').any(|seg| seg.eq_ignore_ascii_case(acct))
         });
         self.sticky_map
             .retain(|_, v| !v.account_name.eq_ignore_ascii_case(acct));
@@ -493,7 +619,8 @@ pub struct Pool115 {
     v2_routing: Arc<RwLock<V2RoutingPolicy>>,
     routing_counters: Arc<PoolRoutingCounters>,
     disable_lock: Arc<Mutex<()>>,
-    pending_disabled: Arc<Mutex<Vec<String>>>,
+    pending_disabled: Arc<Mutex<Vec<DisabledAccountEvent>>>,
+    known_vip_expires: Arc<DashMap<String, Option<i64>>>,
     external_cookie_hook: Arc<RwLock<Option<CookieFailureHook>>>,
     hook_target: Arc<PoolHookTarget>,
     budgets: AccountBudgetRegistry,
@@ -515,7 +642,8 @@ impl Pool115 {
         let instant_transfer = InstantTransferManager::default();
         let routing_counters = Arc::new(PoolRoutingCounters::default());
         let disable_lock = Arc::new(Mutex::new(()));
-        let pending_disabled = Arc::new(Mutex::new(Vec::new()));
+        let pending_disabled = Arc::new(Mutex::new(Vec::<DisabledAccountEvent>::new()));
+        let known_vip_expires = Arc::new(DashMap::new());
         let external_cookie_hook = Arc::new(RwLock::new(None));
         let hook_target = Arc::new(PoolHookTarget {
             entries: entries.clone(),
@@ -549,6 +677,7 @@ impl Pool115 {
             routing_counters,
             disable_lock,
             pending_disabled,
+            known_vip_expires,
             external_cookie_hook,
             hook_target,
             budgets,
@@ -695,6 +824,7 @@ impl Pool115 {
             )?;
             driver.set_cookie_failure_hook(Some(driver_hook.clone()));
             let account_key = driver.quota_key().to_owned();
+            let vip_expire_at = self.lookup_known_vip_expire(&item.name, &account_key, &driver);
             next.push(Arc::new(PoolEntry {
                 name: item.name.clone(),
                 is_guest: item.is_guest,
@@ -705,6 +835,7 @@ impl Pool115 {
                 runtime_disabled_until: RwLock::new(None),
                 permanently_disabled: AtomicBool::new(false),
                 disabled_reason: RwLock::new(None),
+                vip_expire_at: RwLock::new(vip_expire_at),
                 cleanup_enabled: false,
                 cleanup_low: 0,
                 cleanup_high: 0,
@@ -728,7 +859,7 @@ impl Pool115 {
             .map(|e| GuestAccountSpec {
                 name: e.name.clone(),
                 account_key: e.account_key.clone(),
-                vip_expire_at: None,
+                vip_expire_at: *e.vip_expire_at.read(),
                 enabled: true,
             })
             .collect();
@@ -760,9 +891,11 @@ impl Pool115 {
         *self.sticky_ttl.write() = Duration::from_secs(cfg.sticky_ttl_secs.max(60));
         *self.default_cache_ttl.write() = Duration::from_secs(cfg.cache_ttl_secs.max(30));
 
-        self.url_cache.retain(|k, _| {
-            k.split_once('|')
-                .is_some_and(|(acct, _)| unchanged_accounts.contains(acct))
+        self.url_cache.retain(|k, v| {
+            if !v.resolution.account_name.trim().is_empty() {
+                return unchanged_accounts.contains(&v.resolution.account_name);
+            }
+            k.split('|').any(|seg| unchanged_accounts.contains(seg))
         });
         if main_accounts_changed {
             self.sticky_map.clear();
@@ -862,6 +995,9 @@ impl Pool115 {
             )?;
             driver.set_cookie_failure_hook(Some(driver_hook.clone()));
             let account_key = driver.quota_key().to_owned();
+            let vip_expire_at = self
+                .lookup_known_vip_expire(&name, &account_key, &driver)
+                .or_else(|| extract_extra_vip_expire(acc));
             next.push(Arc::new(PoolEntry {
                 name,
                 is_guest: false,
@@ -872,6 +1008,7 @@ impl Pool115 {
                 runtime_disabled_until: RwLock::new(None),
                 permanently_disabled: AtomicBool::new(false),
                 disabled_reason: RwLock::new(None),
+                vip_expire_at: RwLock::new(vip_expire_at),
                 cleanup_enabled: false,
                 cleanup_low: 0,
                 cleanup_high: 0,
@@ -926,10 +1063,13 @@ impl Pool115 {
                 cfg.guest_cleanup_high_pct
             };
 
+            let vip_expire_at = self
+                .lookup_known_vip_expire(&name, &account_key, &driver)
+                .or_else(|| extract_extra_vip_expire(acc));
             let spec = GuestAccountSpec {
                 name: name.clone(),
                 account_key: account_key.clone(),
-                vip_expire_at: None,
+                vip_expire_at,
                 enabled: true,
             };
 
@@ -998,6 +1138,7 @@ impl Pool115 {
                 runtime_disabled_until: RwLock::new(None),
                 permanently_disabled: AtomicBool::new(false),
                 disabled_reason: RwLock::new(None),
+                vip_expire_at: RwLock::new(vip_expire_at),
                 cleanup_enabled,
                 cleanup_low,
                 cleanup_high,
@@ -1033,9 +1174,11 @@ impl Pool115 {
         *self.sticky_ttl.write() = Duration::from_secs(cfg.sticky_ttl.max(60));
         *self.default_cache_ttl.write() = Duration::from_secs(cfg.cache_ttl.max(30));
 
-        self.url_cache.retain(|k, _| {
-            k.split_once('|')
-                .is_some_and(|(acct, _)| unchanged_accounts.contains(acct))
+        self.url_cache.retain(|k, v| {
+            if !v.resolution.account_name.trim().is_empty() {
+                return unchanged_accounts.contains(&v.resolution.account_name);
+            }
+            k.split('|').any(|seg| unchanged_accounts.contains(seg))
         });
         if main_accounts_changed {
             self.sticky_map.clear();
@@ -1173,15 +1316,252 @@ impl Pool115 {
         let entries = self.entries.read();
         if let Some(target) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(acct)) {
             target.clear_disabled();
+            self.pending_disabled
+                .lock()
+                .retain(|ev| !ev.account_name.eq_ignore_ascii_case(&target.name));
             return true;
         }
         false
     }
 
-    /// Drain the list of accounts auto-disabled since the last drain.
-    pub fn drain_disabled_accounts(&self) -> Vec<String> {
+    /// Drain all newly auto-disabled accounts (`account_name`, `reason`, `is_guest`, `temporary`)
+    /// atomically without losing concurrent disable events.
+    pub fn drain_disabled_accounts(&self) -> Vec<DisabledAccountEvent> {
         let mut pending = self.pending_disabled.lock();
         std::mem::take(&mut *pending)
+    }
+
+    fn lookup_known_vip_expire(
+        &self,
+        account_name: &str,
+        account_key: &str,
+        driver: &Driver115,
+    ) -> Option<i64> {
+        if let Some(exp) = driver.cached_vip_expire_at() {
+            return Some(exp);
+        }
+        if !account_key.is_empty()
+            && let Some(entry) = self.known_vip_expires.get(account_key)
+        {
+            return *entry.value();
+        }
+        if !account_name.is_empty()
+            && let Some(entry) = self
+                .known_vip_expires
+                .get(&account_name.to_ascii_lowercase())
+        {
+            return *entry.value();
+        }
+        None
+    }
+
+    /// Update the known VIP expiry timestamp (`Some(i64::MAX)` for lifetime VIP, `Some(unix_ts)`
+    /// for timed VIP, `Some(0)` for known non-VIP/expired, `None` for unknown) for an account
+    /// (and any sibling cookies sharing the same 115 UID) across V2 routing and Instant Transfer.
+    pub fn update_account_vip_expire(
+        &self,
+        account_name: &str,
+        vip_expire_at: Option<i64>,
+    ) -> bool {
+        let acct = account_name.trim();
+        if acct.is_empty() {
+            return false;
+        }
+        let entries = self.entries.read().clone();
+        let matched_key = entries
+            .iter()
+            .find(|e| {
+                e.name.eq_ignore_ascii_case(acct) || e.account_key.eq_ignore_ascii_case(acct)
+            })
+            .map(|e| e.account_key.clone());
+
+        let mut updated = false;
+        let mut affected_names = Vec::new();
+        for entry in &entries {
+            let is_match = entry.name.eq_ignore_ascii_case(acct)
+                || entry.account_key.eq_ignore_ascii_case(acct)
+                || matched_key
+                    .as_deref()
+                    .is_some_and(|mk| !mk.is_empty() && entry.account_key.eq_ignore_ascii_case(mk));
+            if is_match {
+                *entry.vip_expire_at.write() = vip_expire_at;
+                self.known_vip_expires
+                    .insert(entry.name.to_ascii_lowercase(), vip_expire_at);
+                if !entry.account_key.is_empty() {
+                    self.known_vip_expires
+                        .insert(entry.account_key.clone(), vip_expire_at);
+                }
+                affected_names.push(entry.name.clone());
+                updated = true;
+            }
+        }
+        if !updated {
+            self.known_vip_expires
+                .insert(acct.to_ascii_lowercase(), vip_expire_at);
+        }
+
+        let key_ref = matched_key.as_deref().unwrap_or("");
+        {
+            let mut v2_guard = self.v2_routing.write();
+            let v2 = &mut *v2_guard;
+            let update_list = |list: &mut Vec<GuestAccountSpec>| -> bool {
+                let mut hit = false;
+                for g in list.iter_mut() {
+                    let is_match = g.name.eq_ignore_ascii_case(acct)
+                        || (!key_ref.is_empty() && g.account_key.eq_ignore_ascii_case(key_ref))
+                        || affected_names
+                            .iter()
+                            .any(|n| g.name.eq_ignore_ascii_case(n));
+                    if is_match {
+                        g.vip_expire_at = vip_expire_at;
+                        hit = true;
+                    }
+                }
+                hit
+            };
+            for map in [
+                &mut v2.user_bound_by_id,
+                &mut v2.user_bound_by_name,
+                &mut v2.group_bound_by_id,
+                &mut v2.group_bound_by_name,
+                &mut v2.group_public_by_id,
+            ] {
+                for list in map.values_mut() {
+                    if update_list(list) {
+                        updated = true;
+                    }
+                }
+            }
+            if update_list(&mut v2.public_guests) {
+                updated = true;
+            }
+        }
+
+        if self
+            .instant_transfer
+            .update_guest_vip_expire(acct, key_ref, vip_expire_at)
+        {
+            updated = true;
+        }
+        updated
+    }
+
+    /// Refresh real VIP expiry timestamps for all enabled guest accounts (deduplicated by 115 UID
+    /// so sibling cookies share 1 minimal `get_user_info_cached` call) and sync them into V2 routing.
+    pub async fn sync_guest_vip_statuses(&self) -> usize {
+        let entries = self.entries.read().clone();
+        let now = Instant::now();
+        let mut seen_keys = HashSet::new();
+        let mut refreshed = 0usize;
+        for entry in entries.into_iter().filter(|e| e.is_guest && e.is_available(now)) {
+            let dedupe_key = if !entry.account_key.is_empty() {
+                entry.account_key.clone()
+            } else {
+                entry.name.to_ascii_lowercase()
+            };
+            if !seen_keys.insert(dedupe_key) {
+                continue;
+            }
+            if let Ok(user) = entry.driver.get_user_info_cached(false).await
+                && self.update_account_vip_expire(&entry.name, user.effective_vip_expire_at())
+            {
+                refreshed += 1;
+            }
+        }
+        refreshed
+    }
+
+    /// List all live non-expired direct-link cache entries from `url_cache` and `instant_transfer`.
+    pub fn list_direct_cache_entries(&self) -> Vec<DirectCacheEntry> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        for entry in self.url_cache.iter() {
+            let val = entry.value();
+            if now >= val.expires_at {
+                continue;
+            }
+            let remaining_seconds = val.expires_at.saturating_duration_since(now).as_secs();
+            let key = entry.key().clone();
+            seen.insert(key.clone());
+            out.push(DirectCacheEntry {
+                key,
+                pick_code: val.resolution.pick_code.clone(),
+                url: val.resolution.url.clone(),
+                account_name: val.resolution.account_name.clone(),
+                file_name: val.resolution.file_name.clone(),
+                ua_hash: hash_user_agent(&val.user_agent),
+                user_agent: val.user_agent.clone(),
+                cdn_host: extract_cdn_host(&val.resolution.url),
+                driver_type: val.resolution.driver_type.clone(),
+                trace: val.resolution.trace.clone(),
+                created_at: val.created_at_utc,
+                expires_at: val.expires_at_utc,
+                ttl_seconds: val.ttl_seconds,
+                remaining_seconds,
+            });
+        }
+
+        for item in self.instant_transfer.list_cached_direct_entries() {
+            if seen.insert(item.key.clone()) {
+                out.push(item);
+            }
+        }
+
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        out
+    }
+
+    /// Evict all cached direct URLs referencing `pick_code` across `url_cache` and
+    /// `instant_transfer` (matching `"pc:<pick_code>"`, `"pickcode:<pick_code>"`, and raw keys).
+    pub fn evict_direct_cache_by_pickcode(&self, pick_code: &str) -> usize {
+        let clean_pc = normalize_pickcode_filter(pick_code);
+        if clean_pc.is_empty() {
+            return 0;
+        }
+        let matching_keys: Vec<String> = self
+            .url_cache
+            .iter()
+            .filter(|e| {
+                e.value().resolution.pick_code.eq_ignore_ascii_case(clean_pc)
+                    || key_matches_pickcode(e.key(), clean_pc)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        let mut removed = 0usize;
+        for k in matching_keys {
+            if self.url_cache.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed += self.instant_transfer.evict_by_pickcode(clean_pc);
+        removed
+    }
+
+    /// Evict a single exact direct-link cache entry by key (checking both `url_cache` and
+    /// `instant_transfer`).
+    pub fn evict_direct_cache_key(&self, key: &str) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let removed_url = self.url_cache.remove(trimmed).is_some();
+        let removed_instant = self.instant_transfer.evict_by_key(trimmed);
+        removed_url || removed_instant
+    }
+
+    /// Clear all direct-link URL caches (`url_cache` + `instant_transfer` redirect cache) and
+    /// return the number of entries cleared.
+    pub fn clear_direct_cache(&self) -> usize {
+        let removed_url = self.url_cache.len();
+        self.url_cache.clear();
+        let removed_instant = self.instant_transfer.clear_redirect_cache();
+        removed_url + removed_instant
     }
 
     /// Collect deduplicated guest cleanup targets (merging stricter watermarks for sibling cookies
@@ -1268,6 +1648,7 @@ impl Pool115 {
                 "runtime_disabled": entry.is_runtime_disabled(now),
                 "permanently_disabled": entry.is_permanently_disabled(),
                 "disabled_reason": entry.disabled_reason.read().clone(),
+                "vip_expire_at": *entry.vip_expire_at.read(),
                 "actively_playing": is_actively_playing(entry, now),
                 "driver": entry.driver.debug_snapshot(),
             }));
@@ -1728,7 +2109,7 @@ impl Pool115 {
 
                 if !guest_candidates.is_empty() {
                     let adapter = PoolTransferAdapter { pool: self };
-                    let source_ref = format!("{PICKCODE_REF_PREFIX}{pick_code}");
+                    let source_ref = format!("pc:{pick_code}");
                     match self
                         .instant_transfer
                         .resolve_redirect(
@@ -1824,9 +2205,9 @@ impl Pool115 {
                 let coplay_key = if !req.path.trim().is_empty() {
                     req.path.clone()
                 } else {
-                    format!("pickcode:{pick_code}")
+                    format!("pc:{pick_code}")
                 };
-                let base_cache_key = format!("{}|{}|{}", entry.name, pick_code, norm_ua);
+                let base_cache_key = direct_cache_key(&entry.name, pick_code, &norm_ua);
                 if let Some(existing) =
                     self.coplay
                         .lookup_ready_session(&entry.name, &coplay_key, eff_client_ip)
@@ -1875,7 +2256,7 @@ impl Pool115 {
                 }
             }
 
-            let cache_key = format!("{}|{}|{}", entry.name, effective_pick_code, norm_ua);
+            let cache_key = direct_cache_key(&entry.name, &effective_pick_code, &norm_ua);
 
             if !req.force_refresh
                 && let Some(cached) = self.url_cache.get(&cache_key)
@@ -1942,11 +2323,19 @@ impl Pool115 {
                                     headers: info.headers,
                                 };
                                 evict_url_cache_if_full(&url_cache);
+                                let now_inst = Instant::now();
+                                let now_utc = Utc::now();
+                                let ttl_secs = ttl.as_secs();
                                 url_cache.insert(
                                     cache_key_clone,
                                     CachedDownload {
                                         resolution: resolution.clone(),
-                                        expires_at: Instant::now() + ttl,
+                                        user_agent: ua_clone,
+                                        created_at_utc: now_utc,
+                                        expires_at_utc: now_utc
+                                            + chrono::Duration::seconds(ttl_secs as i64),
+                                        ttl_seconds: ttl_secs,
+                                        expires_at: now_inst + ttl,
                                     },
                                 );
                                 *entry_clone.last_playback_at.write() = Some(Instant::now());
@@ -2329,6 +2718,22 @@ impl InstantTransferAdapter for PoolTransferAdapter<'_> {
     }
 }
 
+fn extract_extra_vip_expire(acc: &CookieAccount) -> Option<i64> {
+    for key in ["vip_expire_at", "vip_expire", "expire"] {
+        if let Some(val) = acc.extra.get(key) {
+            if let Some(n) = val.as_i64() {
+                return Some(n);
+            }
+            if let Some(s) = val.as_str()
+                && let Ok(n) = s.trim().parse::<i64>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 fn cookie_fingerprint(cookie: &str) -> String {
     hex::encode(Sha256::digest(cookie.trim().as_bytes()))
 }
@@ -2501,19 +2906,23 @@ mod tests {
                 trace: acct.into(),
                 headers: HashMap::new(),
             },
+            user_agent: "Mozilla/5.0".into(),
+            created_at_utc: Utc::now(),
+            expires_at_utc: Utc::now() + chrono::Duration::seconds(600),
+            ttl_seconds: 600,
             expires_at: Instant::now() + Duration::from_secs(600),
         };
-        pool.url_cache
-            .insert("main-a|pc1|Mozilla/5.0".into(), make_cached("main-a"));
-        pool.url_cache
-            .insert("main-b|pc1|Mozilla/5.0".into(), make_cached("main-b"));
+        let key_a = direct_cache_key("main-a", "pc1", "Mozilla/5.0");
+        let key_b = direct_cache_key("main-b", "pc1", "Mozilla/5.0");
+        pool.url_cache.insert(key_a.clone(), make_cached("main-a"));
+        pool.url_cache.insert(key_b.clone(), make_cached("main-b"));
 
         let mut cfg2 = cfg1.clone();
         cfg2.entries[1].cookie = "UID=1002_A1_1; CID=c2_new; SEID=s2_new".into();
         pool.sync_config(&cfg2).unwrap();
 
-        assert!(pool.url_cache.contains_key("main-a|pc1|Mozilla/5.0"));
-        assert!(!pool.url_cache.contains_key("main-b|pc1|Mozilla/5.0"));
+        assert!(pool.url_cache.contains_key(&key_a));
+        assert!(!pool.url_cache.contains_key(&key_b));
     }
 
     #[test]
@@ -2535,6 +2944,10 @@ mod tests {
                         headers: HashMap::new(),
                     },
                     expires_at: now + Duration::from_secs(60 + i as u64),
+                    user_agent: "Infuse/8.0".into(),
+                    created_at_utc: Utc::now(),
+                    expires_at_utc: Utc::now() + chrono::Duration::seconds(60 + i as i64),
+                    ttl_seconds: 60 + i as u64,
                 },
             );
         }
@@ -2946,7 +3359,12 @@ mod tests {
         let d1 = pool.driver_by_name("main-1").unwrap();
         assert!(d1.get_user_info_cached(true).await.unwrap_err().is_auth());
         assert_eq!(pool.count_available_main_accounts(), 1);
-        assert_eq!(pool.drain_disabled_accounts(), vec!["main-1".to_owned()]);
+        let drained = pool.drain_disabled_accounts();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].account_name, "main-1");
+        assert!(drained[0].reason.contains("40101035"));
+        assert!(!drained[0].is_guest);
+        assert!(!drained[0].temporary);
 
         // Second (last) main hits 40101035 -> protected from auto-disable, yet hook still alerts!
         let d2 = pool.driver_by_name("main-2").unwrap();
@@ -2961,5 +3379,204 @@ mod tests {
         assert_eq!(snap["available_main_accounts"], 1);
         assert_eq!(snap["routing_stats"]["last_main_protection_hits"], 1);
         assert_eq!(snap["routing_stats"]["cookie_failure_auto_disables"], 1);
+    }
+
+    #[test]
+    fn direct_cache_list_evict_by_pickcode_key_and_clear() {
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        let now = Instant::now();
+        let now_utc = Utc::now();
+
+        let make_entry = |acct: &str, pc: &str, ua: &str, exp: Instant| CachedDownload {
+            resolution: StreamResolution {
+                url: format!("https://cdn.115.com/{pc}.mkv"),
+                file_name: format!("{pc}.mkv"),
+                pick_code: pc.into(),
+                account_name: acct.into(),
+                driver_type: "115".into(),
+                cache_hit: false,
+                trace: format!("pool:{acct}"),
+                headers: HashMap::new(),
+            },
+            user_agent: ua.into(),
+            created_at_utc: now_utc,
+            expires_at_utc: now_utc + chrono::Duration::seconds(600),
+            ttl_seconds: 600,
+            expires_at: exp,
+        };
+
+        let k1 = direct_cache_key("main-1", "abc123", "Infuse/8.0");
+        assert!(k1.starts_with("pc:abc123|"));
+        let k2 = direct_cache_key("main-1", "abc123", "VLC/3.0");
+        let k3 = direct_cache_key("main-1", "abc1234", "Infuse/8.0");
+        let k_expired = direct_cache_key("main-1", "dead999", "Infuse/8.0");
+
+        pool.url_cache.insert(
+            k1.clone(),
+            make_entry("main-1", "abc123", "Infuse/8.0", now + Duration::from_secs(600)),
+        );
+        pool.url_cache.insert(
+            k2.clone(),
+            make_entry("main-1", "abc123", "VLC/3.0", now + Duration::from_secs(600)),
+        );
+        pool.url_cache.insert(
+            k3.clone(),
+            make_entry("main-1", "abc1234", "Infuse/8.0", now + Duration::from_secs(600)),
+        );
+        pool.url_cache.insert(
+            k_expired,
+            make_entry(
+                "main-1",
+                "dead999",
+                "Infuse/8.0",
+                now.checked_sub(Duration::from_secs(5)).unwrap(),
+            ),
+        );
+
+        // Live listing returns only non-expired entries with populated fields.
+        let entries = pool.list_direct_cache_entries();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|e| e.pick_code != "dead999"));
+        assert!(entries.iter().all(|e| e.cdn_host == "cdn.115.com"));
+        assert!(entries.iter().all(|e| !e.ua_hash.is_empty()));
+        assert!(entries.iter().all(|e| e.remaining_seconds > 0));
+
+        // Evict by `"pc:abc123"` removes both `abc123` UA variants without touching `abc1234`.
+        let evicted = pool.evict_direct_cache_by_pickcode("pc:abc123");
+        assert_eq!(evicted, 2);
+        let after = pool.list_direct_cache_entries();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].pick_code, "abc1234");
+
+        // Evict exact key
+        assert!(pool.evict_direct_cache_key(&k3));
+        assert!(!pool.evict_direct_cache_key(&k3));
+        assert!(pool.list_direct_cache_entries().is_empty());
+
+        // Clear all
+        pool.url_cache.insert(
+            k1,
+            make_entry("main-1", "abc123", "Infuse/8.0", now + Duration::from_secs(600)),
+        );
+        let cleared = pool.clear_direct_cache();
+        assert!(cleared >= 1);
+        assert!(pool.list_direct_cache_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn vip_expire_sync_enforces_v2_guest_gating_and_survives_config_reload() {
+        use crate::sdk::ApiEndpoints;
+        use axum::Router;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let future_ts = Utc::now().timestamp() + 86_400;
+        let past_ts = Utc::now().timestamp() - 3600;
+        let app = Router::new()
+            .route(
+                "/vip_expired",
+                get(move || async move {
+                    format!(
+                        r#"{{"state":true,"data":{{"user_id":2001,"user_name":"ExpiredGuest","vip":1,"expire":{past_ts},"forever":0}}}}"#
+                    )
+                }),
+            )
+            .route(
+                "/vip_active",
+                get(move || async move {
+                    format!(
+                        r#"{{"state":true,"data":{{"user_id":2002,"user_name":"ActiveGuest","vip":1,"expire":{future_ts},"forever":0}}}}"#
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        let cookies_cfg = CookiesConfig {
+            transfer_mode: "on".into(),
+            transfer_fallback_policy: TRANSFER_FALLBACK_STRICT_NO_MAIN.into(),
+            main_cookies: vec![CookieAccount {
+                name: "main-1".into(),
+                enabled: true,
+                cookie: "UID=1001_A1_1; CID=m1; SEID=ms1".into(),
+                ..Default::default()
+            }],
+            guest_cookies: vec![
+                CookieAccount {
+                    name: "guest-exp".into(),
+                    enabled: true,
+                    cookie: "UID=2001_A1_1; CID=g1; SEID=gs1".into(),
+                    load_balance_enabled: true,
+                    public_pool_scope: "all".into(),
+                    ..Default::default()
+                },
+                CookieAccount {
+                    name: "guest-ok".into(),
+                    enabled: true,
+                    cookie: "UID=2002_A1_1; CID=g2; SEID=gs2".into(),
+                    load_balance_enabled: true,
+                    public_pool_scope: "all".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        pool.sync_cookies_config(&cookies_cfg, None).unwrap();
+
+        pool.driver_by_name("guest-exp")
+            .unwrap()
+            .client()
+            .set_api_endpoints(ApiEndpoints {
+                user_info: format!("{base}/vip_expired"),
+                ..Default::default()
+            });
+        pool.driver_by_name("guest-ok")
+            .unwrap()
+            .client()
+            .set_api_endpoints(ApiEndpoints {
+                user_info: format!("{base}/vip_active"),
+                ..Default::default()
+            });
+
+        let synced = pool.sync_guest_vip_statuses().await;
+        assert_eq!(synced, 2);
+
+        let ctx = PlaybackRouteContext {
+            emby_user_id: "u-viewer".into(),
+            client_ip: "10.0.0.7".into(),
+            ..Default::default()
+        };
+        let plan = pool.plan_playback_route(&ctx);
+        assert_eq!(plan.decision, PlaybackRouteDecision::GuestTier3SharedPool);
+        let names: Vec<&str> = plan
+            .guest_candidates
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["guest-ok"]);
+
+        // Re-syncing config must preserve known vip_expire_at instead of resetting to None!
+        pool.sync_cookies_config(&cookies_cfg, None).unwrap();
+        let plan_after_reload = pool.plan_playback_route(&ctx);
+        let names_after: Vec<&str> = plan_after_reload
+            .guest_candidates
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(names_after, vec!["guest-ok"]);
+
+        // Marking the remaining guest as non-VIP (Some(0)) causes strict_no_main rejection!
+        assert!(pool.update_account_vip_expire("guest-ok", Some(0)));
+        let rejected = pool.plan_playback_route(&ctx);
+        assert_eq!(
+            rejected.decision,
+            PlaybackRouteDecision::RejectedStrictNoMain
+        );
     }
 }

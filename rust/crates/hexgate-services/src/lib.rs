@@ -25,27 +25,31 @@ pub use cookiesync::{
     PtSitePreset,
 };
 pub use economy::{
-    AdjustGranulesRequest, CheckinCalendar, CheckinDayStatus, CheckinResult, CouponClaimResult,
-    CreateAdminCouponRequest, CreateUserRedPacketRequest, DetailedCheckinResult, EconomyService,
-    EconomySettings, EconomyStats, GracePassSummary, GraceWorker, GraceWorkerStatus,
-    InflationStats, OrderFulfilledPointsResult, OrderRefundedPointsEvent, PointsCouponRow,
-    PointsDiscountQuote, PointsRedeemOrderRow, PointsShopItemRow, PortalAuthResult,
-    SelfUnbanResult, WalletTransactionRow, WalletTypeBreakdown, BAN_REASON_EXPIRED_GRACE,
-    ECONOMY_SETTINGS_KEY,
+    AdjustGranulesRequest, CheckinCalendar, CheckinDayStatus, CheckinError, CheckinResult,
+    CouponClaimResult, CreateAdminCouponRequest, CreateUserRedPacketRequest, DetailedCheckinResult,
+    EconomyService, EconomySettings, EconomyStats, GracePassSummary, GraceWorker,
+    GraceWorkerStats, GraceWorkerStatus, InflationStats, OrderFulfilledPointsResult,
+    OrderRefundedPointsEvent, PersonalInviteResult, PointsCouponRow, PointsDiscountQuote,
+    PointsRedeemOrderRow, PointsShopItemRow, PortalAuthResult, SelfUnbanResult, UserInviteSummary,
+    WalletTransactionRow, WalletTypeBreakdown, BAN_REASON_EXPIRED_GRACE, ECONOMY_SETTINGS_KEY,
+    ERR_ALREADY_CHECKED_IN,
 };
 pub use emby_client::{
-    EmbyAuthUser, EmbyEpisodeItem, EmbyHttpClient, EmbyItemDetailMeta, EmbyRawSession,
-    EmbySeriesItem, EmbyUser, StopSessionAttempt, StopSessionResult,
+    extract_primary_image_tag, join_emby_endpoint, EmbyAuthUser, EmbyEpisodeItem, EmbyHttpClient,
+    EmbyItemDetailMeta, EmbyRawSession, EmbySeriesItem, EmbyUser, StopSessionAttempt,
+    StopSessionResult,
 };
 pub use embymonitor::{
-    extract_ip, match_client_control_violation, network_key, ActivePlaybackSession, EmbyInviteRow,
-    EmbyMonitorService, EmbyPlaybackSessionRow, EmbyRiskEventRow, EmbyShadowSyncSummary,
-    EmbyUserGroupRow, MonitorStatus, PollSessionsSummary, RiskAlert,
+    extract_ip, format_episode_display_title, match_client_control_violation, network_key,
+    ActivePlaybackSession, ActiveSessionSnapshot, EmbyInviteRow, EmbyMonitorService,
+    EmbyPlaybackSessionRow, EmbyRiskEventRow, EmbyShadowSyncSummary, EmbyUserGroupRow,
+    MonitorStatus, PollSessionsSummary, RiskAlert,
 };
 pub use filemanager::{
-    move_local_path_with_exdev_fallback, BridgeCopyResult, CrossDriverSearchHit,
-    FileManagerService, LocalEntry, LocalFileManager, LocalRoot, P115RapidTransferRequest,
-    P115RapidTransferResult, TransferCancelToken, TransferEndpoint, TransferProgress,
+    move_local_path_with_exdev_fallback, normalize_storage_id, BridgeCopyResult,
+    CrossDriverSearchHit, FileManagerService, LocalEntry, LocalFileManager, LocalRoot,
+    P115RapidTransferRequest, P115RapidTransferResult, TransferCancelToken, TransferEndpoint,
+    TransferProgress,
 };
 pub use hexpool::{
     build_ws_url, compute_webhook_signature, parse_sign_check, sha1_upper_hex, validate_sha1,
@@ -72,26 +76,27 @@ pub use mediasegments::{
     SYNTHETIC_CREDITS_DURATION_MS, TICKS_PER_MILLISECOND,
 };
 pub use notification::{
-    build_coalesced_arrival_messages, decrypt_wechat_work_callback, encrypt_wechat_work_callback,
-    extract_serverchan3_uid, extract_wechat_work_xml_encrypt, is_notification_event_enabled,
-    render_webhook_body, safe_wechat_work_card_description, serverchan3_endpoint,
-    verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer, ArrivalItem,
-    NotificationChannel, NotificationMessage, NotificationService, RichNotificationMessage,
-    WeChatWorkArticle,
+    build_coalesced_arrival_messages, canonical_notification_event, decrypt_wechat_work_callback,
+    encrypt_wechat_work_callback, extract_serverchan3_uid, extract_wechat_work_xml_encrypt,
+    is_notification_event_enabled, render_webhook_body, safe_wechat_work_card_description,
+    serverchan3_endpoint, verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer,
+    ArrivalItem, NotificationChannel, NotificationMessage, NotificationService,
+    RichNotificationMessage, TestNotificationRequest, TestNotificationResult, WeChatWorkArticle,
 };
 pub use payment::{
     alipay_deeplink, build_epay_pay_url, cents_to_yuan, csv_safe_cell,
     decrypt_provisioning_payload, derive_provisioning_key, encrypt_provisioning_payload,
-    generate_order_id, generate_refund_id, inspect_notify_url, parse_yuan_to_cents,
-    sign_epay_params, sign_xorpay_callback, verify_epay_notify_params, verify_epay_signature,
-    verify_xorpay_notify_params, verify_xorpay_signature, AnomalyOrderItem, CreateOrderFullOutput,
-    CreateOrderFullRequest, CreateOrderRequest, CreatePayRequest, CreatePayResponse,
-    DailyReconcileRow, DiscountPreview, EpayNotifyPayload, MarkPaidOutcome, NotifyHandleResult,
-    NotifyPayload, OrderSummary, PaymentOrderRow, PaymentProductRow, PaymentReconciler,
-    PaymentService, PaymentStats, ProvisioningPayload, QueryPayResponse, ReconcileAnomalies,
-    ReconcileSummary, ReconcileTotals, ReconcilerStatus, ReconciliationReport,
-    RefundGatewayResponse, RefundOrderOutput, RefundOrderRequest, RevokeResult,
-    SlidingWindowLimiter, StockDriftItem, XorPayClient,
+    generate_order_id, generate_refund_id, inspect_notify_url, is_reserved_username,
+    is_valid_plan_new_username, parse_yuan_to_cents, sign_epay_params, sign_xorpay_callback,
+    verify_epay_notify_params, verify_epay_signature, verify_xorpay_notify_params,
+    verify_xorpay_signature, AnomalyOrderItem, CreateOrderFullOutput, CreateOrderFullRequest,
+    CreateOrderRequest, CreatePayRequest, CreatePayResponse, DailyReconcileRow, DiscountPreview,
+    EpayNotifyPayload, MarkPaidOutcome, NotifyHandleResult, NotifyPayload, OrderSummary,
+    PaymentOrderRow, PaymentProductRow, PaymentReconciler, PaymentService, PaymentStats,
+    ProvisioningPayload, QueryPayResponse, ReconcileAnomalies, ReconcileSummary, ReconcileTotals,
+    ReconcilerStatus, ReconciliationReport, RefundGatewayResponse, RefundOrderOutput,
+    RefundOrderRequest, RevokeResult, SlidingWindowLimiter, StockDriftItem, XorPayClient,
+    DEFAULT_RESERVED_USERNAMES, EVENT_ENTITLEMENT_REVOKED,
 };
 pub use playbackstate::{
     is_playback_reopen_request, PlaybackStateService, PlaybackStateSnapshot,
@@ -150,15 +155,17 @@ mod tests {
 
         let first = eco.daily_checkin("u-1").await.unwrap();
         assert!(!first.already_checked_in);
-        assert_eq!(first.reward_granules, 10);
-        assert_eq!(first.balance_after, 10);
+        assert!((5..=10).contains(&first.reward_granules));
+        assert_eq!(first.balance_after, first.reward_granules);
 
         let second = eco.daily_checkin("u-1").await.unwrap();
         assert!(second.already_checked_in);
-        assert_eq!(second.balance_after, 10);
+        assert_eq!(second.balance_after, first.reward_granules);
 
-        // Seed shop, airdrop granules, redeem renew + ip_boost + invite items with real fulfillment
-        assert_eq!(eco.seed_default_shop_items().await.unwrap(), 4);
+        // Seed shop (6 Go-parity defaults including ip_boost_perm & unban_pack), airdrop granules,
+        // redeem renew + ip_boost + invite items with real fulfillment
+        assert_eq!(eco.seed_default_shop_items().await.unwrap(), 6);
+        let init_bal = first.balance_after;
         assert_eq!(
             eco.admin_airdrop(&["u-1".into()], 1000, "bonus", "admin")
                 .await
@@ -170,7 +177,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rdm.cost_granules, 100);
-        assert_eq!(bal_after_rdm, 910);
+        assert_eq!(bal_after_rdm, init_bal + 900);
         assert!(rdm.result_summary.contains("+7"));
         let acc_after_renew = eco.ensure_user_account("u-1", "alice").await.unwrap();
         assert!(acc_after_renew.expires_at.is_some());
@@ -179,7 +186,7 @@ mod tests {
             .redeem_shop_item_by_id("u-1", "shop_ip_boost")
             .await
             .unwrap();
-        assert_eq!(bal_after_ip, 760);
+        assert_eq!(bal_after_ip, init_bal + 750);
         assert!(rdm_ip.result_summary.contains("+1"));
         let acc_after_ip = eco.ensure_user_account("u-1", "alice").await.unwrap();
         assert_eq!(acc_after_ip.ip_threshold, 1);
@@ -188,7 +195,7 @@ mod tests {
             .redeem_shop_item_by_id("u-1", "shop_invite_1")
             .await
             .unwrap();
-        assert_eq!(bal_after_inv, 260);
+        assert_eq!(bal_after_inv, init_bal + 250);
         assert!(rdm_inv.result_summary.contains("INV"));
 
         // Limited stock & per_user_limit enforcement
@@ -240,8 +247,19 @@ mod tests {
         assert_eq!(stats.total_redeems, 4);
 
         // Payment products, discount preview, authoritative server pricing, query_token, grant & close refund
-        let pay = PaymentService::new(db.store());
-        assert_eq!(pay.seed_default_products().await.unwrap(), 3);
+        let pay = PaymentService::with_config(
+            db.store(),
+            hexgate_core::PaymentConfig {
+                enabled: true,
+                refund_enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"unit-test-secret",
+        )
+        .unwrap();
+        assert_eq!(pay.seed_default_products().await.unwrap(), 5);
         let disc = pay.preview_discount("prod_month", 500, 100).await.unwrap();
         assert_eq!(disc.original_amount_cents, 1500);
         assert_eq!(disc.points_discount_cents, 500);
@@ -307,10 +325,11 @@ mod tests {
         let csv = pay.export_reconcile_csv().await.unwrap();
         assert!(csv.contains(&ord.order_id));
 
-        let _ref_id = pay.refund_order(&ord.order_id, "test refund", "admin").await.unwrap();
+        // EPay does not support online refund: MUST refuse silent local fake refund!
+        assert!(pay.refund_order(&ord.order_id, "test refund", "admin").await.is_err());
         assert_eq!(
             pay.get_order(&ord.order_id).await.unwrap().unwrap().pay_status,
-            "refunded"
+            "paid"
         );
 
         let mut params = BTreeMap::new();
@@ -338,11 +357,9 @@ mod tests {
             client_ip: "1.1.1.1".into(),
             device_name: "Apple TV".into(),
             client_name: "Infuse".into(),
-            started_at: String::new(),
-            last_seen_at: String::new(),
-            last_seen_instant: None,
+            ..Default::default()
         };
-        assert!(monitor.record_playback(s1, 1).await.unwrap().is_none());
+        assert!(monitor.record_playback(s1, 2).await.unwrap().is_none());
 
         let s2 = ActivePlaybackSession {
             session_id: "s2".into(),
@@ -353,11 +370,9 @@ mod tests {
             client_ip: "2.2.2.2".into(),
             device_name: "iPhone".into(),
             client_name: "VidHub".into(),
-            started_at: String::new(),
-            last_seen_at: String::new(),
-            last_seen_instant: None,
+            ..Default::default()
         };
-        let alert = monitor.record_playback(s2, 1).await.unwrap().unwrap();
+        let alert = monitor.record_playback(s2, 2).await.unwrap().unwrap();
         assert_eq!(alert.distinct_ips, 2);
         assert_eq!(monitor.recent_risk_events(10).await.unwrap().len(), 1);
         assert_eq!(monitor.list_playback_sessions(10).await.unwrap().len(), 2);
@@ -465,7 +480,18 @@ mod tests {
     async fn wave3_payment_underpayment_expiry_and_random_redpacket_refund() {
         let db = Database::open_in_memory().await.unwrap();
         let econ = EconomyService::new(db.store());
-        let pay = PaymentService::new(db.store());
+        let pay = PaymentService::with_config(
+            db.store(),
+            hexgate_core::PaymentConfig {
+                enabled: true,
+                refund_enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"wave3-test-secret",
+        )
+        .unwrap();
 
         econ.ensure_user_account("u-alice", "Alice").await.unwrap();
         econ.admin_airdrop(&["u-alice".into()], 500, "seed", "admin")

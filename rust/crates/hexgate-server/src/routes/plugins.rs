@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, PRAGMA, X_CONTENT_TYPE_OPTIONS};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -16,12 +17,13 @@ use chrono::Utc;
 use dashmap::DashMap;
 use hexgate_core::config::PluginInstanceConfig;
 use hexgate_core::StorageDriver;
-use hexgate_drivers::cloud189::DEFAULT_CLOUD189_AUTH_URL;
 use hexgate_drivers::{
-    AlipanConfig, AlipanDriver, AlipanQrPoll, AlipanQrSession, Cloud189Config, Cloud189DriveType,
-    Cloud189Driver, Cloud189QrPoll, Cloud189QrSession, GuangyaConfig, GuangyaDeviceAuthPoll,
-    GuangyaDeviceCode, GuangyaDriver, LocalFsDriver, OpenListConfig, OpenListDriver, Pan123Config,
-    Pan123Driver, WebDavConfig, WebDavDriver,
+    ALIPAN_AUTH_FLOW_ID, ALIPAN_AUTH_FLOW_KIND, AlipanConfig, AlipanDriver, AlipanQrPoll,
+    AlipanQrSession, CLOUD189_AUTH_FLOW_ID, CLOUD189_AUTH_FLOW_KIND, Cloud189Config,
+    Cloud189Driver, Cloud189QrPoll, Cloud189QrSession, GUANGYA_AUTH_FLOW_ID,
+    GUANGYA_AUTH_FLOW_KIND, GuangyaConfig, GuangyaDeviceAuthPoll, GuangyaDeviceCode, GuangyaDriver,
+    LocalFsDriver, OpenListConfig, OpenListDriver, Pan123Config, Pan123Driver, WebDavConfig,
+    WebDavDriver,
 };
 use hexgate_p115::{OpenDeviceCodeSession, Pan115Client};
 use hexgate_sources::downloaders::DownloaderClient;
@@ -196,330 +198,771 @@ fn infer_plugin_category(plugin_type: &str) -> &'static str {
     }
 }
 
+fn wrap_plugin_descriptor(mut manifest: Value, aliases: &[&str]) -> Value {
+    let id = manifest
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let display_name = manifest
+        .get("display_name")
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_owned();
+    let category = manifest
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("storage")
+        .to_owned();
+    let version = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_owned();
+    let description = manifest
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    // Ensure both `settings_schema` and `config_schema` are populated on every manifest so
+    // both sectioned `PluginSchemaForm` and legacy flat `config_schema` consumers work 1:1.
+    if manifest.get("settings_schema").is_none() {
+        let fields = manifest
+            .pointer("/config_schema/fields")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        if let Some(obj) = manifest.as_object_mut() {
+            obj.insert(
+                "settings_schema".into(),
+                json!({
+                    "version": 1,
+                    "sections": [
+                        {
+                            "id": "general",
+                            "title": "基础配置",
+                            "fields": fields,
+                        }
+                    ]
+                }),
+            );
+        }
+    } else if manifest.get("config_schema").is_none() {
+        let mut flat = Vec::new();
+        if let Some(sections) = manifest
+            .pointer("/settings_schema/sections")
+            .and_then(Value::as_array)
+        {
+            for sec in sections {
+                if let Some(fields) = sec.get("fields").and_then(Value::as_array) {
+                    flat.extend(fields.iter().cloned());
+                }
+            }
+        }
+        if let Some(obj) = manifest.as_object_mut() {
+            obj.insert("config_schema".into(), json!({ "fields": flat }));
+        }
+    }
+
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.entry("name").or_insert_with(|| json!(display_name));
+        obj.entry("kind").or_insert_with(|| json!(category));
+        obj.entry("api_version").or_insert_with(|| json!("vfs.v1"));
+        obj.entry("auth_flows").or_insert_with(|| json!([]));
+        obj.entry("actions").or_insert_with(|| json!([]));
+    }
+
+    let settings_schema = manifest
+        .get("settings_schema")
+        .cloned()
+        .unwrap_or_else(|| json!({ "version": 1, "sections": [] }));
+    let capabilities = manifest
+        .get("capabilities")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let auth_flows = manifest
+        .get("auth_flows")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let actions = manifest.get("actions").cloned().unwrap_or_else(|| json!([]));
+    let flat_fields = manifest
+        .pointer("/config_schema/fields")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    json!({
+        "id": id,
+        "aliases": aliases,
+        "name": display_name,
+        "display_name": display_name,
+        "category": category,
+        "kind": category,
+        "version": version,
+        "description": description,
+        "running": true,
+        "ready": true,
+        "status": "ready",
+        "builtin": true,
+        "embedded": true,
+        "source": "builtin",
+        "removable": false,
+        "has_builtin_fallback": false,
+        "binary_path": "embedded-static",
+        "capabilities": capabilities,
+        "settings_schema": settings_schema,
+        "fields": flat_fields,
+        "auth_flows": auth_flows,
+        "actions": actions,
+        "manifest": manifest,
+    })
+}
+
 fn builtin_plugin_catalog() -> Vec<Value> {
     let ver = env!("CARGO_PKG_VERSION");
     vec![
         // ---- Storage Drivers (115 + 6 Cloud Drivers + Local) ----
-        json!({
-            "id": "115",
-            "aliases": ["p115"],
-            "name": "115 网盘",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "115 网盘 Cookie / 开放平台双通道驱动（302 直链、秒传、转存、离线下载）",
-            "capabilities": ["list", "resolve_download", "rapid_upload", "share_transfer", "offline", "strm"],
-            "auth_flows": [
-                { "id": "cookie_qrcode", "label": "115 App 扫码获取 Cookie", "kind": "qrcode" },
-                { "id": "open_qrcode", "label": "115 开放平台 PKCE 扫码授权", "kind": "qrcode" }
-            ],
-            "actions": ["cookie_qrcode_result"],
-            "fields": [
-                { "key": "token", "label": "Cookie", "type": "password", "secret": true },
-                { "key": "root_path", "label": "根目录", "type": "text", "default": "/" },
-                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] }
-            ]
-        }),
-        json!({
-            "id": "webdav",
-            "aliases": [],
-            "name": "WebDAV",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "标准 WebDAV 存储驱动（Basic/Digest/Bearer，支持流式代理与 302）",
-            "capabilities": ["list", "resolve_download", "upload", "mkdir", "delete", "rename", "strm"],
-            "auth_flows": [],
-            "actions": ["space_info", "list_root"],
-            "fields": [
-                { "key": "base_url", "label": "WebDAV 地址", "type": "url", "required": true },
-                { "key": "username", "label": "用户名", "type": "text" },
-                { "key": "password", "label": "密码", "type": "password", "secret": true },
-                { "key": "token", "label": "Bearer Token", "type": "password", "secret": true },
-                { "key": "root_path", "label": "根路径", "type": "text", "default": "/" },
-                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "proxy", "options": ["auto", "redirect", "proxy"] },
-                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
-            ]
-        }),
-        json!({
-            "id": "openlist",
-            "aliases": ["alist"],
-            "name": "OpenList / AList",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "OpenList / AList v3 存储驱动（JWT 鉴权、302 直链重定向、文件管理）",
-            "capabilities": ["list", "resolve_download", "upload", "mkdir", "delete", "rename", "strm"],
-            "auth_flows": [],
-            "actions": ["space_info", "list_root"],
-            "fields": [
-                { "key": "base_url", "label": "OpenList 地址", "type": "url", "required": true },
-                { "key": "username", "label": "用户名", "type": "text" },
-                { "key": "password", "label": "密码", "type": "password", "secret": true },
-                { "key": "token", "label": "永久 Token", "type": "password", "secret": true },
-                { "key": "root_path", "label": "根路径", "type": "text", "default": "/" },
-                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] }
-            ]
-        }),
-        json!({
-            "id": "alipan",
-            "aliases": ["aliyun"],
-            "name": "阿里云盘 OpenAPI",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "阿里云盘官方 OpenAPI 驱动（资源库/备份盘、自建 OAuth 扫码、秒传与 302 直链）",
-            "capabilities": ["list", "resolve_download", "upload", "rapid_upload", "mkdir", "delete", "rename", "strm"],
-            "auth_flows": [
-                { "id": "qrcode", "label": "阿里云盘 OAuth 扫码授权", "kind": "qrcode" }
-            ],
-            "actions": ["account_info", "space_info"],
-            "fields": [
-                { "key": "token", "label": "Access Token", "type": "password", "secret": true },
-                { "key": "extra.refresh_token", "label": "Refresh Token", "type": "password", "secret": true },
-                { "key": "extra.drive_type", "label": "网盘类型", "type": "select", "default": "resource", "options": ["resource", "backup"] },
-                { "key": "extra.client_id", "label": "自建 Client ID", "type": "text" },
-                { "key": "extra.client_secret", "label": "自建 Client Secret", "type": "password", "secret": true },
-                { "key": "extra.use_online_api", "label": "使用在线刷新接口", "type": "boolean", "default": true },
-                { "key": "extra.remove_way", "label": "删除方式", "type": "select", "default": "trash", "options": ["trash", "delete"] },
-                { "key": "root_path", "label": "根目录", "type": "text", "default": "/" }
-            ]
-        }),
-        json!({
-            "id": "123pan",
-            "aliases": ["pan123"],
-            "name": "123 云盘 OpenAPI",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "123 云盘官方 OpenAPI 驱动（Client Credentials、直链/302 播放、离线下载）",
-            "capabilities": ["list", "resolve_download", "upload", "mkdir", "delete", "rename", "offline", "strm"],
-            "auth_flows": [],
-            "actions": ["account_info", "space_info"],
-            "fields": [
-                { "key": "extra.client_id", "label": "Client ID", "type": "text", "required": true },
-                { "key": "extra.client_secret", "label": "Client Secret", "type": "password", "secret": true, "required": true },
-                { "key": "token", "label": "Access Token（自动缓存）", "type": "password", "secret": true },
-                { "key": "extra.use_direct_link", "label": "启用直链域名", "type": "boolean", "default": false },
-                { "key": "root_path", "label": "根目录", "type": "text", "default": "/" }
-            ]
-        }),
-        json!({
-            "id": "cloud189",
-            "aliases": ["189"],
-            "name": "天翼云盘",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "天翼云盘 PC 扫码驱动（个人盘 / 家庭云、HMAC 签名直链与文件管理）",
-            "capabilities": ["list", "resolve_download", "upload", "mkdir", "delete", "rename", "strm"],
-            "auth_flows": [
-                { "id": "qrcode", "label": "天翼云盘 PC 端扫码登录", "kind": "qrcode" }
-            ],
-            "actions": ["account_info", "space_info"],
-            "fields": [
-                { "key": "token", "label": "Access Token / Cookie", "type": "password", "secret": true },
-                { "key": "extra.refresh_token", "label": "Refresh Token", "type": "password", "secret": true },
-                { "key": "extra.drive_type", "label": "云盘空间", "type": "select", "default": "personal", "options": ["personal", "family"] },
-                { "key": "extra.family_id", "label": "家庭云 ID", "type": "text" },
-                { "key": "root_path", "label": "根目录", "type": "text", "default": "/" }
-            ]
-        }),
-        json!({
-            "id": "guangyapan",
-            "aliases": ["guangya"],
-            "name": "光鸭云盘",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "光鸭云盘（GuangyaPan）OAuth 设备码驱动（302 直链、秒传、云端收藏离线任务）",
-            "capabilities": ["list", "resolve_download", "upload", "rapid_upload", "mkdir", "delete", "rename", "offline", "strm"],
-            "auth_flows": [
-                { "id": "device_code", "label": "光鸭云盘设备码扫码授权", "kind": "device_code" }
-            ],
-            "actions": ["account_info", "space_info", "list_offline_tasks"],
-            "fields": [
-                { "key": "token", "label": "Access Token", "type": "password", "secret": true },
-                { "key": "extra.refresh_token", "label": "Refresh Token", "type": "password", "secret": true },
-                { "key": "extra.device_id", "label": "Device ID", "type": "text" },
-                { "key": "root_path", "label": "根目录", "type": "text", "default": "/" },
-                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] }
-            ]
-        }),
-        json!({
-            "id": "local",
-            "aliases": ["localfs"],
-            "name": "本地文件系统",
-            "category": "storage",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "挂载本机或外接硬盘目录作为存储源",
-            "capabilities": ["list", "resolve_download", "upload", "mkdir", "delete", "rename"],
-            "auth_flows": [],
-            "actions": ["space_info", "list_root"],
-            "fields": [
-                { "key": "base_url", "label": "本地目录路径", "type": "text", "required": true }
-            ]
-        }),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "115",
+                "category": "storage",
+                "display_name": "115 网盘",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "115 网盘 Cookie / 开放平台双通道驱动（302 直链、秒传、转存、离线下载）",
+                "capabilities": [
+                    "vfs_read", "vfs_write", "tree_export", "search", "upload_stream",
+                    "space_info", "stream_resolve", "rapid_upload", "share_transfer",
+                    "offline_download", "playback_lease", "pickcode_lookup"
+                ],
+                "default_policy": { "api_qps": 1, "download_qps": 1, "max_concurrent": 3 },
+                "auth_flows": [
+                    { "id": "cookie_qrcode", "title": "115 App 扫码登录", "kind": "qrcode" },
+                    { "id": "open_qrcode", "title": "115 开放平台扫码登录", "kind": "qrcode" },
+                    { "id": "open_oauth", "title": "115 开放平台 OAuth 授权", "kind": "oauth" }
+                ],
+                "actions": [
+                    { "id": "signin", "title": "每日签到", "description": "执行当前 115 Cookie 账号每日签到" },
+                    { "id": "account_info", "title": "查询账号信息", "description": "查询 115 账号 VIP 到期与容量信息" },
+                    {
+                        "id": "share_list",
+                        "title": "115 分享目录列表",
+                        "description": "递归读取 115 分享链接中的文件清单供精准选集转存",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "link", "label": "分享链接", "type": "text", "required": true, "placeholder": "https://115.com/s/xxxx?password=yyyy" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "share_transfer",
+                        "title": "115 分享链接转存",
+                        "description": "解析 115 分享链接并转存至指定网盘目录",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "link", "label": "分享链接", "type": "text", "required": true, "placeholder": "https://115.com/s/xxxx?password=yyyy" },
+                                { "key": "save_path", "label": "保存路径", "type": "text", "required": true, "placeholder": "/待整理" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "offline_add",
+                        "title": "添加离线下载",
+                        "description": "向当前 115 账号提交磁力或 HTTP 离线任务",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "urls", "label": "下载链接", "type": "text", "required": true, "placeholder": "支持换行分隔多个链接" },
+                                { "key": "dir_id", "label": "目标目录 ID", "type": "text", "default": "0" }
+                            ]
+                        }
+                    },
+                    { "id": "cookie_qrcode_result", "title": "获取 115 扫码结果", "description": "换取 115 App 扫码登录 Cookie 凭证" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "auth_mode", "label": "认证方式", "type": "select", "default": "cookie", "options": ["cookie", "open115"] },
+                        { "key": "role", "label": "账号角色", "type": "select", "default": "main", "options": ["main", "guest", "personal"] },
+                        { "key": "token", "label": "115 Cookie", "type": "password", "secret": true, "placeholder": "UID=...; CID=...; SEID=...; KID=..." },
+                        { "key": "refresh_token", "label": "开放平台 Refresh Token（open115 模式）", "type": "password", "secret": true },
+                        { "key": "root_path", "label": "根目录", "type": "text", "default": "/" },
+                        { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] }
+                    ]
+                }
+            }),
+            &["p115"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "webdav",
+                "category": "storage",
+                "display_name": "WebDAV",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "标准 WebDAV 存储驱动（Basic/Digest/Bearer，支持流式代理与 302）",
+                "capabilities": ["vfs_read", "vfs_write", "tree_export", "upload_stream", "stream_resolve"],
+                "default_policy": { "api_qps": 0, "download_qps": 0, "max_concurrent": 0 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "space_info", "title": "查询容量信息", "description": "查询 WebDAV 存储空间信息" },
+                    { "id": "list_root", "title": "列出根目录", "description": "读取 WebDAV 根目录条目" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "服务地址 Base URL", "type": "url", "required": true, "placeholder": "https://example.com/dav" },
+                        { "key": "root_path", "label": "远程根路径 Root Path", "type": "text", "default": "/", "placeholder": "/" },
+                        { "key": "username", "label": "用户名", "type": "text", "placeholder": "username" },
+                        { "key": "password", "label": "密码", "type": "password", "secret": true, "placeholder": "••••••••" },
+                        { "key": "token", "label": "Bearer Token（可选）", "type": "password", "secret": true, "placeholder": "可选静态令牌", "help": "填写后优先使用 Bearer 鉴权" },
+                        { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "auto", "options": ["auto", "redirect", "proxy"] },
+                        { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                    ]
+                }
+            }),
+            &[],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "openlist",
+                "category": "storage",
+                "display_name": "OpenList / AList",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "OpenList / AList v3 存储驱动（JWT 鉴权、302 直链重定向、文件管理）",
+                "capabilities": ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "stream_resolve"],
+                "default_policy": { "api_qps": 0, "download_qps": 0, "max_concurrent": 0 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "space_info", "title": "查询容量信息", "description": "查询 OpenList 存储空间信息" },
+                    { "id": "list_root", "title": "列出根目录", "description": "读取 OpenList 根目录条目" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "服务地址 Base URL", "type": "url", "required": true, "placeholder": "http://127.0.0.1:5244" },
+                        { "key": "root_path", "label": "远程根路径 Root Path", "type": "text", "default": "/", "placeholder": "/" },
+                        { "key": "token", "label": "API Token（优先于账密）", "type": "password", "secret": true, "placeholder": "可选静态令牌", "help": "推荐优先使用长期 Token；未填时使用用户名密码登录" },
+                        { "key": "username", "label": "用户名（若用 Token 可留空）", "type": "text", "placeholder": "username" },
+                        { "key": "password", "label": "密码", "type": "password", "secret": true, "placeholder": "••••••••" },
+                        { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "auto", "options": ["auto", "redirect", "proxy"] },
+                        { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                    ]
+                }
+            }),
+            &["alist"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "alipan",
+                "category": "storage",
+                "display_name": "阿里云盘 (OpenAPI)",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "阿里云盘官方 OpenAPI 驱动（资源库/备份盘、自建 OAuth 扫码、秒传与 302 直链）",
+                "capabilities": ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "space_info", "stream_resolve"],
+                "default_policy": { "api_qps": 3, "download_qps": 1, "max_concurrent": 3 },
+                "auth_flows": [
+                    {
+                        "id": ALIPAN_AUTH_FLOW_ID,
+                        "title": "阿里云盘 App 扫码授权（自有应用）",
+                        "kind": ALIPAN_AUTH_FLOW_KIND,
+                        "param_fields": ["client_id", "client_secret", "base_url"]
+                    }
+                ],
+                "actions": [
+                    { "id": "account_info", "title": "查询账号与空间信息", "description": "获取阿里云盘用户 ID、当前 Drive ID 与总/已用空间" }
+                ],
+                "settings_schema": {
+                    "version": 1,
+                    "sections": [
+                        {
+                            "id": "auth",
+                            "title": "OpenAPI 鉴权",
+                            "description": "兼容 OpenList aliyundrive_open 刷新方式：填写自有 ClientID/Secret 后可点击上方按钮直接扫码拿 Token；也可启用在线刷新 API 或直接粘贴 Refresh Token。",
+                            "fields": [
+                                { "key": "refresh_token", "label": "Refresh Token", "type": "password", "secret": true, "placeholder": "阿里云盘 OpenAPI refresh_token（扫码可自动回填）" },
+                                { "key": "use_online_api", "label": "使用在线刷新 API", "type": "boolean", "default": true, "help": "未填写自有 ClientID/Secret 时通过在线 API 刷新令牌；使用自有应用扫码后会自动关闭此项" },
+                                { "key": "api_url_address", "label": "在线刷新 API 地址", "type": "url", "default": "https://api.oplist.org/alicloud/renewapi", "placeholder": "https://api.oplist.org/alicloud/renewapi" },
+                                { "key": "alipan_type", "label": "在线刷新凭证类型", "type": "select", "default": "default", "options": ["default", "alipanTV"] },
+                                { "key": "client_id", "label": "自有 Client ID（可选）", "type": "text", "placeholder": "自有应用扫码或本地刷新时必填" },
+                                { "key": "client_secret", "label": "自有 Client Secret（可选）", "type": "password", "secret": true, "placeholder": "自有应用扫码或本地刷新时必填" },
+                                { "key": "token", "label": "静态 Access Token（可选）", "type": "password", "secret": true, "placeholder": "仅当手动维护短期令牌时填写" },
+                                { "key": "base_url", "label": "自定义 OpenAPI 域名（可选）", "type": "url", "placeholder": "https://openapi.alipan.com" }
+                            ]
+                        },
+                        {
+                            "id": "storage",
+                            "title": "网盘空间与播放",
+                            "fields": [
+                                { "key": "drive_type", "label": "空间类型", "type": "select", "default": "resource", "options": ["resource", "backup", "default"], "help": "resource=资源库，backup=备份盘" },
+                                { "key": "root_path", "label": "远程根路径", "type": "text", "default": "/", "placeholder": "/" },
+                                { "key": "root_folder_id", "label": "根目录 ID（可选，默认 root）", "type": "text", "placeholder": "root" },
+                                { "key": "remove_way", "label": "删除方式", "type": "select", "default": "trash", "options": ["trash", "delete"] },
+                                { "key": "rapid_upload", "label": "启用秒传检测", "type": "boolean", "default": true },
+                                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] },
+                                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &["aliyun"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "123pan",
+                "category": "storage",
+                "display_name": "123云盘 (OpenAPI)",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "123 云盘官方 OpenAPI 驱动（Client Credentials、直链/302 播放、离线下载）",
+                "capabilities": ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "space_info", "stream_resolve", "offline_download"],
+                "default_policy": { "api_qps": 8, "download_qps": 4, "max_concurrent": 4 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "account_info", "title": "查询账号与空间信息", "description": "获取 123云盘 UID、昵称、会员状态、空间用量及剩余直链流量" },
+                    {
+                        "id": "offline_download",
+                        "title": "提交离线下载任务",
+                        "description": "通过 123 OpenAPI 提交 HTTP/HTTPS 离线下载任务",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "url", "label": "下载链接", "type": "url", "required": true, "placeholder": "https://example.com/video.mkv" },
+                                { "key": "dir_id", "label": "目标目录 ID（可选）", "type": "text", "placeholder": "留空保存到默认离线目录" },
+                                { "key": "file_name", "label": "自定义文件名（可选）", "type": "text", "placeholder": "留空自动识别" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "offline_status",
+                        "title": "查询离线任务进度",
+                        "description": "根据离线下载返回的 TaskID 查询当前下载进度与状态",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "task_id", "label": "离线任务 ID", "type": "text", "required": true, "placeholder": "输入提交离线任务时返回的 task_id" }
+                            ]
+                        }
+                    }
+                ],
+                "settings_schema": {
+                    "version": 1,
+                    "sections": [
+                        {
+                            "id": "auth",
+                            "title": "开放平台鉴权",
+                            "description": "在 123云盘开放平台 (123pan.com/developer) 获取 ClientID 与 ClientSecret，或直接填入 Access Token。",
+                            "fields": [
+                                { "key": "client_id", "label": "Client ID", "type": "text", "placeholder": "开放平台应用 ClientID" },
+                                { "key": "client_secret", "label": "Client Secret", "type": "password", "secret": true, "placeholder": "开放平台应用 ClientSecret" },
+                                { "key": "token", "label": "Access Token（可选，优先于 ClientID）", "type": "password", "secret": true, "placeholder": "已有静态 Access Token 时可直填" },
+                                { "key": "base_url", "label": "自定义 API 地址（可选）", "type": "url", "placeholder": "https://open-api.123pan.com", "help": "留空使用官方开放平台地址" }
+                            ]
+                        },
+                        {
+                            "id": "storage",
+                            "title": "目录与播放",
+                            "fields": [
+                                { "key": "root_path", "label": "远程根路径", "type": "text", "default": "/", "placeholder": "/" },
+                                { "key": "root_folder_id", "label": "根目录 ID（可选，优先于根路径）", "type": "text", "placeholder": "0" },
+                                { "key": "use_direct_link", "label": "优先使用直链空间接口", "type": "boolean", "default": false },
+                                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] },
+                                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &["pan123"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "cloud189",
+                "category": "storage",
+                "display_name": "天翼云盘 (PC协议)",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "天翼云盘 PC 扫码驱动（个人盘 / 家庭云、HMAC 签名直链与文件管理）",
+                "capabilities": ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "space_info", "stream_resolve"],
+                "default_policy": { "api_qps": 5, "download_qps": 3, "max_concurrent": 4 },
+                "auth_flows": [
+                    {
+                        "id": CLOUD189_AUTH_FLOW_ID,
+                        "title": "天翼云盘 App 扫码登录",
+                        "kind": CLOUD189_AUTH_FLOW_KIND
+                    }
+                ],
+                "actions": [
+                    { "id": "account_info", "title": "查询账号与容量信息", "description": "获取天翼云盘登录账号、个人云/家庭云容量及家庭云列表" }
+                ],
+                "settings_schema": {
+                    "version": 1,
+                    "sections": [
+                        {
+                            "id": "auth",
+                            "title": "账号授权",
+                            "description": "推荐点击「天翼云盘 App 扫码登录」自动回填 Access Token 与 Refresh Token，避免密码登录触发短信或图形验证码风控。",
+                            "fields": [
+                                { "key": "refresh_token", "label": "Refresh Token（推荐，用于自动续期）", "type": "password", "secret": true, "placeholder": "扫码登录自动回填" },
+                                { "key": "access_token", "label": "Access Token（可选）", "type": "password", "secret": true, "placeholder": "扫码登录自动回填" }
+                            ]
+                        },
+                        {
+                            "id": "storage",
+                            "title": "个人云 / 家庭云与播放",
+                            "fields": [
+                                { "key": "drive_type", "label": "云盘空间", "type": "select", "default": "personal", "options": ["personal", "family"], "help": "personal=个人云，family=家庭云" },
+                                { "key": "family_id", "label": "家庭云 ID（仅家庭云，留空自动探测）", "type": "text", "placeholder": "留空自动获取第一个家庭云" },
+                                { "key": "root_path", "label": "远程根路径", "type": "text", "default": "/", "placeholder": "/" },
+                                { "key": "root_folder_id", "label": "根目录 ID（可选）", "type": "text", "placeholder": "个人云默认 -11，家庭云默认为空" },
+                                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] },
+                                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &["189"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "guangyapan",
+                "category": "storage",
+                "display_name": "光鸭云盘 (迅雷)",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "光鸭云盘（GuangyaPan）OAuth 设备码驱动（302 直链、秒传、云端收藏离线任务）",
+                "capabilities": ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "space_info", "stream_resolve", "offline_download"],
+                "default_policy": { "api_qps": 4, "download_qps": 3, "max_concurrent": 4 },
+                "auth_flows": [
+                    {
+                        "id": GUANGYA_AUTH_FLOW_ID,
+                        "title": "光鸭云盘扫码授权",
+                        "kind": GUANGYA_AUTH_FLOW_KIND,
+                        "param_fields": ["device_id"]
+                    }
+                ],
+                "actions": [
+                    { "id": "account_info", "title": "查询账号与空间资产", "description": "获取光鸭云盘用户信息、VIP 状态、总/已用空间及剩余直链流量" },
+                    {
+                        "id": "offline_download",
+                        "title": "提交云添加离线任务",
+                        "description": "支持磁力链接 (magnet)、ed2k、迅雷链与 HTTP/HTTPS 链接云添加",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "url", "label": "资源链接", "type": "text", "required": true, "placeholder": "magnet:?xt=urn:btih:..." },
+                                { "key": "parent_id", "label": "目标目录 ID（可选）", "type": "text", "placeholder": "留空保存到当前根目录" },
+                                { "key": "new_name", "label": "自定义名称（可选）", "type": "text", "placeholder": "留空使用默认名称" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "offline_tasks",
+                        "title": "查询离线任务列表",
+                        "description": "查看最近的光鸭云添加离线任务状态，或按指定 TaskID 筛选",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "task_id", "label": "指定任务 ID（可选）", "type": "text", "placeholder": "留空列出最近的离线任务" },
+                                { "key": "limit", "label": "返回条数", "type": "number", "default": 20, "placeholder": "20" }
+                            ]
+                        }
+                    }
+                ],
+                "settings_schema": {
+                    "version": 1,
+                    "sections": [
+                        {
+                            "id": "auth",
+                            "title": "账号凭证",
+                            "description": "推荐点击「光鸭云盘扫码授权」自动获取并回填凭证；也可手动填写 Access Token / Refresh Token。",
+                            "fields": [
+                                { "key": "refresh_token", "label": "Refresh Token（推荐，用于自动续期）", "type": "password", "secret": true, "placeholder": "扫码授权自动回填" },
+                                { "key": "access_token", "label": "Access Token（可选）", "type": "password", "secret": true, "placeholder": "已有短期令牌时可填写" },
+                                { "key": "device_id", "label": "Device ID（可选）", "type": "text", "placeholder": "留空自动生成 32 位十六进制设备标识" }
+                            ]
+                        },
+                        {
+                            "id": "storage",
+                            "title": "目录与播放",
+                            "fields": [
+                                { "key": "root_path", "label": "远程根路径", "type": "text", "default": "/", "placeholder": "/" },
+                                { "key": "root_folder_id", "label": "根目录 ID（可选，优先于根路径）", "type": "text", "placeholder": "留空为云盘根目录" },
+                                { "key": "stream_mode", "label": "播放模式", "type": "select", "default": "redirect", "options": ["auto", "redirect", "proxy"] },
+                                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &["guangya"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "local",
+                "category": "storage",
+                "display_name": "本地文件系统",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "挂载本机或外接硬盘目录作为存储源",
+                "capabilities": ["vfs_read", "vfs_write", "stream_resolve"],
+                "auth_flows": [],
+                "actions": [
+                    { "id": "space_info", "title": "查询磁盘空间", "description": "查询本地挂载目录磁盘空间" },
+                    { "id": "list_root", "title": "列出根目录", "description": "读取本地目录内容" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "本地目录路径", "type": "text", "required": true }
+                    ]
+                }
+            }),
+            &["localfs"],
+        ),
         // ---- Resource Sources (5 Built-in Sources) ----
-        json!({
-            "id": "pansou",
-            "aliases": [],
-            "name": "PanSou 网盘聚合搜索",
-            "category": "source",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "PanSou 聚合网盘搜索源（支持 115 / 夸克 / 阿里 / 天翼等云盘筛选与被动 Feed）",
-            "capabilities": ["search", "feed", "diagnose"],
-            "auth_flows": [],
-            "actions": ["diagnose"],
-            "fields": [
-                { "key": "base_url", "label": "PanSou 服务地址", "type": "url", "required": true },
-                { "key": "token", "label": "API Token", "type": "password", "secret": true },
-                { "key": "extra.cloud_types", "label": "网盘类型过滤", "type": "tags", "default": ["115"] },
-                { "key": "extra.feed_keywords", "label": "轮询关键词", "type": "tags" }
-            ]
-        }),
-        json!({
-            "id": "dian115",
-            "aliases": ["nullbr"],
-            "name": "点115 / MADREEL",
-            "category": "source",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
-            "capabilities": ["search", "feed", "diagnose", "actions"],
-            "auth_flows": [],
-            "actions": [
-                "checkin", "account_info", "entitlements",
-                "list_big_packages", "big_package_detail",
-                "list_collections", "collection_detail",
-                "unlock_share", "relogin", "test_turnstile", "clear_unlock_cache"
-            ],
-            "fields": [
-                { "key": "base_url", "label": "站点地址", "type": "url", "default": "https://m.dian115.com" },
-                { "key": "username", "label": "账号邮箱", "type": "text" },
-                { "key": "password", "label": "账号密码", "type": "password", "secret": true },
-                { "key": "token", "label": "Portal Token / API Key", "type": "password", "secret": true },
-                { "key": "extra.accounts_text", "label": "多账号池（每行 email:password）", "type": "textarea", "secret": true },
-                { "key": "extra.auto_unlock_paid", "label": "允许自动积分解锁", "type": "boolean", "default": false },
-                { "key": "extra.daily_point_budget", "label": "每日积分上限", "type": "number", "default": 30 },
-                { "key": "extra.signin_mode", "label": "签到模式", "type": "select", "default": "auto", "options": ["auto", "normal", "lucky"] }
-            ]
-        }),
-        json!({
-            "id": "tg",
-            "aliases": ["telegram"],
-            "name": "Telegram 公开频道",
-            "category": "source",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "Telegram 公开频道网页抓取与全文检索（内置资源频道预设与历史增量索引）",
-            "capabilities": ["search", "feed", "diagnose"],
-            "auth_flows": [],
-            "actions": ["diagnose"],
-            "fields": [
-                { "key": "extra.channels", "label": "频道用户名列表", "type": "tags" },
-                { "key": "extra.channel_preset", "label": "内置预设", "type": "text" },
-                { "key": "extra.cloud_types", "label": "目标网盘类型", "type": "tags" },
-                { "key": "extra.search_pages", "label": "搜索页数", "type": "number", "default": 2 }
-            ]
-        }),
-        json!({
-            "id": "anime",
-            "aliases": ["rss", "mikan", "nyaa", "dmhy"],
-            "name": "番剧 RSS（Mikan / Nyaa / DMHY）",
-            "category": "source",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "蜜柑计划 / Nyaa / 动漫花园番剧 RSS 订阅与磁力检索",
-            "capabilities": ["search", "feed", "diagnose"],
-            "auth_flows": [],
-            "actions": ["diagnose"],
-            "fields": [
-                { "key": "extra.site", "label": "站点类型", "type": "select", "default": "mikan", "options": ["mikan", "nyaa", "dmhy"] },
-                { "key": "base_url", "label": "镜像地址", "type": "url" },
-                { "key": "extra.custom_rss_url", "label": "自定义 RSS 地址", "type": "url" },
-                { "key": "extra.subgroups", "label": "优先字幕组", "type": "tags" },
-                { "key": "extra.exclude_keywords", "label": "排除关键词", "type": "tags" }
-            ]
-        }),
-        json!({
-            "id": "pt",
-            "aliases": ["torznab"],
-            "name": "PT / Torznab 索引器",
-            "category": "source",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "内置 28 个中文 PT 站点 + NexusPHP / M-Team API / Torznab / 自定义适配包",
-            "capabilities": ["search", "feed", "diagnose", "keepalive", "checkin"],
-            "auth_flows": [],
-            "actions": ["keepalive", "checkin", "discover_passkey", "diagnose"],
-            "fields": [
-                { "key": "extra.site_id", "label": "内置站点预设", "type": "select", "options_source": "pt_sites" },
-                { "key": "base_url", "label": "站点地址", "type": "url" },
-                { "key": "token", "label": "Cookie / API Key", "type": "password", "secret": true },
-                { "key": "extra.passkey", "label": "Passkey", "type": "password", "secret": true },
-                { "key": "extra.rss_url", "label": "RSS 订阅地址", "type": "url" },
-                { "key": "extra.user_agent", "label": "自定义 User-Agent", "type": "text" }
-            ]
-        }),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "pansou",
+                "category": "source",
+                "display_name": "PanSou 多网盘聚合源",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "PanSou 聚合网盘搜索源（支持 115 / 夸克 / 阿里 / 天翼等云盘筛选与被动 Feed）",
+                "capabilities": ["source_search", "source_feed", "source_diagnose", "source_cloud_share"],
+                "default_policy": { "api_qps": 1, "min_interval_sec": 1.5, "jitter_ratio": 0.2, "max_concurrent": 2 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "diagnose", "title": "连通性诊断", "description": "检测 PanSou 服务健康状态与搜索返回样本" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "PanSou 服务地址", "type": "url", "required": true, "placeholder": "http://127.0.0.1:8888" },
+                        { "key": "token", "label": "API Token（可选）", "type": "password", "secret": true, "placeholder": "Bearer Token 或 X-API-Key" },
+                        { "key": "cloud_types", "label": "网盘类型过滤（可选）", "type": "text", "placeholder": "115,quark,123,aliyun,baidu,magnet" },
+                        { "key": "feed_keywords", "label": "被动 Feed 关键词（可选）", "type": "text", "placeholder": "4K,HDR,杜比视界" },
+                        { "key": "proxy_url", "label": "独立代理地址（可选，留空跟随系统代理）", "type": "text" },
+                        { "key": "timeout_sec", "label": "请求超时（秒）", "type": "number", "default": 20 }
+                    ]
+                }
+            }),
+            &[],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "dian115",
+                "category": "source",
+                "display_name": "颠影（MADREEL）115 影视库",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "点115 / MADREEL 协议源（多账号池、Turnstile、积分预算护栏、大包/公开合集与 11 项标准动作）",
+                "capabilities": ["source_search", "source_payload", "source_diagnose", "source_cloud_share", "source_tmdb_indexed"],
+                "default_policy": { "api_qps": 0.8, "min_interval_sec": 1.0, "jitter_ratio": 0.2, "max_concurrent": 2 },
+                "scheduled_actions": [
+                    {
+                        "id": "auto_signin",
+                        "action_id": "checkin",
+                        "title": "自动签到",
+                        "default_cron": "0 5 8 * * *",
+                        "enable_extra_key": "auto_signin",
+                        "mode_extra_key": "signin_mode",
+                        "catchup_after_hour": 8
+                    }
+                ],
+                "auth_flows": [],
+                "actions": [
+                    { "id": "checkin", "title": "立即签到", "description": "调用颠影每日签到接口获取积分" },
+                    { "id": "account_info", "title": "查询账号与积分", "description": "查询所有颠影账号积分、每日解锁额度、VIP 状态与本地解锁缓存统计" },
+                    { "id": "entitlements", "title": "刷新每日解锁额度", "description": "同步所有颠影账号的今日普通解锁与大包解锁剩余额度" },
+                    { "id": "list_big_packages", "title": "浏览大包专区", "description": "检索与筛选颠影大包专区资源" },
+                    { "id": "big_package_detail", "title": "查看大包详情", "description": "获取指定大包资源的详情与可解锁分享版本" },
+                    { "id": "list_collections", "title": "浏览公开片单", "description": "检索与筛选颠影公开片单" },
+                    { "id": "collection_detail", "title": "查看片单详情", "description": "获取片单元数据、条目列表与去重后的可订阅 TMDB 影视清单" },
+                    { "id": "unlock_share", "title": "手动解锁单个分享", "description": "使用多账号负载均衡手动解锁指定 share_id" },
+                    { "id": "relogin", "title": "刷新账号登录态", "description": "使用已保存的邮箱与密码重新登录颠影并刷新 portal_token" },
+                    { "id": "test_turnstile", "title": "测试 Turnstile 求解", "description": "按当前站点策略调用 Turnstile 求解服务生成一次登录 token" },
+                    { "id": "clear_unlock_cache", "title": "清理本地解锁缓存", "description": "清空本地已解锁链接缓存" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "站点地址", "type": "url", "default": "https://m.dian115.com" },
+                        { "key": "username", "label": "登录邮箱", "type": "text" },
+                        { "key": "password", "label": "登录密码", "type": "password", "secret": true },
+                        { "key": "token", "label": "portal_token Cookie（可选，Turnstile 兜底）", "type": "password", "secret": true, "advanced": true },
+                        { "key": "accounts", "label": "多账号列表（每行一个，解锁自动负载均衡）", "type": "textarea", "secret": true },
+                        { "key": "turnstile_solver_url", "label": "Turnstile 求解服务地址（可选）", "type": "url", "advanced": true },
+                        { "key": "turnstile_solver_key", "label": "Turnstile 求解服务 Key（可选）", "type": "password", "secret": true, "advanced": true },
+                        { "key": "auto_unlock_paid", "label": "订阅自动消耗积分解锁", "type": "boolean", "default": false },
+                        { "key": "daily_point_budget", "label": "每日自动解锁积分预算", "type": "number", "default": 30 },
+                        { "key": "auto_signin", "label": "每日自动签到", "type": "boolean", "default": false },
+                        { "key": "signin_mode", "label": "签到模式", "type": "select", "default": "normal", "options": ["normal", "lucky"] }
+                    ]
+                }
+            }),
+            &["nullbr"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "tg",
+                "category": "source",
+                "display_name": "Telegram 频道网盘源（公开 + 登录态 + 实时/历史索引）",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "Telegram 公开频道网页抓取与全文检索（内置资源频道预设与历史增量索引）",
+                "capabilities": ["source_search", "source_feed", "source_diagnose", "source_cloud_share"],
+                "default_policy": { "api_qps": 0.5, "min_interval_sec": 2.0, "jitter_ratio": 0.25, "max_concurrent": 2 },
+                "auth_flows": [
+                    { "id": "qr_login", "title": "Telegram 扫码登录（私密/需登录频道）", "kind": "qrcode" }
+                ],
+                "actions": [
+                    { "id": "list_channels", "title": "读取已加入频道", "description": "使用当前 Telegram 登录会话拉取账号已加入的频道与群组" },
+                    { "id": "history_status", "title": "查看历史索引状态", "description": "查看本地 SQLite 历史索引库条目统计与回溯进度" },
+                    { "id": "sync_latest", "title": "增量同步最新消息", "description": "立即抓取各频道最新消息并写入本地历史索引库" },
+                    { "id": "start_backfill", "title": "回溯历史消息建库", "description": "后台限速翻页抓取所配频道的历史消息" },
+                    { "id": "stop_backfill", "title": "停止历史回溯", "description": "取消正在运行中的频道历史回溯任务" },
+                    { "id": "clear_history", "title": "清空本地历史索引", "description": "清空本地历史索引记录与回溯游标" },
+                    { "id": "realtime_status", "title": "查看实时监听状态", "description": "查看已登录 MTProto 秒级实时监听状态" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "channels", "label": "频道列表（支持公开与私密频道）", "type": "textarea", "required": true },
+                        { "key": "fetch_mode", "label": "抓取模式", "type": "select", "default": "auto", "options": ["auto", "web", "mtproto"] },
+                        { "key": "cloud_types", "label": "仅保留网盘类型（可选）", "type": "text" },
+                        { "key": "search_pages", "label": "在线搜索翻页深度", "type": "number", "default": 2 },
+                        { "key": "token", "label": "Telegram 登录会话（Session，可选）", "type": "password", "secret": true },
+                        { "key": "proxy_url", "label": "独立代理地址（可选，留空跟随系统代理）", "type": "text" }
+                    ]
+                }
+            }),
+            &["telegram"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "anime",
+                "category": "source",
+                "display_name": "动漫 / 公开 BT 源",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "蜜柑计划 / Nyaa / 动漫花园番剧 RSS 订阅与磁力检索",
+                "capabilities": ["source_search", "source_feed", "source_payload", "source_diagnose", "source_torrent"],
+                "default_policy": { "api_qps": 1.0, "min_interval_sec": 1.5, "jitter_ratio": 0.2, "max_concurrent": 2 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "diagnose", "title": "连通性诊断", "description": "检测站点 RSS 与搜索可用性" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "site", "label": "站点预设", "type": "select", "required": true, "default": "mikan", "options": ["mikan", "nyaa", "dmhy"] },
+                        { "key": "base_url", "label": "站点地址 / 镜像域名（可选）", "type": "url" },
+                        { "key": "custom_rss_url", "label": "自定义 RSS 订阅链接（可选）", "type": "url" },
+                        { "key": "subgroups", "label": "字幕组 / 发布组白名单（可选）", "type": "text" },
+                        { "key": "exclude_keywords", "label": "排除关键词（可选）", "type": "text" },
+                        { "key": "nyaa_category", "label": "Nyaa 分类代码（仅 Nyaa 生效）", "type": "text", "default": "1_0" },
+                        { "key": "nyaa_filter", "label": "Nyaa 过滤模式（仅 Nyaa 生效）", "type": "select", "default": "0", "options": ["0", "1", "2"] },
+                        { "key": "proxy_url", "label": "独立代理地址（可选，留空跟随系统代理）", "type": "text" }
+                    ]
+                }
+            }),
+            &["rss", "mikan", "nyaa", "dmhy"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "pt",
+                "category": "source",
+                "display_name": "声明式 PT 站点引擎",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "内置 28 个中文 PT 站点 + NexusPHP / M-Team API / Torznab / 自定义适配包",
+                "capabilities": ["source_search", "source_feed", "source_detail", "source_payload", "source_diagnose", "source_torrent"],
+                "default_policy": { "api_qps": 0.33, "min_interval_sec": 3.0, "jitter_ratio": 0.25, "max_concurrent": 1 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "list_site_catalog", "title": "列出内置与自定义 PT 站点目录", "description": "返回内置站点预设与自定义适配包合并后的站点清单" },
+                    { "id": "discover_rss", "title": "自动提取 Passkey 并生成 RSS 链接", "description": "使用当前站点 Cookie 从 usercp.php 自动提取 passkey 并生成标准 torrentrss.php 链接" },
+                    { "id": "keepalive", "title": "执行网页保活与登录态检测", "description": "Cookie 型站点低频访问首页刷新活跃时间并检测 Cookie 是否失效" },
+                    { "id": "checkin", "title": "执行标准 NexusPHP 站点签到", "description": "仅对声明支持无验证码签到的站点执行每日 attendance 签到" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "site_id", "label": "站点标识（如 hdsky / mteam）", "type": "text", "required": true, "placeholder": "hdsky" },
+                        { "key": "driver", "label": "站点驱动类型", "type": "select", "default": "nexusphp", "options": ["nexusphp", "mteam_api", "custom_script"] },
+                        { "key": "base_url", "label": "站点 Web 地址（内置站可留空）", "type": "url" },
+                        { "key": "api_url", "label": "API 基地址（API 站必填）", "type": "url" },
+                        { "key": "token", "label": "Cookie / API Key", "type": "password", "secret": true },
+                        { "key": "passkey", "label": "下载 / RSS Passkey（可选）", "type": "password", "secret": true },
+                        { "key": "rss_url", "label": "自定义 RSS 订阅链接（可选）", "type": "url" },
+                        { "key": "feed_mode", "label": "被动巡检（Feed）模式", "type": "select", "default": "auto", "options": ["auto", "rss_only", "web_only"] },
+                        { "key": "auto_confirm_announcement", "label": "自动确认站点强制公告", "type": "boolean", "default": true },
+                        { "key": "keepalive_enabled", "label": "开启低频网页保活", "type": "boolean", "default": true },
+                        { "key": "auto_checkin", "label": "开启每日自动签到（仅标准 NexusPHP）", "type": "boolean", "default": false },
+                        { "key": "user_agent", "label": "User-Agent", "type": "text" },
+                        { "key": "site_config_yaml", "label": "自定义站点 YAML 覆盖（可选）", "type": "textarea" }
+                    ]
+                }
+            }),
+            &["torznab"],
+        ),
         // ---- Downloaders (2 Built-in Downloaders) ----
-        json!({
-            "id": "qbittorrent",
-            "aliases": ["qb"],
-            "name": "qBittorrent",
-            "category": "downloader",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "qBittorrent WebUI v2 全功能客户端（限速、种子上传、三层路径探测、Tracker 与队列管理）",
-            "capabilities": ["tasks", "limits", "add_torrent", "detect_path", "free_space", "trackers"],
-            "auth_flows": [],
-            "actions": ["status", "free_space", "get_limits"],
-            "fields": [
-                { "key": "base_url", "label": "WebUI 地址", "type": "url", "required": true },
-                { "key": "username", "label": "用户名", "type": "text" },
-                { "key": "password", "label": "密码", "type": "password", "secret": true },
-                { "key": "extra.default_save_path", "label": "默认下载目录", "type": "text" },
-                { "key": "extra.default_category", "label": "默认分类", "type": "text" },
-                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
-            ]
-        }),
-        json!({
-            "id": "transmission",
-            "aliases": ["tr"],
-            "name": "Transmission",
-            "category": "downloader",
-            "version": ver,
-            "builtin": true,
-            "embedded": true,
-            "description": "Transmission JSON-RPC 客户端（全任务控制、限速、种子上传与路径自动探测）",
-            "capabilities": ["tasks", "limits", "add_torrent", "detect_path", "free_space", "trackers"],
-            "auth_flows": [],
-            "actions": ["status", "free_space", "get_limits"],
-            "fields": [
-                { "key": "base_url", "label": "RPC 地址", "type": "url", "required": true },
-                { "key": "username", "label": "用户名", "type": "text" },
-                { "key": "password", "label": "密码", "type": "password", "secret": true },
-                { "key": "extra.default_save_path", "label": "默认下载目录", "type": "text" },
-                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
-            ]
-        }),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "qbittorrent",
+                "category": "downloader",
+                "display_name": "qBittorrent 下载器",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "qBittorrent WebUI v2 全功能客户端（限速、种子上传、三层路径探测、Tracker 与队列管理）",
+                "capabilities": ["download_submit", "download_query", "download_delete", "download_file_select", "download_move", "download_limits"],
+                "default_policy": { "api_qps": 5.0, "max_concurrent": 4 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "status", "title": "查询下载器状态", "description": "获取 qBittorrent 版本与可用磁盘空间" },
+                    { "id": "get_limits", "title": "查询限速配置", "description": "获取当前全局上传/下载限速" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "WebUI 地址", "type": "url", "required": true, "placeholder": "http://127.0.0.1:8080" },
+                        { "key": "username", "label": "用户名", "type": "text", "placeholder": "admin" },
+                        { "key": "password", "label": "密码", "type": "password", "secret": true },
+                        { "key": "default_save_path", "label": "默认下载目录（qB 视角）", "type": "text", "placeholder": "/downloads/hexgate" },
+                        { "key": "local_save_path", "label": "本机对应路径（同路径留空）", "type": "text" },
+                        { "key": "default_category", "label": "默认分类", "type": "text", "default": "hexgate" },
+                        { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                    ]
+                }
+            }),
+            &["qb"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "transmission",
+                "category": "downloader",
+                "display_name": "Transmission 下载器",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "Transmission JSON-RPC 客户端（全任务控制、限速、种子上传与路径自动探测）",
+                "capabilities": ["download_submit", "download_query", "download_delete", "download_file_select", "download_move", "download_limits"],
+                "default_policy": { "api_qps": 5.0, "max_concurrent": 4 },
+                "auth_flows": [],
+                "actions": [
+                    { "id": "status", "title": "查询下载器状态", "description": "获取 Transmission 版本与可用磁盘空间" },
+                    { "id": "get_limits", "title": "查询限速配置", "description": "获取当前全局上传/下载限速" }
+                ],
+                "config_schema": {
+                    "fields": [
+                        { "key": "base_url", "label": "RPC 地址", "type": "url", "required": true, "placeholder": "http://127.0.0.1:9091/transmission/rpc" },
+                        { "key": "username", "label": "用户名", "type": "text", "placeholder": "transmission" },
+                        { "key": "password", "label": "密码", "type": "password", "secret": true },
+                        { "key": "default_save_path", "label": "默认下载目录（TR 视角）", "type": "text", "placeholder": "/downloads/hexgate" },
+                        { "key": "local_save_path", "label": "本机对应路径（同路径留空）", "type": "text" },
+                        { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                    ]
+                }
+            }),
+            &["tr"],
+        ),
     ]
+}
+
+fn find_builtin_manifest(plugin_id: &str) -> Option<Value> {
+    let norm = normalize_plugin_type(plugin_id);
+    builtin_plugin_catalog()
+        .into_iter()
+        .find(|d| d.get("id").and_then(Value::as_str) == Some(norm.as_str()))
+        .and_then(|d| d.get("manifest").cloned())
 }
 
 // =============================================================================
@@ -541,6 +984,13 @@ async fn list_plugins(
     let use_filter = !filter_cat.is_empty() && filter_cat != "all";
 
     let masked = state.config.read().masked_for_api();
+    let source_order: Vec<String> = masked
+        .subscription
+        .source_order
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let catalog: Vec<Value> = builtin_plugin_catalog()
         .into_iter()
         .filter(|p| {
@@ -550,7 +1000,7 @@ async fn list_plugins(
                     .is_some_and(|c| c == filter_cat)
         })
         .collect();
-    let instances: Vec<PluginInstanceConfig> = masked
+    let mut instances: Vec<PluginInstanceConfig> = masked
         .plugins
         .instances
         .into_iter()
@@ -567,16 +1017,28 @@ async fn list_plugins(
         })
         .collect();
 
+    if filter_cat == "source" && !source_order.is_empty() {
+        let rank_of = |id: &str| {
+            source_order
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(id))
+                .unwrap_or(usize::MAX)
+        };
+        instances.sort_by_key(|inst| rank_of(&inst.id));
+    }
+
     Json(json!({
         "plugins": catalog,
         "catalog": catalog,
         "instances": instances,
+        "source_order": source_order,
         "registered_drivers": state.drivers.list(),
         "registered_sources": state.sources.iter().map(|e| e.key().clone()).collect::<Vec<_>>(),
         "registered_downloaders": state.downloaders.iter().map(|e| e.key().clone()).collect::<Vec<_>>(),
         "data": {
             "plugins": catalog,
             "instances": instances,
+            "source_order": source_order,
         }
     }))
 }
@@ -633,7 +1095,8 @@ async fn create_plugin_instance(
         inst.category = infer_plugin_category(&inst.plugin_type).to_owned();
     }
 
-    let mut next = state.config.read().clone();
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
     if next.plugins.instances.iter().any(|i| i.id == inst.id) {
         return api_err(
             StatusCode::CONFLICT,
@@ -648,14 +1111,17 @@ async fn create_plugin_instance(
         .instances
         .into_iter()
         .find(|i| i.id == created_id);
-    match state.persist_config(None, next) {
-        Ok(rev) => api_ok(json!({
-            "saved": true,
-            "revision": rev,
-            "id": created_id,
-            "instance": masked_inst,
-            "data": masked_inst,
-        })),
+    match state.persist_config(None, next.clone()) {
+        Ok(rev) => {
+            state.after_config_saved(&old_cfg, &next).await;
+            api_ok(json!({
+                "saved": true,
+                "revision": rev,
+                "id": created_id,
+                "instance": masked_inst,
+                "data": masked_inst,
+            }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -696,6 +1162,17 @@ async fn update_plugin_instance(
     if inst.category.trim().is_empty() {
         inst.category = infer_plugin_category(&inst.plugin_type).to_owned();
     }
+    if inst.password.trim() == "••••••••" {
+        inst.password = "********".into();
+    }
+    if inst.token.trim() == "••••••••" {
+        inst.token = "********".into();
+    }
+    for v in inst.extra.values_mut() {
+        if v.as_str().is_some_and(|s| s.trim() == "••••••••") {
+            *v = serde_yaml_ng::Value::String("********".into());
+        }
+    }
     *slot = inst;
     // Preserve masked passwords/tokens/extra secrets from existing config
     next.merge_secrets_from(&existing);
@@ -706,14 +1183,17 @@ async fn update_plugin_instance(
         .instances
         .into_iter()
         .find(|i| i.id == instance_id);
-    match state.persist_config(None, next) {
-        Ok(rev) => api_ok(json!({
-            "updated": true,
-            "revision": rev,
-            "id": instance_id,
-            "instance": masked_inst,
-            "data": masked_inst,
-        })),
+    match state.persist_config(None, next.clone()) {
+        Ok(rev) => {
+            state.after_config_saved(&existing, &next).await;
+            api_ok(json!({
+                "updated": true,
+                "revision": rev,
+                "id": instance_id,
+                "instance": masked_inst,
+                "data": masked_inst,
+            }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -723,7 +1203,8 @@ async fn delete_plugin_instance(
     State(state): State<AppState>,
     Path((_plugin_id, instance_id)): Path<(String, String)>,
 ) -> Response {
-    let mut next = state.config.read().clone();
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
     let before = next.plugins.instances.len();
     next.plugins.instances.retain(|i| i.id != instance_id);
     if next.plugins.instances.len() == before {
@@ -732,37 +1213,188 @@ async fn delete_plugin_instance(
             format!("plugin instance not found: {instance_id}"),
         );
     }
-    match state.persist_config(None, next) {
-        Ok(rev) => api_ok(json!({ "deleted": 1, "id": instance_id, "revision": rev })),
+    match state.persist_config(None, next.clone()) {
+        Ok(rev) => {
+            state.after_config_saved(&old_cfg, &next).await;
+            api_ok(json!({ "deleted": 1, "id": instance_id, "revision": rev }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
+#[derive(Deserialize, Default)]
+struct PluginSecretQuery {
+    #[serde(default)]
+    instance_id: String,
+}
+
+fn is_known_plugin_secret_key(key: &str, plugin_id: &str) -> bool {
+    let clean = key
+        .trim()
+        .strip_prefix("extra.")
+        .unwrap_or(key.trim())
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    if matches!(
+        clean.as_str(),
+        "password"
+            | "token"
+            | "passkey"
+            | "api_key"
+            | "apikey"
+            | "api_hash"
+            | "secret"
+            | "client_secret"
+            | "cookie"
+            | "access_token"
+            | "refresh_token"
+            | "turnstile_solver_key"
+            | "accounts"
+            | "accounts_text"
+    ) {
+        return true;
+    }
+    if let Some(manifest) = find_builtin_manifest(plugin_id)
+        && let Some(fields) = manifest
+            .pointer("/config_schema/fields")
+            .and_then(Value::as_array)
+    {
+        for f in fields {
+            let fkey = f
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_sec = f.get("secret").and_then(Value::as_bool).unwrap_or(false)
+                || f.get("type").and_then(Value::as_str) == Some("password");
+            if is_sec && fkey == clean {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn yaml_scalar_to_string(v: &serde_yaml_ng::Value) -> String {
+    if let Some(s) = v.as_str() {
+        s.to_owned()
+    } else if let Some(n) = v.as_i64() {
+        n.to_string()
+    } else if let Some(u) = v.as_u64() {
+        u.to_string()
+    } else if let Some(f) = v.as_f64() {
+        f.to_string()
+    } else if let Some(b) = v.as_bool() {
+        b.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn read_plugin_instance_secret_value(inst: &PluginInstanceConfig, raw_key: &str) -> String {
+    let clean = raw_key
+        .trim()
+        .strip_prefix("extra.")
+        .unwrap_or(raw_key.trim());
+    match clean.to_ascii_lowercase().as_str() {
+        "password" => inst.password.clone(),
+        "token" => inst.token.clone(),
+        "access_token" => inst
+            .extra
+            .get("access_token")
+            .or_else(|| inst.extra.get(clean))
+            .map(yaml_scalar_to_string)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| inst.token.clone()),
+        _ => inst
+            .extra
+            .get(clean)
+            .or_else(|| {
+                inst.extra
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(clean))
+                    .map(|(_, v)| v)
+            })
+            .map(yaml_scalar_to_string)
+            .unwrap_or_default(),
+    }
+}
+
+/// Admin-only explicit secret reveal (`GET /api/plugins/{id}/secrets/{key}`):
+/// returns the actual stored plaintext secret value (NEVER `"********"`).
 async fn get_plugin_secret_status(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path((plugin_id, key)): Path<(String, String)>,
+    Query(q): Query<PluginSecretQuery>,
 ) -> Response {
     let norm = normalize_plugin_type(&plugin_id);
+    let clean_key = key.trim();
+    if norm.is_empty() || clean_key.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 和字段键名不能为空");
+    }
+    if !is_known_plugin_secret_key(clean_key, &norm) {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            format!("字段 \"{clean_key}\" 非声明的敏感密钥字段，拒绝读取"),
+        );
+    }
+
     let cfg = state.config.read();
-    let configured = cfg.plugins.instances.iter().any(|i| {
-        (normalize_plugin_type(&i.plugin_type) == norm || i.id == plugin_id)
-            && match key.as_str() {
-                "token" => !i.token.trim().is_empty(),
-                "password" => !i.password.trim().is_empty(),
-                other => i
-                    .extra
-                    .get(other)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty()),
-            }
-    });
-    api_ok(json!({
+    let iid = q.instance_id.trim();
+    let matched_inst: Option<&PluginInstanceConfig> = if !iid.is_empty() {
+        cfg.plugins
+            .instances
+            .iter()
+            .find(|i| {
+                (normalize_plugin_type(&i.plugin_type) == norm || i.id == iid)
+                    && (i.id.eq_ignore_ascii_case(iid) || i.name.eq_ignore_ascii_case(iid))
+            })
+    } else {
+        let mut by_type: Vec<&PluginInstanceConfig> = cfg
+            .plugins
+            .instances
+            .iter()
+            .filter(|i| normalize_plugin_type(&i.plugin_type) == norm || i.id == plugin_id)
+            .collect();
+        if by_type.len() == 1 {
+            by_type.pop()
+        } else {
+            by_type
+                .into_iter()
+                .find(|i| i.id.eq_ignore_ascii_case(&plugin_id))
+        }
+    };
+
+    let Some(inst) = matched_inst else {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            if iid.is_empty() {
+                format!("未找到插件 {norm} 对应的唯一实例，请指定 instance_id")
+            } else {
+                format!("未找到插件实例: {iid}")
+            },
+        );
+    };
+
+    let value = read_plugin_instance_secret_value(inst, clean_key);
+    let has_value = !value.is_empty();
+    let mut resp = api_ok(json!({
         "plugin_id": norm,
-        "key": key,
-        "configured": configured,
-        "masked": if configured { "********" } else { "" },
-    }))
+        "instance_id": inst.id,
+        "key": clean_key,
+        "has_value": has_value,
+        "configured": has_value,
+        "value": value,
+    }));
+    let headers = resp.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
 }
 
 // =============================================================================
@@ -1080,134 +1712,24 @@ fn effective_proxy(state: &AppState, inst: &PluginInstanceConfig) -> String {
     state.config.read().system.proxy.clone()
 }
 
-fn effective_root_path(inst: &PluginInstanceConfig) -> String {
-    if !inst.root_path.trim().is_empty() {
-        inst.root_path.trim().to_owned()
-    } else {
-        let e = extra_str(inst, "root_path");
-        if e.is_empty() { "/".into() } else { e }
-    }
-}
-
 fn build_alipan_cfg(state: &AppState, inst: &PluginInstanceConfig) -> AlipanConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let mut cfg = AlipanConfig {
-        id: inst.id.clone(),
-        name: inst.name.clone(),
-        drive_id: extra_str(inst, "drive_id"),
-        drive_type: {
-            let dt = extra_str(inst, "drive_type");
-            if dt.is_empty() { "resource".into() } else { dt }
-        },
-        root_path: effective_root_path(inst),
-        root_folder_id: extra_str(inst, "root_folder_id"),
-        access_token: inst.token.clone(),
-        refresh_token: extra_str(inst, "refresh_token"),
-        use_online_api: extra_bool(inst, "use_online_api", true),
-        alipan_type: {
-            let at = extra_str(inst, "alipan_type");
-            if at.is_empty() { "default".into() } else { at }
-        },
-        client_id: extra_str(inst, "client_id"),
-        client_secret: extra_str(inst, "client_secret"),
-        remove_way: {
-            let rw = extra_str(inst, "remove_way");
-            if rw.is_empty() { "trash".into() } else { rw }
-        },
-        rapid_upload: extra_bool(inst, "rapid_upload", true),
-        stream_mode: inst.stream_mode.clone(),
-        insecure_tls: inst.insecure_tls,
-        state_dir: Some(state_dir),
-        legacy_oauth_token_url: extra_str(inst, "oauth_token_url"),
-        ..Default::default()
-    };
-    if !inst.base_url.trim().is_empty() {
-        cfg.base_url = inst.base_url.clone();
-    }
-    let api_addr = extra_str(inst, "api_url_address");
-    if !api_addr.is_empty() {
-        cfg.api_url_address = api_addr;
-    }
-    cfg
+    AlipanConfig::from_plugin_instance(inst, Some(state_dir))
 }
 
 fn build_pan123_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Pan123Config {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let mut cfg = Pan123Config {
-        id: inst.id.clone(),
-        name: inst.name.clone(),
-        client_id: extra_str(inst, "client_id"),
-        client_secret: extra_str(inst, "client_secret"),
-        access_token: inst.token.clone(),
-        root_path: effective_root_path(inst),
-        root_folder_id: extra_str(inst, "root_folder_id"),
-        use_direct_link: extra_bool(inst, "use_direct_link", false),
-        stream_mode: inst.stream_mode.clone(),
-        insecure_tls: inst.insecure_tls,
-        state_dir: Some(state_dir),
-        ..Default::default()
-    };
-    if !inst.base_url.trim().is_empty() {
-        cfg.base_url = inst.base_url.clone();
-    }
-    cfg
+    Pan123Config::from_plugin_instance(inst, Some(state_dir))
 }
 
 fn build_cloud189_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Cloud189Config {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let raw_token = inst.token.trim().to_owned();
-    let cookie_extra = extra_str(inst, "cookie");
-    let looks_like_cookie =
-        (raw_token.contains('=') && raw_token.contains(';')) || raw_token.contains("COOKIE_LOGIN_USER=");
-    let (access_token, legacy_cookie) = if looks_like_cookie {
-        (String::new(), raw_token)
-    } else {
-        (raw_token, cookie_extra)
-    };
-    let mut cfg = Cloud189Config {
-        id: inst.id.clone(),
-        name: inst.name.clone(),
-        access_token,
-        refresh_token: extra_str(inst, "refresh_token"),
-        legacy_cookie,
-        drive_type: Cloud189DriveType::parse(&extra_str(inst, "drive_type")),
-        family_id: extra_str(inst, "family_id"),
-        root_path: effective_root_path(inst),
-        root_folder_id: extra_str(inst, "root_folder_id"),
-        stream_mode: inst.stream_mode.clone(),
-        insecure_tls: inst.insecure_tls,
-        state_dir: Some(state_dir),
-        ..Default::default()
-    };
-    if !inst.base_url.trim().is_empty() {
-        cfg.web_url = inst.base_url.clone();
-    }
-    cfg
+    Cloud189Config::from_plugin_instance(inst, Some(state_dir))
 }
 
 fn build_guangya_cfg(state: &AppState, inst: &PluginInstanceConfig) -> GuangyaConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let mut cfg = GuangyaConfig {
-        id: inst.id.clone(),
-        name: inst.name.clone(),
-        access_token: inst.token.clone(),
-        refresh_token: extra_str(inst, "refresh_token"),
-        device_id: extra_str(inst, "device_id"),
-        root_path: effective_root_path(inst),
-        root_folder_id: extra_str(inst, "root_folder_id"),
-        stream_mode: inst.stream_mode.clone(),
-        insecure_tls: inst.insecure_tls,
-        state_dir: Some(state_dir),
-        ..Default::default()
-    };
-    if !inst.base_url.trim().is_empty() {
-        cfg.api_base = inst.base_url.clone();
-    }
-    let acct = extra_str(inst, "account_base");
-    if !acct.is_empty() {
-        cfg.account_base = acct;
-    }
-    cfg
+    GuangyaConfig::from_plugin_instance(inst, Some(state_dir))
 }
 
 fn build_dian115_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Dian115Config {
@@ -1296,8 +1818,13 @@ fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig
     }
 }
 
-/// Merge masked secrets (`"********"`) from an existing saved instance so testing a saved
-/// instance from the frontend form works seamlessly.
+fn is_secret_mask_sentinel(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed == "********" || trimmed == "••••••••"
+}
+
+/// Merge masked secrets (`"********"` / `"••••••••"`) from an existing saved instance so testing a
+/// saved instance from the frontend form works seamlessly.
 fn hydrate_masked_instance(state: &AppState, mut inst: PluginInstanceConfig) -> PluginInstanceConfig {
     if inst.id.trim().is_empty() {
         return inst;
@@ -1311,14 +1838,14 @@ fn hydrate_masked_instance(state: &AppState, mut inst: PluginInstanceConfig) -> 
         .find(|i| i.id == inst.id)
         .cloned();
     if let Some(old) = existing {
-        if inst.password == "********" {
+        if is_secret_mask_sentinel(&inst.password) {
             inst.password = old.password;
         }
-        if inst.token == "********" {
+        if is_secret_mask_sentinel(&inst.token) {
             inst.token = old.token;
         }
         for (k, v) in &mut inst.extra {
-            if v.as_str() == Some("********")
+            if v.as_str().is_some_and(is_secret_mask_sentinel)
                 && let Some(old_v) = old.extra.get(k)
             {
                 *v = old_v.clone();
@@ -1381,7 +1908,8 @@ async fn run_instance_connectivity_test(
     }
 
     let started = Instant::now();
-    let result: Result<(String, Value), String> = match kind.as_str() {
+    // Tuple: (human message, details json, root_entries count)
+    let result: Result<(String, Value, usize), String> = match kind.as_str() {
         "115" => {
             if !inst.token.trim().is_empty() {
                 let proxy = effective_proxy(&state, &inst);
@@ -1389,17 +1917,30 @@ async fn run_instance_connectivity_test(
                     inst.token.trim(),
                     (!proxy.trim().is_empty()).then_some(proxy.as_str()),
                 ) {
-                    Ok(client) => client
-                        .get_user()
-                        .await
-                        .map(|u| (format!("115 Cookie 验证成功: {}", u.user_name), json!(u)))
-                        .map_err(|e| e.to_string()),
+                    Ok(client) => match client.get_user().await {
+                        Ok(u) => match client.list_page("0", 0, 100, true, None).await {
+                            Ok((entries, total)) => Ok((
+                                format!("115 Cookie 验证成功: {}（根目录 {} 项）", u.user_name, total),
+                                json!({ "user": u, "root_entries": entries.len(), "total": total }),
+                                entries.len(),
+                            )),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        Err(e) => Err(e.to_string()),
+                    },
                     Err(e) => Err(e.to_string()),
                 }
             } else if let Some(drv) = state.pool115.primary_driver() {
                 drv.list_dir("0")
                     .await
-                    .map(|list| (format!("115 驱动连通正常（根目录 {} 项）", list.len()), json!({ "count": list.len() })))
+                    .map(|list| {
+                        let count = list.len();
+                        (
+                            format!("115 驱动连通正常（根目录 {count} 项）"),
+                            json!({ "count": count, "root_entries": count }),
+                            count,
+                        )
+                    })
                     .map_err(|e| e.to_string())
             } else {
                 Err("未配置 115 Cookie".into())
@@ -1409,19 +1950,17 @@ async fn run_instance_connectivity_test(
             if inst.base_url.trim().is_empty() {
                 Err("base_url is required".into())
             } else {
-                let drv = WebDavDriver::new_with_config(WebDavConfig {
-                    name: inst.name.clone(),
-                    base_url: inst.base_url.clone(),
-                    root_path: effective_root_path(&inst),
-                    username: inst.username.clone(),
-                    password: inst.password.clone(),
-                    token: inst.token.clone(),
-                    stream_mode: inst.stream_mode.clone(),
-                    insecure_tls: inst.insecure_tls,
-                });
+                let drv = WebDavDriver::new_with_config(WebDavConfig::from_plugin_instance(&inst));
                 drv.list_dir("/")
                     .await
-                    .map(|entries| (format!("WebDAV 连通成功（根目录 {} 项）", entries.len()), json!({ "count": entries.len() })))
+                    .map(|entries| {
+                        let count = entries.len();
+                        (
+                            format!("WebDAV 连通成功（根目录 {count} 项）"),
+                            json!({ "count": count, "root_entries": count }),
+                            count,
+                        )
+                    })
                     .map_err(|e| e.to_string())
             }
         }
@@ -1429,49 +1968,100 @@ async fn run_instance_connectivity_test(
             if inst.base_url.trim().is_empty() {
                 Err("base_url is required".into())
             } else {
-                let drv = OpenListDriver::new_with_config(OpenListConfig {
-                    name: inst.name.clone(),
-                    base_url: inst.base_url.clone(),
-                    root_path: effective_root_path(&inst),
-                    username: inst.username.clone(),
-                    password: inst.password.clone(),
-                    token: inst.token.clone(),
-                    stream_mode: inst.stream_mode.clone(),
-                    insecure_tls: inst.insecure_tls,
-                });
+                let drv =
+                    OpenListDriver::new_with_config(OpenListConfig::from_plugin_instance(&inst));
                 drv.list_dir("/")
                     .await
-                    .map(|entries| (format!("OpenList 连通成功（根目录 {} 项）", entries.len()), json!({ "count": entries.len() })))
+                    .map(|entries| {
+                        let count = entries.len();
+                        (
+                            format!("OpenList 连通成功（根目录 {count} 项）"),
+                            json!({ "count": count, "root_entries": count }),
+                            count,
+                        )
+                    })
                     .map_err(|e| e.to_string())
             }
         }
         "alipan" => {
             let drv = AlipanDriver::new_with_config(build_alipan_cfg(&state, &inst));
-            drv.account_info()
-                .await
-                .map(|info| (format!("阿里云盘连通成功: {}", info.nick_name), json!(info)))
-                .map_err(|e| e.to_string())
+            match drv.list_dir("/").await {
+                Ok(entries) => {
+                    let count = entries.len();
+                    let info = drv.account_info().await.ok();
+                    let label = info
+                        .as_ref()
+                        .map(|i| i.nick_name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("已认证");
+                    Ok((
+                        format!("阿里云盘连通成功: {label}（根目录 {count} 项）"),
+                        json!({ "account": info, "root_entries": count }),
+                        count,
+                    ))
+                }
+                Err(e) => Err(e.to_string()),
+            }
         }
         "123pan" => {
             let drv = Pan123Driver::new_with_config(build_pan123_cfg(&state, &inst));
-            drv.account_info()
-                .await
-                .map(|info| (format!("123云盘连通成功: {}", info.nickname), json!(info)))
-                .map_err(|e| e.to_string())
+            match drv.list_dir("/").await {
+                Ok(entries) => {
+                    let count = entries.len();
+                    let info = drv.account_info().await.ok();
+                    let label = info
+                        .as_ref()
+                        .map(|i| i.nickname.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("已认证");
+                    Ok((
+                        format!("123云盘连通成功: {label}（根目录 {count} 项）"),
+                        json!({ "account": info, "root_entries": count }),
+                        count,
+                    ))
+                }
+                Err(e) => Err(e.to_string()),
+            }
         }
         "cloud189" => {
             let drv = Cloud189Driver::new_with_config(build_cloud189_cfg(&state, &inst));
-            drv.account_info()
-                .await
-                .map(|info| (format!("天翼云盘连通成功: {}", info.login_name), json!(info)))
-                .map_err(|e| e.to_string())
+            match drv.list_dir("/").await {
+                Ok(entries) => {
+                    let count = entries.len();
+                    let info = drv.account_info().await.ok();
+                    let label = info
+                        .as_ref()
+                        .map(|i| i.login_name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("已认证");
+                    Ok((
+                        format!("天翼云盘连通成功: {label}（根目录 {count} 项）"),
+                        json!({ "account": info, "root_entries": count }),
+                        count,
+                    ))
+                }
+                Err(e) => Err(e.to_string()),
+            }
         }
         "guangyapan" => {
             let drv = GuangyaDriver::new_with_config(build_guangya_cfg(&state, &inst));
-            drv.account_info()
-                .await
-                .map(|info| (format!("光鸭云盘连通成功: {}", info.name), json!(info)))
-                .map_err(|e| e.to_string())
+            match drv.list_dir("/").await {
+                Ok(entries) => {
+                    let count = entries.len();
+                    let info = drv.account_info().await.ok();
+                    let label = info
+                        .as_ref()
+                        .map(|i| i.name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("已认证");
+                    Ok((
+                        format!("光鸭云盘连通成功: {label}（根目录 {count} 项）"),
+                        json!({ "account": info, "root_entries": count }),
+                        count,
+                    ))
+                }
+                Err(e) => Err(e.to_string()),
+            }
         }
         "local" => {
             let root = if !inst.base_url.trim().is_empty() {
@@ -1485,7 +2075,14 @@ async fn run_instance_connectivity_test(
                 let drv = LocalFsDriver::new("test-local", root);
                 drv.list_dir("/")
                     .await
-                    .map(|entries| (format!("本地目录可读（{} 项）", entries.len()), json!({ "count": entries.len() })))
+                    .map(|entries| {
+                        let count = entries.len();
+                        (
+                            format!("本地目录可读（{count} 项）"),
+                            json!({ "count": count, "root_entries": count }),
+                            count,
+                        )
+                    })
                     .map_err(|e| e.to_string())
             }
         }
@@ -1506,7 +2103,7 @@ async fn run_instance_connectivity_test(
                     .await
                     .and_then(|d| {
                         if d.ok {
-                            Ok((d.message.clone(), json!(d)))
+                            Ok((d.message.clone(), json!(d), d.sample_count))
                         } else {
                             Err(hexgate_core::HexError::upstream(d.message))
                         }
@@ -1521,7 +2118,7 @@ async fn run_instance_connectivity_test(
                 .await
                 .and_then(|d| {
                     if d.ok {
-                        Ok((d.message.clone(), json!(d)))
+                        Ok((d.message.clone(), json!(d), d.sample_count))
                     } else {
                         Err(hexgate_core::HexError::upstream(d.message))
                     }
@@ -1549,7 +2146,7 @@ async fn run_instance_connectivity_test(
                     .await
                     .and_then(|d| {
                         if d.ok {
-                            Ok((d.message.clone(), json!(d)))
+                            Ok((d.message.clone(), json!(d), d.sample_count))
                         } else {
                             Err(hexgate_core::HexError::upstream(d.message))
                         }
@@ -1582,7 +2179,7 @@ async fn run_instance_connectivity_test(
                     .await
                     .and_then(|d| {
                         if d.ok {
-                            Ok((d.message.clone(), json!(d)))
+                            Ok((d.message.clone(), json!(d), d.sample_count))
                         } else {
                             Err(hexgate_core::HexError::upstream(d.message))
                         }
@@ -1597,7 +2194,7 @@ async fn run_instance_connectivity_test(
                 .await
                 .and_then(|d| {
                     if d.ok {
-                        Ok((d.message.clone(), json!(d)))
+                        Ok((d.message.clone(), json!(d), d.sample_count))
                     } else {
                         Err(hexgate_core::HexError::upstream(d.message))
                     }
@@ -1622,7 +2219,13 @@ async fn run_instance_connectivity_test(
                 );
                 dl.get_version_and_free_space()
                     .await
-                    .map(|st| (format!("qBittorrent {} 连通成功", st.version), json!(st)))
+                    .and_then(|st| {
+                        if st.ok {
+                            Ok((format!("qBittorrent {} 连通成功", st.version), json!(st), 0))
+                        } else {
+                            Err(hexgate_core::HexError::upstream(st.message))
+                        }
+                    })
                     .map_err(|e| e.to_string())
             }
         }
@@ -1639,7 +2242,13 @@ async fn run_instance_connectivity_test(
                 .with_defaults(extra_str(&inst, "default_save_path"), inst.insecure_tls);
                 dl.get_version_and_free_space()
                     .await
-                    .map(|st| (format!("Transmission {} 连通成功", st.version), json!(st)))
+                    .and_then(|st| {
+                        if st.ok {
+                            Ok((format!("Transmission {} 连通成功", st.version), json!(st), 0))
+                        } else {
+                            Err(hexgate_core::HexError::upstream(st.message))
+                        }
+                    })
                     .map_err(|e| e.to_string())
             }
         }
@@ -1647,32 +2256,39 @@ async fn run_instance_connectivity_test(
     };
 
     let latency_ms = started.elapsed().as_millis() as i64;
+    let manifest = find_builtin_manifest(&kind);
     match result {
-        Ok((message, details)) => api_ok(json!({
+        Ok((message, details, root_entries)) => api_ok(json!({
             "ok": true,
+            "name": inst.name,
+            "type": kind,
             "plugin_type": kind,
+            "root_entries": root_entries,
             "latency_ms": latency_ms,
             "message": message,
             "details": details,
+            "manifest": manifest,
             "data": {
                 "ok": true,
+                "root_entries": root_entries,
                 "latency_ms": latency_ms,
                 "message": message,
                 "details": details,
             }
         })),
-        Err(err) => api_ok(json!({
-            "ok": false,
-            "plugin_type": kind,
-            "latency_ms": latency_ms,
-            "message": err,
-            "error": err,
-            "data": {
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
                 "ok": false,
+                "name": inst.name,
+                "type": kind,
+                "plugin_type": kind,
                 "latency_ms": latency_ms,
+                "error": format!("连接失败: {err}"),
                 "message": err,
-            }
-        })),
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -1694,7 +2310,11 @@ fn infer_plugin_from_flow(plugin_hint: &str, flow: &str) -> String {
         return norm;
     }
     let f = flow.trim().to_ascii_lowercase();
-    if f.contains("guangya") || f.contains("device_code") || f.contains("device_auth") {
+    if f.contains("guangya")
+        || f.contains("device_oauth")
+        || f.contains("device_code")
+        || f.contains("device_auth")
+    {
         "guangyapan".into()
     } else if f.contains("189") || f.contains("cloud189") || f.contains("pc_qr") {
         "cloud189".into()
@@ -1813,26 +2433,20 @@ async fn start_auth_flow_impl(
             }
         }
         "guangyapan" => {
-            let mut cfg = GuangyaConfig {
-                state_dir: Some(state.data_dir().join("plugins").join("state")),
-                ..Default::default()
-            };
-            if let Some(u) = params.get("api_base").or_else(|| params.get("base_url")).and_then(Value::as_str)
-                && !u.trim().is_empty()
+            if !flow_low.is_empty()
+                && flow_low != GUANGYA_AUTH_FLOW_ID
+                && flow_low != "device_code"
+                && flow_low != GUANGYA_AUTH_FLOW_KIND
             {
-                cfg.api_base = u.trim().to_owned();
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported guangyapan auth flow: {flow}"),
+                );
             }
-            if let Some(a) = params.get("account_base").and_then(Value::as_str)
-                && !a.trim().is_empty()
-            {
-                cfg.account_base = a.trim().to_owned();
-            }
-            if let Some(d) = params.get("device_id").and_then(Value::as_str)
-                && !d.trim().is_empty()
-            {
-                cfg.device_id = d.trim().to_owned();
-            }
-            let scope = params
+            let state_dir = state.data_dir().join("plugins").join("state");
+            let cfg = GuangyaConfig::from_auth_start_params(&params, Some(state_dir));
+            let unwrapped = params.get("params").unwrap_or(&params);
+            let scope = unwrapped
                 .get("scope")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -1841,105 +2455,52 @@ async fn start_auth_flow_impl(
             match drv.start_device_auth(scope).await {
                 Ok(code) => {
                     let sid = format!("gy_{}", Uuid::now_v7().simple());
-                    let qr_url = if !code.verification_uri_complete.is_empty() {
-                        code.verification_uri_complete.clone()
-                    } else {
-                        code.verification_url.clone()
-                    };
-                    let resp_data = json!({
-                        "session_id": sid,
-                        "device_code": code.device_code,
-                        "user_code": code.user_code,
-                        "verification_url": code.verification_url,
-                        "verification_uri_complete": code.verification_uri_complete,
-                        "qrcode_url": qr_url,
-                        "expires_in": code.expires_in,
-                        "interval": code.interval,
-                        "device_id": code.device_id,
-                    });
-                    GUANGYA_AUTH_SESSIONS.insert(sid.clone(), GuangyaAuthEntry { cfg, code });
-                    api_ok(json!({
-                        "session_id": sid,
-                        "qrcode_url": qr_url,
-                        "result": resp_data,
-                        "data": resp_data,
-                    }))
+                    let payload = code.to_auth_start_json(&sid);
+                    GUANGYA_AUTH_SESSIONS.insert(sid, GuangyaAuthEntry { cfg, code });
+                    api_ok(payload)
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
         "cloud189" => {
-            let cfg = Cloud189Config {
-                state_dir: Some(state.data_dir().join("plugins").join("state")),
-                ..Default::default()
-            };
+            if !flow_low.is_empty()
+                && flow_low != CLOUD189_AUTH_FLOW_ID
+                && flow_low != "pc_qr"
+            {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported cloud189 auth flow: {flow}"),
+                );
+            }
+            let state_dir = state.data_dir().join("plugins").join("state");
+            let cfg = Cloud189Config::from_auth_start_params(&params, Some(state_dir));
             let drv = Cloud189Driver::new_with_config(cfg.clone());
             match drv.start_qr_login().await {
                 Ok(session) => {
                     let sid = format!("c189_{}", Uuid::now_v7().simple());
-                    let qr_image_url = format!(
-                        "{}/api/logbox/oauth2/image.do?uuid={}&REQID={}",
-                        DEFAULT_CLOUD189_AUTH_URL,
-                        urlencoding::encode(&session.uuid),
-                        urlencoding::encode(&session.req_id),
-                    );
-                    let resp_data = json!({
-                        "session_id": sid,
-                        "uuid": session.uuid,
-                        "encry_uuid": session.encry_uuid,
-                        "qrcode_url": qr_image_url,
-                        "qr_image_url": qr_image_url,
-                        "expires_at": session.expires_at.to_rfc3339(),
-                    });
-                    CLOUD189_AUTH_SESSIONS.insert(sid.clone(), Cloud189AuthEntry { cfg, session });
-                    api_ok(json!({
-                        "session_id": sid,
-                        "qrcode_url": qr_image_url,
-                        "result": resp_data,
-                        "data": resp_data,
-                    }))
+                    let payload = session.to_auth_start_json(&sid);
+                    CLOUD189_AUTH_SESSIONS.insert(sid, Cloud189AuthEntry { cfg, session });
+                    api_ok(payload)
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
         "alipan" => {
-            let mut cfg = AlipanConfig {
-                state_dir: Some(state.data_dir().join("plugins").join("state")),
-                ..Default::default()
-            };
-            if let Some(cid) = params.get("client_id").and_then(Value::as_str)
-                && !cid.trim().is_empty()
-            {
-                cfg.client_id = cid.trim().to_owned();
+            if !flow_low.is_empty() && flow_low != ALIPAN_AUTH_FLOW_ID {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported alipan auth flow: {flow}"),
+                );
             }
-            if let Some(sec) = params.get("client_secret").and_then(Value::as_str)
-                && !sec.trim().is_empty()
-            {
-                cfg.client_secret = sec.trim().to_owned();
-            }
-            if let Some(u) = params.get("base_url").and_then(Value::as_str)
-                && !u.trim().is_empty()
-            {
-                cfg.base_url = u.trim().to_owned();
-            }
+            let state_dir = state.data_dir().join("plugins").join("state");
+            let cfg = AlipanConfig::from_auth_start_params(&params, Some(state_dir));
             let drv = AlipanDriver::new_with_config(cfg.clone());
             match drv.start_qr_login().await {
                 Ok(session) => {
                     let sid = format!("ali_{}", Uuid::now_v7().simple());
-                    let qr_url = session.qr_code_url.clone();
-                    let resp_data = json!({
-                        "session_id": sid,
-                        "sid": session.sid,
-                        "qrcode_url": qr_url,
-                        "expires_at": session.expires_at.to_rfc3339(),
-                    });
-                    ALIPAN_AUTH_SESSIONS.insert(sid.clone(), AlipanAuthEntry { cfg, session });
-                    api_ok(json!({
-                        "session_id": sid,
-                        "qrcode_url": qr_url,
-                        "result": resp_data,
-                        "data": resp_data,
-                    }))
+                    let payload = session.to_auth_start_json(&sid);
+                    ALIPAN_AUTH_SESSIONS.insert(sid, AlipanAuthEntry { cfg, session });
+                    api_ok(payload)
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
@@ -2093,36 +2654,15 @@ async fn poll_auth_flow_impl(
             };
             let drv = GuangyaDriver::new_with_config(entry.cfg);
             match drv.poll_device_auth(&entry.code.device_code).await {
-                Ok(GuangyaDeviceAuthPoll::Pending { message }) => api_ok(json!({
-                    "session_id": sid,
-                    "status": "pending",
-                    "message": message,
-                })),
-                Ok(GuangyaDeviceAuthPoll::Expired { message }) => {
-                    GUANGYA_AUTH_SESSIONS.remove(sid);
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "expired",
-                        "message": message,
-                    }))
-                }
-                Ok(GuangyaDeviceAuthPoll::Completed {
-                    tokens,
-                    account_name,
-                }) => {
-                    GUANGYA_AUTH_SESSIONS.remove(sid);
-                    let res = json!({
-                        "access_token": tokens.access_token,
-                        "refresh_token": tokens.refresh_token,
-                        "device_id": tokens.device_id,
-                        "account_name": account_name,
-                    });
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "completed",
-                        "result": res,
-                        "data": res,
-                    }))
+                Ok(poll) => {
+                    if matches!(
+                        poll,
+                        GuangyaDeviceAuthPoll::Expired { .. }
+                            | GuangyaDeviceAuthPoll::Completed { .. }
+                    ) {
+                        GUANGYA_AUTH_SESSIONS.remove(sid);
+                    }
+                    api_ok(poll.to_auth_status_json(sid))
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
@@ -2133,53 +2673,16 @@ async fn poll_auth_flow_impl(
             };
             let drv = Cloud189Driver::new_with_config(entry.cfg);
             match drv.poll_qr_login(&entry.session).await {
-                Ok(Cloud189QrPoll::Pending { message }) => api_ok(json!({
-                    "session_id": sid,
-                    "status": "pending",
-                    "message": message,
-                })),
-                Ok(Cloud189QrPoll::Scanned { message }) => api_ok(json!({
-                    "session_id": sid,
-                    "status": "scanned",
-                    "message": message,
-                })),
-                Ok(Cloud189QrPoll::Expired { message }) => {
-                    CLOUD189_AUTH_SESSIONS.remove(sid);
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "expired",
-                        "message": message,
-                    }))
-                }
-                Ok(Cloud189QrPoll::Failed {
-                    status_code,
-                    message,
-                }) => {
-                    CLOUD189_AUTH_SESSIONS.remove(sid);
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "failed",
-                        "status_code": status_code,
-                        "message": message,
-                    }))
-                }
-                Ok(Cloud189QrPoll::Completed {
-                    access_token,
-                    refresh_token,
-                    account_name,
-                }) => {
-                    CLOUD189_AUTH_SESSIONS.remove(sid);
-                    let res = json!({
-                        "access_token": access_token,
-                        "refresh_token": refresh_token,
-                        "account_name": account_name,
-                    });
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "completed",
-                        "result": res,
-                        "data": res,
-                    }))
+                Ok(poll) => {
+                    if matches!(
+                        poll,
+                        Cloud189QrPoll::Expired { .. }
+                            | Cloud189QrPoll::Failed { .. }
+                            | Cloud189QrPoll::Completed { .. }
+                    ) {
+                        CLOUD189_AUTH_SESSIONS.remove(sid);
+                    }
+                    api_ok(poll.to_auth_status_json(sid))
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
@@ -2190,49 +2693,16 @@ async fn poll_auth_flow_impl(
             };
             let drv = AlipanDriver::new_with_config(entry.cfg);
             match drv.poll_qr_login(&entry.session).await {
-                Ok(AlipanQrPoll::Pending { message }) => api_ok(json!({
-                    "session_id": sid,
-                    "status": "pending",
-                    "message": message,
-                })),
-                Ok(AlipanQrPoll::Scanned { message }) => api_ok(json!({
-                    "session_id": sid,
-                    "status": "scanned",
-                    "message": message,
-                })),
-                Ok(AlipanQrPoll::Expired { message }) => {
-                    ALIPAN_AUTH_SESSIONS.remove(sid);
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "expired",
-                        "message": message,
-                    }))
-                }
-                Ok(AlipanQrPoll::Failed { message }) => {
-                    ALIPAN_AUTH_SESSIONS.remove(sid);
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "failed",
-                        "message": message,
-                    }))
-                }
-                Ok(AlipanQrPoll::Completed {
-                    access_token,
-                    refresh_token,
-                    account_name,
-                }) => {
-                    ALIPAN_AUTH_SESSIONS.remove(sid);
-                    let res = json!({
-                        "access_token": access_token,
-                        "refresh_token": refresh_token,
-                        "account_name": account_name,
-                    });
-                    api_ok(json!({
-                        "session_id": sid,
-                        "status": "completed",
-                        "result": res,
-                        "data": res,
-                    }))
+                Ok(poll) => {
+                    if matches!(
+                        poll,
+                        AlipanQrPoll::Expired { .. }
+                            | AlipanQrPoll::Failed { .. }
+                            | AlipanQrPoll::Completed { .. }
+                    ) {
+                        ALIPAN_AUTH_SESSIONS.remove(sid);
+                    }
+                    api_ok(poll.to_auth_status_json(sid))
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
@@ -2552,15 +3022,72 @@ async fn dispatch_instance_action(
                     Ok(sp) => api_ok(json!({ "ok": true, "data": sp })),
                     Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
                 },
-                "list_offline_tasks" => {
+                "offline_download" => {
+                    let url = params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if url.is_empty() {
+                        return api_err(StatusCode::BAD_REQUEST, "资源链接不能为空");
+                    }
+                    let parent_id = params
+                        .get("parent_id")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        })
+                        .unwrap_or_default();
+                    let new_name = params
+                        .get("new_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    match drv.offline_download(&url, &parent_id, &new_name).await {
+                        Ok(task_id) => api_ok(json!({
+                            "ok": true,
+                            "message": format!("光鸭离线任务已提交 (TaskID: {task_id})"),
+                            "task_id": task_id,
+                            "data": { "task_id": task_id },
+                        })),
+                        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                    }
+                }
+                "offline_tasks" | "list_offline_tasks" => {
                     let limit = params
                         .get("limit")
                         .or_else(|| params.get("page_size"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(50) as usize;
-                    match drv.list_offline_tasks(None, limit).await {
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                        })
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
+                    let mut task_ids: Vec<String> = Vec::new();
+                    if let Some(tid) = params
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        task_ids.push(tid.to_owned());
+                    }
+                    if let Some(arr) = params.get("task_ids").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                task_ids.push(s.to_owned());
+                            }
+                        }
+                    }
+                    let ids_opt = (!task_ids.is_empty()).then_some(task_ids.as_slice());
+                    match drv.list_offline_tasks(ids_opt, limit).await {
                         Ok((total, tasks)) => api_ok(json!({
                             "ok": true,
+                            "message": format!("共查询到 {} 条光鸭离线任务（总计 {} 条）", tasks.len(), total),
                             "data": { "total": total, "tasks": tasks }
                         })),
                         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -2600,6 +3127,79 @@ async fn dispatch_instance_action(
                     Ok(sp) => api_ok(json!({ "ok": true, "data": sp })),
                     Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
                 },
+                "offline_download" => {
+                    let url = params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if url.is_empty() {
+                        return api_err(StatusCode::BAD_REQUEST, "下载链接不能为空");
+                    }
+                    let dir_id = params
+                        .get("dir_id")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        });
+                    let file_name = params
+                        .get("file_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    match drv
+                        .offline_download(&url, dir_id.as_deref(), file_name.as_deref())
+                        .await
+                    {
+                        Ok(task_id) => api_ok(json!({
+                            "ok": true,
+                            "message": format!("离线下载任务已提交 (TaskID: {task_id})"),
+                            "task_id": task_id.to_string(),
+                            "data": { "task_id": task_id },
+                        })),
+                        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                    }
+                }
+                "offline_status" => {
+                    let task_id = params
+                        .get("task_id")
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                        })
+                        .unwrap_or(0);
+                    if task_id <= 0 {
+                        return api_err(StatusCode::BAD_REQUEST, "请提供有效的数字离线任务 ID");
+                    }
+                    match drv.offline_status(task_id).await {
+                        Ok(st) => {
+                            let status_label = match st.status {
+                                2 => "已完成",
+                                1 => "失败",
+                                3 => "重试中",
+                                _ => "进行中",
+                            };
+                            api_ok(json!({
+                                "ok": true,
+                                "message": format!("任务 {}：{} ({:.1}%)", st.task_id, status_label, st.process),
+                                "task_id": st.task_id.to_string(),
+                                "data": {
+                                    "task_id": st.task_id,
+                                    "status": st.status,
+                                    "status_label": status_label,
+                                    "progress_pct": st.process,
+                                    "process": st.process,
+                                },
+                            }))
+                        }
+                        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                    }
+                }
                 other => api_err(
                     StatusCode::BAD_REQUEST,
                     format!("unsupported 123pan action: {other}"),
@@ -2794,24 +3394,51 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
 // Static-Embedded Packages & UI-Bridge Compatibility Endpoints (Zero 404s)
 // =============================================================================
 
-async fn list_plugin_packages(_auth: AdminAuth) -> Response {
+async fn list_plugin_packages(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<ListPluginsQuery>,
+) -> Response {
+    let filter_cat = q.category.trim().to_ascii_lowercase();
+    let use_filter = !filter_cat.is_empty() && filter_cat != "all";
     let ver = env!("CARGO_PKG_VERSION");
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let host = json!({
+        "os": os,
+        "arch": arch,
+        "platform": format!("{os}/{arch}"),
+        "install_enabled": false,
+        "install_root": state.data_dir().join("plugins").to_string_lossy().into_owned(),
+    });
     let packages: Vec<Value> = builtin_plugin_catalog()
         .into_iter()
-        .map(|p| {
-            json!({
-                "id": p.get("id").cloned().unwrap_or_default(),
-                "name": p.get("name").cloned().unwrap_or_default(),
-                "category": p.get("category").cloned().unwrap_or_default(),
-                "version": ver,
-                "installed": true,
-                "builtin": true,
-                "mode": "embedded_static",
-                "status": "active",
-            })
+        .filter(|p| {
+            !use_filter
+                || p.get("category")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c == filter_cat)
+        })
+        .map(|mut p| {
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("version".into(), json!(ver));
+                obj.insert("running".into(), json!(true));
+                obj.insert("ready".into(), json!(true));
+                obj.insert("installed".into(), json!(true));
+                obj.insert("builtin".into(), json!(true));
+                obj.insert("embedded".into(), json!(true));
+                obj.insert("source".into(), json!("builtin"));
+                obj.insert("removable".into(), json!(false));
+                obj.insert("has_builtin_fallback".into(), json!(false));
+                obj.insert("can_upgrade".into(), json!(false));
+                obj.insert("mode".into(), json!("embedded_static"));
+                obj.insert("status".into(), json!("ready"));
+            }
+            p
         })
         .collect();
     api_ok(json!({
+        "host": host,
         "mode": "embedded_static",
         "supports_external_install": false,
         "packages": packages,

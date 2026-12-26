@@ -14,8 +14,9 @@ pub use manifest::{
 };
 pub use queue::{
     is_completed_upload_status, ConflictMode, DeferredRapidItem, PostUploadEvent, PostUploadHook,
-    RapidUploadProber, UploadFilterRules, UploadJobResult, UploadQueue, UploadRunOptions,
-    UploadTaskFilter, UploadTaskSummary, DEFAULT_RAPID_COOLDOWNS, DEFAULT_TASK_COOLDOWN,
+    RapidUploadProber, UploadFileProgress, UploadFilterRules, UploadJobResult, UploadQueue,
+    UploadRunOptions, UploadTaskFilter, UploadTaskProgress, UploadTaskSummary,
+    DEFAULT_RAPID_COOLDOWNS, DEFAULT_TASK_COOLDOWN,
 };
 pub use runtime::{
     TaskCancelToken, TaskCancelTrigger, TaskHandle, TaskKind, TaskRuntimeRegistry,

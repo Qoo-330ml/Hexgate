@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hexgate_core::{
-    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
-    VfsFile, VfsKind, normalize_cloud_path,
+    BehaviorEvent, DownloadInfo, HexError, PluginInstanceConfig, Result, SpaceInfo, StorageDriver,
+    UploadOutcome, VfsFile, VfsKind, normalize_cloud_path,
 };
 use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
@@ -18,12 +18,16 @@ use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::util::{
-    TtlMap, build_http_client, hash_file_sha1_hex, load_json_state, parse_flexible_datetime,
-    save_json_state, state_key_hash, stream_file_range_body, validate_entry_name,
+    TtlMap, build_http_client, extra_map_json, hash_file_sha1_hex, json_param_bool, json_param_str,
+    load_json_state, parse_flexible_datetime, resolve_plugin_access_token,
+    resolve_plugin_root_path, save_json_state, state_key_hash, stream_file_range_body,
+    unwrap_auth_params, validate_entry_name,
 };
 
 pub const DEFAULT_ALIPAN_BASE_URL: &str = "https://openapi.alipan.com";
 pub const DEFAULT_ALIPAN_ONLINE_API: &str = "https://api.oplist.org/alicloud/renewapi";
+pub const ALIPAN_AUTH_FLOW_ID: &str = "qrcode";
+pub const ALIPAN_AUTH_FLOW_KIND: &str = "qrcode";
 const ALIPAN_ENTRY_CACHE_TTL: Duration = Duration::from_secs(120);
 
 pub type AlipanTokenCallback = Arc<dyn Fn(&AlipanTokenState) + Send + Sync>;
@@ -93,6 +97,99 @@ impl Default for AlipanConfig {
     }
 }
 
+impl AlipanConfig {
+    /// Build an `AlipanConfig` from a `PluginInstanceConfig` with full Go parity:
+    /// reads `extra.access_token` (falling back to `inst.token` / `extra.token`),
+    /// `extra.refresh_token`, `extra.use_online_api`, and self-hosted OAuth credentials.
+    pub fn from_plugin_instance(inst: &PluginInstanceConfig, state_dir: Option<PathBuf>) -> Self {
+        let extra = extra_map_json(inst);
+        let name = if inst.name.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            inst.name.trim().to_owned()
+        };
+        let drive_type = {
+            let dt = json_param_str(&extra, "drive_type");
+            if dt.is_empty() { "resource".to_owned() } else { dt }
+        };
+        let alipan_type = {
+            let at = json_param_str(&extra, "alipan_type");
+            if at.is_empty() { "default".to_owned() } else { at }
+        };
+        let remove_way = {
+            let rw = json_param_str(&extra, "remove_way");
+            if rw.is_empty() { "trash".to_owned() } else { rw }
+        };
+        let api_url_address = {
+            let addr = json_param_str(&extra, "api_url_address");
+            if addr.is_empty() {
+                DEFAULT_ALIPAN_ONLINE_API.to_owned()
+            } else {
+                addr
+            }
+        };
+        let base_url = if !inst.base_url.trim().is_empty() {
+            inst.base_url.trim().to_owned()
+        } else {
+            let from_extra = json_param_str(&extra, "base_url");
+            if from_extra.is_empty() {
+                DEFAULT_ALIPAN_BASE_URL.to_owned()
+            } else {
+                from_extra
+            }
+        };
+        Self {
+            id: inst.id.trim().to_owned(),
+            name,
+            base_url,
+            drive_id: json_param_str(&extra, "drive_id"),
+            drive_type,
+            root_path: resolve_plugin_root_path(inst, &extra),
+            root_folder_id: json_param_str(&extra, "root_folder_id"),
+            access_token: resolve_plugin_access_token(inst, &extra),
+            refresh_token: json_param_str(&extra, "refresh_token"),
+            use_online_api: json_param_bool(&extra, "use_online_api", true),
+            api_url_address,
+            alipan_type,
+            client_id: json_param_str(&extra, "client_id"),
+            client_secret: json_param_str(&extra, "client_secret"),
+            remove_way,
+            rapid_upload: json_param_bool(&extra, "rapid_upload", true),
+            stream_mode: inst.stream_mode.clone(),
+            insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            state_dir,
+            legacy_oauth_token_url: json_param_str(&extra, "oauth_token_url"),
+            ..Default::default()
+        }
+    }
+
+    /// Build an `AlipanConfig` for starting QR login, unwrapping `{ "params": { ... } }`
+    /// (matching Go `vfsplugin.AuthStartRequest`) as well as flat parameter payloads.
+    pub fn from_auth_start_params(raw: &Value, state_dir: Option<PathBuf>) -> Self {
+        let p = unwrap_auth_params(raw);
+        let client_id = json_param_str(p, "client_id");
+        let client_secret = json_param_str(p, "client_secret");
+        let base_url = {
+            let u = json_param_str(p, "base_url");
+            if u.is_empty() {
+                DEFAULT_ALIPAN_BASE_URL.to_owned()
+            } else {
+                u
+            }
+        };
+        let default_online = client_id.is_empty() || client_secret.is_empty();
+        Self {
+            base_url,
+            client_id,
+            client_secret,
+            use_online_api: json_param_bool(p, "use_online_api", default_online),
+            insecure_tls: json_param_bool(p, "insecure_tls", false),
+            state_dir,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlipanQrSession {
     pub sid: String,
@@ -101,6 +198,25 @@ pub struct AlipanQrSession {
     pub client_id: String,
     pub client_secret: String,
     pub expires_at: DateTime<Utc>,
+}
+
+impl AlipanQrSession {
+    pub fn auth_url(&self) -> &str {
+        &self.qr_code_url
+    }
+
+    /// Serialize to Go `vfsplugin.AuthStartResponse`-compatible JSON payload.
+    pub fn to_auth_start_json(&self, session_id: &str) -> Value {
+        json!({
+            "session_id": session_id,
+            "status": "pending",
+            "sid": self.sid,
+            "qrcode_url": self.qr_code_url,
+            "auth_url": self.qr_code_url,
+            "message": "请使用阿里云盘 App 扫描二维码并点击确认授权",
+            "expires_at": self.expires_at.to_rfc3339(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +231,55 @@ pub enum AlipanQrPoll {
         account_name: String,
     },
     Failed { message: String },
+}
+
+impl AlipanQrPoll {
+    /// Serialize to Go `drivers/alipan/main.go:PollAuthFlow`-compatible JSON payload
+    /// (including `token`, `access_token`, `refresh_token`, `use_online_api: false`, `account_name`).
+    pub fn to_auth_status_json(&self, session_id: &str) -> Value {
+        match self {
+            Self::Pending { message } => json!({
+                "session_id": session_id,
+                "status": "pending",
+                "message": message,
+            }),
+            Self::Scanned { message } => json!({
+                "session_id": session_id,
+                "status": "scanned",
+                "message": message,
+            }),
+            Self::Expired { message } => json!({
+                "session_id": session_id,
+                "status": "expired",
+                "message": message,
+            }),
+            Self::Failed { message } => json!({
+                "session_id": session_id,
+                "status": "failed",
+                "message": message,
+            }),
+            Self::Completed {
+                access_token,
+                refresh_token,
+                account_name,
+            } => {
+                let res = json!({
+                    "token": access_token,
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "use_online_api": false,
+                    "account_name": account_name,
+                });
+                json!({
+                    "session_id": session_id,
+                    "status": "completed",
+                    "message": "阿里云盘扫码授权成功",
+                    "result": res,
+                    "data": res,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1891,5 +2056,62 @@ mod tests {
 
         drv.delete_files(&["fid-9".into()]).await.unwrap();
         assert_eq!(*deleted_endpoint.lock().unwrap(), "/adrive/v1.0/openFile/delete");
+
+        // Verify Go-parity auth start & completed JSON payloads (auth_url + token + use_online_api: false)
+        let start_json = sess.to_auth_start_json("ali_s1");
+        assert_eq!(start_json["qrcode_url"], "https://openapi.alipan.com/qr/sid-1");
+        assert_eq!(start_json["auth_url"], "https://openapi.alipan.com/qr/sid-1");
+        let completed_json = AlipanQrPoll::Completed {
+            access_token: "oauth-at".into(),
+            refresh_token: "oauth-rt".into(),
+            account_name: "AliUser".into(),
+        }
+        .to_auth_status_json("ali_s1");
+        assert_eq!(completed_json["result"]["token"], "oauth-at");
+        assert_eq!(completed_json["result"]["access_token"], "oauth-at");
+        assert_eq!(completed_json["result"]["refresh_token"], "oauth-rt");
+        assert_eq!(completed_json["result"]["use_online_api"], false);
+    }
+
+    #[test]
+    fn alipan_config_reads_extra_access_token_and_unwraps_wrapped_auth_params() {
+        let mut inst: PluginInstanceConfig = serde_json::from_value(json!({
+            "id": "ali-1",
+            "type": "alipan",
+            "name": "MyAlipan",
+            "extra": {
+                "access_token": "extra-at-123",
+                "refresh_token": "extra-rt-456",
+                "use_online_api": false,
+                "client_id": "cid-extra",
+                "client_secret": "csec-extra"
+            }
+        }))
+        .unwrap();
+        let cfg = AlipanConfig::from_plugin_instance(&inst, None);
+        assert_eq!(cfg.access_token, "extra-at-123");
+        assert_eq!(cfg.refresh_token, "extra-rt-456");
+        assert!(!cfg.use_online_api);
+        assert_eq!(cfg.client_id, "cid-extra");
+
+        // Falls back to top-level `token` when `extra.access_token` is absent
+        inst.extra.remove("access_token");
+        inst.token = "top-level-at".into();
+        let cfg2 = AlipanConfig::from_plugin_instance(&inst, None);
+        assert_eq!(cfg2.access_token, "top-level-at");
+
+        // Unwraps Go AuthStartRequest `{ "params": { ... } }`
+        let wrapped = json!({
+            "params": {
+                "client_id": "wrapped-cid",
+                "client_secret": "wrapped-csec",
+                "insecure_tls": true
+            }
+        });
+        let qr_cfg = AlipanConfig::from_auth_start_params(&wrapped, None);
+        assert_eq!(qr_cfg.client_id, "wrapped-cid");
+        assert_eq!(qr_cfg.client_secret, "wrapped-csec");
+        assert!(!qr_cfg.use_online_api);
+        assert!(qr_cfg.insecure_tls);
     }
 }

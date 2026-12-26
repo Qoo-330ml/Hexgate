@@ -20,7 +20,9 @@ const MAX_TMDB_CACHE_ENTRIES: usize = 2048;
 const TMDB_SEARCH_TTL: Duration = Duration::from_secs(15 * 60);
 const TMDB_NOT_FOUND_TTL: Duration = Duration::from_secs(2 * 60);
 const TMDB_BY_ID_TTL: Duration = Duration::from_secs(20 * 60);
+const TMDB_EXTERNAL_ID_TTL: Duration = Duration::from_secs(20 * 60);
 const TMDB_SEASON_EPISODES_TTL: Duration = Duration::from_secs(15 * 60);
+const TMDB_SUBSCRIPTION_DETAILS_TTL: Duration = Duration::from_secs(20 * 60);
 const TMDB_METADATA_TTL: Duration = Duration::from_secs(30 * 60);
 const TMDB_EPISODE_META_TTL: Duration = Duration::from_secs(30 * 60);
 const TMDB_PERSON_NAME_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -74,9 +76,84 @@ pub struct TmdbMatch {
     #[serde(default)]
     pub overview: String,
     #[serde(default)]
+    pub release_date: String,
+    #[serde(default)]
+    pub vote_average: f64,
+    #[serde(default)]
     pub imdb_id: String,
     #[serde(default)]
     pub tvdb_id: i64,
+}
+
+/// Go-compatible TMDB search result item for `/api/organizer/tmdb/search` and frontend `ReorganizeDialog`.
+///
+/// Serializes PascalCase keys (`ID`, `Title`, `OriginalTitle`, `Year`, `Type`, `MediaType`,
+/// `ReleaseDate`, `Overview`, `PosterPath`, `VoteAverage`, `Score`) matching Go `organizer.TMDBMatch`
+/// alongside `tmdb_id` for dual compatibility.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TmdbSearchResult {
+    #[serde(rename = "ID")]
+    pub id: i64,
+    #[serde(rename = "Title")]
+    pub title: String,
+    #[serde(rename = "OriginalTitle")]
+    pub original_title: String,
+    #[serde(rename = "Year")]
+    pub year: i32,
+    #[serde(rename = "Type")]
+    pub r#type: String,
+    #[serde(rename = "MediaType")]
+    pub media_type: String,
+    #[serde(rename = "ReleaseDate")]
+    pub release_date: String,
+    #[serde(rename = "Overview")]
+    pub overview: String,
+    #[serde(rename = "PosterPath")]
+    pub poster_path: String,
+    #[serde(rename = "VoteAverage")]
+    pub vote_average: f64,
+    #[serde(rename = "Score")]
+    pub score: f64,
+    pub tmdb_id: i64,
+}
+
+impl From<&TmdbMatch> for TmdbSearchResult {
+    fn from(m: &TmdbMatch) -> Self {
+        let release_date = if !m.release_date.trim().is_empty() {
+            m.release_date.clone()
+        } else if let Some(y) = m.year.filter(|&y| y > 0) {
+            format!("{y:04}")
+        } else {
+            String::new()
+        };
+        Self {
+            id: m.tmdb_id,
+            title: m.title.clone(),
+            original_title: m.original_title.clone(),
+            year: m.year.unwrap_or(0),
+            r#type: m.media_type.clone(),
+            media_type: m.media_type.clone(),
+            release_date,
+            overview: m.overview.clone(),
+            poster_path: m.poster_path.clone(),
+            vote_average: m.vote_average,
+            score: m.score,
+            tmdb_id: m.tmdb_id,
+        }
+    }
+}
+
+impl From<TmdbMatch> for TmdbSearchResult {
+    fn from(m: TmdbMatch) -> Self {
+        Self::from(&m)
+    }
+}
+
+impl TmdbMatch {
+    /// Convert this match into a Go/frontend-compatible [`TmdbSearchResult`] DTO.
+    pub fn to_search_result(&self) -> TmdbSearchResult {
+        TmdbSearchResult::from(self)
+    }
 }
 
 /// Lightweight search result card for discovery & subscription UIs (Go `TMDBDiscoverItem`).
@@ -261,13 +338,18 @@ pub struct TmdbClient {
     api_key: String,
     language: String,
     region: String,
+    proxy_url: String,
     base_urls: Vec<String>,
     fanart_base_url: String,
     active_host: RwLock<String>,
     http: reqwest::Client,
     search_cache: DashMap<String, CacheEntry<Option<TmdbMatch>>>,
+    search_options_cache: DashMap<String, CacheEntry<Vec<TmdbMatch>>>,
+    discover_cache: DashMap<String, CacheEntry<Vec<TmdbDiscoverItem>>>,
     by_id_cache: DashMap<String, CacheEntry<TmdbMatch>>,
+    external_id_cache: DashMap<String, CacheEntry<Option<TmdbMatch>>>,
     season_episodes_cache: DashMap<String, CacheEntry<Vec<TmdbEpisodeInfo>>>,
+    subscription_details_cache: DashMap<String, CacheEntry<TmdbSubscriptionDetails>>,
     metadata_cache: DashMap<String, CacheEntry<TmdbMetadataDetails>>,
     episode_meta_cache: DashMap<String, CacheEntry<TmdbEpisodeMetadata>>,
     person_name_cache: DashMap<i64, CacheEntry<String>>,
@@ -305,12 +387,13 @@ impl TmdbClient {
         } else {
             reg_in.trim().to_owned()
         };
+        let proxy_norm = proxy_url.map(str::trim).unwrap_or("").to_owned();
 
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(10);
-        if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(p) = reqwest::Proxy::all(proxy)
+        if !proxy_norm.is_empty()
+            && let Ok(p) = reqwest::Proxy::all(&proxy_norm)
         {
             builder = builder.proxy(p);
         }
@@ -320,18 +403,64 @@ impl TmdbClient {
             api_key: api_key.into().trim().to_owned(),
             language,
             region,
+            proxy_url: proxy_norm,
             base_urls: TMDB_ENDPOINTS.iter().map(|s| (*s).to_owned()).collect(),
             fanart_base_url: FANART_API_BASE_URL.to_owned(),
             active_host: RwLock::new(String::new()),
             http,
             search_cache: DashMap::new(),
+            search_options_cache: DashMap::new(),
+            discover_cache: DashMap::new(),
             by_id_cache: DashMap::new(),
+            external_id_cache: DashMap::new(),
             season_episodes_cache: DashMap::new(),
+            subscription_details_cache: DashMap::new(),
             metadata_cache: DashMap::new(),
             episode_meta_cache: DashMap::new(),
             person_name_cache: DashMap::new(),
             fanart_cache: DashMap::new(),
         }
+    }
+
+    /// Returns true if this shared client matches the provided runtime configuration,
+    /// allowing `AppState` to keep one cross-request cached `Arc<TmdbClient>` until config changes.
+    pub fn matches_config(
+        &self,
+        api_key: &str,
+        language: &str,
+        region: &str,
+        proxy_url: Option<&str>,
+    ) -> bool {
+        let lang = if language.trim().is_empty() {
+            "zh-CN"
+        } else {
+            language.trim()
+        };
+        let reg = if region.trim().is_empty() {
+            "CN"
+        } else {
+            region.trim()
+        };
+        let proxy = proxy_url.map(str::trim).unwrap_or("");
+        self.api_key == api_key.trim()
+            && self.language == lang
+            && self.region == reg
+            && self.proxy_url == proxy
+    }
+
+    /// Clear all internal TTL caches (e.g. after manual refresh or config change).
+    pub fn clear_caches(&self) {
+        self.search_cache.clear();
+        self.search_options_cache.clear();
+        self.discover_cache.clear();
+        self.by_id_cache.clear();
+        self.external_id_cache.clear();
+        self.season_episodes_cache.clear();
+        self.subscription_details_cache.clear();
+        self.metadata_cache.clear();
+        self.episode_meta_cache.clear();
+        self.person_name_cache.clear();
+        self.fanart_cache.clear();
     }
 
     /// Override base URLs (primarily for deterministic unit testing against a local mock server).
@@ -499,7 +628,7 @@ impl TmdbClient {
         Ok(None)
     }
 
-    /// Return ranked TMDB search candidates for manual selection / UI disambiguation.
+    /// Return ranked TMDB search candidates for manual selection / UI disambiguation (with cross-request TTL cache).
     pub async fn search_options(
         &self,
         media_type: &str,
@@ -514,6 +643,17 @@ impl TmdbClient {
         } else {
             "movie"
         };
+        let cache_key = format!(
+            "{mt}:{}:{}:{}:{}",
+            normalized_tmdb_title(title),
+            year.unwrap_or(0),
+            self.language,
+            self.region
+        );
+        if let Some(cached) = cache_get(&self.search_options_cache, &cache_key) {
+            return Ok(cached);
+        }
+
         let path_and_query = self.build_search_path(mt, title, year);
         let val = self.get_json_with_failover(&path_and_query).await?;
         let results = parse_search_results(&val);
@@ -529,7 +669,112 @@ impl TmdbClient {
             }
             out.push(m);
         }
+        let ttl = if out.is_empty() {
+            TMDB_NOT_FOUND_TTL
+        } else {
+            TMDB_SEARCH_TTL
+        };
+        cache_put(&self.search_options_cache, cache_key, out.clone(), ttl);
         Ok(out)
+    }
+
+    /// Return Go/frontend-compatible search results for `/api/organizer/tmdb/search` & `ReorganizeDialog`.
+    pub async fn search_results(
+        &self,
+        media_type: &str,
+        title: &str,
+        year: Option<i32>,
+    ) -> Result<Vec<TmdbSearchResult>> {
+        let matches = self.search_options(media_type, title, year).await?;
+        Ok(matches.iter().map(TmdbSearchResult::from).collect())
+    }
+
+    /// Lookup a TMDB movie or TV show by an external ID (e.g. `imdb_id`, `tvdb_id`) with TTL cache.
+    pub async fn find_by_external_id(
+        &self,
+        external_id: &str,
+        external_source: &str,
+        preferred_media_type: Option<&str>,
+    ) -> Result<Option<TmdbMatch>> {
+        let ext_id = external_id.trim();
+        let ext_src = external_source.trim();
+        if !self.is_configured() || ext_id.is_empty() || ext_src.is_empty() {
+            return Ok(None);
+        }
+        let pref = preferred_media_type
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let cache_key = format!(
+            "{}:{}:{}:{}",
+            ext_src.to_ascii_lowercase(),
+            ext_id.to_ascii_lowercase(),
+            pref,
+            self.language
+        );
+        if let Some(hit) = cache_get(&self.external_id_cache, &cache_key) {
+            return Ok(hit);
+        }
+
+        let path_and_query = format!(
+            "/find/{}?api_key={}&language={}&external_source={}",
+            urlencoding::encode(ext_id),
+            urlencoding::encode(&self.api_key),
+            urlencoding::encode(&self.language),
+            urlencoding::encode(ext_src),
+        );
+        let val = self.get_json_with_failover(&path_and_query).await?;
+
+        let try_parse = |arr_key: &str, mt: &str| -> Option<TmdbMatch> {
+            let arr = val.get(arr_key)?.as_array()?;
+            let first = arr.first()?;
+            let id = first.get("id").and_then(|v| v.as_i64()).filter(|&i| i > 0)?;
+            let parsed_list = parse_search_results(&serde_json::json!({ "results": [first] }));
+            let mut m = parsed_list
+                .first()
+                .map(|r| search_result_to_match(r, mt))
+                .unwrap_or_else(|| TmdbMatch {
+                    tmdb_id: id,
+                    media_type: mt.to_owned(),
+                    ..Default::default()
+                });
+            if ext_src.eq_ignore_ascii_case("imdb_id") && m.imdb_id.is_empty() {
+                m.imdb_id = ext_id.to_owned();
+            }
+            Some(m)
+        };
+
+        let mut found = match pref.as_str() {
+            "tv" => try_parse("tv_results", "tv").or_else(|| try_parse("movie_results", "movie")),
+            "movie" => {
+                try_parse("movie_results", "movie").or_else(|| try_parse("tv_results", "tv"))
+            }
+            _ => try_parse("movie_results", "movie").or_else(|| try_parse("tv_results", "tv")),
+        };
+
+        if let Some(ref mut m) = found
+            && let Ok(Some(full)) = self.get_by_id(&m.media_type, m.tmdb_id).await
+        {
+            apply_cached_match(m, &full);
+        }
+
+        let ttl = if found.is_some() {
+            TMDB_EXTERNAL_ID_TTL
+        } else {
+            TMDB_NOT_FOUND_TTL
+        };
+        cache_put(&self.external_id_cache, cache_key, found.clone(), ttl);
+        Ok(found)
+    }
+
+    /// Convenience wrapper for IMDb ID -> TMDB lookup with TTL cache.
+    pub async fn find_by_imdb_id(
+        &self,
+        imdb_id: &str,
+        preferred_media_type: Option<&str>,
+    ) -> Result<Option<TmdbMatch>> {
+        self.find_by_external_id(imdb_id, "imdb_id", preferred_media_type)
+            .await
     }
 
     async fn search_one(
@@ -855,6 +1100,15 @@ impl TmdbClient {
             return Ok(Vec::new());
         }
         let kind_norm = kind.trim().to_ascii_lowercase();
+        let cache_key = format!(
+            "{kind_norm}:{}:{}:{}",
+            normalized_tmdb_title(query),
+            year.unwrap_or(0),
+            self.language
+        );
+        if let Some(cached) = cache_get(&self.discover_cache, &cache_key) {
+            return Ok(cached);
+        }
         let endpoint = match kind_norm.as_str() {
             "movie" => "search/movie",
             "tv" => "search/tv",
@@ -914,6 +1168,12 @@ impl TmdbClient {
                 });
             }
         }
+        let ttl = if out.is_empty() {
+            TMDB_NOT_FOUND_TTL
+        } else {
+            TMDB_SEARCH_TTL
+        };
+        cache_put(&self.discover_cache, cache_key, out.clone(), ttl);
         Ok(out)
     }
 
@@ -932,6 +1192,10 @@ impl TmdbClient {
         };
         if tmdb_id <= 0 {
             return Err(HexError::InvalidInput("invalid tmdb id".into()));
+        }
+        let cache_key = format!("{kind}:{tmdb_id}:{}", self.language);
+        if let Some(cached) = cache_get(&self.subscription_details_cache, &cache_key) {
+            return Ok(cached);
         }
         let path_and_query = format!(
             "/{kind}/{tmdb_id}?api_key={}&language={}&append_to_response=external_ids,alternative_titles,translations",
@@ -1063,7 +1327,7 @@ impl TmdbClient {
             }
         }
 
-        Ok(TmdbSubscriptionDetails {
+        let details = TmdbSubscriptionDetails {
             kind: kind.to_owned(),
             tmdb_id: raw.get("id").and_then(|v| v.as_i64()).unwrap_or(tmdb_id),
             imdb_id: raw
@@ -1083,7 +1347,14 @@ impl TmdbClient {
             poster_path: str_field(&raw, "poster_path"),
             backdrop_path: str_field(&raw, "backdrop_path"),
             seasons,
-        })
+        };
+        cache_put(
+            &self.subscription_details_cache,
+            cache_key,
+            details.clone(),
+            TMDB_SUBSCRIPTION_DETAILS_TTL,
+        );
+        Ok(details)
     }
 
     // -------------------------------------------------------------------------
@@ -1417,6 +1688,8 @@ fn search_result_to_match(r: &RawSearchResult, media_type: &str) -> TmdbMatch {
         original_language: r.original_language.clone(),
         origin_country: r.origin_country.clone(),
         overview: r.overview.clone(),
+        release_date: date_str.to_owned(),
+        vote_average: r.vote_average,
         ..Default::default()
     }
 }
@@ -1528,6 +1801,12 @@ fn apply_cached_match(dst: &mut TmdbMatch, cached: &TmdbMatch) {
     if !cached.overview.is_empty() {
         dst.overview = cached.overview.clone();
     }
+    if !cached.release_date.is_empty() {
+        dst.release_date = cached.release_date.clone();
+    }
+    if cached.vote_average > 0.0 {
+        dst.vote_average = cached.vote_average;
+    }
     if !cached.imdb_id.is_empty() {
         dst.imdb_id = cached.imdb_id.clone();
     }
@@ -1560,6 +1839,22 @@ fn fill_tmdb_details(m: &mut TmdbMatch, details: &serde_json::Value) {
     let overview = str_field(details, "overview");
     if !overview.is_empty() {
         m.overview = overview;
+    }
+    let date_key = if m.media_type == "tv" {
+        "first_air_date"
+    } else {
+        "release_date"
+    };
+    let rel_date = str_field(details, date_key);
+    if !rel_date.is_empty() {
+        m.release_date = rel_date;
+    }
+    let vote_avg = details
+        .get("vote_average")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if vote_avg > 0.0 {
+        m.vote_average = vote_avg;
     }
     let genres = extract_genre_ids(details);
     if !genres.is_empty() {
@@ -1907,6 +2202,187 @@ mod tests {
             .unwrap();
         assert_eq!(cached_search.ambiguous_count, 2);
         assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn caches_search_options_discover_subscription_details_external_id_and_exposes_ui_fields() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = hits.clone();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits_req = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    hits_req.fetch_add(1, Ordering::SeqCst);
+
+                    let body = if path.starts_with("/3/search/movie") && path.contains("Inception") {
+                        serde_json::json!({
+                            "results": [{
+                                "id": 27205,
+                                "title": "盗梦空间",
+                                "original_title": "Inception",
+                                "release_date": "2010-07-16",
+                                "overview": "梦境窃贼",
+                                "poster_path": "/poster.jpg",
+                                "vote_average": 8.4,
+                                "popularity": 90.0
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/search/tv") {
+                        serde_json::json!({
+                            "results": [{
+                                "id": 95396,
+                                "name": "人生切割术",
+                                "original_name": "Severance",
+                                "first_air_date": "2022-02-18",
+                                "overview": "记忆切割",
+                                "poster_path": "/sev.jpg",
+                                "vote_average": 8.5,
+                                "popularity": 80.0
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/find/tt1375666") {
+                        serde_json::json!({
+                            "movie_results": [{
+                                "id": 27205,
+                                "title": "盗梦空间",
+                                "original_title": "Inception",
+                                "release_date": "2010-07-16",
+                                "overview": "梦境窃贼",
+                                "poster_path": "/poster.jpg",
+                                "vote_average": 8.4,
+                                "popularity": 90.0
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/movie/27205") {
+                        serde_json::json!({
+                            "id": 27205,
+                            "title": "盗梦空间",
+                            "original_title": "Inception",
+                            "release_date": "2010-07-16",
+                            "overview": "梦境窃贼",
+                            "poster_path": "/poster.jpg",
+                            "vote_average": 8.4,
+                            "runtime": 148,
+                            "original_language": "en",
+                            "external_ids": {"imdb_id": "tt1375666"},
+                            "genres": [{"id": 28, "name": "Action"}]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/tv/95396") {
+                        serde_json::json!({
+                            "id": 95396,
+                            "name": "人生切割术",
+                            "original_name": "Severance",
+                            "first_air_date": "2022-02-18",
+                            "overview": "记忆切割",
+                            "poster_path": "/sev.jpg",
+                            "vote_average": 8.5,
+                            "original_language": "en",
+                            "origin_country": ["US"],
+                            "genres": [{"id": 18, "name": "Drama"}]
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"results":[]}"#.to_owned()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = TmdbClient::with_options("k1", "zh-CN", "CN", None)
+            .with_base_urls(vec![format!("http://{addr}/3")]);
+        assert!(client.matches_config("k1", "zh-CN", "CN", None));
+        assert!(!client.matches_config("k2", "zh-CN", "CN", None));
+
+        // 1. search_results populates search_options_cache & returns Go PascalCase JSON for ReorganizeDialog
+        let ui_res = client
+            .search_results("movie", "Inception", Some(2010))
+            .await
+            .unwrap();
+        assert_eq!(ui_res.len(), 1);
+        let serialized = serde_json::to_value(&ui_res[0]).unwrap();
+        assert_eq!(serialized["ID"], 27205);
+        assert_eq!(serialized["Title"], "盗梦空间");
+        assert_eq!(serialized["OriginalTitle"], "Inception");
+        assert_eq!(serialized["Year"], 2010);
+        assert_eq!(serialized["Type"], "movie");
+        assert_eq!(serialized["MediaType"], "movie");
+        assert_eq!(serialized["ReleaseDate"], "2010-07-16");
+        assert_eq!(serialized["Overview"], "梦境窃贼");
+        assert_eq!(serialized["PosterPath"], "/poster.jpg");
+        assert_eq!(serialized["VoteAverage"], 8.4);
+
+        // Repeat search_results must hit cache (0 extra HTTP calls)
+        let after_first = hits.load(Ordering::SeqCst);
+        let ui_res2 = client
+            .search_results("movie", "Inception", Some(2010))
+            .await
+            .unwrap();
+        assert_eq!(ui_res2.len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), after_first);
+
+        // Distinct media_type ("tv") must NOT collide with cached "movie"
+        let tv_res = client.search_results("tv", "Severance", None).await.unwrap();
+        assert_eq!(tv_res.len(), 1);
+        assert_eq!(tv_res[0].id, 95396);
+        assert!(hits.load(Ordering::SeqCst) > after_first);
+
+        // 2. discover_search, fetch_subscription_details, and find_by_imdb_id all hit TTL caches
+        let disc1 = client.discover_search("movie", "Inception", Some(2010)).await.unwrap();
+        assert_eq!(disc1.len(), 1);
+        let h_disc = hits.load(Ordering::SeqCst);
+        let disc2 = client.discover_search("movie", "Inception", Some(2010)).await.unwrap();
+        assert_eq!(disc2.len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), h_disc);
+
+        let sub1 = client.fetch_subscription_details("movie", 27205).await.unwrap();
+        assert_eq!(sub1.imdb_id, "tt1375666");
+        let h_sub = hits.load(Ordering::SeqCst);
+        let sub2 = client.fetch_subscription_details("movie", 27205).await.unwrap();
+        assert_eq!(sub2.imdb_id, "tt1375666");
+        assert_eq!(hits.load(Ordering::SeqCst), h_sub);
+
+        let ext1 = client
+            .find_by_imdb_id("tt1375666", Some("movie"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ext1.tmdb_id, 27205);
+        let h_ext = hits.load(Ordering::SeqCst);
+        let ext2 = client
+            .find_by_imdb_id("tt1375666", Some("movie"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ext2.tmdb_id, 27205);
+        assert_eq!(hits.load(Ordering::SeqCst), h_ext);
+
+        // Clearing caches forces re-fetch
+        client.clear_caches();
+        let _ = client.discover_search("movie", "Inception", Some(2010)).await.unwrap();
+        assert!(hits.load(Ordering::SeqCst) > h_ext);
 
         handle.abort();
     }

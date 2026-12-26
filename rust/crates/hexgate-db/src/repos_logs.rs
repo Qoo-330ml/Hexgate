@@ -17,6 +17,447 @@ const MAX_LOG_SEARCH_WINDOW_DAYS: i64 = 30;
 const DEFAULT_LOG_EXPORT_LIMIT: i64 = 2000;
 const MAX_LOG_EXPORT_LIMIT: i64 = 5000;
 const CLEANUP_BATCH_SIZE: i64 = 1000;
+const MAX_ANOMALY_NORMALIZED_CHARS: usize = 160;
+
+// =============================================================================
+// Log Anomaly Message Normalization & Stable Fingerprinting (Go Parity)
+// =============================================================================
+
+/// Pure-Rust FIPS 180-4 SHA-256 (avoids touching workspace `Cargo.lock`).
+pub(crate) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((input.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0_u32; 64];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0_u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn is_ascii_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
+}
+
+fn is_ascii_word_boundary_after(bytes: &[u8], end: usize) -> bool {
+    end >= bytes.len() || !bytes[end].is_ascii_alphanumeric()
+}
+
+fn match_url_end(bytes: &[u8], i: usize) -> Option<usize> {
+    let rest = &bytes[i..];
+    let prefix_len = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        return None;
+    };
+    let mut end = i + prefix_len;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',') {
+            break;
+        }
+        end += 1;
+    }
+    if end > i + prefix_len {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn match_iso_timestamp_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_ascii_word_boundary_before(bytes, i) || i + 10 > bytes.len() {
+        return None;
+    }
+    let d = &bytes[i..i + 10];
+    let is_date = d[0].is_ascii_digit()
+        && d[1].is_ascii_digit()
+        && d[2].is_ascii_digit()
+        && d[3].is_ascii_digit()
+        && d[4] == b'-'
+        && d[5].is_ascii_digit()
+        && d[6].is_ascii_digit()
+        && d[7] == b'-'
+        && d[8].is_ascii_digit()
+        && d[9].is_ascii_digit();
+    if !is_date {
+        return None;
+    }
+    let mut end = i + 10;
+    // Reject if immediately followed by digit or hex-hyphen (not a date boundary)
+    if end < bytes.len() && bytes[end].is_ascii_digit() {
+        return None;
+    }
+    // Optional time portion: ('T' | 't' | ' ') HH:MM:SS
+    if end + 9 <= bytes.len()
+        && matches!(bytes[end], b'T' | b't' | b' ')
+        && bytes[end + 1].is_ascii_digit()
+        && bytes[end + 2].is_ascii_digit()
+        && bytes[end + 3] == b':'
+        && bytes[end + 4].is_ascii_digit()
+        && bytes[end + 5].is_ascii_digit()
+        && bytes[end + 6] == b':'
+        && bytes[end + 7].is_ascii_digit()
+        && bytes[end + 8].is_ascii_digit()
+    {
+        end += 9;
+        // Optional fractional seconds (.123456)
+        if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
+            end += 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+        }
+        // Optional timezone suffix: 'Z', '+HH:MM', '+HHMM', ' +HHMM CST', ' UTC', ' GMT'
+        let mut saw_numeric_offset = false;
+        let tz_start = if end < bytes.len() && bytes[end] == b' ' {
+            end + 1
+        } else {
+            end
+        };
+        if tz_start < bytes.len()
+            && matches!(bytes[tz_start], b'Z' | b'z')
+            && is_ascii_word_boundary_after(bytes, tz_start + 1)
+        {
+            end = tz_start + 1;
+        } else if tz_start + 6 <= bytes.len()
+            && matches!(bytes[tz_start], b'+' | b'-')
+            && bytes[tz_start + 1].is_ascii_digit()
+            && bytes[tz_start + 2].is_ascii_digit()
+            && bytes[tz_start + 3] == b':'
+            && bytes[tz_start + 4].is_ascii_digit()
+            && bytes[tz_start + 5].is_ascii_digit()
+        {
+            end = tz_start + 6;
+            saw_numeric_offset = true;
+        } else if tz_start + 5 <= bytes.len()
+            && matches!(bytes[tz_start], b'+' | b'-')
+            && bytes[tz_start + 1].is_ascii_digit()
+            && bytes[tz_start + 2].is_ascii_digit()
+            && bytes[tz_start + 3].is_ascii_digit()
+            && bytes[tz_start + 4].is_ascii_digit()
+        {
+            end = tz_start + 5;
+            saw_numeric_offset = true;
+        }
+        // Optional trailing timezone abbreviation (e.g. " CST", " UTC", " +08")
+        if end + 1 < bytes.len() && bytes[end] == b' ' {
+            let abbr_start = end + 1;
+            let mut abbr_end = abbr_start;
+            while abbr_end < bytes.len()
+                && (bytes[abbr_end].is_ascii_alphanumeric()
+                    || matches!(bytes[abbr_end], b'+' | b'-'))
+            {
+                abbr_end += 1;
+            }
+            let abbr = &bytes[abbr_start..abbr_end];
+            let is_utc_gmt = abbr.eq_ignore_ascii_case(b"UTC") || abbr.eq_ignore_ascii_case(b"GMT");
+            let is_after_offset_tz = saw_numeric_offset
+                && (2..=5).contains(&abbr.len())
+                && abbr
+                    .iter()
+                    .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'+' | b'-'));
+            if is_utc_gmt || is_after_offset_tz {
+                end = abbr_end;
+            }
+        }
+    } else if !is_ascii_word_boundary_after(bytes, end) {
+        return None;
+    }
+    Some(end)
+}
+
+fn match_uuid_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_ascii_word_boundary_before(bytes, i) || i + 36 > bytes.len() {
+        return None;
+    }
+    let u = &bytes[i..i + 36];
+    if u[8] != b'-' || u[13] != b'-' || u[18] != b'-' || u[23] != b'-' {
+        return None;
+    }
+    for (idx, &b) in u.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            continue;
+        }
+        if !b.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    if !is_ascii_word_boundary_after(bytes, i + 36) {
+        return None;
+    }
+    Some(i + 36)
+}
+
+fn match_labeled_pickcode_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_ascii_word_boundary_before(bytes, i) {
+        return None;
+    }
+    let rest = &bytes[i..];
+    let key_len = if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"pick_code") {
+        9
+    } else if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"pickcode") {
+        8
+    } else {
+        return None;
+    };
+    let mut p = i + key_len;
+    while p < bytes.len() && bytes[p] == b' ' {
+        p += 1;
+    }
+    if p >= bytes.len() || !matches!(bytes[p], b'=' | b':') {
+        return None;
+    }
+    p += 1;
+    while p < bytes.len() && bytes[p] == b' ' {
+        p += 1;
+    }
+    let quote = if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
+        let q = bytes[p];
+        p += 1;
+        Some(q)
+    } else {
+        None
+    };
+    let val_start = p;
+    while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'_' | b'-')) {
+        p += 1;
+    }
+    if p == val_start {
+        return None;
+    }
+    if let Some(q) = quote
+        && p < bytes.len()
+        && bytes[p] == q
+    {
+        p += 1;
+    }
+    Some(p)
+}
+
+fn match_pc_prefixed_pickcode_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_ascii_word_boundary_before(bytes, i) || i + 7 > bytes.len() {
+        return None;
+    }
+    if !bytes[i..i + 3].eq_ignore_ascii_case(b"pc_") {
+        return None;
+    }
+    let mut end = i + 3;
+    while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    if end - (i + 3) >= 4 && is_ascii_word_boundary_after(bytes, end) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// Normalize dynamic tokens in error/exception log messages so repeated failures with varying
+/// URLs, timestamps, UUIDs, 115 pickcodes, hex/alphanumeric IDs, or numbers map to the exact
+/// same canonical text for anomaly deduplication & throttling.
+pub fn normalize_log_anomaly_message(message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len().min(MAX_ANOMALY_NORMALIZED_CHARS * 2));
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if b >= 0x80 {
+            if let Some(ch) = trimmed[i..].chars().next() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+                i += ch.len_utf8();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(end) = match_url_end(bytes, i) {
+            out.push_str("<url>");
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_iso_timestamp_end(bytes, i) {
+            out.push_str("<ts>");
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_uuid_end(bytes, i) {
+            out.push_str("<uuid>");
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_labeled_pickcode_end(bytes, i) {
+            out.push_str("pick_code=<pickcode>");
+            i = end;
+            continue;
+        }
+        if let Some(end) = match_pc_prefixed_pickcode_end(bytes, i) {
+            out.push_str("<pickcode>");
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            let tok = &bytes[i..end];
+            let all_digits = tok.iter().all(u8::is_ascii_digit);
+            let all_hex = tok.len() >= 8 && tok.iter().all(u8::is_ascii_hexdigit);
+            let mixed_alnum_id = tok.len() >= 8
+                && tok.iter().any(u8::is_ascii_alphabetic)
+                && tok.iter().any(u8::is_ascii_digit);
+
+            if all_digits {
+                out.push_str("<n>");
+            } else if all_hex || mixed_alnum_id {
+                out.push_str("<id>");
+            } else {
+                let mut k = 0;
+                while k < tok.len() {
+                    if tok[k].is_ascii_digit() {
+                        while k < tok.len() && tok[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        out.push_str("<n>");
+                    } else {
+                        out.push(tok[k].to_ascii_lowercase() as char);
+                        k += 1;
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        out.push(b.to_ascii_lowercase() as char);
+        i += 1;
+    }
+
+    let cleaned = out.trim();
+    if cleaned.chars().count() > MAX_ANOMALY_NORMALIZED_CHARS {
+        cleaned.chars().take(MAX_ANOMALY_NORMALIZED_CHARS).collect()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Build a stable 32-character hex anomaly fingerprint matching Go `BuildLogAnomalyFingerprint`
+/// (SHA-256 first 16 bytes over `"{category}|{action}|{normalized_message}"`).
+pub fn build_log_anomaly_fingerprint(category: &str, action: &str, message: &str) -> String {
+    let norm_cat = category.trim().to_ascii_lowercase();
+    let norm_act = action.trim().to_ascii_lowercase();
+    let norm_msg = if norm_act.is_empty() {
+        normalize_log_anomaly_message(message)
+    } else {
+        String::new()
+    };
+    let payload = format!("{norm_cat}|{norm_act}|{norm_msg}");
+    let digest = sha256_bytes(payload.as_bytes());
+    let mut hex_out = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_out, "{b:02x}");
+    }
+    hex_out
+}
+
+fn normalize_log_anomaly_fingerprint(fingerprint: &str) -> String {
+    let fp = fingerprint.trim();
+    if let Some(rest) = fp.strip_prefix("syslog:") {
+        let mut parts = rest.splitn(3, ':');
+        if let (Some(level), Some(cat), Some(msg)) = (parts.next(), parts.next(), parts.next()) {
+            let norm_lvl = level.trim().to_ascii_lowercase();
+            let norm_cat = cat.trim().to_ascii_lowercase();
+            let norm_msg = normalize_log_anomaly_message(msg);
+            return format!("syslog:{norm_lvl}:{norm_cat}:{norm_msg}");
+        }
+    }
+    fp.to_string()
+}
 
 fn normalize_log_levels_filter(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw else {
@@ -721,7 +1162,8 @@ impl Store {
         sample_title: &str,
         cooldown_secs: i64,
     ) -> Result<AnomalyThrottleDecision> {
-        let fp = fingerprint.trim();
+        let fp_owned = normalize_log_anomaly_fingerprint(fingerprint);
+        let fp = fp_owned.as_str();
         if fp.is_empty() {
             return Ok(AnomalyThrottleDecision {
                 allow: true,
@@ -822,6 +1264,20 @@ impl Store {
         .await
     }
 
+    /// Convenience wrapper that builds a normalized anomaly fingerprint via
+    /// [`build_log_anomaly_fingerprint`] and evaluates persistent cooldown throttling.
+    pub async fn evaluate_log_anomaly_for_message(
+        &self,
+        category: &str,
+        action: &str,
+        message: &str,
+        cooldown_secs: i64,
+    ) -> Result<AnomalyThrottleDecision> {
+        let fp = build_log_anomaly_fingerprint(category, action, message);
+        self.evaluate_log_anomaly_throttle(&fp, category, message, cooldown_secs)
+            .await
+    }
+
     pub async fn list_recent_log_anomaly_throttles(
         &self,
         limit: i64,
@@ -849,11 +1305,11 @@ impl Store {
         let batch_size = batch_size.max(1);
         let stmt = if extra_where.trim().is_empty() {
             format!(
-                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} IS NOT NULL AND {time_col} <> '' AND {time_col} < ? LIMIT ?)"
+                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} IS NOT NULL AND {time_col} <> '' AND datetime({time_col}) IS NOT NULL AND datetime({time_col}) < datetime(?) LIMIT ?)"
             )
         } else {
             format!(
-                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} IS NOT NULL AND {time_col} <> '' AND {time_col} < ? AND ({extra_where}) LIMIT ?)"
+                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} IS NOT NULL AND {time_col} <> '' AND datetime({time_col}) IS NOT NULL AND datetime({time_col}) < datetime(?) AND ({extra_where}) LIMIT ?)"
             )
         };
 
@@ -905,6 +1361,8 @@ impl Store {
                     }
                     Err(err) => {
                         warn!(table = $table, error = %err, "periodic cleanup failed for table");
+                        report.failed_tables += 1;
+                        report.errors.push(format!("{}: {err}", $table));
                     }
                 }
             };
@@ -969,6 +1427,7 @@ impl Store {
 
         if let Err(err) = sqlx::query("PRAGMA optimize").execute(self.pool()).await {
             warn!(error = %err, "PRAGMA optimize failed after cleanup");
+            report.errors.push(format!("pragma_optimize: {err}"));
         }
 
         Ok(report)

@@ -14,13 +14,17 @@ pub mod upgrade;
 
 // Existing public exports (100% backward compatible)
 pub use engine::{
-    compute_expected_units, EmbyLibraryLookup, EpisodeCap, EpisodeEvidence, EpisodeGap,
-    EpisodeHint, EpisodeSchedule, ExpectedUnit, MediaIdentityMeta, NoopEmbyLibraryLookup,
-    ReconcileReport, SubscriptionDispatchReport, SubscriptionEngine, SubscriptionGapMeta,
-    MAX_EPISODE_FLOOR,
+    compute_expected_units, CandidateEvalOptions, CandidateEvalReport, EmbyLibraryLookup,
+    EpisodeCap, EpisodeEvidence, EpisodeGap, EpisodeHint, EpisodeSchedule, ExpectedUnit,
+    MediaIdentityMeta, NoopEmbyLibraryLookup, ReconcileReport, StoreEmbyShadowLookup,
+    SubscriptionDispatchReport, SubscriptionEngine, SubscriptionGapMeta, UnitCandidateDecision,
+    UnitEvalAction, MAX_EPISODE_FLOOR,
 };
 pub use scorer::{score_candidate, CandidateInput, QualityPreference, ScoredCandidate};
-pub use upgrade::{evaluate_upgrade, inspect_resource_links, InspectedLink, UpgradeDecision};
+pub use upgrade::{
+    build_wash_target_info, evaluate_upgrade, inspect_resource_links,
+    resolve_wash_target_remote_file_id, InspectedLink, UpgradeDecision, WashTargetInfo,
+};
 
 // Level-1 identity engine exports
 pub use identity::{
@@ -57,9 +61,10 @@ pub use shares::{
     format_part_list_label, has_active_part_followup_window, has_part_num, load_pinned_shares,
     match_share_files_to_wanted, merge_unique_parts, plan_part_followup_candidates,
     revert_part_followup_state, save_pinned_shares, wanted_unit_keys, CachedShareList,
-    PartFollowupOptions, PartFollowupPlan, PinnedShare, PinnedShareWatcher, ShareCacheManager,
-    ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
-    ShareTransferOutcome, ShareTransferRequest, ShareWatchReport,
+    PartFollowupOptions, PartFollowupPlan, PinnedShare, PinnedShareWatcher,
+    ShareAndPartWatchReport, ShareCacheManager, ShareFileEntry, ShareListFetchStatus,
+    ShareListFetcher, ShareTransferBackend, ShareTransferOutcome, ShareTransferRequest,
+    ShareWatchReport,
 };
 
 // Schedule obligations & movie hibernation exports
@@ -72,10 +77,10 @@ pub use schedules::{
 pub use orchestrator::{
     classify_resource_link, is_third_party_cloud_share, load_wanted_selection_state,
     rank_cloud_first_candidates, route_candidate_delivery, save_wanted_selection_state,
-    DeliveryCapabilities, DeliveryRoute, LandingCheckResult, OfflinePollReport, OfflinePoller,
-    OfflineTaskState, OfflineTaskStatus, OrganizingPollReport, PipelineJobInspection,
-    PostDeliveryOrchestrator, PtDeliveryBackend, PtPollReport, PtStageUploadOutcome,
-    PtStageUploadRequest, PtTorrentFile, PtTorrentStatus, ResourceLinkKind, RoutedCandidate,
-    SeasonPackClaimResult, StuckRecoveryReport, WashCleanupBackend, WashDeletionRequest,
-    DEFAULT_DELIVERY_ORDER,
+    DeliveryCapabilities, DeliveryDispatchRecordInput, DeliveryDispatchRecordResult,
+    DeliveryRoute, LandingCheckResult, OfflinePollReport, OfflinePoller, OfflineTaskState,
+    OfflineTaskStatus, OrganizingPollReport, PipelineJobInspection, PostDeliveryOrchestrator,
+    PtDeliveryBackend, PtPollReport, PtStageUploadOutcome, PtStageUploadRequest, PtTorrentFile,
+    PtTorrentStatus, ResourceLinkKind, RoutedCandidate, SeasonPackClaimResult,
+    StuckRecoveryReport, WashCleanupBackend, WashDeletionRequest, DEFAULT_DELIVERY_ORDER,
 };

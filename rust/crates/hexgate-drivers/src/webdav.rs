@@ -5,16 +5,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use hexgate_core::{
-    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
-    VfsFile, VfsKind, normalize_cloud_path,
+    BehaviorEvent, DownloadInfo, HexError, PluginInstanceConfig, Result, SpaceInfo, StorageDriver,
+    UploadOutcome, VfsFile, VfsKind, normalize_cloud_path,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use crate::dual115::sort_rename_keys_deepest_first;
 use crate::util::{
-    TtlMap, build_http_client, escape_url_path_segments, parse_flexible_datetime,
-    should_strip_auth, stream_file_body, validate_entry_name,
+    TtlMap, build_http_client, escape_url_path_segments, extra_map_json, json_param_bool,
+    parse_flexible_datetime, resolve_plugin_root_path, should_strip_auth, stream_file_body,
+    validate_entry_name,
 };
 
 const WEBDAV_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -52,6 +53,29 @@ impl Default for WebDavConfig {
             token: String::new(),
             stream_mode: "auto".to_owned(),
             insecure_tls: false,
+        }
+    }
+}
+
+impl WebDavConfig {
+    /// Construct a `WebDavConfig` from a `PluginInstanceConfig` (honoring `insecure_tls`
+    /// from either top-level or `extra.insecure_tls`).
+    pub fn from_plugin_instance(inst: &PluginInstanceConfig) -> Self {
+        let extra = extra_map_json(inst);
+        let name = if inst.name.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            inst.name.trim().to_owned()
+        };
+        Self {
+            name,
+            base_url: inst.base_url.trim().to_owned(),
+            root_path: resolve_plugin_root_path(inst, &extra),
+            username: inst.username.clone(),
+            password: inst.password.clone(),
+            token: inst.token.clone(),
+            stream_mode: inst.stream_mode.clone(),
+            insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
         }
     }
 }
@@ -698,7 +722,7 @@ impl StorageDriver for WebDavDriver {
         Ok(out)
     }
 
-    async fn resolve_download(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo> {
+    async fn resolve_download(&self, pick_code: &str, _user_agent: &str) -> Result<DownloadInfo> {
         let target = normalize_cloud_path(pick_code);
         let entry = self.stat_by_path(&target).await?;
         if entry.is_dir {
@@ -706,12 +730,11 @@ impl StorageDriver for WebDavDriver {
                 "webdav target is a directory: {target}"
             )));
         }
+        // Only attach genuine upstream Authorization header when credentials are configured;
+        // do NOT inject bare User-Agent so unauthenticated WebDAV links can 302 directly.
         let mut headers = HashMap::new();
         if let Some(auth) = self.auth_header() {
             headers.insert("Authorization".into(), auth);
-        }
-        if !user_agent.trim().is_empty() {
-            headers.insert("User-Agent".into(), user_agent.trim().to_owned());
         }
         Ok(DownloadInfo {
             url: self.url_for_path_with_slash(&target, false),
@@ -1066,6 +1089,7 @@ mod tests {
         assert_eq!(drv.stream_mode(), "proxy");
 
         // 1. resolve_download validates via PROPFIND Depth: 0, returns real size & Bearer auth
+        //    without injecting bare User-Agent.
         let dl = drv.resolve_download("/video.mkv", "PlayerUA").await.unwrap();
         assert_eq!(dl.file_size, 8192);
         assert_eq!(dl.file_name, "video.mkv");
@@ -1073,6 +1097,8 @@ mod tests {
             dl.headers.get("Authorization").map(String::as_str),
             Some("Bearer secret-bearer")
         );
+        assert!(!dl.headers.contains_key("User-Agent"));
+        assert!(dl.requires_proxy_headers());
 
         // 2. resolve_download fails on directory and 404
         assert!(drv.resolve_download("/folder", "").await.is_err());
@@ -1145,5 +1171,45 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         assert!(!target_saw_auth.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_webdav_returns_empty_headers_for_302_and_honors_insecure_tls() {
+        let server = MockServer::start(|req| match req.method.as_str() {
+            "PROPFIND" => MockResponse::text(
+                207,
+                "application/xml",
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+                    <d:response>
+                        <d:href>/dav/clip.mkv</d:href>
+                        <d:propstat>
+                            <d:prop><d:getcontentlength>4096</d:getcontentlength></d:prop>
+                            <d:status>HTTP/1.1 200 OK</d:status>
+                        </d:propstat>
+                    </d:response>
+                </d:multistatus>"#,
+            ),
+            _ => MockResponse::text(404, "text/plain", "not found"),
+        })
+        .await;
+
+        let inst = PluginInstanceConfig {
+            id: "dav-anon".into(),
+            name: "AnonDAV".into(),
+            base_url: format!("{}/dav", server.base_url),
+            stream_mode: "auto".into(),
+            insecure_tls: true,
+            ..Default::default()
+        };
+        let cfg = WebDavConfig::from_plugin_instance(&inst);
+        assert!(cfg.insecure_tls);
+        let drv = WebDavDriver::new_with_config(cfg);
+        assert!(drv.insecure_tls());
+        assert_eq!(drv.stream_mode(), "redirect");
+
+        let dl = drv.resolve_download("/clip.mkv", "Infuse/8.0").await.unwrap();
+        assert!(dl.headers.is_empty());
+        assert!(!dl.requires_proxy_headers());
+        assert!(!dl.requires_proxy_for_client_ua("Infuse/8.0"));
     }
 }

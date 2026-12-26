@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use hexgate_core::{HexError, Result, normalize_cloud_path};
+use hexgate_core::{HexError, PluginInstanceConfig, Result, normalize_cloud_path};
 use md5::{Digest as _, Md5};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -258,6 +259,70 @@ pub(crate) fn save_json_state<T: Serialize>(path: &Path, val: &T) {
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, &raw).is_ok() {
         let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Unwrap Go `vfsplugin.AuthStartRequest` (`{ "params": { ... } }`) if present,
+/// falling back to the top-level JSON object for flat callers.
+pub(crate) fn unwrap_auth_params(raw: &Value) -> &Value {
+    raw.get("params")
+        .filter(|v| v.is_object())
+        .unwrap_or(raw)
+}
+
+pub(crate) fn json_param_str(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn json_param_bool(v: &Value, key: &str, default: bool) -> bool {
+    match v.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                default
+            } else {
+                trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+            }
+        }
+        _ => default,
+    }
+}
+
+pub(crate) fn extra_map_json(inst: &PluginInstanceConfig) -> Value {
+    serde_json::to_value(&inst.extra).unwrap_or(Value::Null)
+}
+
+/// Resolve an access token from `PluginInstanceConfig` matching Go driver parity:
+/// checks `extra.access_token` first, then top-level `inst.token`, then `extra.token`.
+pub(crate) fn resolve_plugin_access_token(inst: &PluginInstanceConfig, extra: &Value) -> String {
+    let from_extra = json_param_str(extra, "access_token");
+    if !from_extra.is_empty() {
+        return from_extra;
+    }
+    let from_top = inst.token.trim();
+    if !from_top.is_empty() {
+        return from_top.to_owned();
+    }
+    json_param_str(extra, "token")
+}
+
+pub(crate) fn resolve_plugin_root_path(inst: &PluginInstanceConfig, extra: &Value) -> String {
+    let top = inst.root_path.trim();
+    if !top.is_empty() {
+        return top.to_owned();
+    }
+    let from_extra = json_param_str(extra, "root_path");
+    if from_extra.is_empty() {
+        "/".to_owned()
+    } else {
+        from_extra
     }
 }
 

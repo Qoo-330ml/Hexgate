@@ -19,12 +19,16 @@ pub struct EmbyUser {
     pub id: String,
     pub name: String,
     pub is_disabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_image_tag: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EmbyAuthUser {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_image_tag: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -62,6 +66,14 @@ pub struct EmbyRawSession {
     pub position_ticks: i64,
     pub runtime_ticks: i64,
     pub has_now_playing: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub play_method: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub now_playing_item_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub now_playing_series_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub now_playing_primary_image_tag: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -69,6 +81,8 @@ pub struct EmbySeriesItem {
     pub id: String,
     pub name: String,
     pub provider_ids: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_image_tag: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +98,8 @@ pub struct EmbyEpisodeItem {
     pub provider_ids: HashMap<String, String>,
     pub date_created: Option<String>,
     pub date_last_saved: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_image_tag: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,6 +115,8 @@ pub struct EmbyItemDetailMeta {
     pub tmdb_id: i64,
     pub tvdb_id: i64,
     pub run_time_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_image_tag: String,
 }
 
 #[derive(Clone)]
@@ -144,26 +162,108 @@ impl EmbyHttpClient {
         &self.base_url
     }
 
-    fn endpoint(&self, path: &str) -> String {
-        if self.base_url.ends_with("/emby") {
-            format!("{}{}", self.base_url, path)
+    /// Jellyfin & Emby compatible URL join:
+    /// - Joins `base_url` + `path` directly (matching Go `internal/emby/client.go`, working on
+    ///   Jellyfin `/Users`, Jellyfin subpath `/jellyfin/Users`, Emby `/Users`, and Emby `/emby/Users`).
+    /// - Never doubles `/emby/emby` if both `base_url` and `path` contain `/emby`.
+    pub fn endpoint(&self, path: &str) -> String {
+        join_emby_endpoint(&self.base_url, path)
+    }
+
+    fn emby_prefixed_fallback_url(&self, path: &str) -> Option<String> {
+        let base_lower = self.base_url.to_ascii_lowercase();
+        let clean_path = if path.starts_with('/') {
+            path
         } else {
-            format!("{}/emby{}", self.base_url, path)
+            return None;
+        };
+        if base_lower.ends_with("/emby") || clean_path.to_ascii_lowercase().starts_with("/emby/") {
+            return None;
+        }
+        Some(format!("{}/emby{}", self.base_url, clean_path))
+    }
+
+    pub fn primary_image_url(&self, item_id: &str, tag: Option<&str>) -> String {
+        let id = item_id.trim();
+        if id.is_empty() || self.base_url.is_empty() {
+            return String::new();
+        }
+        let mut url = self.endpoint(&format!("/Items/{}/Images/Primary", urlencoding::encode(id)));
+        if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("?tag=");
+            url.push_str(&urlencoding::encode(t));
+        }
+        url
+    }
+
+    pub fn user_primary_image_url(&self, user_id: &str, tag: Option<&str>) -> String {
+        let id = user_id.trim();
+        if id.is_empty() || self.base_url.is_empty() {
+            return String::new();
+        }
+        let mut url = self.endpoint(&format!("/Users/{}/Images/Primary", urlencoding::encode(id)));
+        if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("?tag=");
+            url.push_str(&urlencoding::encode(t));
+        }
+        url
+    }
+
+    fn redact_err(&self, msg: String) -> String {
+        if self.api_key.is_empty() {
+            msg
+        } else {
+            msg.replace(&self.api_key, "[REDACTED]")
+                .replace(&urlencoding::encode(&self.api_key).into_owned(), "[REDACTED]")
         }
     }
 
-    async fn post_json(&self, path: &str, payload: Option<&Value>) -> Result<()> {
-        let mut req = self
-            .http
-            .post(self.endpoint(path))
-            .header("X-Emby-Token", &self.api_key);
-        if let Some(body) = payload {
-            req = req.json(body);
-        }
-        let resp = req
+    async fn send_with_emby_fallback(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        extra_auth: Option<&str>,
+        payload: Option<&Value>,
+        label: &str,
+    ) -> Result<reqwest::Response> {
+        let build = |url: String| {
+            let mut req = self.http.request(method.clone(), url);
+            if !self.api_key.is_empty() {
+                req = req.header("X-Emby-Token", &self.api_key);
+            }
+            if let Some(auth) = extra_auth {
+                req = req.header("X-Emby-Authorization", auth);
+            }
+            if let Some(body) = payload {
+                req = req.json(body);
+            }
+            req
+        };
+
+        let resp = build(self.endpoint(path))
             .send()
             .await
-            .map_err(|e| HexError::Network(format!("emby POST {path} failed: {e}")))?;
+            .map_err(|e| HexError::Network(self.redact_err(format!("{label} failed: {e}"))))?;
+
+        if resp.status().as_u16() == 404
+            && let Some(fallback_url) = self.emby_prefixed_fallback_url(path)
+            && let Ok(fb_resp) = build(fallback_url).send().await
+        {
+            return Ok(fb_resp);
+        }
+        Ok(resp)
+    }
+
+    async fn post_json(&self, path: &str, payload: Option<&Value>) -> Result<()> {
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::POST,
+                path,
+                None,
+                payload,
+                &format!("emby POST {path}"),
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -175,12 +275,14 @@ impl EmbyHttpClient {
 
     pub async fn list_users(&self) -> Result<Vec<EmbyUser>> {
         let resp = self
-            .http
-            .get(self.endpoint("/Users"))
-            .header("X-Emby-Token", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("emby GET /Users failed: {e}")))?;
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                "/Users",
+                None,
+                None,
+                "emby GET /Users",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -212,13 +314,61 @@ impl EmbyHttpClient {
                 .pointer("/Policy/IsDisabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let primary_image_tag = extract_primary_image_tag(&u);
             out.push(EmbyUser {
                 id,
                 name,
                 is_disabled,
+                primary_image_tag,
             });
         }
         Ok(out)
+    }
+
+    pub async fn get_user(&self, user_id: &str) -> Result<EmbyUser> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Err(HexError::InvalidInput("user_id is required".into()));
+        }
+        let path = format!("/Users/{}", urlencoding::encode(uid));
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                &path,
+                None,
+                None,
+                "emby GET /Users/{id}",
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(HexError::Upstream {
+                code: resp.status().as_u16() as i64,
+                message: format!("emby GET user HTTP {}", resp.status()),
+            });
+        }
+        let u: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("emby user decode failed: {e}")))?;
+        Ok(EmbyUser {
+            id: u
+                .get("Id")
+                .and_then(Value::as_str)
+                .unwrap_or(uid)
+                .trim()
+                .to_owned(),
+            name: u
+                .get("Name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            is_disabled: u
+                .pointer("/Policy/IsDisabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            primary_image_tag: extract_primary_image_tag(&u),
+        })
     }
 
     pub async fn authenticate_by_name(
@@ -226,21 +376,16 @@ impl EmbyHttpClient {
         username: &str,
         password: &str,
     ) -> Result<EmbyAuthUser> {
-        let mut req = self
-            .http
-            .post(self.endpoint("/Users/AuthenticateByName"))
-            .header(
-                "X-Emby-Authorization",
-                r#"MediaBrowser Client="Hexgate", Device="Web", DeviceId="hexgate-portal", Version="1.0""#,
+        let body = json!({ "Username": username, "Pw": password });
+        let resp = self
+            .send_with_emby_fallback(
+                reqwest::Method::POST,
+                "/Users/AuthenticateByName",
+                Some(r#"MediaBrowser Client="Hexgate", Device="Web", DeviceId="hexgate-portal", Version="1.0""#),
+                Some(&body),
+                "emby auth",
             )
-            .json(&json!({ "Username": username, "Pw": password }));
-        if !self.api_key.is_empty() {
-            req = req.header("X-Emby-Token", &self.api_key);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("emby auth failed: {e}")))?;
+            .await?;
         if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
             return Err(HexError::Auth("emby authentication rejected".into()));
         }
@@ -266,10 +411,18 @@ impl EmbyHttpClient {
             .unwrap_or(username)
             .trim()
             .to_owned();
+        let primary_image_tag = val
+            .get("User")
+            .map(extract_primary_image_tag)
+            .unwrap_or_default();
         if id.is_empty() {
             return Err(HexError::Auth("emby auth response missing User.Id".into()));
         }
-        Ok(EmbyAuthUser { id, name })
+        Ok(EmbyAuthUser {
+            id,
+            name,
+            primary_image_tag,
+        })
     }
 
     /// Create an Emby user (`POST /Users/New`) and set their password (`POST /Users/{id}/Password`).
@@ -282,19 +435,17 @@ impl EmbyHttpClient {
         if password.is_empty() {
             return Err(HexError::InvalidInput("emby password required".into()));
         }
-        let url = format!(
-            "{}?Name={}",
-            self.endpoint("/Users/New"),
-            urlencoding::encode(username)
-        );
+        let path = format!("/Users/New?Name={}", urlencoding::encode(username));
+        let payload = json!({ "Name": username });
         let resp = self
-            .http
-            .post(&url)
-            .header("X-Emby-Token", &self.api_key)
-            .json(&json!({ "Name": username }))
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("emby create user failed: {e}")))?;
+            .send_with_emby_fallback(
+                reqwest::Method::POST,
+                &path,
+                None,
+                Some(&payload),
+                "emby create user",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -314,6 +465,7 @@ impl EmbyHttpClient {
             .unwrap_or(username)
             .trim()
             .to_owned();
+        let mut primary_image_tag = extract_primary_image_tag(&body);
         if user_id.is_empty()
             && let Ok(users) = self.list_users().await
             && let Some(found) = users
@@ -322,6 +474,7 @@ impl EmbyHttpClient {
         {
             user_id = found.id;
             resolved_name = found.name;
+            primary_image_tag = found.primary_image_tag;
         }
         if user_id.is_empty() {
             return Err(HexError::Other(
@@ -342,6 +495,7 @@ impl EmbyHttpClient {
                 resolved_name
             },
             is_disabled: false,
+            primary_image_tag,
         })
     }
 
@@ -362,13 +516,16 @@ impl EmbyHttpClient {
         if uid.is_empty() {
             return Err(HexError::InvalidInput("user_id is required".into()));
         }
+        let path = format!("/Users/{}", urlencoding::encode(uid));
         let resp = self
-            .http
-            .get(self.endpoint(&format!("/Users/{}", urlencoding::encode(uid))))
-            .header("X-Emby-Token", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("emby GET user failed: {e}")))?;
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                &path,
+                None,
+                None,
+                "emby GET user",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -430,13 +587,16 @@ impl EmbyHttpClient {
         if uid.is_empty() {
             return Ok(());
         }
+        let path = format!("/Users/{}", urlencoding::encode(uid));
         let resp = self
-            .http
-            .delete(self.endpoint(&format!("/Users/{}", urlencoding::encode(uid))))
-            .header("X-Emby-Token", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("emby rollback delete failed: {e}")))?;
+            .send_with_emby_fallback(
+                reqwest::Method::DELETE,
+                &path,
+                None,
+                None,
+                "emby rollback delete",
+            )
+            .await?;
         if resp.status().is_success() || resp.status().as_u16() == 404 {
             return Ok(());
         }
@@ -448,12 +608,14 @@ impl EmbyHttpClient {
 
     pub async fn list_sessions(&self) -> Result<Vec<EmbyRawSession>> {
         let resp = self
-            .http
-            .get(self.endpoint("/Sessions"))
-            .header("X-Emby-Token", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("emby GET /Sessions failed: {e}")))?;
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                "/Sessions",
+                None,
+                None,
+                "emby GET /Sessions",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -487,11 +649,32 @@ impl EmbyHttpClient {
                 .and_then(|item| item.get("IndexNumber"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let display_media = if !series_name.is_empty() {
+            let display_media = if !series_name.is_empty() && (season > 0 || episode > 0) {
                 format!("{series_name} S{season:02}E{episode:02}")
             } else {
                 item_name
             };
+            let play_method = s
+                .pointer("/PlayState/PlayMethod")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let item_type = now_playing
+                .and_then(|item| item.get("Type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let series_id = now_playing
+                .and_then(|item| item.get("SeriesId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let primary_image_tag = now_playing
+                .map(extract_primary_image_tag)
+                .unwrap_or_default();
             out.push(EmbyRawSession {
                 id: s
                     .get("Id")
@@ -556,6 +739,10 @@ impl EmbyHttpClient {
                     .unwrap_or(0)
                     .max(0),
                 has_now_playing: now_playing.is_some(),
+                play_method,
+                now_playing_item_type: item_type,
+                now_playing_series_id: series_id,
+                now_playing_primary_image_tag: primary_image_tag,
             });
         }
         Ok(out)
@@ -651,21 +838,22 @@ impl EmbyHttpClient {
         let mut start_index = 0usize;
         let limit = 500usize;
         loop {
-            let mut url = format!(
-                "{}?Recursive=true&IncludeItemTypes=Series&Fields=ProviderIds&StartIndex={start_index}&Limit={limit}",
-                self.endpoint("/Items")
+            let mut path = format!(
+                "/Items?Recursive=true&IncludeItemTypes=Series&Fields=ProviderIds&StartIndex={start_index}&Limit={limit}"
             );
             if let Some(since) = min_date_last_saved.filter(|s| !s.trim().is_empty()) {
-                url.push_str("&MinDateLastSaved=");
-                url.push_str(&urlencoding::encode(since));
+                path.push_str("&MinDateLastSaved=");
+                path.push_str(&urlencoding::encode(since));
             }
             let resp = self
-                .http
-                .get(&url)
-                .header("X-Emby-Token", &self.api_key)
-                .send()
-                .await
-                .map_err(|e| HexError::Network(format!("emby list series failed: {e}")))?;
+                .send_with_emby_fallback(
+                    reqwest::Method::GET,
+                    &path,
+                    None,
+                    None,
+                    "emby list series",
+                )
+                .await?;
             if !resp.status().is_success() {
                 return Err(HexError::Upstream {
                     code: resp.status().as_u16() as i64,
@@ -701,6 +889,7 @@ impl EmbyHttpClient {
                         .trim()
                         .to_owned(),
                     provider_ids: extract_provider_ids(&it),
+                    primary_image_tag: extract_primary_image_tag(&it),
                 });
             }
             let total = body
@@ -724,25 +913,26 @@ impl EmbyHttpClient {
         let mut start_index = 0usize;
         let limit = 500usize;
         loop {
-            let mut url = format!(
-                "{}?Recursive=true&IncludeItemTypes=Episode&Fields=ProviderIds,Path,DateCreated,DateLastSaved&StartIndex={start_index}&Limit={limit}",
-                self.endpoint("/Items")
+            let mut path = format!(
+                "/Items?Recursive=true&IncludeItemTypes=Episode&Fields=ProviderIds,Path,DateCreated,DateLastSaved&StartIndex={start_index}&Limit={limit}"
             );
             if let Some(since) = min_date_last_saved.filter(|s| !s.trim().is_empty()) {
-                url.push_str("&MinDateLastSaved=");
-                url.push_str(&urlencoding::encode(since));
+                path.push_str("&MinDateLastSaved=");
+                path.push_str(&urlencoding::encode(since));
             }
             if let Some(sid) = series_id.filter(|s| !s.trim().is_empty()) {
-                url.push_str("&ParentId=");
-                url.push_str(&urlencoding::encode(sid));
+                path.push_str("&ParentId=");
+                path.push_str(&urlencoding::encode(sid));
             }
             let resp = self
-                .http
-                .get(&url)
-                .header("X-Emby-Token", &self.api_key)
-                .send()
-                .await
-                .map_err(|e| HexError::Network(format!("emby list episodes failed: {e}")))?;
+                .send_with_emby_fallback(
+                    reqwest::Method::GET,
+                    &path,
+                    None,
+                    None,
+                    "emby list episodes",
+                )
+                .await?;
             if !resp.status().is_success() {
                 return Err(HexError::Upstream {
                     code: resp.status().as_u16() as i64,
@@ -818,6 +1008,7 @@ impl EmbyHttpClient {
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty()),
+                    primary_image_tag: extract_primary_image_tag(&it),
                 });
             }
             let total = body
@@ -847,18 +1038,19 @@ impl EmbyHttpClient {
             if joined.is_empty() {
                 continue;
             }
-            let url = format!(
-                "{}?Ids={}&Fields=ProviderIds",
-                self.endpoint("/Items"),
+            let path = format!(
+                "/Items?Ids={}&Fields=ProviderIds",
                 urlencoding::encode(&joined)
             );
             let resp = self
-                .http
-                .get(&url)
-                .header("X-Emby-Token", &self.api_key)
-                .send()
-                .await
-                .map_err(|e| HexError::Network(format!("emby fetch ProviderIds failed: {e}")))?;
+                .send_with_emby_fallback(
+                    reqwest::Method::GET,
+                    &path,
+                    None,
+                    None,
+                    "emby fetch ProviderIds",
+                )
+                .await?;
             if !resp.status().is_success() {
                 return Err(HexError::Upstream {
                     code: resp.status().as_u16() as i64,
@@ -895,18 +1087,19 @@ impl EmbyHttpClient {
         if id.is_empty() {
             return Ok(None);
         }
-        let url = format!(
-            "{}?Ids={}&Fields=ProviderIds,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
-            self.endpoint("/Items"),
+        let path = format!(
+            "/Items?Ids={}&Fields=ProviderIds,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
             urlencoding::encode(id)
         );
         let resp = self
-            .http
-            .get(&url)
-            .header("X-Emby-Token", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("emby item detail failed: {e}")))?;
+            .send_with_emby_fallback(
+                reqwest::Method::GET,
+                &path,
+                None,
+                None,
+                "emby item detail",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
@@ -972,6 +1165,7 @@ impl EmbyHttpClient {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 / 10_000,
+            primary_image_tag: extract_primary_image_tag(it),
         };
         if meta.item_type.eq_ignore_ascii_case("Episode")
             && !meta.series_id.is_empty()
@@ -995,6 +1189,37 @@ impl EmbyHttpClient {
         }
         Ok(Some(meta))
     }
+}
+
+pub fn join_emby_endpoint(base_url: &str, path: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let mut clean = path.trim();
+    if base.to_ascii_lowercase().ends_with("/emby") {
+        if let Some(rest) = clean
+            .strip_prefix("/emby/")
+            .or_else(|| clean.strip_prefix("/EMBY/"))
+        {
+            return format!("{base}/{rest}");
+        }
+        if clean.eq_ignore_ascii_case("/emby") {
+            return base.to_owned();
+        }
+    }
+    if clean.starts_with('/') {
+        format!("{base}{clean}")
+    } else {
+        clean = clean.trim_start_matches('/');
+        format!("{base}/{clean}")
+    }
+}
+
+pub fn extract_primary_image_tag(val: &Value) -> String {
+    val.get("PrimaryImageTag")
+        .and_then(Value::as_str)
+        .or_else(|| val.pointer("/ImageTags/Primary").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_owned()
 }
 
 pub fn extract_provider_ids(item: &Value) -> HashMap<String, String> {

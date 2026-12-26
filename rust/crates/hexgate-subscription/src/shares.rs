@@ -128,6 +128,14 @@ pub struct ShareWatchReport {
     pub warnings: Vec<String>,
 }
 
+/// Combined result of pinned-share watching + variety multi-part follow-up planning
+/// (designed for `scheduler.rs` and `POST /api/subscriptions/:id/share-watch-now`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareAndPartWatchReport {
+    pub share_report: ShareWatchReport,
+    pub part_followup_plans: Vec<PartFollowupPlan>,
+}
+
 /// Backend trait for listing files inside a cloud share link.
 #[async_trait]
 pub trait ShareListFetcher: Send + Sync {
@@ -707,6 +715,22 @@ impl PinnedShareWatcher {
                             u.fulfilled_at = Some(now_str.clone());
                         }
                         self.store.upsert_wanted_item(&u).await?;
+                        if outcome.pipeline_job_id.is_some() {
+                            let mut sel = crate::orchestrator::load_wanted_selection_state(
+                                &self.store,
+                                u.id,
+                            )
+                            .await?
+                            .unwrap_or_default();
+                            sel.active_attempt_id = Some(attempt_id);
+                            sel.pipeline_job_id = outcome.pipeline_job_id;
+                            crate::orchestrator::save_wanted_selection_state(
+                                &self.store,
+                                u.id,
+                                Some(&sel),
+                            )
+                            .await?;
+                        }
                     }
                     report.transferred_units += claimed_ids.len();
                     let _ = self
@@ -748,6 +772,153 @@ impl PinnedShareWatcher {
             save_pinned_shares(&self.store, subscription_id, &shares).await?;
         }
         Ok(report)
+    }
+
+    /// Sweep all active subscriptions' pinned shares in one batch (callable from `scheduler.rs`).
+    pub async fn watch_all_active_subscriptions(
+        &self,
+        fetcher: &dyn ShareListFetcher,
+        transfer: &dyn ShareTransferBackend,
+        force_check: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ShareWatchReport>> {
+        let subs = self.store.list_subscriptions().await?;
+        let mut reports = Vec::new();
+        for sub in subs.into_iter().filter(|s| s.status == "active") {
+            let rep = self
+                .watch_subscription_pinned_shares(sub.id, fetcher, transfer, force_check, now)
+                .await?;
+            reports.push(rep);
+        }
+        Ok(reports)
+    }
+
+    /// Scan a subscription's fulfilled units with open multi-part follow-up windows (`Part1/2/3/加更`)
+    /// against discovered candidates (or recent DB candidates when `candidates` is empty).
+    pub async fn scan_part_followup_for_subscription(
+        &self,
+        subscription_id: i64,
+        candidates: &[ResourceCandidateRow],
+        opts: &PartFollowupOptions,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<PartFollowupPlan>> {
+        let Some(sub) = self.store.get_subscription(subscription_id).await? else {
+            return Ok(Vec::new());
+        };
+        if sub.status == "paused" {
+            return Ok(Vec::new());
+        }
+        let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
+            return Ok(Vec::new());
+        };
+        if !media.kind.eq_ignore_ascii_case("tv") {
+            return Ok(Vec::new());
+        }
+        let seasons = self.store.list_media_seasons(media.id).await?;
+        let wanted = self.store.list_wanted_items(subscription_id).await?;
+        let mut fulfilled_units = Vec::new();
+        for w in wanted {
+            if !w.in_scope || w.status != "fulfilled" {
+                continue;
+            }
+            if let Some(st) =
+                crate::orchestrator::load_wanted_selection_state(&self.store, w.id).await?
+                && has_active_part_followup_window(&w.status, Some(&st), now)
+            {
+                fulfilled_units.push((w, st));
+            }
+        }
+        if fulfilled_units.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let loaded_cands: Vec<ResourceCandidateRow>;
+        let cand_slice = if candidates.is_empty() {
+            loaded_cands = self
+                .store
+                .list_candidates_for_media(
+                    &hexgate_db::MediaCandidateFilter {
+                        tmdb_id: media.tmdb_id,
+                        imdb_id: media.imdb_id.clone(),
+                        douban_id: media.douban_id.clone(),
+                        titles: vec![media.title.clone(), media.original_title.clone()],
+                        now_iso: Some(now.to_rfc3339()),
+                    },
+                    200,
+                )
+                .await?;
+            &loaded_cands
+        } else {
+            candidates
+        };
+        if cand_slice.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut ident = MediaIdentity::from_media_row(&media, &seasons);
+        let engine = crate::engine::SubscriptionEngine::new(self.store.clone());
+        if let Ok(meta) = engine.load_media_identity_meta(media.id).await {
+            if !meta.original_language.is_empty() {
+                ident.original_language = meta.original_language;
+            }
+            if !meta.origin_countries.is_empty() {
+                ident.origin_countries = meta.origin_countries;
+            }
+            if !meta.genre_ids.is_empty() {
+                ident.genre_ids = meta.genre_ids;
+            }
+            if !meta.aliases.is_empty() {
+                ident.aliases.extend(meta.aliases);
+            }
+            if !meta.identity_twins.is_empty() {
+                ident.identity_twins = meta.identity_twins;
+            }
+        }
+
+        let blacklisted = self
+            .store
+            .list_blacklisted_fingerprints(subscription_id)
+            .await?;
+        let (delivered_fps, _delivered_hashes) = self
+            .store
+            .list_delivered_keys_for_subscription(subscription_id)
+            .await?;
+
+        Ok(plan_part_followup_candidates(
+            &ident,
+            &seasons,
+            &fulfilled_units,
+            cand_slice,
+            &blacklisted,
+            &delivered_fps,
+            opts,
+            now,
+        ))
+    }
+
+    /// Unified entrypoint for `/share-watch-now` and `scheduler.rs`: watches pinned shares AND
+    /// computes pending variety multi-part follow-up plans in a single call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn watch_and_plan_part_followup(
+        &self,
+        subscription_id: i64,
+        fetcher: &dyn ShareListFetcher,
+        transfer: &dyn ShareTransferBackend,
+        candidates: &[ResourceCandidateRow],
+        opts: &PartFollowupOptions,
+        force_check: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ShareAndPartWatchReport> {
+        let share_report = self
+            .watch_subscription_pinned_shares(subscription_id, fetcher, transfer, force_check, now)
+            .await?;
+        let part_followup_plans = self
+            .scan_part_followup_for_subscription(subscription_id, candidates, opts, now)
+            .await?;
+        Ok(ShareAndPartWatchReport {
+            share_report,
+            part_followup_plans,
+        })
     }
 }
 
@@ -1293,5 +1464,173 @@ mod tests {
         assert_eq!(plans.len(), 2);
         assert_eq!(plans[0].missing_part_num, 3);
         assert_eq!(plans[1].missing_part_num, 4);
+    }
+
+    #[tokio::test]
+    async fn watcher_entrypoint_runs_pinned_shares_and_part_followup_together() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 777001,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "大侦探".into(),
+                original_title: "大侦探".into(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: "2024-03-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[9]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // Ep1 already fulfilled Part1 with active follow-up window; Ep2 still wanted
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 9,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2024-03-01".into(),
+                status: "fulfilled".into(),
+                search_attempts: 1,
+                current_file_path: "/tv/大侦探/Season 9/S09E01(上).mkv".into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: true,
+                grabbed_at: None,
+                fulfilled_at: Some(now.to_rfc3339()),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 9,
+                episode_number: 2,
+                in_scope: true,
+                air_date: "2024-03-08".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let e1_id = wanted.iter().find(|w| w.episode_number == 1).unwrap().id;
+        let e2_id = wanted.iter().find(|w| w.episode_number == 2).unwrap().id;
+        let opts = PartFollowupOptions {
+            include_jiageng: true,
+        };
+        let st1 = commit_part_state_on_fulfilled(None, "大侦探.S09E01(上).2160p.mkv", now, &opts)
+            .unwrap();
+        crate::orchestrator::save_wanted_selection_state(&store, e1_id, Some(&st1))
+            .await
+            .unwrap();
+
+        save_pinned_shares(
+            &store,
+            sub_id,
+            &[PinnedShare {
+                url: "https://115cdn.com/s/sw_variety9?password=abcd".into(),
+                receive_code: "abcd".into(),
+                provider: "115".into(),
+                status: "active".into(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        let backend = MockShareBackend {
+            fetch_calls: AtomicUsize::new(0),
+            transfer_calls: AtomicUsize::new(0),
+            status: ShareListFetchStatus::Ok {
+                title: "大侦探 S09".into(),
+                entries: vec![ShareFileEntry {
+                    id: "f2".into(),
+                    name: "大侦探.S09E02.2160p.WEB-DL.mkv".into(),
+                    path: "大侦探.S09E02.2160p.WEB-DL.mkv".into(),
+                    size: 3_000_000_000,
+                    is_dir: false,
+                }],
+            },
+        };
+        let candidates = vec![ResourceCandidateRow {
+            fingerprint: "fp-e1-down".into(),
+            source_kind: "cloud_share".into(),
+            title: "大侦探.S09E01(下).2160p.WEB-DL.mkv".into(),
+            ..Default::default()
+        }];
+
+        let watcher = PinnedShareWatcher::new(store.clone());
+        let combined = watcher
+            .watch_and_plan_part_followup(
+                sub_id,
+                &backend,
+                &backend,
+                &candidates,
+                &opts,
+                true,
+                now + ChronoDuration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(combined.share_report.transferred_units, 1);
+        assert_eq!(combined.part_followup_plans.len(), 1);
+        assert_eq!(combined.part_followup_plans[0].missing_part_num, 3);
+
+        // Verify pinned share transfer persisted `pipeline_job_id` in WantedSelectionState for Ep2!
+        let e2_sel = crate::orchestrator::load_wanted_selection_state(&store, e2_id)
+            .await
+            .unwrap()
+            .expect("pinned share transfer must persist WantedSelectionState");
+        assert_eq!(e2_sel.pipeline_job_id, Some(77));
     }
 }

@@ -32,11 +32,13 @@ use crate::identity::{
     match_candidate_identity, match_candidate_to_pending_units, parse_candidate,
     prepare_media_identity, CandidateIdentityInput, MediaIdentity,
 };
+use crate::ruleset::QualitySnapshot;
 use crate::shares::{
-    commit_part_state_on_fulfilled, extract_115_share_code, revert_part_followup_state,
-    wanted_unit_keys, PartFollowupOptions, ShareCacheManager,
+    commit_part_state_on_fulfilled, extract_115_share_code, merge_unique_parts,
+    revert_part_followup_state, wanted_unit_keys, PartFollowupOptions, ShareCacheManager,
 };
 use crate::smart::WantedSelectionState;
+use crate::upgrade::resolve_wash_target_remote_file_id;
 
 pub const DEFAULT_DELIVERY_ORDER: &[&str] = &[
     "cloud_share",
@@ -658,8 +660,88 @@ pub struct PipelineJobInspection {
 pub struct WashDeletionRequest {
     pub storage_id: String,
     pub old_remote_path: String,
+    #[serde(default)]
+    pub old_remote_file_id: String,
     pub new_remote_path: String,
     pub reason: String,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Unified dispatch recording payload for [`PostDeliveryOrchestrator::record_delivery_dispatch`].
+///
+/// Atomically creates the [`SubscriptionAttemptRow`], updates matched [`SubscriptionWantedItemRow`]s
+/// and [`WantedSelectionState`], and creates a locked [`MediaPipelineJobRow`] for instant cloud
+/// transfers (`cloud_share` / `hexpool_rapid`) so `recover_stuck_deliveries` recognizes active
+/// in-flight deliveries and NEVER triggers the 10-minute `grabbed -> wanted` redownload loop.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeliveryDispatchRecordInput {
+    pub subscription_id: i64,
+    /// Matched `(season_number, episode_number)` pairs (e.g. `[(0, 0)]` for movie).
+    #[serde(default)]
+    pub units: Vec<(i64, i64)>,
+    /// Optional explicit wanted item IDs (merged with `units`).
+    #[serde(default)]
+    pub wanted_ids: Vec<i64>,
+    /// Delivery channel: `"cloud_share"`, `"hexpool_rapid"`, `"cloud_offline"`, `"pt_upload"`
+    /// (also accepts `"115_share"`, `"115_offline"`, `"downloader:<id>"`).
+    pub delivery_channel: String,
+    pub candidate_fingerprint: String,
+    #[serde(default)]
+    pub candidate_id: Option<i64>,
+    #[serde(default)]
+    pub candidate_title: String,
+    #[serde(default)]
+    pub target_storage_id: String,
+    #[serde(default)]
+    pub downloader_id: String,
+    /// Download info_hash (PT/BT) or share code (115 share).
+    #[serde(default)]
+    pub download_hash: String,
+    /// 115 offline task ID (for `cloud_offline`).
+    #[serde(default)]
+    pub offline_task_id: String,
+    /// Cloud inbox/save path.
+    #[serde(default)]
+    pub remote_path: String,
+    /// Local downloader save path (for `pt_upload`).
+    #[serde(default)]
+    pub save_path: String,
+    #[serde(default)]
+    pub snapshot_id: i64,
+    #[serde(default)]
+    pub selected_files: Vec<i64>,
+    #[serde(default)]
+    pub target_quality: Option<QualitySnapshot>,
+    #[serde(default)]
+    pub locked_series_key: String,
+    #[serde(default)]
+    pub is_upgrade: bool,
+    #[serde(default)]
+    pub upgrade_from_storage_id: String,
+    #[serde(default)]
+    pub upgrade_from_file_path: String,
+    #[serde(default)]
+    pub upgrade_from_quality: Option<QualitySnapshot>,
+    #[serde(default)]
+    pub active_part_nums: Vec<i32>,
+    #[serde(default)]
+    pub part_followup_pending: bool,
+    /// Create a locked [`MediaPipelineJobRow`] immediately for instant cloud transfers (`cloud_share` / `hexpool_rapid`).
+    #[serde(default = "default_true_bool")]
+    pub create_pipeline_job_for_cloud: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeliveryDispatchRecordResult {
+    pub attempt_id: i64,
+    pub pipeline_job_id: Option<i64>,
+    pub delivery_method: String,
+    pub attempt_status: String,
+    pub wanted_status: String,
+    pub updated_wanted_ids: Vec<i64>,
 }
 
 #[async_trait]
@@ -862,6 +944,291 @@ impl PostDeliveryOrchestrator {
             updated_at: String::new(),
         };
         self.store.create_media_pipeline_job(&job).await
+    }
+
+    /// Normalize caller delivery channel labels (`115_share`, `115_offline`, `downloader:qb1`, etc.)
+    /// into canonical orchestrator methods (`cloud_share`, `hexpool_rapid`, `cloud_offline`, `pt_upload`).
+    fn normalize_delivery_channel(raw: &str) -> (String, Option<String>) {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(dl_id) = trimmed
+            .strip_prefix("downloader:")
+            .or_else(|| trimmed.strip_prefix("DOWNLOADER:"))
+        {
+            return (
+                "pt_upload".to_owned(),
+                (!dl_id.trim().is_empty()).then(|| dl_id.trim().to_owned()),
+            );
+        }
+        let method = match lower.as_str() {
+            "115_share" | "cloud_share" | "pinned_share" | "share" => "cloud_share",
+            "hexpool" | "hexpool_rapid" => "hexpool_rapid",
+            "115_offline" | "cloud_offline" | "offline" => "cloud_offline",
+            "pt_upload" | "pt" | "torrent" | "downloader" => "pt_upload",
+            _ => {
+                if lower.contains("share") {
+                    "cloud_share"
+                } else if lower.contains("offline") {
+                    "cloud_offline"
+                } else if lower.contains("hexpool") {
+                    "hexpool_rapid"
+                } else {
+                    "pt_upload"
+                }
+            }
+        };
+        (method.to_owned(), None)
+    }
+
+    /// Atomically record a successful delivery dispatch across `subscription_attempts`,
+    /// `subscription_wanted_items`, `WantedSelectionState`, and (for instant cloud transfers)
+    /// `media_pipeline_jobs`.
+    ///
+    /// This closes the post-delivery loop so:
+    /// - `cloud_share` / `hexpool_rapid` immediately queues a locked `MediaPipelineJobRow` and moves wanted items to `"organizing"`,
+    /// - `cloud_offline` creates an `"active"` attempt tracked by `poll_cloud_offline_attempts`,
+    /// - `pt_upload` creates an `"active"` attempt tracked by `poll_pt_attempts`,
+    /// - `recover_stuck_deliveries` sees the active in-flight attempt/pipeline and NEVER resets active grabbed items every 10 minutes!
+    pub async fn record_delivery_dispatch(
+        &self,
+        input: &DeliveryDispatchRecordInput,
+        now: DateTime<Utc>,
+    ) -> Result<DeliveryDispatchRecordResult> {
+        let sub = self
+            .store
+            .get_subscription(input.subscription_id)
+            .await?
+            .ok_or_else(|| {
+                HexError::NotFound(format!("subscription {} not found", input.subscription_id))
+            })?;
+        let media = self
+            .store
+            .get_media_item(sub.media_item_id)
+            .await?
+            .ok_or_else(|| {
+                HexError::NotFound(format!("media_item {} not found", sub.media_item_id))
+            })?;
+
+        let (delivery_method, extracted_dl_id) =
+            Self::normalize_delivery_channel(&input.delivery_channel);
+        let target_storage = if !input.target_storage_id.trim().is_empty() {
+            input.target_storage_id.trim().to_owned()
+        } else if !sub.target_storage_id.trim().is_empty() {
+            sub.target_storage_id.trim().to_owned()
+        } else {
+            "115".to_owned()
+        };
+        let downloader_id = if !input.downloader_id.trim().is_empty() {
+            input.downloader_id.trim().to_owned()
+        } else if let Some(dl) = extracted_dl_id {
+            dl
+        } else {
+            sub.downloader_id.trim().to_owned()
+        };
+
+        let all_wanted = self.store.list_wanted_items(sub.id).await?;
+        let wanted_id_set: HashSet<i64> = input.wanted_ids.iter().copied().collect();
+        let coord_set: HashSet<(i64, i64)> = input.units.iter().copied().collect();
+        let mut matched_units: Vec<SubscriptionWantedItemRow> = all_wanted
+            .into_iter()
+            .filter(|w| {
+                wanted_id_set.contains(&w.id)
+                    || coord_set.contains(&(w.season_number, w.episode_number))
+            })
+            .collect();
+        matched_units.sort_by_key(|w| (w.season_number, w.episode_number, w.id));
+
+        let unit_ids: Vec<i64> = matched_units.iter().map(|w| w.id).collect();
+        let quality_json = input
+            .target_quality
+            .as_ref()
+            .and_then(|q| serde_json::to_string(q).ok())
+            .unwrap_or_else(|| "{}".to_owned());
+        let units_json = serde_json::to_string(&unit_ids).unwrap_or_else(|_| "[]".to_owned());
+        let selected_files_json =
+            serde_json::to_string(&input.selected_files).unwrap_or_else(|_| "[]".to_owned());
+
+        let is_instant_cloud =
+            matches!(delivery_method.as_str(), "cloud_share" | "hexpool_rapid");
+        let tracking_hash = if !input.download_hash.trim().is_empty() {
+            input.download_hash.trim().to_owned()
+        } else {
+            input.offline_task_id.trim().to_owned()
+        };
+        let offline_task_id = if delivery_method == "cloud_offline" {
+            if !input.offline_task_id.trim().is_empty() {
+                input.offline_task_id.trim().to_owned()
+            } else {
+                input.download_hash.trim().to_owned()
+            }
+        } else {
+            input.offline_task_id.trim().to_owned()
+        };
+        let info_hash = if delivery_method == "pt_upload" {
+            input.download_hash.trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+
+        let attempt_id = self
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub.id,
+                candidate_id: input.candidate_id,
+                candidate_fingerprint: input.candidate_fingerprint.trim().to_owned(),
+                units_json,
+                delivery_method: delivery_method.clone(),
+                owned_by_hexgate: true,
+                target_storage_id: target_storage.clone(),
+                downloader_id: downloader_id.clone(),
+                info_hash: info_hash.clone(),
+                offline_task_id: offline_task_id.clone(),
+                save_path: input.save_path.trim().to_owned(),
+                selected_files_json,
+                stage_local_path: String::new(),
+                remote_path: input.remote_path.trim().to_owned(),
+                pipeline_job_id: None,
+                status: "active".into(),
+                quality_json,
+                ..Default::default()
+            })
+            .await?;
+
+        let mut pipeline_job_id: Option<i64> = None;
+        let mut attempt_status = "active".to_owned();
+        if is_instant_cloud && input.create_pipeline_job_for_cloud {
+            let locked_ctx = self.build_locked_media_context(&sub, &media, &matched_units);
+            let overwrite = input.is_upgrade && !input.part_followup_pending;
+            let job_id = self
+                .create_locked_pipeline_job(&sub, attempt_id, &locked_ctx, input.snapshot_id, overwrite)
+                .await?;
+            pipeline_job_id = Some(job_id);
+            attempt_status = "imported".to_owned();
+            if let Some(mut att) = self.store.get_subscription_attempt(attempt_id).await? {
+                att.status = attempt_status.clone();
+                att.pipeline_job_id = Some(job_id);
+                self.store.save_subscription_attempt(&att).await?;
+            }
+        }
+
+        let wanted_status = if pipeline_job_id.is_some() {
+            "organizing".to_owned()
+        } else {
+            "grabbed".to_owned()
+        };
+        let now_iso = now.to_rfc3339();
+        let active_marker = if !tracking_hash.is_empty() {
+            tracking_hash.clone()
+        } else {
+            input.candidate_fingerprint.trim().to_owned()
+        };
+
+        for mut u in matched_units {
+            let prev_sel = load_wanted_selection_state(&self.store, u.id)
+                .await?
+                .unwrap_or_default();
+            let prev_path = u.current_file_path.clone();
+            let prev_storage = u.current_storage_id.clone();
+
+            u.status = wanted_status.clone();
+            u.active_info_hash = active_marker.clone();
+            u.current_storage_id = target_storage.clone();
+            if !input.remote_path.trim().is_empty() && !input.is_upgrade {
+                u.current_file_path = input.remote_path.trim().to_owned();
+            }
+            u.search_attempts += 1;
+            if u.grabbed_at.is_none() {
+                u.grabbed_at = Some(now_iso.clone());
+            }
+            self.store.upsert_wanted_item(&u).await?;
+            if wanted_status == "grabbed" {
+                let _ = self
+                    .store
+                    .mark_wanted_item_grabbed(
+                        sub.id,
+                        u.season_number,
+                        u.episode_number,
+                        &active_marker,
+                    )
+                    .await;
+            }
+
+            let mut next_sel = prev_sel;
+            next_sel.phase.clear();
+            next_sel.anchor_at = None;
+            next_sel.wait_until = None;
+            next_sel.expected_import_at = None;
+            next_sel.prediction = None;
+            next_sel.active_attempt_id = Some(attempt_id);
+            next_sel.pipeline_job_id = pipeline_job_id;
+            if !input.locked_series_key.trim().is_empty() {
+                next_sel.locked_series_key = input.locked_series_key.trim().to_owned();
+            }
+            if input.is_upgrade {
+                next_sel.upgrade_pending = true;
+                next_sel.upgrade_from_storage_id = if !input.upgrade_from_storage_id.trim().is_empty() {
+                    input.upgrade_from_storage_id.trim().to_owned()
+                } else if !prev_storage.trim().is_empty() {
+                    prev_storage
+                } else {
+                    target_storage.clone()
+                };
+                next_sel.upgrade_from_file_path = if !input.upgrade_from_file_path.trim().is_empty() {
+                    input.upgrade_from_file_path.trim().to_owned()
+                } else {
+                    prev_path
+                };
+                if input.upgrade_from_quality.is_some() {
+                    next_sel.upgrade_from_quality = input.upgrade_from_quality.clone();
+                } else if next_sel.upgrade_from_quality.is_none() {
+                    next_sel.upgrade_from_quality = next_sel.current_quality.clone();
+                }
+                next_sel.upgrade_target_quality = input.target_quality.clone();
+            } else if input.target_quality.is_some() && next_sel.current_quality.is_none() {
+                next_sel.current_quality = input.target_quality.clone();
+            }
+            if input.part_followup_pending || !input.active_part_nums.is_empty() {
+                next_sel.part_followup_pending = input.part_followup_pending;
+                next_sel.active_part_nums =
+                    merge_unique_parts(&next_sel.active_part_nums, &input.active_part_nums);
+            }
+            save_wanted_selection_state(&self.store, u.id, Some(&next_sel)).await?;
+        }
+
+        let summary = if let Some(jid) = pipeline_job_id {
+            format!(
+                "已通过 {} 投递 {} 个单元（尝试 #{}，整理流水线 #{}）",
+                delivery_method,
+                unit_ids.len(),
+                attempt_id,
+                jid
+            )
+        } else {
+            format!(
+                "已通过 {} 投递 {} 个单元（尝试 #{}，追踪中）",
+                delivery_method,
+                unit_ids.len(),
+                attempt_id
+            )
+        };
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: sub.id,
+                event_type: "delivery_dispatched".into(),
+                summary,
+                ..Default::default()
+            })
+            .await;
+
+        Ok(DeliveryDispatchRecordResult {
+            attempt_id,
+            pipeline_job_id,
+            delivery_method,
+            attempt_status,
+            wanted_status,
+            updated_wanted_ids: unit_ids,
+        })
     }
 
     /// Expands a season pack torrent via Stage 2C `build_download_episode_plan` and atomically
@@ -2076,9 +2443,19 @@ impl PostDeliveryOrchestrator {
                         } else {
                             w.current_storage_id.clone()
                         };
+                        let resolved_old_fid = resolve_wash_target_remote_file_id(
+                            &self.store,
+                            &storage_id,
+                            &s.upgrade_from_file_path,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                         let del_req = WashDeletionRequest {
                             storage_id: storage_id.clone(),
                             old_remote_path: s.upgrade_from_file_path.clone(),
+                            old_remote_file_id: resolved_old_fid.clone(),
                             new_remote_path: new_path.clone(),
                             reason: format!(
                                 "订阅洗版替换：{} -> {}",
@@ -2090,13 +2467,13 @@ impl PostDeliveryOrchestrator {
                                 pending_del_id = if id > 0 {
                                     id
                                 } else {
-                                    // Also record into Stage 1B pending_deletions table for auditability.
+                                    // Also record into Stage 1B pending_deletions table with resolved remote_file_id.
                                     self.store
                                         .enqueue_pending_deletion(&PendingDeletionRow {
                                             id: 0,
                                             source: "subscription_wash".into(),
                                             driver_name: storage_id,
-                                            remote_file_id: String::new(),
+                                            remote_file_id: resolved_old_fid,
                                             remote_path: del_req.old_remote_path,
                                             local_path: String::new(),
                                             size_bytes: 0,
@@ -2376,14 +2753,63 @@ impl PostDeliveryOrchestrator {
                 .await;
         }
 
-        // 2. Recover orphaned `grabbed` wanted items stuck past threshold.
+        // 2. Recover ONLY truly orphaned `grabbed` wanted items stuck past threshold.
+        //    NEVER reset items owned by an active in-flight attempt (`active`, `trial`,
+        //    `replacement_pending`, `uploading`, `cleanup_pending`, fresh `submitting`)
+        //    or linked to an active non-terminal `MediaPipelineJobRow`!
+        let inflight_statuses = [
+            "submitting",
+            "active",
+            "trial",
+            "replacement_pending",
+            "uploading",
+            "cleanup_pending",
+        ];
+        let active_attempts = self
+            .store
+            .list_attempts_by_statuses(None, &inflight_statuses)
+            .await?;
+        let mut protected_wanted_ids: HashSet<i64> = HashSet::new();
+        let mut active_attempt_ids: HashSet<i64> = HashSet::new();
+        for att in &active_attempts {
+            active_attempt_ids.insert(att.id);
+            if let Ok(uids) = serde_json::from_str::<Vec<i64>>(&att.units_json) {
+                protected_wanted_ids.extend(uids);
+            }
+        }
+
         let grabbed = self.store.list_wanted_by_status("grabbed", 200).await?;
         let mut stale_ids = Vec::new();
         for w in grabbed {
             let updated = parse_compat_timestamp(&w.updated_at).unwrap_or(now);
-            if now - updated >= threshold {
-                stale_ids.push(w.id);
+            if now - updated < threshold {
+                continue;
             }
+            if protected_wanted_ids.contains(&w.id) {
+                continue;
+            }
+            if let Some(sel) = load_wanted_selection_state(&self.store, w.id).await? {
+                if let Some(att_id) = sel.active_attempt_id {
+                    if active_attempt_ids.contains(&att_id) {
+                        continue;
+                    }
+                    if let Ok(Some(att)) = self.store.get_subscription_attempt(att_id).await
+                        && inflight_statuses.contains(&att.status.as_str())
+                    {
+                        continue;
+                    }
+                }
+                if let Some(job_id) = sel.pipeline_job_id
+                    && let Ok(Some(job)) = self.store.get_media_pipeline_job(job_id).await
+                    && !matches!(
+                        job.status.trim().to_ascii_lowercase().as_str(),
+                        "succeeded" | "done" | "failed" | "cancelled" | "completed"
+                    )
+                {
+                    continue;
+                }
+            }
+            stale_ids.push(w.id);
         }
         if !stale_ids.is_empty() {
             self.release_wanted_units_safely(&stale_ids, now).await?;
@@ -3537,5 +3963,260 @@ mod tests {
         let w0_after = store.get_wanted_item(w0.id).await.unwrap().unwrap();
         assert_eq!(w0_after.status, "fulfilled");
         assert_eq!(w0_after.current_file_path, "/movies/Dune.2021.1080p.mkv");
+    }
+
+    #[tokio::test]
+    async fn record_delivery_dispatch_closes_loop_prevents_10min_redownload_and_resolves_wash_fid() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "Severance".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[2]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        for ep in 1..=4 {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "tv".into(),
+                    season_number: 2,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: "2025-01-17".into(),
+                    status: "wanted".into(),
+                    search_attempts: 0,
+                    current_file_path: String::new(),
+                    current_storage_id: String::new(),
+                    active_info_hash: String::new(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // 1. Instant 115 share -> creates attempt + locked MediaPipelineJob + sets Ep1 to `organizing`
+        let r_share = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    units: vec![(2, 1)],
+                    delivery_channel: "115_share".into(),
+                    candidate_fingerprint: "fp-share-e1".into(),
+                    download_hash: "sw3abc123".into(),
+                    remote_path: "/Inbox/Severance.S02E01.2160p.mkv".into(),
+                    create_pipeline_job_for_cloud: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_share.delivery_method, "cloud_share");
+        assert_eq!(r_share.attempt_status, "imported");
+        assert_eq!(r_share.wanted_status, "organizing");
+        let job_id = r_share.pipeline_job_id.expect("cloud share must create pipeline job");
+        let job = store.get_media_pipeline_job(job_id).await.unwrap().unwrap();
+        assert_eq!(job.identity_mode, "locked");
+        assert_eq!(job.tmdb_id, 95396);
+        let sel_e1 = load_wanted_selection_state(&store, r_share.updated_wanted_ids[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel_e1.pipeline_job_id, Some(job_id));
+        assert_eq!(sel_e1.active_attempt_id, Some(r_share.attempt_id));
+
+        // 2. 115 offline -> creates active attempt + sets Ep2 to `grabbed`
+        let r_off = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    units: vec![(2, 2)],
+                    delivery_channel: "115_offline".into(),
+                    candidate_fingerprint: "fp-off-e2".into(),
+                    offline_task_id: "off-hash-e2".into(),
+                    remote_path: "/Inbox".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_off.delivery_method, "cloud_offline");
+        assert_eq!(r_off.attempt_status, "active");
+        assert_eq!(r_off.wanted_status, "grabbed");
+
+        // 3. PT downloader -> creates active attempt + sets Ep3 to `grabbed`
+        let r_pt = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    units: vec![(2, 3)],
+                    delivery_channel: "downloader:qb-1".into(),
+                    candidate_fingerprint: "fp-pt-e3".into(),
+                    download_hash: "deadbeef1234567890deadbeef1234567890abcd".into(),
+                    save_path: "/downloads/tv".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_pt.delivery_method, "pt_upload");
+        assert_eq!(r_pt.attempt_status, "active");
+        assert_eq!(r_pt.wanted_status, "grabbed");
+
+        // 4. Orphaned grabbed item (Ep4) with NO attempt and NO pipeline job
+        store
+            .mark_wanted_item_grabbed(sub_id, 2, 4, "orphan-fp")
+            .await
+            .unwrap();
+
+        // Advance clock by 25 minutes (> 10m stuck threshold):
+        // Ep2 (active cloud_offline) and Ep3 (active pt_upload) MUST STAY `grabbed` (NO redownload loop!),
+        // while truly orphaned Ep4 IS recovered back to `wanted`!
+        let stuck = orch
+            .recover_stuck_deliveries(DEFAULT_STUCK_DELIVERY_MINS, now + ChronoDuration::minutes(25))
+            .await
+            .unwrap();
+        assert_eq!(stuck.orphaned_grabbed_recovered, 1);
+
+        let all_after = store.list_wanted_items(sub_id).await.unwrap();
+        let status_of = |ep: i64| -> String {
+            all_after
+                .iter()
+                .find(|w| w.episode_number == ep)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(status_of(1), "organizing");
+        assert_eq!(status_of(2), "grabbed");
+        assert_eq!(status_of(3), "grabbed");
+        assert_eq!(status_of(4), "wanted");
+
+        // 5. Wash completion resolves real `remote_file_id` from Stage 2A `remote_file_cache`
+        store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                driver_name: "115-main".into(),
+                parent_path: "/TV/Severance/Season 2".into(),
+                path: "/TV/Severance/Season 2/Severance - S02E01 - 1080p.mkv".into(),
+                file_id: "fid-old-s02e01".into(),
+                parent_id: "dir-s2".into(),
+                name: "Severance - S02E01 - 1080p.mkv".into(),
+                is_dir: false,
+                size: 2_000_000_000,
+                pick_code: "pc-old-e1".into(),
+                sha1: "OLDSHA1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let e1_id = r_share.updated_wanted_ids[0];
+        save_wanted_selection_state(
+            &store,
+            e1_id,
+            Some(&WantedSelectionState {
+                phase: "upgrading".into(),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115-main".into(),
+                upgrade_from_file_path: "/TV/Severance/Season 2/Severance - S02E01 - 1080p.mkv"
+                    .into(),
+                upgrade_from_quality: Some(QualitySnapshot {
+                    version: 1,
+                    resolution: "1080p".into(),
+                    source_tier: "web-dl".into(),
+                    ..Default::default()
+                }),
+                upgrade_target_quality: Some(QualitySnapshot {
+                    version: 1,
+                    resolution: "2160p".into(),
+                    source_tier: "web-dl".into(),
+                    ..Default::default()
+                }),
+                pipeline_job_id: Some(job_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut insps = HashMap::new();
+        insps.insert(
+            job_id,
+            PipelineJobInspection {
+                status: "succeeded".into(),
+                used_organizer: true,
+                organized_files: vec![(
+                    2,
+                    1,
+                    "/TV/Severance/Season 2/Severance - S02E01 - 2160p.mkv".into(),
+                )],
+                error_message: String::new(),
+            },
+        );
+        let wash_backend = MockWashBackend {
+            inspections: Mutex::new(insps),
+            fail_enqueue: false,
+            enqueued: Mutex::new(Vec::new()),
+        };
+        let org_rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        assert_eq!(org_rep.fulfilled, 1);
+        assert_eq!(org_rep.wash_deletions_enqueued, 1);
+
+        {
+            let enq = wash_backend.enqueued.lock().unwrap();
+            assert_eq!(enq.len(), 1);
+            assert_eq!(enq[0].old_remote_file_id, "fid-old-s02e01");
+        }
+        let pending_dels = store.list_pending_deletions(10).await.unwrap();
+        assert_eq!(pending_dels.len(), 1);
+        assert_eq!(pending_dels[0].remote_file_id, "fid-old-s02e01");
     }
 }

@@ -1,7 +1,7 @@
 //! 3-coordinate (source -> canonical -> library) download episode plan builder & lookup index
 //! (aligned with Go `episode_plan.go` + `service_plan.go`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -77,11 +77,187 @@ pub struct EpisodePlanBuildResult {
     pub media_title: String,
     pub split_package_detected: bool,
     pub split_package_reasons: Vec<String>,
+    #[serde(default)]
+    pub split_package_reason: String,
     pub selected_count: usize,
     pub total_count: usize,
+    #[serde(default)]
+    pub total_files: usize,
+    #[serde(default)]
+    pub selected_files: usize,
+    #[serde(default)]
+    pub completed_files: usize,
     pub items: Vec<DownloadEpisodePlanRow>,
     #[serde(default)]
     pub item_metas: Vec<EpisodePlanEnrichedMeta>,
+}
+
+/// Flattened item view combining persisted [`DownloadEpisodePlanRow`] with [`EpisodePlanEnrichedMeta`]
+/// matching frontend `EpisodePlanRow` / `EpisodePlanItem` contracts directly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodePlanItemView {
+    #[serde(flatten)]
+    pub row: DownloadEpisodePlanRow,
+    #[serde(flatten)]
+    pub meta: EpisodePlanEnrichedMeta,
+}
+
+/// Per-plan summary matching frontend `EpisodePlanSummary` (`EpisodePlanDrawer.tsx`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EpisodePlanSummary {
+    pub plan_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<i64>,
+    pub tmdb_id: i64,
+    pub media_type: String,
+    pub media_title: String,
+    pub total_files: usize,
+    pub selected_files: usize,
+    pub completed_files: usize,
+    pub total_count: usize,
+    pub selected_count: usize,
+    pub split_package_detected: bool,
+    #[serde(default)]
+    pub split_package_reason: String,
+    pub updated_at: String,
+}
+
+/// Single plan detail payload matching `GET /api/organizer/plans?plan_key=...`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EpisodePlanDetailView {
+    pub plan_key: String,
+    pub items: Vec<EpisodePlanItemView>,
+    pub item_metas: Vec<EpisodePlanEnrichedMeta>,
+    pub total_files: usize,
+    pub selected_files: usize,
+    pub completed_files: usize,
+    pub total_count: usize,
+    pub selected_count: usize,
+    pub split_package_detected: bool,
+    pub split_package_reason: String,
+}
+
+impl EpisodePlanBuildResult {
+    /// Pair every row with its enriched UI/variety metadata (`content_kind`, `episode_part_num`, etc.).
+    pub fn to_enriched_items(&self) -> Vec<EpisodePlanItemView> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(i, row)| EpisodePlanItemView {
+                row: row.clone(),
+                meta: self
+                    .item_metas
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| enrich_episode_plan_meta(row)),
+            })
+            .collect()
+    }
+}
+
+fn is_completed_organize_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "succeeded" | "success" | "done" | "organized"
+    )
+}
+
+/// Enrich a slice of persisted [`DownloadEpisodePlanRow`] rows into flattened frontend items.
+pub fn enrich_episode_plan_rows(rows: &[DownloadEpisodePlanRow]) -> Vec<EpisodePlanItemView> {
+    rows.iter()
+        .map(|row| EpisodePlanItemView {
+            row: row.clone(),
+            meta: enrich_episode_plan_meta(row),
+        })
+        .collect()
+}
+
+/// Group persisted episode plan rows by `plan_key` into frontend `EpisodePlanSummary` records.
+pub fn summarize_episode_plan_rows(rows: &[DownloadEpisodePlanRow]) -> Vec<EpisodePlanSummary> {
+    let mut by_key: BTreeMap<&str, Vec<&DownloadEpisodePlanRow>> = BTreeMap::new();
+    for r in rows {
+        by_key.entry(r.plan_key.as_str()).or_default().push(r);
+    }
+    by_key
+        .into_iter()
+        .map(|(key, group)| {
+            let first = group[0];
+            let total_files = group.len();
+            let selected_files = group.iter().filter(|r| r.selected).count();
+            let completed_files = group
+                .iter()
+                .filter(|r| is_completed_organize_status(&r.organize_status))
+                .count();
+            let split_package_detected = group.iter().any(|r| r.split_package_detected);
+            let split_package_reason = group
+                .iter()
+                .find(|r| r.split_package_detected && !r.split_package_reason.trim().is_empty())
+                .map(|r| r.split_package_reason.clone())
+                .unwrap_or_default();
+            let updated_at = group
+                .iter()
+                .map(|r| r.updated_at.as_str())
+                .max()
+                .unwrap_or("")
+                .to_owned();
+            EpisodePlanSummary {
+                plan_key: key.to_owned(),
+                subscription_id: first.subscription_id,
+                tmdb_id: first.tmdb_id,
+                media_type: first.media_type.clone(),
+                media_title: first.media_title.clone(),
+                total_files,
+                selected_files,
+                completed_files,
+                total_count: total_files,
+                selected_count: selected_files,
+                split_package_detected,
+                split_package_reason,
+                updated_at,
+            }
+        })
+        .collect()
+}
+
+/// Build the full detail view for a single `plan_key` with flattened item metadata and counts.
+pub fn summarize_single_episode_plan(
+    plan_key: &str,
+    rows: &[DownloadEpisodePlanRow],
+) -> EpisodePlanDetailView {
+    let item_metas: Vec<EpisodePlanEnrichedMeta> =
+        rows.iter().map(enrich_episode_plan_meta).collect();
+    let items: Vec<EpisodePlanItemView> = rows
+        .iter()
+        .zip(item_metas.iter())
+        .map(|(row, meta)| EpisodePlanItemView {
+            row: row.clone(),
+            meta: meta.clone(),
+        })
+        .collect();
+    let total_files = rows.len();
+    let selected_files = rows.iter().filter(|r| r.selected).count();
+    let completed_files = rows
+        .iter()
+        .filter(|r| is_completed_organize_status(&r.organize_status))
+        .count();
+    let split_package_detected = rows.iter().any(|r| r.split_package_detected);
+    let split_package_reason = rows
+        .iter()
+        .find(|r| r.split_package_detected && !r.split_package_reason.trim().is_empty())
+        .map(|r| r.split_package_reason.clone())
+        .unwrap_or_default();
+    EpisodePlanDetailView {
+        plan_key: plan_key.to_owned(),
+        items,
+        item_metas,
+        total_files,
+        selected_files,
+        completed_files,
+        total_count: total_files,
+        selected_count: selected_files,
+        split_package_detected,
+        split_package_reason,
+    }
 }
 
 /// Build a 3-coordinate (`source -> canonical -> library`) plan with split-package diagnostics,
@@ -402,6 +578,7 @@ pub fn build_download_episode_plan(input: &EpisodePlanBuildInput) -> Result<Epis
 
     res.split_package_detected = !res.split_package_reasons.is_empty();
     let joined_reason = res.split_package_reasons.join("；");
+    res.split_package_reason = joined_reason.clone();
     for item in &mut res.items {
         if res.split_package_detected {
             item.split_package_detected = true;
@@ -412,7 +589,12 @@ pub fn build_download_episode_plan(input: &EpisodePlanBuildInput) -> Result<Epis
         if item.selected {
             res.selected_count += 1;
         }
+        if is_completed_organize_status(&item.organize_status) {
+            res.completed_files += 1;
+        }
     }
+    res.total_files = res.total_count;
+    res.selected_files = res.selected_count;
 
     res.item_metas = res.items.iter().map(enrich_episode_plan_meta).collect();
     Ok(res)
@@ -588,5 +770,27 @@ mod tests {
         // NCOP & txt skipped
         assert!(!res.items[2].selected);
         assert!(!res.items[3].selected);
+
+        // Verify frontend contract summary fields on EpisodePlanBuildResult & helpers
+        assert_eq!(res.total_files, 4);
+        assert_eq!(res.selected_files, 1);
+        assert_eq!(res.completed_files, 0);
+        assert!(!res.split_package_reason.is_empty());
+        assert_eq!(res.item_metas.len(), 4);
+
+        let mut rows = res.items.clone();
+        rows[1].organize_status = "completed".into();
+        let summaries = summarize_episode_plan_rows(&rows);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].total_files, 4);
+        assert_eq!(summaries[0].selected_files, 1);
+        assert_eq!(summaries[0].completed_files, 1);
+        assert!(!summaries[0].split_package_reason.is_empty());
+
+        let detail = summarize_single_episode_plan("jjk-pack", &rows);
+        assert_eq!(detail.total_files, 4);
+        assert_eq!(detail.completed_files, 1);
+        assert_eq!(detail.items.len(), 4);
+        assert_eq!(detail.items[1].meta.archive_target, "main");
     }
 }

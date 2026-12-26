@@ -21,8 +21,8 @@ use serde_json::Value;
 use crate::crypto::digest;
 use crate::oss::{CALLBACK_203_RETRY_DELAYS, OSS_MULTIPART_THRESHOLD, OssUploader};
 use crate::sdk::{
-    CookieFailureHook, DownFolderItem, MAX_DIR_PAGE_LIMIT, OfflineTaskListResponse, Pan115Client,
-    RecycleBinItem, ShareSendInfo, ShareSendOptions, UploadInitResult, UserInfo,
+    AccountInfo, CookieFailureHook, DownFolderItem, MAX_DIR_PAGE_LIMIT, OfflineTaskListResponse,
+    Pan115Client, RecycleBinItem, ShareSendInfo, ShareSendOptions, UploadInitResult, UserInfo,
 };
 
 const ANDROID_FALLBACK_FAILURE_THRESHOLD: u32 = 3;
@@ -244,6 +244,7 @@ pub struct Driver115 {
     dir_pickcode_cache: Arc<DashMap<String, (String, Instant)>>,
     share_snap_cache: ShareSnapCache,
     user_info_cache: Arc<Mutex<Option<(UserInfo, Instant)>>>,
+    latest_vip_expire_at: Arc<Mutex<Option<i64>>>,
     cookie_check_cache: Arc<Mutex<Option<Instant>>>,
     android_health: Arc<AndroidApiHealth>,
     cache_counters: Arc<DriverCacheCounters>,
@@ -326,6 +327,7 @@ impl Driver115 {
             dir_pickcode_cache: Arc::new(DashMap::new()),
             share_snap_cache: Arc::new(DashMap::new()),
             user_info_cache: Arc::new(Mutex::new(None)),
+            latest_vip_expire_at: Arc::new(Mutex::new(None)),
             cookie_check_cache: Arc::new(Mutex::new(None)),
             android_health: Arc::new(AndroidApiHealth::default()),
             cache_counters: Arc::new(DriverCacheCounters::default()),
@@ -819,6 +821,12 @@ impl Driver115 {
         Ok(all)
     }
 
+    /// Return the last known effective VIP expiry timestamp (`Some(i64::MAX)` for lifetime VIP,
+    /// `Some(ts)` for timed VIP, `Some(0)` for known non-VIP, `None` if not yet queried).
+    pub fn cached_vip_expire_at(&self) -> Option<i64> {
+        *self.latest_vip_expire_at.lock()
+    }
+
     /// Paced & budget-accounted `get_user` with a 5-minute positive cache (for admin routes/dashboard).
     pub async fn get_user_info_cached(&self, force_refresh: bool) -> Result<UserInfo> {
         if !force_refresh {
@@ -831,8 +839,18 @@ impl Driver115 {
         }
         self.pace_and_charge(RequestPriority::Foreground).await?;
         let info = self.handle_upstream_error(self.client.get_user().await)?;
+        *self.latest_vip_expire_at.lock() = info.effective_vip_expire_at();
         *self.user_info_cache.lock() = Some((info.clone(), Instant::now() + ACCOUNT_INFO_CACHE_TTL));
         Ok(info)
+    }
+
+    /// Paced & budget-accounted full account profile (`get_user` + `index_info`, 2 minimal requests)
+    /// returning `level_name`, `expire`, `total_size`, `used_size`, `ssoent`, and `login_devices`.
+    pub async fn get_account_info(&self) -> Result<AccountInfo> {
+        let user = self.get_user_info_cached(true).await?;
+        self.pace_and_charge(RequestPriority::Foreground).await?;
+        let idx = self.handle_upstream_error(self.client.index_info().await)?;
+        Ok(self.client.assemble_account_info(&user, idx))
     }
 
     /// Paced & budget-accounted cookie validity check with a 5-minute positive cache.

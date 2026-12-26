@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hexgate_core::{
-    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
-    VfsFile, VfsKind, normalize_cloud_path,
+    BehaviorEvent, DownloadInfo, HexError, PluginInstanceConfig, Result, SpaceInfo, StorageDriver,
+    UploadOutcome, VfsFile, VfsKind, normalize_cloud_path,
 };
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
@@ -19,14 +19,18 @@ use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::util::{
-    TtlMap, build_http_client, format_http_date, guess_mime_type, hash_file_md5_hex,
-    hash_file_range_md5, load_json_state, random_hex_8, random_hex_16, save_json_state,
-    state_key_hash, stream_file_range_body, unix_to_datetime, validate_entry_name,
+    TtlMap, build_http_client, extra_map_json, format_http_date, guess_mime_type,
+    hash_file_md5_hex, hash_file_range_md5, json_param_bool, json_param_str, load_json_state,
+    random_hex_8, random_hex_16, resolve_plugin_access_token, resolve_plugin_root_path,
+    save_json_state, state_key_hash, stream_file_range_body, unix_to_datetime, unwrap_auth_params,
+    validate_entry_name,
 };
 
 pub const DEFAULT_GUANGYA_API_BASE: &str = "https://api.guangyapan.com";
 pub const DEFAULT_GUANGYA_ACCOUNT_BASE: &str = "https://account.guangyapan.com";
 pub const GUANGYA_CLIENT_ID: &str = "aMe-8VSlkrbQXpUR";
+pub const GUANGYA_AUTH_FLOW_ID: &str = "device_oauth";
+pub const GUANGYA_AUTH_FLOW_KIND: &str = "qrcode";
 const GUANGYA_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 const GUANGYA_REFRESH_MARGIN_SECS: i64 = 300;
 const GUANGYA_OSS_CHUNK_SIZE: u64 = 5 * 1024 * 1024;
@@ -87,6 +91,64 @@ impl Default for GuangyaConfig {
     }
 }
 
+impl GuangyaConfig {
+    /// Build a `GuangyaConfig` from a `PluginInstanceConfig` with full Go parity:
+    /// reads `extra.access_token` first (falling back to `inst.token` / `extra.token`),
+    /// `extra.refresh_token`, and `extra.device_id`.
+    pub fn from_plugin_instance(inst: &PluginInstanceConfig, state_dir: Option<PathBuf>) -> Self {
+        let extra = extra_map_json(inst);
+        let name = if inst.name.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            inst.name.trim().to_owned()
+        };
+        let mut cfg = Self {
+            id: inst.id.trim().to_owned(),
+            name,
+            access_token: resolve_plugin_access_token(inst, &extra),
+            refresh_token: json_param_str(&extra, "refresh_token"),
+            device_id: json_param_str(&extra, "device_id"),
+            root_path: resolve_plugin_root_path(inst, &extra),
+            root_folder_id: json_param_str(&extra, "root_folder_id"),
+            stream_mode: inst.stream_mode.clone(),
+            insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            state_dir,
+            ..Default::default()
+        };
+        if !inst.base_url.trim().is_empty() {
+            cfg.api_base = inst.base_url.trim().to_owned();
+        }
+        let acct = json_param_str(&extra, "account_base");
+        if !acct.is_empty() {
+            cfg.account_base = acct;
+        }
+        cfg
+    }
+
+    /// Build a `GuangyaConfig` for starting `device_oauth` QR login, unwrapping `{ "params": { ... } }`.
+    pub fn from_auth_start_params(raw: &Value, state_dir: Option<PathBuf>) -> Self {
+        let p = unwrap_auth_params(raw);
+        let mut cfg = Self {
+            device_id: json_param_str(p, "device_id"),
+            insecure_tls: json_param_bool(p, "insecure_tls", false),
+            state_dir,
+            ..Default::default()
+        };
+        let api = {
+            let a = json_param_str(p, "api_base");
+            if a.is_empty() { json_param_str(p, "base_url") } else { a }
+        };
+        if !api.is_empty() {
+            cfg.api_base = api;
+        }
+        let acct = json_param_str(p, "account_base");
+        if !acct.is_empty() {
+            cfg.account_base = acct;
+        }
+        cfg
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuangyaDeviceCode {
     pub device_code: String,
@@ -98,6 +160,49 @@ pub struct GuangyaDeviceCode {
     pub device_id: String,
 }
 
+impl GuangyaDeviceCode {
+    /// Effective verification/authorization URL (`verification_uri_complete` preferred over `verification_url`).
+    pub fn auth_url(&self) -> &str {
+        if !self.verification_uri_complete.trim().is_empty() {
+            self.verification_uri_complete.trim()
+        } else {
+            self.verification_url.trim()
+        }
+    }
+
+    /// QR payload URL (same as `auth_url()`, matching Go `drivers/guangyapan/main.go`).
+    pub fn qr_code_url(&self) -> &str {
+        self.auth_url()
+    }
+
+    /// Serialize to Go `vfsplugin.AuthStartResponse`-compatible JSON payload including BOTH
+    /// `qrcode_url` and `auth_url` plus the Go auth flow metadata (`device_oauth` / `qrcode`).
+    pub fn to_auth_start_json(&self, session_id: &str) -> Value {
+        let verify_url = self.auth_url();
+        let message = if !self.user_code.trim().is_empty() {
+            format!("请扫码或打开链接确认登录（授权码: {}）", self.user_code.trim())
+        } else {
+            "请使用光鸭云盘 App 扫码或在浏览器打开授权链接确认登录".to_owned()
+        };
+        json!({
+            "session_id": session_id,
+            "status": "pending",
+            "flow_id": GUANGYA_AUTH_FLOW_ID,
+            "flow_kind": GUANGYA_AUTH_FLOW_KIND,
+            "device_code": self.device_code,
+            "user_code": self.user_code,
+            "verification_url": self.verification_url,
+            "verification_uri_complete": self.verification_uri_complete,
+            "qrcode_url": verify_url,
+            "auth_url": verify_url,
+            "message": message,
+            "expires_in": self.expires_in,
+            "interval": self.interval,
+            "device_id": self.device_id,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum GuangyaDeviceAuthPoll {
@@ -107,6 +212,42 @@ pub enum GuangyaDeviceAuthPoll {
         tokens: GuangyaTokenState,
         account_name: String,
     },
+}
+
+impl GuangyaDeviceAuthPoll {
+    /// Serialize to Go `drivers/guangyapan/main.go:PollAuthFlow`-compatible JSON payload.
+    pub fn to_auth_status_json(&self, session_id: &str) -> Value {
+        match self {
+            Self::Pending { message } => json!({
+                "session_id": session_id,
+                "status": "pending",
+                "message": message,
+            }),
+            Self::Expired { message } => json!({
+                "session_id": session_id,
+                "status": "expired",
+                "message": message,
+            }),
+            Self::Completed {
+                tokens,
+                account_name,
+            } => {
+                let res = json!({
+                    "access_token": tokens.access_token,
+                    "refresh_token": tokens.refresh_token,
+                    "device_id": tokens.device_id,
+                    "account_name": account_name,
+                });
+                json!({
+                    "session_id": session_id,
+                    "status": "completed",
+                    "message": "光鸭云盘授权成功",
+                    "result": res,
+                    "data": res,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -734,6 +875,38 @@ impl GuangyaDriver {
                 .unwrap_or(0);
         }
         Ok(info)
+    }
+
+    /// Submit a cloud collection offline download task (`POST /cloudcollection/v1/create_task`),
+    /// supporting magnet/ed2k/thunder/HTTP URLs with optional `parent_id` and custom `new_name`
+    /// (matching Go `drivers/guangyapan/driver.go` `offline_download` action).
+    pub async fn offline_download(
+        &self,
+        url: &str,
+        parent_id: &str,
+        new_name: &str,
+    ) -> Result<String> {
+        let raw_url = url.trim();
+        if raw_url.is_empty() {
+            return Err(HexError::InvalidInput("offline url is empty".into()));
+        }
+        let pid = self.normalize_dir_id(parent_id).await?;
+        let val = self
+            .api_post(
+                "/cloudcollection/v1/create_task",
+                json!({
+                    "fileIndexes": Value::Null,
+                    "url": raw_url,
+                    "parentId": pid,
+                    "newName": new_name.trim(),
+                }),
+            )
+            .await?;
+        Ok(val
+            .pointer("/data/taskId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned())
     }
 
     /// List cloud collection offline download tasks (`POST /cloudcollection/v1/list_task`).
@@ -1383,27 +1556,7 @@ impl StorageDriver for GuangyaDriver {
     }
 
     async fn add_offline_download(&self, url: &str, target_dir_id: &str) -> Result<String> {
-        let raw_url = url.trim();
-        if raw_url.is_empty() {
-            return Err(HexError::InvalidInput("offline url is empty".into()));
-        }
-        let pid = self.normalize_dir_id(target_dir_id).await?;
-        let val = self
-            .api_post(
-                "/cloudcollection/v1/create_task",
-                json!({
-                    "fileIndexes": Value::Null,
-                    "url": raw_url,
-                    "parentId": pid,
-                    "newName": "",
-                }),
-            )
-            .await?;
-        Ok(val
-            .pointer("/data/taskId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned())
+        self.offline_download(url, target_dir_id, "").await
     }
 
     async fn upload_file(
@@ -2182,8 +2335,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tid, "off-1");
+        let tid2 = drv
+            .offline_download("magnet:?xt=urn:btih:abc", "", "CustomName.mkv")
+            .await
+            .unwrap();
+        assert_eq!(tid2, "off-1");
         let (total, tasks) = drv.list_offline_tasks(None, 20).await.unwrap();
         assert_eq!(total, 1);
         assert_eq!(tasks[0].file_name, "linux.iso");
+
+        // Auth flow constants + auth_url parity
+        assert_eq!(GUANGYA_AUTH_FLOW_ID, "device_oauth");
+        assert_eq!(GUANGYA_AUTH_FLOW_KIND, "qrcode");
+        let start_json = dc.to_auth_start_json("gy_s1");
+        assert_eq!(start_json["flow_id"], "device_oauth");
+        assert_eq!(start_json["flow_kind"], "qrcode");
+        assert_eq!(start_json["qrcode_url"], dc.auth_url());
+        assert_eq!(start_json["auth_url"], dc.auth_url());
+        assert!(!start_json["auth_url"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn guangya_config_reads_extra_access_token_and_unwraps_params() {
+        let inst: PluginInstanceConfig = serde_json::from_value(json!({
+            "id": "gy-1",
+            "type": "guangyapan",
+            "name": "MyGY",
+            "extra": {
+                "access_token": "gy-extra-at",
+                "refresh_token": "gy-extra-rt",
+                "device_id": "did-123456"
+            }
+        }))
+        .unwrap();
+        let cfg = GuangyaConfig::from_plugin_instance(&inst, None);
+        assert_eq!(cfg.access_token, "gy-extra-at");
+        assert_eq!(cfg.refresh_token, "gy-extra-rt");
+        assert_eq!(cfg.device_id, "did-123456");
+
+        let wrapped = json!({
+            "params": {
+                "device_id": "did-wrapped",
+                "account_base": "https://acct.example.com"
+            }
+        });
+        let auth_cfg = GuangyaConfig::from_auth_start_params(&wrapped, None);
+        assert_eq!(auth_cfg.device_id, "did-wrapped");
+        assert_eq!(auth_cfg.account_base, "https://acct.example.com");
     }
 }

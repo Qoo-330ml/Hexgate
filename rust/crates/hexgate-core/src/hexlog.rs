@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -389,6 +389,12 @@ impl HexLogEvent {
         self.payload()
             .and_then(|p| serde_json::to_string(p).ok())
             .unwrap_or_default()
+    }
+
+    /// Serialize the structured `hexgate.log.v1` payload directly into a `serde_json::Value`
+    /// for callers (such as `hexgate-server`'s `emit_system_log`) that accept `Option<Value>`.
+    pub fn metadata_value(&self) -> Option<Value> {
+        self.payload().and_then(|p| serde_json::to_value(p).ok())
     }
 
     pub fn emit(&self, sink: &dyn HexLogSink) {
@@ -779,6 +785,16 @@ pub fn normalize_level_label(level: &str) -> &'static str {
     }
 }
 
+/// Single log row passed to [`format_narrative_export`].
+#[derive(Debug, Clone, Copy)]
+pub struct HexLogExportEntry<'a> {
+    pub timestamp: &'a str,
+    pub level: &'a str,
+    pub category: &'a str,
+    pub message: &'a str,
+    pub metadata_json: &'a str,
+}
+
 /// Render a log entry in Hexgate's narrative + evidence-chain text format.
 pub fn format_narrative_entry(
     ts: DateTime<Local>,
@@ -787,9 +803,81 @@ pub fn format_narrative_entry(
     message: &str,
     metadata_json: &str,
 ) -> String {
+    let time_text = ts.format("%Y-%m-%d %H:%M:%S").to_string();
+    format_narrative_entry_with_time(&time_text, level, category, message, metadata_json)
+}
+
+/// Render a log entry from a stored timestamp string (RFC3339 or `%Y-%m-%d %H:%M:%S`)
+/// in Hexgate's Chinese narrative + evidence-chain export format.
+pub fn format_narrative_entry_str(
+    timestamp: &str,
+    level: &str,
+    category: &str,
+    message: &str,
+    metadata_json: &str,
+) -> String {
+    let time_text = format_export_timestamp(timestamp);
+    format_narrative_entry_with_time(&time_text, level, category, message, metadata_json)
+}
+
+/// Format a batch of log entries into Hexgate's `.log` narrative export document
+/// (entries separated by blank lines with trailing newline, matching Go's `internal/server/logs.go`).
+pub fn format_narrative_export<'a>(
+    entries: impl IntoIterator<Item = HexLogExportEntry<'a>>,
+) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for entry in entries {
+        if count > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format_narrative_entry_str(
+            entry.timestamp,
+            entry.level,
+            entry.category,
+            entry.message,
+            entry.metadata_json,
+        ));
+        count += 1;
+    }
+    if count > 0 {
+        out.push('\n');
+    }
+    out
+}
+
+fn format_export_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string();
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        if let Some(local) = Local.from_local_datetime(&naive).earliest() {
+            return local.format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+        return naive.format("%Y-%m-%d %H:%M:%S").to_string();
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
+        if let Some(local) = Local.from_local_datetime(&naive).earliest() {
+            return local.format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+        return naive.format("%Y-%m-%d %H:%M:%S").to_string();
+    }
+    trimmed.to_owned()
+}
+
+fn format_narrative_entry_with_time(
+    time_text: &str,
+    level: &str,
+    category: &str,
+    message: &str,
+    metadata_json: &str,
+) -> String {
     let lvl = normalize_level_label(level);
     let cat_label = category_label(category);
-    let time_text = ts.format("%Y-%m-%d %H:%M:%S");
 
     let mut out = format!("◈ Hexgate · {time_text} · {cat_label} [{lvl}]\n");
 
@@ -970,5 +1058,31 @@ mod tests {
         assert!(rendered.contains("demo.mkv（1.84 GB）"));
         assert!(rendered.contains("/inbox/demo.mkv ➔ /tv/Show/Season 1/demo.mkv"));
         assert!(!rendered.contains("空值应忽略"));
+
+        let meta_val = ev.metadata_value().unwrap();
+        assert_eq!(meta_val["schema"], HEXLOG_SCHEMA_VERSION);
+        assert_eq!(meta_val["action"], "organizer.move");
+
+        let exported = format_narrative_export([
+            HexLogExportEntry {
+                timestamp: "2026-12-26 10:20:30",
+                level: ev.level(),
+                category: ev.category(),
+                message: ev.message(),
+                metadata_json: &json,
+            },
+            HexLogExportEntry {
+                timestamp: "2026-12-26T10:21:00Z",
+                level: "warn",
+                category: "strm",
+                message: "跳过孤儿清理 | 原因=多任务共用目录",
+                metadata_json: "",
+            },
+        ]);
+        assert!(exported.contains("◈ Hexgate · 2026-12-26 10:20:30 · 整理 [INFO]"));
+        assert!(exported.contains("\n\n◈ Hexgate · "));
+        assert!(exported.contains("STRM [WARN]"));
+        assert!(exported.contains("  · 明细：原因 多任务共用目录"));
+        assert!(exported.ends_with('\n'));
     }
 }

@@ -42,6 +42,8 @@ pub const DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS: i64 = 6 * 3600;
 
 const EMBY_TOKEN_VALID_CACHE_TTL: Duration = Duration::from_secs(60);
 const EMBY_TOKEN_INVALID_CACHE_TTL: Duration = Duration::from_secs(15);
+const EMBY_HOST_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const EMBY_HOST_DNS_ERROR_TTL: Duration = Duration::from_secs(3);
 const MAX_EMBY_TOKEN_CACHE_ENTRIES: usize = 2048;
 const MAX_RATE_LIMITER_BUCKETS: usize = 4096;
 
@@ -537,6 +539,11 @@ pub enum PlaybackAuthRejection {
         user_name: String,
         reason: String,
     },
+    Banned {
+        user_id: String,
+        user_name: String,
+        reason: String,
+    },
 }
 
 fn emby_auth_param_from_header(value: &str, target_key: &str) -> Option<String> {
@@ -1004,6 +1011,57 @@ pub async fn verify_emby_token_for_upstream(
         && now < entry.expires_at
     {
         if entry.valid {
+            // If cached token had no resolved UID yet and caller supplied a safe candidate UID,
+            // verify candidate UID against upstream `/Users/{id}` (never blindly trust claimed UID).
+            if entry.user_id.is_empty()
+                && let Some(cand) = candidate_uid.filter(|u| is_safe_emby_user_id(u))
+            {
+                let endpoint = if base.ends_with("/emby") {
+                    format!("{base}/Users/{}", urlencoding::encode(cand.trim()))
+                } else {
+                    format!("{base}/emby/Users/{}", urlencoding::encode(cand.trim()))
+                };
+                match state
+                    .proxy_http
+                    .get(&endpoint)
+                    .header("X-Emby-Token", token)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status() == StatusCode::OK => {
+                        if let Ok(v) = resp.json::<Value>().await
+                            && let Some(id) = v.get("Id").and_then(Value::as_str).map(str::trim)
+                            && !id.is_empty()
+                        {
+                            let verified = id.to_owned();
+                            drop(entry);
+                            state.emby_token_cache.insert(
+                                cache_key,
+                                EmbyTokenCacheEntry {
+                                    valid: true,
+                                    user_id: verified.clone(),
+                                    expires_at: now + EMBY_TOKEN_VALID_CACHE_TTL,
+                                },
+                            );
+                            return Some(verified);
+                        }
+                    }
+                    Ok(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
+                        drop(entry);
+                        state.emby_token_cache.insert(
+                            cache_key,
+                            EmbyTokenCacheEntry {
+                                valid: false,
+                                user_id: String::new(),
+                                expires_at: now + EMBY_TOKEN_INVALID_CACHE_TTL,
+                            },
+                        );
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
             return Some(entry.user_id.clone());
         }
         return None;
@@ -1184,6 +1242,242 @@ async fn probe_emby_token_upstream(
     (false, String::new(), false)
 }
 
+fn is_private_non_loopback_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_unspecified() || v4.is_multicast() || v4.is_link_local() {
+                return false;
+            }
+            let octets = v4.octets();
+            // RFC1918 (10/8, 172.16/12, 192.168/16) or CGNAT (100.64/10)
+            v4.is_private() || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            // Unique Local Address fc00::/7
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_docker_bridge_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            (a == 172 && (16..=31).contains(&b))
+                || a == 10
+                || (a == 192 && b == 168)
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn is_running_in_container() -> bool {
+    std::path::Path::new("/.dockerenv").exists()
+        || std::path::Path::new("/run/.containerenv").exists()
+}
+
+fn parse_proc_net_route_default_gateways(raw: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 || fields[1] != "00000000" {
+            continue;
+        }
+        let Ok(flags) = u64::from_str_radix(fields[3], 16) else {
+            continue;
+        };
+        if (flags & 0x3) != 0x3 {
+            continue;
+        }
+        let Ok(gw_val) = u32::from_str_radix(fields[2], 16) else {
+            continue;
+        };
+        if gw_val == 0 {
+            continue;
+        }
+        let b = gw_val.to_ne_bytes();
+        let addr = IpAddr::V4(std::net::Ipv4Addr::from(b));
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+fn is_direct_emby_server_ip_match(
+    peer_ip: IpAddr,
+    emby_hosts: &[String],
+    resolved_emby_ips: &[IpAddr],
+    in_container: bool,
+    default_gateways: &[IpAddr],
+) -> bool {
+    let canonical = peer_ip.to_canonical();
+    if canonical.is_loopback() {
+        return true;
+    }
+    if resolved_emby_ips
+        .iter()
+        .any(|srv| srv.to_canonical() == canonical)
+    {
+        return true;
+    }
+    if !is_private_non_loopback_ip(canonical) {
+        return false;
+    }
+    // Docker container bridge hairpin scenario 1: Hexgate inside container bridge, host Emby hits
+    // hostIP:2083 via hairpin NAT so peer IP becomes the container default gateway (e.g. 172.17.0.1).
+    if in_container
+        && default_gateways
+            .iter()
+            .any(|gw| gw.to_canonical() == canonical)
+        && resolved_emby_ips
+            .iter()
+            .any(|srv| is_private_non_loopback_ip(*srv))
+    {
+        return true;
+    }
+    // Docker bridge hairpin scenario 2: Emby configured on localhost / host.docker.internal /
+    // loopback or private Docker bridge host, while peer arrives from Docker bridge RFC1918 subnet.
+    let emby_points_local_or_docker_host = emby_hosts.iter().any(|h| {
+        let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
+        low == "localhost"
+            || low == "host.docker.internal"
+            || low == "gateway.docker.internal"
+            || low.ends_with(".localhost")
+    }) || resolved_emby_ips.iter().any(|ip| ip.to_canonical().is_loopback());
+    emby_points_local_or_docker_host && is_docker_bridge_private_ip(canonical)
+}
+
+/// Match Go `isDirectEmbyServerRequest` (P0 #3): returns `true` when the request has NO
+/// `X-Forwarded-For` and NO `X-Real-Ip` headers AND the TCP peer IP is loopback, matches a
+/// 60-second cached DNS resolution of a configured Emby server host, or matches Docker bridge
+/// hairpin NAT for the configured Emby server.
+pub async fn is_direct_emby_server_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    if headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty())
+        || headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(peer) = peer_addr else {
+        return false;
+    };
+    let canonical = peer.ip().to_canonical();
+    if canonical.is_loopback() {
+        return true;
+    }
+
+    let urls: Vec<String> = {
+        let cfg = state.config.read();
+        let mut list = Vec::with_capacity(1 + cfg.emby.additional_servers.len());
+        if !cfg.emby.url.trim().is_empty() {
+            list.push(cfg.emby.url.trim().to_owned());
+        }
+        for srv in &cfg.emby.additional_servers {
+            if srv.enabled && !srv.url.trim().is_empty() {
+                list.push(srv.url.trim().to_owned());
+            }
+        }
+        list
+    };
+    if urls.is_empty() {
+        return false;
+    }
+
+    let mut hosts = Vec::new();
+    let mut resolved_ips: Vec<IpAddr> = Vec::new();
+    let now = Instant::now();
+
+    for raw_url in urls {
+        let Ok(parsed) = Url::parse(&raw_url) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let host_clean = host.trim_matches(['[', ']']);
+        hosts.push(host_clean.to_owned());
+        if let Ok(ip) = host_clean.parse::<IpAddr>() {
+            let c = ip.to_canonical();
+            if !resolved_ips.contains(&c) {
+                resolved_ips.push(c);
+            }
+            continue;
+        }
+        if let Some(cached) = state.emby_host_dns_cache.get(host_clean)
+            && now < cached.value().1
+        {
+            for &ip in &cached.value().0 {
+                if !resolved_ips.contains(&ip) {
+                    resolved_ips.push(ip);
+                }
+            }
+            continue;
+        }
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::lookup_host((host_clean, 80)),
+        )
+        .await;
+        let (addrs, ttl) = match lookup {
+            Ok(Ok(iter)) => {
+                let mut list = Vec::new();
+                for sa in iter {
+                    let c = sa.ip().to_canonical();
+                    if !list.contains(&c) {
+                        list.push(c);
+                    }
+                }
+                (list, EMBY_HOST_DNS_CACHE_TTL)
+            }
+            _ => (Vec::new(), EMBY_HOST_DNS_ERROR_TTL),
+        };
+        if state.emby_host_dns_cache.len() >= 256 {
+            state.emby_host_dns_cache.retain(|_, (_, exp)| now < *exp);
+        }
+        for &ip in &addrs {
+            if !resolved_ips.contains(&ip) {
+                resolved_ips.push(ip);
+            }
+        }
+        state
+            .emby_host_dns_cache
+            .insert(host_clean.to_owned(), (addrs, now + ttl));
+    }
+
+    let in_container = is_running_in_container();
+    let default_gateways = if in_container {
+        std::fs::read_to_string("/proc/net/route")
+            .map(|raw| parse_proc_net_route_default_gateways(&raw))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    is_direct_emby_server_ip_match(
+        canonical,
+        &hosts,
+        &resolved_ips,
+        in_container,
+        &default_gateways,
+    )
+}
+
 fn is_playback_auth_compat_open(cfg: &HexgateConfig) -> bool {
     if let Ok(env_val) = std::env::var("HEXGATE_PLAYBACK_AUTH") {
         let low = env_val.trim().to_ascii_lowercase();
@@ -1211,14 +1505,15 @@ fn is_playback_auth_compat_open(cfg: &HexgateConfig) -> bool {
 ///
 /// Accepted credentials (when strict playback auth is enabled — the default):
 /// 1. Valid HMAC-SHA256 `sig` + `exp` query parameters (`sign_playback_url`)
-/// 2. Valid Admin or Emby User Portal JWT (`Authorization: Bearer ...` or `?token=...`)
-/// 3. Valid Emby `api_key` / `X-Emby-Token` / `X-MediaBrowser-Token` (matching configured Emby API key
+/// 2. Direct Emby server request (`is_direct_emby_server_request`: loopback / Emby host DNS / Docker hairpin, no XFF/X-Real-Ip)
+/// 3. Valid Admin or Emby User Portal JWT (`Authorization: Bearer ...` or `?token=...`)
+/// 4. Valid Emby `api_key` / `X-Emby-Token` / `X-MediaBrowser-Token` (matching configured Emby API key
 ///    or verified against upstream Emby), or configured `system.webhook_api_key`
 pub async fn verify_playback_auth(
     state: &AppState,
     headers: &HeaderMap,
     uri: &Uri,
-    _peer_addr: Option<SocketAddr>,
+    peer_addr: Option<SocketAddr>,
     storage: &str,
     pick_code: &str,
     path: &str,
@@ -1255,7 +1550,13 @@ pub async fn verify_playback_auth(
         }
     }
 
-    // 2. Bearer JWT (Admin or Emby User Portal)
+    // 2. Direct Emby server request (P0 #3: allows Emby ffprobe/media-info probing on `.strm` URLs)
+    if authed_method.is_none() && is_direct_emby_server_request(state, headers, peer_addr).await {
+        authed_method = Some("direct_emby_server");
+        verified_uid.clear();
+    }
+
+    // 3. Bearer JWT (Admin or Emby User Portal)
     if authed_method.is_none() {
         let jwt_candidate = extract_bearer_header(headers)
             .or_else(|| extract_query_param_ci(query, &["token"]));
@@ -1273,7 +1574,7 @@ pub async fn verify_playback_auth(
         }
     }
 
-    // 3. Emby API key / Token or webhook API key
+    // 4. Emby API key / Token or webhook API key
     if authed_method.is_none()
         && let Some(tok) = extract_emby_token(headers, query)
     {
@@ -1319,16 +1620,31 @@ pub async fn verify_playback_auth(
             )
             .await
         {
+            // P0 #7: NEVER fall back to unverified `claimed_uid` when upstream returned empty uid!
             authed_method = Some("emby_token");
-            verified_uid = if uid.is_empty() {
-                claimed_uid.clone()
-            } else {
-                uid
-            };
+            verified_uid = uid;
+        } else {
+            for (extra_url, extra_key) in &additional {
+                if !extra_url.trim().is_empty()
+                    && let Some(uid) = verify_emby_token_for_upstream(
+                        state,
+                        extra_url,
+                        extra_key,
+                        &tok,
+                        (!claimed_uid.is_empty()).then_some(claimed_uid.as_str()),
+                        device_id.as_deref(),
+                    )
+                    .await
+                {
+                    authed_method = Some("emby_token");
+                    verified_uid = uid;
+                    break;
+                }
+            }
         }
     }
 
-    // 4. Optional explicit compatibility open mode (default: strict auth enforced!)
+    // 5. Optional explicit compatibility open mode (default: strict auth enforced!)
     if authed_method.is_none() {
         let compat_open = {
             let cfg = state.config.read();
@@ -1356,7 +1672,7 @@ pub async fn verify_playback_auth(
         });
     }
 
-    // 5. Enforce local Emby user expiry & ban checks and enrich real user_name / group_id
+    // 6. Enforce local Emby user expiry & ban checks and enrich real user_name / group_id
     match check_emby_user_playback_access(state, &verified_uid).await {
         EmbyUserAccessStatus::Allowed {
             user_id,
@@ -1378,9 +1694,15 @@ pub async fn verify_playback_auth(
             user_name,
             reason,
         }),
-        EmbyUserAccessStatus::Banned { reason, .. } => {
-            Err(PlaybackAuthRejection::Forbidden(reason))
-        }
+        EmbyUserAccessStatus::Banned {
+            user_id,
+            user_name,
+            reason,
+        } => Err(PlaybackAuthRejection::Banned {
+            user_id,
+            user_name,
+            reason,
+        }),
     }
 }
 
@@ -1485,5 +1807,68 @@ mod tests {
         assert!(!limiter.allow("login", "1.2.3.4", 2, Duration::from_secs(60)));
         // Different IP is unaffected
         assert!(limiter.allow("login", "5.6.7.8", 2, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn direct_emby_server_ip_matching_handles_loopback_dns_and_docker_hairpin() {
+        // Loopback IPv4, IPv6, and IPv4-mapped IPv6 always match
+        assert!(is_direct_emby_server_ip_match(
+            "127.0.0.1".parse().unwrap(),
+            &[],
+            &[],
+            false,
+            &[]
+        ));
+        assert!(is_direct_emby_server_ip_match(
+            "::1".parse().unwrap(),
+            &[],
+            &[],
+            false,
+            &[]
+        ));
+        assert!(is_direct_emby_server_ip_match(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            &[],
+            &[],
+            false,
+            &[]
+        ));
+
+        // Matches resolved Emby server IP
+        let emby_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        assert!(is_direct_emby_server_ip_match(
+            emby_ip,
+            &["emby.lan".into()],
+            &[emby_ip],
+            false,
+            &[]
+        ));
+        // Unrelated LAN client rejected
+        assert!(!is_direct_emby_server_ip_match(
+            "192.168.1.99".parse().unwrap(),
+            &["emby.lan".into()],
+            &[emby_ip],
+            false,
+            &[]
+        ));
+
+        // Container hairpin NAT via default gateway when Emby is private non-loopback
+        let gw: IpAddr = "172.17.0.1".parse().unwrap();
+        assert!(is_direct_emby_server_ip_match(
+            gw,
+            &["192.168.1.50".into()],
+            &[emby_ip],
+            true,
+            &[gw]
+        ));
+
+        // Docker bridge peer when Emby points at host.docker.internal
+        assert!(is_direct_emby_server_ip_match(
+            "172.18.0.2".parse().unwrap(),
+            &["host.docker.internal".into()],
+            &[],
+            false,
+            &[]
+        ));
     }
 }

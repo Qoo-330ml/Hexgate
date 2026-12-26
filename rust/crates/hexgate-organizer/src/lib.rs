@@ -33,8 +33,9 @@ pub use parser::{
 pub use template::render_target_path;
 pub use tmdb::{
     normalized_tmdb_title, TmdbCastMember, TmdbClient, TmdbCrewMember, TmdbDiscoverItem,
-    TmdbEpisodeInfo, TmdbEpisodeMetadata, TmdbMatch, TmdbMetadataDetails, TmdbSeasonArtworkInfo,
-    TmdbSeasonSummary, TmdbSubscriptionDetails, TmdbSubscriptionEpisode, TmdbSubscriptionSeason,
+    TmdbEpisodeInfo, TmdbEpisodeMetadata, TmdbMatch, TmdbMetadataDetails, TmdbSearchResult,
+    TmdbSeasonArtworkInfo, TmdbSeasonSummary, TmdbSubscriptionDetails, TmdbSubscriptionEpisode,
+    TmdbSubscriptionSeason,
 };
 
 // New Go-parity module exports
@@ -48,8 +49,10 @@ pub use direct_plan::{
 };
 pub use douban::{clean_douban_character_role, extract_imdb_id, DoubanClient, DoubanSubject};
 pub use episode_plan::{
-    build_download_episode_plan, enrich_episode_plan_meta, EpisodePlanBuildInput,
-    EpisodePlanBuildResult, EpisodePlanEnrichedMeta, EpisodePlanFileInput, EpisodePlanIndex,
+    build_download_episode_plan, enrich_episode_plan_meta, enrich_episode_plan_rows,
+    summarize_episode_plan_rows, summarize_single_episode_plan, EpisodePlanBuildInput,
+    EpisodePlanBuildResult, EpisodePlanDetailView, EpisodePlanEnrichedMeta, EpisodePlanFileInput,
+    EpisodePlanIndex, EpisodePlanItemView, EpisodePlanSummary,
 };
 pub use localtask::{
     atomic_copy_file, cleanup_empty_subdirs, follow_sidecar_files, transfer_local_file,
@@ -75,7 +78,7 @@ pub use naming::{
 };
 pub use remote_record_resolver::{
     is_path_based_file_id, organizer_record_paths, resolve_remote_organizer_record_file,
-    validate_organizer_record_file_identity,
+    resolve_remote_organizer_record_file_with_store, validate_organizer_record_file_identity,
 };
 pub use variety::{
     align_episodes_with_match, fold_absolute_episode_for_match, is_variety_match,

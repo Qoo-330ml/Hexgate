@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use hexgate_core::{
-    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
-    VfsFile, VfsKind, normalize_cloud_path,
+    BehaviorEvent, DownloadInfo, HexError, PluginInstanceConfig, Result, SpaceInfo, StorageDriver,
+    UploadOutcome, VfsFile, VfsKind, normalize_cloud_path,
 };
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
@@ -20,10 +20,14 @@ use sha1::Sha1;
 use tokio::io::AsyncReadExt;
 
 use crate::util::{
-    TtlMap, build_http_client, format_http_date, load_json_state, parse_flexible_datetime,
-    query_escape, random_u64_below, random_uuid_v4, save_json_state, state_key_hash,
-    stream_file_range_body, validate_entry_name,
+    TtlMap, build_http_client, extra_map_json, format_http_date, json_param_bool, json_param_str,
+    load_json_state, parse_flexible_datetime, query_escape, random_u64_below, random_uuid_v4,
+    resolve_plugin_access_token, resolve_plugin_root_path, save_json_state, state_key_hash,
+    stream_file_range_body, unwrap_auth_params, validate_entry_name,
 };
+
+pub const CLOUD189_AUTH_FLOW_ID: &str = "qrcode";
+pub const CLOUD189_AUTH_FLOW_KIND: &str = "qrcode";
 
 pub const CLOUD189_APP_ID: &str = "9317140619";
 pub const CLOUD189_CLIENT_TYPE: &str = "10020";
@@ -118,6 +122,71 @@ impl Default for Cloud189Config {
     }
 }
 
+impl Cloud189Config {
+    /// Build a `Cloud189Config` from a `PluginInstanceConfig` with full Go parity:
+    /// reads `extra.access_token` first (falling back to `inst.token` / `extra.token`),
+    /// distinguishing PC OAuth tokens from legacy web cookies.
+    pub fn from_plugin_instance(inst: &PluginInstanceConfig, state_dir: Option<PathBuf>) -> Self {
+        let extra = extra_map_json(inst);
+        let name = if inst.name.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            inst.name.trim().to_owned()
+        };
+        let raw_token = resolve_plugin_access_token(inst, &extra);
+        let cookie_extra = json_param_str(&extra, "cookie");
+        let looks_like_cookie = (raw_token.contains('=') && raw_token.contains(';'))
+            || raw_token.contains("COOKIE_LOGIN_USER=");
+        let (access_token, legacy_cookie) = if looks_like_cookie {
+            (String::new(), raw_token)
+        } else {
+            (raw_token, cookie_extra)
+        };
+        let mut cfg = Self {
+            id: inst.id.trim().to_owned(),
+            name,
+            access_token,
+            refresh_token: json_param_str(&extra, "refresh_token"),
+            legacy_cookie,
+            drive_type: Cloud189DriveType::parse(&json_param_str(&extra, "drive_type")),
+            family_id: json_param_str(&extra, "family_id"),
+            root_path: resolve_plugin_root_path(inst, &extra),
+            root_folder_id: json_param_str(&extra, "root_folder_id"),
+            stream_mode: inst.stream_mode.clone(),
+            insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            state_dir,
+            ..Default::default()
+        };
+        if !inst.base_url.trim().is_empty() {
+            cfg.web_url = inst.base_url.trim().to_owned();
+        }
+        cfg
+    }
+
+    /// Build a `Cloud189Config` for starting PC QR login, unwrapping `{ "params": { ... } }`.
+    pub fn from_auth_start_params(raw: &Value, state_dir: Option<PathBuf>) -> Self {
+        let p = unwrap_auth_params(raw);
+        let mut cfg = Self {
+            insecure_tls: json_param_bool(p, "insecure_tls", false),
+            state_dir,
+            ..Default::default()
+        };
+        let web = json_param_str(p, "web_url");
+        if !web.is_empty() {
+            cfg.web_url = web;
+        }
+        let auth = json_param_str(p, "auth_url");
+        if !auth.is_empty() {
+            cfg.auth_url = auth;
+        }
+        let api = json_param_str(p, "api_url");
+        if !api.is_empty() {
+            cfg.api_url = api;
+        }
+        cfg
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct UserSessionResp {
     #[serde(default)]
@@ -137,6 +206,7 @@ struct UserSessionResp {
 pub struct Cloud189QrSession {
     client: reqwest::Client,
     pub uuid: String,
+    pub encode_uuid: String,
     pub encry_uuid: String,
     pub lt: String,
     pub req_id: String,
@@ -144,6 +214,29 @@ pub struct Cloud189QrSession {
     pub param_id: String,
     pub user_finger: String,
     pub expires_at: DateTime<Utc>,
+}
+
+impl Cloud189QrSession {
+    /// Return the QR code text payload to be rendered by the frontend QR encoder.
+    /// Matches Go `drivers/cloud189/main.go`: MUST be the bare `uuid` (NOT an `image.do` URL),
+    /// because the Cloud189 App scans the raw UUID string directly.
+    pub fn qr_code_url(&self) -> &str {
+        &self.uuid
+    }
+
+    /// Serialize to Go `vfsplugin.AuthStartResponse`-compatible JSON payload (`qrcode_url` = bare `uuid`).
+    pub fn to_auth_start_json(&self, session_id: &str) -> Value {
+        json!({
+            "session_id": session_id,
+            "status": "pending",
+            "uuid": self.uuid,
+            "encode_uuid": self.encode_uuid,
+            "encry_uuid": self.encry_uuid,
+            "qrcode_url": self.uuid,
+            "message": "请使用天翼云盘 App 扫描二维码确认登录",
+            "expires_at": self.expires_at.to_rfc3339(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +251,56 @@ pub enum Cloud189QrPoll {
         account_name: String,
     },
     Failed { status_code: i64, message: String },
+}
+
+impl Cloud189QrPoll {
+    /// Serialize to Go `drivers/cloud189/main.go:PollAuthFlow`-compatible JSON payload.
+    pub fn to_auth_status_json(&self, session_id: &str) -> Value {
+        match self {
+            Self::Pending { message } => json!({
+                "session_id": session_id,
+                "status": "pending",
+                "message": message,
+            }),
+            Self::Scanned { message } => json!({
+                "session_id": session_id,
+                "status": "scanned",
+                "message": message,
+            }),
+            Self::Expired { message } => json!({
+                "session_id": session_id,
+                "status": "expired",
+                "message": message,
+            }),
+            Self::Failed {
+                status_code,
+                message,
+            } => json!({
+                "session_id": session_id,
+                "status": "failed",
+                "status_code": status_code,
+                "message": message,
+            }),
+            Self::Completed {
+                access_token,
+                refresh_token,
+                account_name,
+            } => {
+                let res = json!({
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "account_name": account_name,
+                });
+                json!({
+                    "session_id": session_id,
+                    "status": "completed",
+                    "message": "天翼云盘扫码登录成功",
+                    "result": res,
+                    "data": res,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -638,6 +781,7 @@ impl Cloud189Driver {
             .await
             .map_err(|e| HexError::Parse(format!("cloud189 getUUID parse: {e}")))?;
         let uuid = json_str(qr_val.get("uuid"));
+        let encode_uuid = json_str(qr_val.get("encodeuuid"));
         let encry_uuid = json_str(qr_val.get("encryuuid"));
         if uuid.is_empty() {
             return Err(HexError::upstream("cloud189 getUUID returned empty uuid"));
@@ -646,6 +790,7 @@ impl Cloud189Driver {
         Ok(Cloud189QrSession {
             client,
             uuid,
+            encode_uuid,
             encry_uuid,
             lt,
             req_id,
@@ -2592,5 +2737,64 @@ mod tests {
         let sp = drv.space_info().await.unwrap();
         assert_eq!(sp.total_bytes, 9999);
         assert_eq!(sp.used_bytes, 2222);
+    }
+
+    #[tokio::test]
+    async fn cloud189_qr_start_returns_bare_uuid_and_reads_extra_access_token() {
+        let inst: PluginInstanceConfig = serde_json::from_value(json!({
+            "id": "c189-1",
+            "type": "cloud189",
+            "name": "My189",
+            "extra": {
+                "access_token": "extra-189-at",
+                "refresh_token": "extra-189-rt",
+                "drive_type": "family",
+                "family_id": "fam-42"
+            }
+        }))
+        .unwrap();
+        let cfg = Cloud189Config::from_plugin_instance(&inst, None);
+        assert_eq!(cfg.access_token, "extra-189-at");
+        assert_eq!(cfg.refresh_token, "extra-189-rt");
+        assert_eq!(cfg.drive_type, Cloud189DriveType::Family);
+        assert_eq!(cfg.family_id, "fam-42");
+
+        // Live mock QR login start must expose bare uuid (NOT an image.do URL!)
+        let server = MockServer::start(|req| {
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            match path_only {
+                "/api/portal/unifyLoginForPC.action" => MockResponse::text(
+                    200,
+                    "text/html",
+                    r#"<script>var lt = "LT123"; var reqId = "REQ456"; var paramId = "PID789";</script>"#,
+                ),
+                "/api/logbox/oauth2/getUUID.do" => MockResponse::json(
+                    200,
+                    json!({
+                        "uuid": "bare-uuid-9999",
+                        "encodeuuid": "enc-uuid-9999",
+                        "encryuuid": "cry-uuid-9999"
+                    }),
+                ),
+                _ => MockResponse::json(404, json!({})),
+            }
+        })
+        .await;
+
+        let drv = Cloud189Driver::new_with_config(Cloud189Config {
+            web_url: server.base_url.clone(),
+            auth_url: server.base_url.clone(),
+            api_url: server.base_url.clone(),
+            ..Default::default()
+        });
+        let sess = drv.start_qr_login().await.unwrap();
+        assert_eq!(sess.uuid, "bare-uuid-9999");
+        assert_eq!(sess.encode_uuid, "enc-uuid-9999");
+        assert_eq!(sess.qr_code_url(), "bare-uuid-9999");
+
+        let payload = sess.to_auth_start_json("c189_s1");
+        assert_eq!(payload["qrcode_url"], "bare-uuid-9999");
+        assert_eq!(payload["uuid"], "bare-uuid-9999");
+        assert!(!payload["qrcode_url"].as_str().unwrap().contains("image.do"));
     }
 }

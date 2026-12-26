@@ -333,7 +333,8 @@ impl Open115Client {
             .map_err(|e| HexError::Auth(format!("invalid open access_token: {e}")))?;
         h.insert(AUTHORIZATION, val);
         let ua = user_agent
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_OPEN_UA);
         if let Ok(ua_val) = HeaderValue::from_str(ua) {
             h.insert(USER_AGENT, ua_val);
@@ -533,9 +534,10 @@ impl Open115Client {
                 "115 open downurl returned empty url for {pick_code}"
             )));
         }
+        let trimmed_ua = user_agent.trim();
         let mut headers = HashMap::new();
-        if !user_agent.trim().is_empty() {
-            headers.insert("User-Agent".into(), user_agent.to_owned());
+        if !trimmed_ua.is_empty() {
+            headers.insert("User-Agent".into(), trimmed_ua.to_owned());
         }
         Ok(DownloadInfo {
             url,
@@ -868,10 +870,13 @@ mod tests {
         assert_eq!(client.current_tokens().access_token, "fresh_at");
         assert_eq!(user_calls.load(Ordering::SeqCst), 2);
 
-        let dl = client.download_url("pc123", "Infuse").await.unwrap();
+        let dl = client.download_url("pc123", "  Infuse  ").await.unwrap();
         assert_eq!(dl.file_name, "Demo.mkv");
         assert_eq!(dl.file_size, 123456);
         assert!(dl.url.contains("cdn.115.com"));
+        assert!(!dl.requires_proxy_headers());
+        assert!(!dl.requires_proxy_for_client_ua("Infuse"));
+        assert!(dl.requires_proxy_for_client_ua("VLC/3.0"));
     }
 
     #[tokio::test]

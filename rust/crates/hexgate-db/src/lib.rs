@@ -16,7 +16,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
 use hexgate_core::{HexError, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
@@ -26,8 +26,10 @@ use tracing::warn;
 pub use models::*;
 pub use repos::Store;
 pub use repos_emby::build_playback_stat_dedupe_keys;
+pub use repos_logs::{build_log_anomaly_fingerprint, normalize_log_anomaly_message};
 pub use repos_organizer::{
-    normalize_organizer_correction_title, BINDING_GENERATION_GLOBAL_SCOPE,
+    binding_scope_for_account, binding_scope_for_strm_task, normalize_organizer_correction_title,
+    BINDING_GENERATION_GLOBAL_SCOPE,
 };
 pub use repos_subscription::{
     build_compact_search_text, compact_candidate_keyword, is_generic_season_keyword,
@@ -40,8 +42,9 @@ pub use repos_subscription::{
 
 /// Parse timestamps across RFC3339 (`2026-12-25T15:59:59+00:00`), legacy Go SQLite format
 /// (`2026-12-25 23:59:59+08:00`), pure-Go `modernc` format (`2026-01-01 12:00:00 +0800 CST`,
-/// with optional fractional seconds or Go monotonic `m=+...` suffix), and SQLite `CURRENT_TIMESTAMP`
-/// (`2026-12-25 15:59:59`). Always returns UTC.
+/// with optional fractional seconds or Go monotonic `m=+...` suffix), SQLite `CURRENT_TIMESTAMP`
+/// (`2026-12-25 15:59:59`), and bare date strings (`2026-12-31`, parsed as inclusive end-of-day
+/// `23:59:59` UTC to match Go's Emby user expiry semantics). Always returns UTC.
 pub fn parse_compat_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     let s = raw.trim();
     if s.is_empty() {
@@ -108,6 +111,15 @@ pub fn parse_compat_timestamp(raw: &str) -> Option<DateTime<Utc>> {
         if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
             return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
         }
+    }
+    // Bare ISO date strings ("YYYY-MM-DD", e.g. Emby user expiry) -> inclusive end-of-day 23:59:59 UTC.
+    if s.len() == 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(naive) = date.and_hms_opt(23, 59, 59)
+    {
+        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
     }
     None
 }
@@ -188,14 +200,66 @@ impl BusyRetryPolicy {
     }
 }
 
-pub fn is_sqlite_busy_error(err: &HexError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("database is locked")
-        || msg.contains("database is busy")
-        || msg.contains("sqlite_busy")
+fn is_sqlite_busy_or_locked_code(code: u32) -> bool {
+    let primary = code & 0xff;
+    primary == 5 || primary == 6
+}
+
+fn has_sqlite_busy_or_locked_numeric_code(msg: &str) -> bool {
+    let bytes = msg.as_bytes();
+    for needle in ["(code: ", "code: ", "code=", "code ", "error "] {
+        let mut start = 0;
+        while let Some(rel) = msg[start..].find(needle) {
+            let num_start = start + rel + needle.len();
+            let mut num_end = num_start;
+            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                num_end += 1;
+            }
+            if num_end > num_start
+                && (num_end == bytes.len() || !bytes[num_end].is_ascii_alphanumeric())
+                && let Ok(code) = msg[num_start..num_end].parse::<u32>()
+                && is_sqlite_busy_or_locked_code(code)
+            {
+                return true;
+            }
+            start = num_start;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_sqlite_busy_message(raw: &str) -> bool {
+    let msg = raw.to_ascii_lowercase();
+    if msg.contains("sqlite_busy")
         || msg.contains("sqlite_locked")
-        || msg.contains("locked")
-        || msg.contains("busy")
+        || msg.contains("database is locked")
+        || msg.contains("database is busy")
+        || msg.contains("database table is locked")
+        || msg.contains("database schema is locked")
+    {
+        return true;
+    }
+    if (msg.contains("sqlite") || msg.contains("database"))
+        && has_sqlite_busy_or_locked_numeric_code(&msg)
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_sqlx_busy_error(err: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(db_err) = err
+        && let Some(code_str) = db_err.code()
+        && let Ok(code) = code_str.parse::<u32>()
+        && is_sqlite_busy_or_locked_code(code)
+    {
+        return true;
+    }
+    is_sqlite_busy_message(&err.to_string())
+}
+
+pub fn is_sqlite_busy_error(err: &HexError) -> bool {
+    is_sqlite_busy_message(&err.to_string())
 }
 
 /// Execute an idempotent async SQLite operation with bounded exponential-jitter retry on SQLITE_BUSY/LOCKED.
@@ -540,81 +604,86 @@ impl LogBatcher {
 
 /// Columns that legitimately allow `NULL` in Go/Rust business semantics and must NEVER
 /// be forcibly overwritten with `''` or `0` during legacy NULL scrubbing.
+/// Strictly `(table_name, col_name)`-aware so `NOT NULL` columns with shared names
+/// (e.g. `expires_at` in `payment_orders` / `emby_invites` / `ip_location_cache`,
+/// `purge_after` in `pending_deletions`, `next_retry_at` in `segment_backfill_queue`,
+/// `cooldown_until` in `log_anomaly_throttle`) are ALWAYS scrubbed during migration.
 fn is_nullable_business_column(table: &str, col: &str) -> bool {
-    // Global nullable timestamp / pointer columns
-    if matches!(
-        col,
-        "expires_at"
-            | "ended_at"
-            | "paid_at"
-            | "granted_at"
-            | "cleared_at"
-            | "used_at"
-            | "reverted_at"
-            | "last_login_at"
-            | "bound_at"
-            | "grace_started_at"
-            | "next_search_at"
-            | "next_retry_at"
-            | "open_until"
-            | "cooldown_until"
-            | "deleted_at"
-            | "purge_after"
-            | "completed_at"
-            | "last_poll_at"
-            | "last_event_at"
-            | "last_attempt_at"
-            | "metadata_refreshed_at"
-            | "next_refresh_at"
-            | "grabbed_at"
-            | "fulfilled_at"
-            | "stalled_since"
-            | "next_upload_retry"
-            | "air_at"
-            | "previous_air_at"
-            | "last_rescheduled_at"
-            | "last_searched_at"
-            | "emby_date_created"
-            | "emby_date_last_saved"
-            | "last_synced"
-            | "account_expiry_date"
-            | "last_failure_at"
-            | "last_success_at"
-            | "uploaded_at"
-    ) {
-        return true;
-    }
-
-    // Table-specific nullable columns (pointers / three-state JSON / optional IDs / coords)
     matches!(
         (table, col),
+        // STRM & life-event tables
         ("strm_task_records", "started_at")
+            | ("strm_task_records", "completed_at")
+            | ("strm_life_event_state", "last_poll_at")
+            | ("strm_life_event_state", "last_event_at")
             | ("strm_incremental_baselines", "snapshot_gzip")
+            // Media pipeline & organizer
             | ("media_pipeline_jobs", "season_number")
+            | ("media_pipeline_jobs", "last_attempt_at")
+            // Subscriptions, media items, candidates, attempts, schedules, claims, plans
             | ("media_items", "identity_twins_json")
+            | ("media_items", "metadata_refreshed_at")
+            | ("media_items", "next_refresh_at")
             | ("subscriptions", "rule_set_id")
             | ("subscriptions", "organizer_task_index")
+            | ("subscription_wanted_items", "next_search_at")
             | ("subscription_wanted_items", "current_quality_json")
             | ("subscription_wanted_items", "active_attempt_id")
             | ("subscription_wanted_items", "pipeline_job_id")
+            | ("subscription_wanted_items", "grabbed_at")
+            | ("subscription_wanted_items", "fulfilled_at")
             | ("resource_candidates", "seeders")
             | ("resource_candidates", "leechers")
             | ("resource_candidates", "download_factor")
             | ("resource_candidates", "hit_and_run")
             | ("resource_candidates", "published_at")
+            | ("resource_candidates", "expires_at")
             | ("subscription_attempts", "candidate_id")
             | ("subscription_attempts", "pipeline_job_id")
             | ("subscription_attempts", "replaced_attempt_id")
+            | ("subscription_attempts", "stalled_since")
+            | ("subscription_attempts", "next_upload_retry")
             | ("subscription_activities", "wanted_item_id")
+            | ("subscription_schedule_obligations", "air_at")
+            | ("subscription_schedule_obligations", "previous_air_at")
+            | ("subscription_schedule_obligations", "last_rescheduled_at")
+            | ("movie_search_schedules", "next_search_at")
+            | ("movie_search_schedules", "last_searched_at")
+            | ("movie_search_schedules", "last_rescheduled_at")
             | ("download_episode_claims", "wanted_item_id")
             | ("download_episode_claims", "attempt_id")
+            | ("download_episode_claims", "expires_at")
             | ("download_episode_plans", "subscription_id")
             | ("download_episode_plans", "attempt_id")
             | ("download_episode_plans", "pipeline_job_id")
             | ("download_episode_plans", "organizer_record_id")
             | ("subscription_share_list_cache", "entries_gzip")
+            // Emby shadow, playback, accounts, bans, invites, segments & IP cache
+            | ("emby_shadow_episodes", "emby_date_created")
+            | ("emby_shadow_episodes", "emby_date_last_saved")
+            | ("emby_shadow_sync_state", "last_synced")
+            | ("emby_playback_sessions", "ended_at")
+            | ("emby_user_accounts", "expires_at")
+            | ("emby_user_accounts", "grace_started_at")
+            | ("emby_user_accounts", "bound_at")
+            | ("emby_user_accounts", "last_login_at")
+            | ("emby_user_ban_states", "cleared_at")
+            | ("emby_invites", "account_expiry_date")
+            | ("emby_invites", "used_at")
+            | ("segment_source_circuit_state", "open_until")
+            | ("segment_source_circuit_state", "last_failure_at")
+            | ("segment_source_circuit_state", "last_success_at")
             | ("ip_location_cache", "latitude")
             | ("ip_location_cache", "longitude")
+            | ("ip_location_cache", "uploaded_at")
+            // Economy, payments, points shop & coupons
+            | ("payment_products", "deleted_at")
+            | ("payment_orders", "paid_at")
+            | ("payment_orders", "granted_at")
+            | ("points_shop_items", "deleted_at")
+            | ("points_redeem_orders", "expires_at")
+            | ("points_redeem_orders", "reverted_at")
+            | ("points_coupons", "expires_at")
     )
 }
 
@@ -635,7 +704,10 @@ fn is_non_null_timestamp_column(table: &str, col: &str) -> bool {
             | "applied_at"
     ) || matches!(
         (table, col),
-        ("emby_playback_sessions", "started_at") | ("hexpool_published_files", "published_at")
+        ("emby_playback_sessions", "started_at")
+            | ("hexpool_published_files", "published_at")
+            | ("segment_backfill_queue", "next_retry_at")
+            | ("log_anomaly_throttle", "cooldown_until")
     )
 }
 
@@ -1200,7 +1272,7 @@ impl Database {
                 .unwrap_or_default();
 
             let mut scrub_cols: Vec<(String, &'static str)> = Vec::new();
-            for (col, col_type, _notnull, dflt, pk) in info {
+            for (col, col_type, notnull, dflt, pk) in info {
                 if pk > 0 {
                     continue;
                 }
@@ -1208,7 +1280,7 @@ impl Database {
                 if ty.contains("BLOB") {
                     continue;
                 }
-                if is_nullable_business_column(table, &col) {
+                if notnull == 0 && is_nullable_business_column(table, &col) {
                     continue;
                 }
                 let fallback: &'static str = if ty.contains("INT")
@@ -3120,5 +3192,825 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_total, 1);
+    }
+
+    #[test]
+    fn parse_compat_timestamp_handles_bare_date_end_of_day_and_existing_formats() {
+        // Bare YYYY-MM-DD parses as inclusive end-of-day 23:59:59 UTC (Emby user expiry parity)
+        let bare = parse_compat_timestamp("2026-12-31").expect("bare YYYY-MM-DD must parse");
+        assert_eq!(bare.to_rfc3339(), "2026-12-31T23:59:59+00:00");
+        assert_eq!(
+            parse_compat_timestamp("  2026-02-28  ")
+                .expect("trimmed bare date must parse")
+                .to_rfc3339(),
+            "2026-02-28T23:59:59+00:00"
+        );
+
+        // Inclusive expiry boundary: not due during 2026-12-31, due right after 23:59:59 UTC
+        let mid_day = DateTime::parse_from_rfc3339("2026-12-31T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let exact_end = DateTime::parse_from_rfc3339("2026-12-31T23:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let next_day = DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!is_timestamp_due("2026-12-31", mid_day));
+        assert!(is_timestamp_due("2026-12-31", exact_end));
+        assert!(is_timestamp_due("2026-12-31", next_day));
+
+        // Existing RFC3339, SQLite CURRENT_TIMESTAMP, Go timezone & modernc formats stay intact
+        assert_eq!(
+            parse_compat_timestamp("2026-12-25T15:59:59Z")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-12-25T15:59:59+00:00"
+        );
+        assert_eq!(
+            parse_compat_timestamp("2026-12-25 15:59:59")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-12-25T15:59:59+00:00"
+        );
+        assert_eq!(
+            parse_compat_timestamp("2026-12-25 23:59:59+08:00")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-12-25T15:59:59+00:00"
+        );
+        assert_eq!(
+            parse_compat_timestamp("2026-01-01 12:00:00 +0800 CST")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-01-01T04:00:00+00:00"
+        );
+
+        // Invalid bare dates / malformed inputs return None
+        assert!(parse_compat_timestamp("").is_none());
+        assert!(parse_compat_timestamp("2026-02-30").is_none());
+        assert!(parse_compat_timestamp("2026-13-01").is_none());
+        assert!(parse_compat_timestamp("2026-12-31-extra").is_none());
+        assert!(parse_compat_timestamp("1-2-3").is_none());
+    }
+
+    #[tokio::test]
+    async fn nullable_business_column_matches_schema_and_scrubs_not_null_expires_at() {
+        // 1. Programmatically verify `is_nullable_business_column` agrees 100% with schema.rs!
+        let fresh = Database::open_in_memory().await.unwrap();
+        let tables = fresh.list_all_tables().await.unwrap();
+        for table in &tables {
+            let sql = sqlx::AssertSqlSafe(format!(
+                "SELECT name, \"notnull\", pk FROM pragma_table_info('{table}')"
+            ));
+            let cols: Vec<(String, i64, i64)> =
+                sqlx::query_as(sql).fetch_all(fresh.pool()).await.unwrap();
+            for (col, notnull, pk) in cols {
+                if pk > 0 {
+                    continue;
+                }
+                let schema_nullable = notnull == 0;
+                assert_eq!(
+                    is_nullable_business_column(table, &col),
+                    schema_nullable,
+                    "is_nullable_business_column({table}, {col}) drifted from schema.rs (notnull={notnull})"
+                );
+            }
+        }
+
+        // 2. Verify legacy Go DB with notnull=0 scrubs NOT NULL `expires_at` / `purge_after` /
+        // `next_retry_at` / `cooldown_until` while preserving genuinely nullable `expires_at`.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_null_scrub.db");
+        let dsn = format!("sqlite://{}", db_path.display());
+        {
+            let opts = SqliteConnectOptions::from_str(&dsn)
+                .unwrap()
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+
+            sqlx::query("CREATE TABLE payment_orders (order_id TEXT PRIMARY KEY, product_id TEXT, product_name TEXT, product_type TEXT, original_amount_cents INTEGER, amount_cents INTEGER, provider TEXT, pay_type TEXT, query_token_hash TEXT UNIQUE, expires_at TEXT, paid_at TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO payment_orders (order_id, product_id, product_name, product_type, original_amount_cents, amount_cents, provider, pay_type, query_token_hash, expires_at, paid_at) VALUES ('ord-1','p1','VIP','vip',100,100,'epay','alipay','tok1',NULL,NULL)")
+                .execute(&pool).await.unwrap();
+
+            sqlx::query("CREATE TABLE emby_invites (code TEXT PRIMARY KEY, expires_at TEXT, account_expiry_date TEXT, used_at TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO emby_invites (code, expires_at, account_expiry_date, used_at) VALUES ('INV1', NULL, NULL, NULL)")
+                .execute(&pool).await.unwrap();
+
+            sqlx::query("CREATE TABLE ip_location_cache (ip TEXT PRIMARY KEY, expires_at TEXT, uploaded_at TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO ip_location_cache (ip, expires_at, uploaded_at) VALUES ('8.8.8.8', NULL, NULL)")
+                .execute(&pool).await.unwrap();
+
+            sqlx::query("CREATE TABLE pending_deletions (id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT, purge_after TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO pending_deletions (status, purge_after) VALUES ('pending', NULL)")
+                .execute(&pool).await.unwrap();
+
+            sqlx::query("CREATE TABLE segment_backfill_queue (item_id TEXT PRIMARY KEY, next_retry_at TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO segment_backfill_queue (item_id, next_retry_at) VALUES ('it-1', NULL)")
+                .execute(&pool).await.unwrap();
+
+            sqlx::query("CREATE TABLE log_anomaly_throttle (id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT UNIQUE, cooldown_until TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO log_anomaly_throttle (fingerprint, cooldown_until) VALUES ('fp-null', NULL)")
+                .execute(&pool).await.unwrap();
+
+            sqlx::query("CREATE TABLE emby_user_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, emby_user_id TEXT UNIQUE, expires_at TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO emby_user_accounts (emby_user_id, expires_at) VALUES ('u-1', NULL)")
+                .execute(&pool).await.unwrap();
+
+            sqlx::query("CREATE TABLE points_coupons (id TEXT PRIMARY KEY, code TEXT UNIQUE, title TEXT, total_granules INTEGER, remaining_granules INTEGER, max_claims INTEGER, expires_at TEXT)")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO points_coupons (id, code, title, total_granules, remaining_granules, max_claims, expires_at) VALUES ('c1','CODE1','Gift',100,100,1,NULL)")
+                .execute(&pool).await.unwrap();
+
+            pool.close().await;
+        }
+
+        let db = Database::connect(&db_path).await.unwrap();
+
+        // NOT NULL columns MUST be scrubbed (no UnexpectedNullError when reading as String!)
+        let (ord_exp, ord_paid): (String, Option<String>) =
+            sqlx::query_as("SELECT expires_at, paid_at FROM payment_orders WHERE order_id = 'ord-1'")
+                .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(ord_exp, "");
+        assert!(ord_paid.is_none());
+
+        let (inv_exp, inv_acct_exp, inv_used): (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT expires_at, account_expiry_date, used_at FROM emby_invites WHERE code = 'INV1'")
+                .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(inv_exp, "");
+        assert!(inv_acct_exp.is_none());
+        assert!(inv_used.is_none());
+
+        let (ip_exp, ip_up): (String, Option<String>) =
+            sqlx::query_as("SELECT expires_at, uploaded_at FROM ip_location_cache WHERE ip = '8.8.8.8'")
+                .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(ip_exp, "");
+        assert!(ip_up.is_none());
+
+        let (pd_purge,): (String,) =
+            sqlx::query_as("SELECT purge_after FROM pending_deletions LIMIT 1")
+                .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(pd_purge, "");
+        // Empty scrubbed purge_after must NEVER make a pending deletion prematurely due
+        assert_eq!(db.store().count_due_pending_deletions().await.unwrap(), 0);
+
+        let (bf_retry,): (String,) =
+            sqlx::query_as("SELECT next_retry_at FROM segment_backfill_queue WHERE item_id = 'it-1'")
+                .fetch_one(db.pool()).await.unwrap();
+        assert!(!bf_retry.is_empty());
+
+        let (lat_cd,): (String,) =
+            sqlx::query_as("SELECT cooldown_until FROM log_anomaly_throttle WHERE fingerprint = 'fp-null'")
+                .fetch_one(db.pool()).await.unwrap();
+        assert!(!lat_cd.is_empty());
+
+        // Genuinely nullable `expires_at` columns MUST stay NULL
+        let (user_exp,): (Option<String>,) =
+            sqlx::query_as("SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = 'u-1'")
+                .fetch_one(db.pool()).await.unwrap();
+        assert!(user_exp.is_none());
+
+        let (coupon_exp,): (Option<String>,) =
+            sqlx::query_as("SELECT expires_at FROM points_coupons WHERE id = 'c1'")
+                .fetch_one(db.pool()).await.unwrap();
+        assert!(coupon_exp.is_none());
+    }
+
+    #[test]
+    fn is_sqlite_busy_error_narrows_to_real_sqlite_busy_and_locked_errors() {
+        // Genuine SQLite busy/locked messages & codes -> true
+        for msg in [
+            "sqlite error: error returned from database: (code: 5) database is locked",
+            "sqlite error: error returned from database: (code: 6) database table is locked",
+            "sqlite error: error returned from database: (code: 517) database is locked",
+            "sqlite error: error returned from database: (code: 261)",
+            "sqlite error: error returned from database: (code: 773)",
+            "sqlite error: error returned from database: (code: 262)",
+            "sqlite error: error returned from database: (code: 518)",
+            "database schema is locked",
+            "database is busy",
+            "SQLITE_BUSY",
+            "SQLITE_BUSY_SNAPSHOT",
+            "SQLITE_LOCKED",
+            "sqlite error 5",
+            "sqlite error code 6",
+        ] {
+            assert!(
+                is_sqlite_busy_error(&HexError::Other(msg.into())),
+                "expected true for SQLite busy/locked error: {msg}"
+            );
+        }
+
+        // Unrelated business / HTTP / non-busy SQLite errors -> false
+        for msg in [
+            "account locked due to failed logins",
+            "user is locked out",
+            "episode is locked by another subscription",
+            "upstream server busy, please retry later",
+            "115 api busy",
+            "worker pool busy",
+            "api error (code: 5) invalid parameter",
+            "sqlite error: error returned from database: (code: 19) UNIQUE constraint failed",
+            "sqlite error: error returned from database: (code: 2067) UNIQUE constraint failed",
+            "sqlite error: error returned from database: (code: 500) internal",
+            "sqlite error 50",
+        ] {
+            assert!(
+                !is_sqlite_busy_error(&HexError::Other(msg.into())),
+                "expected false for non-SQLite-busy error: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_generation_pickcode_cleanup_and_cursor_reset_parity() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let acc_a = binding_scope_for_account("main-115");
+        let acc_b = binding_scope_for_account("backup-115");
+        let task0 = binding_scope_for_strm_task(0);
+        assert_eq!(acc_a, "115:account:main-115");
+        assert_eq!(task0, "strm:task:0");
+
+        // Initial check for account A -> gen=1, not bumped
+        let (g1, bumped1) = store
+            .reconcile_binding_generation(&acc_a, "uid:10001", "/Movies", "init")
+            .await
+            .unwrap();
+        assert_eq!(g1, 1);
+        assert!(!bumped1);
+        assert_eq!(store.get_binding_generation(&acc_a).await.unwrap(), 1);
+
+        // Seed path_pickcode rows at gen 0 (legacy) and gen 1
+        store
+            .upsert_path_pickcodes_batch(
+                &[
+                    ("/Movies/legacy.mkv".into(), "pc_legacy".into()),
+                ],
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_path_pickcodes_batch(
+                &[
+                    ("/Movies/a.mkv".into(), "pc_a1".into()),
+                    ("/Movies/b.mkv".into(), "pc_b1".into()),
+                ],
+                1,
+            )
+            .await
+            .unwrap();
+
+        // Rebind account A -> bumps to gen=2 AND automatically evicts path_pickcode < 2!
+        let (g2, bumped2) = store
+            .reconcile_binding_generation(&acc_a, "uid:20002", "/Movies", "rebind")
+            .await
+            .unwrap();
+        assert_eq!(g2, 2);
+        assert!(bumped2);
+        assert_eq!(store.get_binding_generation(&acc_a).await.unwrap(), 2);
+        // Unregistered account B falls back to global high-water (2), NOT hardcoded 1!
+        assert_eq!(store.get_binding_generation(&acc_b).await.unwrap(), 2);
+        assert_eq!(store.get_binding_generation("").await.unwrap(), 2);
+        // Stale gen 0 and gen 1 rows were evicted by reconcile_binding_generation
+        assert_eq!(store.get_path_by_pickcode("pc_a1").await.unwrap(), None);
+        assert_eq!(store.get_path_by_pickcode("pc_legacy").await.unwrap(), None);
+
+        // Insert gen 2 and gen 3 rows, test explicit delete_path_pickcode_* helpers
+        store
+            .upsert_path_pickcodes_batch(
+                &[
+                    ("/Movies/g2.mkv".into(), "pc_g2".into()),
+                ],
+                2,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_path_pickcodes_batch(
+                &[
+                    ("/Movies/g3_path.mkv".into(), "pc_g3_path".into()),
+                    ("/Movies/g3_pc.mkv".into(), "pc_g3_pc".into()),
+                    ("/Movies/g3_keep.mkv".into(), "pc_g3_keep".into()),
+                ],
+                3,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(store.delete_path_pickcode_before_generation(0).await.unwrap(), 0);
+        assert_eq!(store.delete_path_pickcode_before_generation(3).await.unwrap(), 1);
+        assert_eq!(store.get_path_by_pickcode("pc_g2").await.unwrap(), None);
+        assert_eq!(
+            store.get_path_by_pickcode("pc_g3_keep").await.unwrap(),
+            Some("/Movies/g3_keep.mkv".into())
+        );
+
+        assert_eq!(
+            store
+                .delete_path_pickcode_by_path("/Movies/g3_path.mkv")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.get_path_by_pickcode("pc_g3_path").await.unwrap(), None);
+
+        assert_eq!(
+            store
+                .delete_path_pickcode_by_pick_code("pc_g3_pc")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.get_path_by_pickcode("pc_g3_pc").await.unwrap(), None);
+        assert_eq!(
+            store.get_path_by_pickcode("pc_g3_keep").await.unwrap(),
+            Some("/Movies/g3_keep.mkv".into())
+        );
+
+        // Life-event cursor reset for generation: preserves state row at new gen, clears cursor/errors/processed/baselines
+        store
+            .upsert_life_event_state("main-115", 2, "cursor-999", 5, "transient err")
+            .await
+            .unwrap();
+        assert!(store
+            .mark_life_event_processed("main-115", "ev-100", "upload", "fid-1", "a.mkv")
+            .await
+            .unwrap());
+        store
+            .save_strm_baseline(&StrmIncrementalBaselineRow {
+                task_key: "strm:0".into(),
+                account_key: "main-115".into(),
+                root_path: "/Movies".into(),
+                output_dir: "/strm".into(),
+                binding_generation: 2,
+                cursor: "cursor-999".into(),
+                root_cid: "10".into(),
+                last_full_sync_at: Utc::now().to_rfc3339(),
+                snapshot_gzip: None,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        store.reset_cursor_for_generation("main-115", 3).await.unwrap();
+        let st = store.get_life_event_state("main-115").await.unwrap().unwrap();
+        assert_eq!(st.binding_generation, 3);
+        assert_eq!(st.cursor, "");
+        assert_eq!(st.init_mode, "latest");
+        assert_eq!(st.last_error, "");
+        assert_eq!(st.consecutive_failures, 0);
+        assert!(store.get_strm_baseline("strm:0").await.unwrap().is_none());
+        // Processed event dedupe was cleared so ev-100 can be accepted again on the new account
+        assert!(store
+            .mark_life_event_processed("main-115", "ev-100", "upload", "fid-2", "b.mkv")
+            .await
+            .unwrap());
+
+        // Resetting a previously unseen account creates its state row cleanly
+        store.reset_cursor_for_generation("brand-new-115", 4).await.unwrap();
+        let st_new = store
+            .get_life_event_state("brand-new-115")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_new.binding_generation, 4);
+        assert_eq!(st_new.cursor, "");
+    }
+
+    #[tokio::test]
+    async fn run_cleanup_compares_mixed_timestamp_formats_and_reports_table_errors() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let now = Utc::now();
+        // Same calendar day as 30d cutoff, +2 hours newer in SQLite space format:
+        // Naive string comparison would falsely delete this because ' ' (32) < 'T' (84)!
+        let keep_space_same_day = (now - chrono::Duration::days(30) + chrono::Duration::hours(2))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        // 2 hours older than 30d cutoff in SQLite space format -> MUST be deleted
+        let old_space = (now - chrono::Duration::days(30) - chrono::Duration::hours(2))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        // +08:00 timezone row whose UTC instant is 2 hours older than 30d cutoff -> MUST be deleted
+        let old_tz = (now - chrono::Duration::days(30) - chrono::Duration::hours(2)
+            + chrono::Duration::hours(8))
+        .format("%Y-%m-%d %H:%M:%S+08:00")
+        .to_string();
+        // +08:00 timezone row whose UTC instant is 2 hours newer than 30d cutoff -> MUST be kept
+        let keep_tz = (now - chrono::Duration::days(30) + chrono::Duration::hours(2)
+            + chrono::Duration::hours(8))
+        .format("%Y-%m-%d %H:%M:%S+08:00")
+        .to_string();
+        // Standard RFC3339 Z row older than 30d -> MUST be deleted
+        let old_rfc3339 = (now - chrono::Duration::days(31))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        for (msg, ts) in [
+            ("keep_space_same_day", &keep_space_same_day),
+            ("old_space", &old_space),
+            ("old_tz", &old_tz),
+            ("keep_tz", &keep_tz),
+            ("old_rfc3339", &old_rfc3339),
+        ] {
+            sqlx::query("INSERT INTO system_logs (level, category, message, created_at) VALUES ('info', 'sys', ?, ?)")
+                .bind(msg)
+                .bind(ts)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+
+        let report = store.run_cleanup().await.unwrap();
+        assert_eq!(report.system_logs, 3);
+        assert_eq!(report.failed_tables, 0);
+        assert!(report.errors.is_empty());
+
+        let remaining: Vec<(String,)> =
+            sqlx::query_as("SELECT message FROM system_logs ORDER BY message ASC")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        let names: Vec<&str> = remaining.iter().map(|(m,)| m.as_str()).collect();
+        assert_eq!(names, vec!["keep_space_same_day", "keep_tz"]);
+
+        // Error visibility: drop one historical table and verify cleanup still cleans others
+        // while reporting the error in `failed_tables` and `errors`.
+        sqlx::query("DROP TABLE transfer_logs")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let report_with_err = store.run_cleanup().await.unwrap();
+        assert_eq!(report_with_err.failed_tables, 1);
+        assert_eq!(report_with_err.errors.len(), 1);
+        assert!(report_with_err.errors[0].contains("transfer_logs"));
+    }
+
+    #[tokio::test]
+    async fn remote_file_cache_and_files_full_crud_and_remote_id_resolution() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let item = RemoteFileCacheRow {
+            driver_name: "115-main".into(),
+            parent_path: "/Movies".into(),
+            path: "/Movies/Dune.mkv".into(),
+            file_id: "fid_dune_1".into(),
+            parent_id: "cid_movies".into(),
+            name: "Dune.mkv".into(),
+            is_dir: false,
+            size: 10_000,
+            modified_at: 1_700_000_000,
+            pick_code: "pc_dune_1".into(),
+            sha1: "AABB1122".into(),
+            ..Default::default()
+        };
+        store.upsert_remote_file(&item).await.unwrap();
+
+        // Lookup by path (driver-scoped & driver-agnostic)
+        let by_path = store
+            .get_remote_file_by_path("115-main", "/Movies/Dune.mkv")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_path.file_id, "fid_dune_1");
+        assert_eq!(
+            store
+                .get_remote_file_by_path("", "/Movies/Dune.mkv")
+                .await
+                .unwrap()
+                .unwrap()
+                .file_id,
+            "fid_dune_1"
+        );
+
+        // Lookup by remote_file_id (driver-scoped & driver-agnostic) and pick_code
+        assert_eq!(
+            store
+                .get_remote_file_by_remote_id("115-main", "fid_dune_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .path,
+            "/Movies/Dune.mkv"
+        );
+        assert_eq!(
+            store
+                .get_remote_file_by_remote_id("", "fid_dune_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .pick_code,
+            "pc_dune_1"
+        );
+        assert_eq!(
+            store
+                .get_remote_file_by_pick_code("pc_dune_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .file_id,
+            "fid_dune_1"
+        );
+
+        // Upsert updates existing (driver_name, path) with new remote_file_id
+        let mut updated = item.clone();
+        updated.file_id = "fid_dune_2".into();
+        updated.pick_code = "pc_dune_2".into();
+        store.upsert_remote_file(&updated).await.unwrap();
+        assert_eq!(
+            store
+                .resolve_remote_file_id_by_path("115-main", "/Movies/Dune.mkv")
+                .await
+                .unwrap(),
+            Some("fid_dune_2".into())
+        );
+
+        // Fallback resolution from `files` table + replacing fid at same UNIQUE(path)
+        store
+            .upsert_file(&FileRow {
+                fid: "fid_files_old".into(),
+                cid: "cid_tv".into(),
+                name: "S01E01.mkv".into(),
+                path: "/TV/Show/S01E01.mkv".into(),
+                pick_code: "pc_tv_1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_file(&FileRow {
+                fid: "fid_files_new".into(),
+                cid: "cid_tv".into(),
+                name: "S01E01.mkv".into(),
+                path: "/TV/Show/S01E01.mkv".into(),
+                pick_code: "pc_tv_2".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(store.get_file_by_fid("fid_files_old").await.unwrap().is_none());
+        assert_eq!(
+            store
+                .get_file_by_pick_code("pc_tv_2")
+                .await
+                .unwrap()
+                .unwrap()
+                .fid,
+            "fid_files_new"
+        );
+        assert_eq!(
+            store
+                .resolve_remote_file_id_by_path("115-main", "/TV/Show/S01E01.mkv")
+                .await
+                .unwrap(),
+            Some("fid_files_new".into())
+        );
+
+        // Delete helpers for remote_file_cache and files
+        assert_eq!(
+            store
+                .delete_remote_file_by_remote_id("115-main", "fid_dune_2")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .get_remote_file_by_path("115-main", "/Movies/Dune.mkv")
+            .await
+            .unwrap()
+            .is_none());
+
+        store
+            .upsert_remote_files_batch(&[
+                RemoteFileCacheRow {
+                    driver_name: "115-main".into(),
+                    path: "/Series/A/E01.mkv".into(),
+                    file_id: "fa1".into(),
+                    ..Default::default()
+                },
+                RemoteFileCacheRow {
+                    driver_name: "115-main".into(),
+                    path: "/Series/A/E02.mkv".into(),
+                    file_id: "fa2".into(),
+                    ..Default::default()
+                },
+                RemoteFileCacheRow {
+                    driver_name: "115-main".into(),
+                    path: "/Series/AB/E01.mkv".into(),
+                    file_id: "fab1".into(),
+                    ..Default::default()
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .delete_remote_file_by_path("115-main", "/Series/A/E01.mkv")
+                .await
+                .unwrap(),
+            1
+        );
+        // Prefix delete on `/Series/A` must NOT delete sibling `/Series/AB/...`
+        assert_eq!(
+            store
+                .delete_remote_files_by_path_prefix("115-main", "/Series/A")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .get_remote_file_by_path("115-main", "/Series/AB/E01.mkv")
+            .await
+            .unwrap()
+            .is_some());
+
+        assert_eq!(
+            store
+                .delete_file_by_path("/TV/Show/S01E01.mkv")
+                .await
+                .unwrap(),
+            1
+        );
+        store
+            .upsert_files_batch(&[
+                FileRow {
+                    fid: "fx1".into(),
+                    path: "/Dir/Sub/1.mkv".into(),
+                    ..Default::default()
+                },
+                FileRow {
+                    fid: "fx2".into(),
+                    path: "/Dir/Sub2/1.mkv".into(),
+                    ..Default::default()
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(store.delete_files_by_path_prefix("/Dir/Sub").await.unwrap(), 1);
+        assert!(store.get_file_by_fid("fx2").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn pending_deletions_due_count_summary_and_unclamped_circuit_breaker_limit() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let past = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let future = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+
+        // Insert 505 due pending rows (more than old hardcoded 500 clamp!) + 2 non-due/purged rows
+        let mut tx = store.begin_immediate().await.unwrap();
+        for idx in 0..505_i64 {
+            sqlx::query(
+                r#"INSERT INTO pending_deletions
+                   (source, driver_name, remote_file_id, remote_path, local_path, size_bytes,
+                    reason, status, purge_after, error_message)
+                   VALUES ('wash', '115', ?, ?, '', 1024, 'upgrade', 'pending', ?, '')"#,
+            )
+            .bind(format!("rf_{idx}"))
+            .bind(format!("/Movies/file_{idx}.mkv"))
+            .bind(&past)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            r#"INSERT INTO pending_deletions
+               (source, driver_name, remote_file_id, remote_path, local_path, size_bytes,
+                reason, status, purge_after, error_message)
+               VALUES
+               ('wash', '115', 'rf_future', '/Movies/future.mkv', '', 9999, 'upgrade', 'pending', ?, ''),
+               ('wash', '115', 'rf_done', '/Movies/done.mkv', '', 9999, 'upgrade', 'purged', ?, '')"#,
+        )
+        .bind(&future)
+        .bind(&past)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // Exact count & byte summary ignore SQL LIMIT completely
+        assert_eq!(store.count_due_pending_deletions().await.unwrap(), 505);
+        assert_eq!(
+            store.summarize_due_pending_deletions().await.unwrap(),
+            (505, 505 * 1024)
+        );
+
+        // Passing limit_files + 1 (e.g. 501) is NOT silently clamped to 500!
+        let probe = store.list_due_pending_deletions(501).await.unwrap();
+        assert_eq!(probe.len(), 501);
+        // limit <= 0 defaults to 500 (Go parity)
+        assert_eq!(store.list_due_pending_deletions(0).await.unwrap().len(), 500);
+    }
+
+    #[tokio::test]
+    async fn log_anomaly_normalization_and_fingerprinting_dedupes_dynamic_tokens() {
+        // 1. Verify NIST SHA-256 test vector ("abc")
+        let abc_digest = repos_logs::sha256_bytes(b"abc");
+        let mut abc_hex = String::new();
+        for b in abc_digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut abc_hex, "{b:02x}");
+        }
+        assert_eq!(
+            abc_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // 2. Dynamic UUIDs, timestamps, URLs, pickcodes (labeled/prefixed/standalone), numbers
+        let m1 = "115 download failed at 2026-12-26T05:53:24.123Z req=550e8400-e29b-41d4-a716-446655440000 pick_code=eb8z9k2m4p7q1r3s5 alt=pc_abc123 raw eb8z9k2m4p7q1r3s5 retry 1 url https://cdn1.115.com/dl?k=111";
+        let m2 = "115 download failed at 2026-12-26 13:59:59 +0800 CST req=123e4567-e89b-12d3-a456-426614174000 pickcode: z9y8x7w6v5u4t3s2r alt=pc_xyz987 raw z9y8x7w6v5u4t3s2r retry 42 url https://cdn2.115.com/dl?k=999";
+        let n1 = normalize_log_anomaly_message(m1);
+        let n2 = normalize_log_anomaly_message(m2);
+        assert_eq!(n1, n2);
+        assert!(n1.contains("<ts>"));
+        assert!(n1.contains("<uuid>"));
+        assert!(n1.contains("pick_code=<pickcode>"));
+        assert!(n1.contains("<pickcode>"));
+        assert!(n1.contains("<id>"));
+        assert!(n1.contains("<n>"));
+        assert!(n1.contains("<url>"));
+
+        let fp1 = build_log_anomaly_fingerprint("Playback", "", m1);
+        let fp2 = build_log_anomaly_fingerprint("playback", "", m2);
+        assert_eq!(fp1.len(), 32);
+        assert_eq!(fp1, fp2);
+
+        // Distinct error text produces distinct fingerprint
+        let fp_other = build_log_anomaly_fingerprint("playback", "", "emby websocket disconnected");
+        assert_ne!(fp1, fp_other);
+
+        // Explicit action key takes precedence over message variations (Go BuildLogAnomalyFingerprint parity)
+        assert_eq!(
+            build_log_anomaly_fingerprint("p115", "p115.waf", "error A 123"),
+            build_log_anomaly_fingerprint("P115", "P115.WAF", "completely different B 999")
+        );
+
+        // 3. Persistent throttle deduplicates repeated errors with varying dynamic tokens
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let d1 = store
+            .evaluate_log_anomaly_for_message("playback", "", m1, 600)
+            .await
+            .unwrap();
+        assert!(d1.allow);
+        let d2 = store
+            .evaluate_log_anomaly_for_message("playback", "", m2, 600)
+            .await
+            .unwrap();
+        assert!(!d2.allow);
+        assert_eq!(d2.suppressed_before, 1);
+
+        // Legacy `syslog:<level>:<category>:<msg>` fingerprints also normalize dynamic tokens!
+        let s1 = store
+            .evaluate_log_anomaly_throttle(
+                "syslog:error:strm:sync failed for pick_code=ab12cd34ef56 at 2026-12-26T01:00:00Z id=101",
+                "strm",
+                "sync failed",
+                600,
+            )
+            .await
+            .unwrap();
+        assert!(s1.allow);
+        let s2 = store
+            .evaluate_log_anomaly_throttle(
+                "syslog:error:strm:sync failed for pick_code=zz99yy88xx77 at 2026-12-26T02:00:00Z id=202",
+                "strm",
+                "sync failed",
+                600,
+            )
+            .await
+            .unwrap();
+        assert!(!s2.allow);
+        assert_eq!(s2.suppressed_before, 1);
+
+        // Distinct explicit static keys stay distinct (do not collide)
+        assert!(store
+            .evaluate_log_anomaly_throttle("rule-1", "sys", "a", 600)
+            .await
+            .unwrap()
+            .allow);
+        assert!(store
+            .evaluate_log_anomaly_throttle("rule-2", "sys", "b", 600)
+            .await
+            .unwrap()
+            .allow);
     }
 }

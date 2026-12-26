@@ -537,7 +537,11 @@ pub struct MediaSegmentsConfig {
     pub introdb_base_url: String,
     #[serde(default)]
     pub todb_enabled: bool,
-    #[serde(default = "default_theintrodb_base_url", alias = "todb_base_url")]
+    #[serde(
+        default = "default_theintrodb_base_url",
+        rename = "todb_base_url",
+        alias = "theintrodb_base_url"
+    )]
     pub theintrodb_base_url: String,
     #[serde(default)]
     pub todb_api_key: String,
@@ -602,7 +606,8 @@ pub struct EmbyConfig {
     pub detail_preheat_enabled: bool,
     #[serde(
         default = "default_detail_preheat_debounce_ms",
-        alias = "detail_preheat_delay_ms"
+        rename = "detail_preheat_delay_ms",
+        alias = "detail_preheat_debounce_ms"
     )]
     pub detail_preheat_debounce_ms: u64,
     #[serde(default)]
@@ -813,6 +818,14 @@ impl Default for StrmConfig {
     }
 }
 
+impl StrmConfig {
+    /// Resolve the effective STRM redirect host for `task`, falling back to `system_host`
+    /// with `task.effective_redirect_port()` (default `2083`) when `self.redirect_host` is empty.
+    pub fn effective_redirect_host(&self, system_host: &str, task: &StrmTaskConfig) -> String {
+        task.effective_redirect_host(&self.redirect_host, system_host)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrmTaskConfig {
     #[serde(default)]
@@ -829,7 +842,7 @@ pub struct StrmTaskConfig {
     pub strip_prefix: usize,
     #[serde(default = "default_strm_format")]
     pub strm_format: String,
-    #[serde(default, alias = "driver_name")]
+    #[serde(default, rename = "driver_name", alias = "storage_name")]
     pub storage_name: String,
     #[serde(default = "default_storage_type")]
     pub storage_type: String,
@@ -837,7 +850,7 @@ pub struct StrmTaskConfig {
     pub download_metadata: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub clean_orphans: bool,
     #[serde(default)]
     pub schedule: bool,
@@ -867,7 +880,7 @@ impl Default for StrmTaskConfig {
             storage_type: default_storage_type(),
             download_metadata: false,
             enabled: true,
-            clean_orphans: false,
+            clean_orphans: true,
             schedule: false,
             cron_expr: String::new(),
             media_type: default_strm_media_type(),
@@ -898,6 +911,17 @@ impl StrmTaskConfig {
         } else {
             self.redirect_port
         }
+    }
+
+    /// Resolve the effective redirect host URL for this STRM task.
+    /// Uses `explicit_redirect_host` (e.g. `strm.redirect_host`) when non-empty, otherwise
+    /// derives `http://<system_host>:<redirect_port>` matching Go's `RedirectHostForPort`.
+    pub fn effective_redirect_host(&self, explicit_redirect_host: &str, system_host: &str) -> String {
+        normalize_strm_redirect_host(
+            explicit_redirect_host,
+            system_host,
+            self.effective_redirect_port(),
+        )
     }
 }
 
@@ -931,11 +955,11 @@ impl Default for UploadConfig {
 pub struct UploadTaskConfig {
     #[serde(default)]
     pub name: String,
-    #[serde(default, alias = "local_path")]
+    #[serde(default, rename = "local_path", alias = "local_dir")]
     pub local_dir: String,
-    #[serde(default, alias = "remote_path")]
+    #[serde(default, rename = "remote_path", alias = "remote_dir")]
     pub remote_dir: String,
-    #[serde(default, alias = "driver_name", alias = "cookie_name")]
+    #[serde(default, rename = "driver_name", alias = "account_name")]
     pub account_name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -961,8 +985,8 @@ pub struct UploadTaskConfig {
     pub rapid_cooldown_minutes: Vec<u32>,
     #[serde(default)]
     pub generate_strm: bool,
-    #[serde(default)]
-    pub strm_task_index: usize,
+    #[serde(default = "default_strm_task_index")]
+    pub strm_task_index: i64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -986,7 +1010,7 @@ impl Default for UploadTaskConfig {
             rapid_cooldown_mode: String::new(),
             rapid_cooldown_minutes: Vec::new(),
             generate_strm: false,
-            strm_task_index: 0,
+            strm_task_index: default_strm_task_index(),
             extra: BTreeMap::new(),
         }
     }
@@ -995,6 +1019,24 @@ impl Default for UploadTaskConfig {
 impl UploadTaskConfig {
     pub fn effective_rapid_cooldown_mode(&self) -> &'static str {
         normalize_rapid_cooldown_mode(&self.rapid_cooldown_mode)
+    }
+
+    /// Return the explicit STRM task index if `strm_task_index >= 0`, or `None` for `-1` (auto-match).
+    pub fn explicit_strm_task_index(&self) -> Option<usize> {
+        usize::try_from(self.strm_task_index).ok()
+    }
+
+    /// Return the configured driver name, falling back to legacy Go `cookie_name` in `extra`.
+    pub fn effective_driver_name(&self) -> &str {
+        let primary = self.account_name.trim();
+        if !primary.is_empty() {
+            return primary;
+        }
+        self.extra
+            .get("cookie_name")
+            .and_then(serde_yaml_ng::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
     }
 }
 
@@ -1149,8 +1191,8 @@ pub struct OrganizerTaskConfig {
     pub driver_name: String,
     #[serde(default)]
     pub auto_generate_strm: bool,
-    #[serde(default)]
-    pub strm_task_index: usize,
+    #[serde(default = "default_strm_task_index")]
+    pub strm_task_index: i64,
     #[serde(default)]
     pub schedule: bool,
     #[serde(default = "default_organizer_cron_expr")]
@@ -1180,7 +1222,7 @@ impl Default for OrganizerTaskConfig {
             tv_dest_path: String::new(),
             driver_name: String::new(),
             auto_generate_strm: false,
-            strm_task_index: 0,
+            strm_task_index: default_strm_task_index(),
             schedule: false,
             cron_expr: default_organizer_cron_expr(),
             dry_run: false,
@@ -1192,11 +1234,22 @@ impl Default for OrganizerTaskConfig {
     }
 }
 
+impl OrganizerTaskConfig {
+    /// Return the explicit STRM task index if `strm_task_index >= 0`, or `None` for `-1` (auto-match).
+    pub fn explicit_strm_task_index(&self) -> Option<usize> {
+        usize::try_from(self.strm_task_index).ok()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizerConfig {
     #[serde(default)]
     pub tmdb_api_key: String,
-    #[serde(default = "default_tmdb_language", alias = "language")]
+    #[serde(
+        default = "default_tmdb_language",
+        rename = "language",
+        alias = "tmdb_language"
+    )]
     pub tmdb_language: String,
     #[serde(default = "default_organizer_region")]
     pub region: String,
@@ -1413,7 +1466,11 @@ pub struct SubscriptionConfig {
     pub default_downloader_id: String,
     #[serde(default)]
     pub default_storage_id: String,
-    #[serde(default, alias = "default_delivery_order")]
+    #[serde(
+        default,
+        rename = "default_delivery_order",
+        alias = "delivery_order"
+    )]
     pub delivery_order: Vec<String>,
     #[serde(default)]
     pub source_order: Vec<String>,
@@ -1587,7 +1644,13 @@ impl PluginHostPolicy {
 pub struct PluginInstanceConfig {
     #[serde(default)]
     pub id: String,
-    #[serde(default, rename = "type", alias = "plugin_id", alias = "kind")]
+    #[serde(
+        default,
+        rename = "type",
+        alias = "plugin_type",
+        alias = "plugin_id",
+        alias = "kind"
+    )]
     pub plugin_type: String,
     #[serde(default)]
     pub category: String,
@@ -1730,7 +1793,11 @@ impl Default for NotificationChannelConfig {
 pub struct GoNotificationConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_notification_type", rename = "type")]
+    #[serde(
+        default = "default_notification_type",
+        rename = "type",
+        alias = "channel_type"
+    )]
     pub channel_type: String,
     #[serde(default = "default_go_notification_events")]
     pub events: Vec<String>,
@@ -1936,7 +2003,7 @@ pub struct ClientControlRule {
     pub name: String,
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default, rename = "match")]
+    #[serde(default, rename = "match", alias = "match_patterns")]
     pub match_patterns: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
@@ -1972,13 +2039,25 @@ impl Default for ClientControlConfig {
 pub struct EmbyMonitorConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_emby_poll_secs", alias = "check_interval")]
+    #[serde(
+        default = "default_emby_poll_secs",
+        rename = "check_interval",
+        alias = "poll_interval_seconds"
+    )]
     pub poll_interval_seconds: u64,
-    #[serde(default = "default_max_concurrent_ips", alias = "alert_threshold")]
+    #[serde(
+        default = "default_max_concurrent_ips",
+        rename = "alert_threshold",
+        alias = "max_concurrent_ips"
+    )]
     pub max_concurrent_ips: usize,
     /// Canonical Go risk action: `audit` | `stop_session` | `disable_user`
     /// (legacy aliases `alert` / `kick` / `ban` are normalized automatically).
-    #[serde(default = "default_monitor_action", alias = "risk_action")]
+    #[serde(
+        default = "default_monitor_action",
+        rename = "risk_action",
+        alias = "action"
+    )]
     pub action: String,
     #[serde(default)]
     pub whitelist: Vec<String>,
@@ -2363,9 +2442,17 @@ pub struct IpLocationConfig {
     pub provider: String,
     #[serde(default)]
     pub use_geocache: bool,
-    #[serde(default = "default_ip_location_timeout_secs", alias = "timeout")]
+    #[serde(
+        default = "default_ip_location_timeout_secs",
+        rename = "timeout",
+        alias = "timeout_seconds"
+    )]
     pub timeout_seconds: u64,
-    #[serde(default = "default_ip_location_cache_ttl_secs", alias = "cache_ttl")]
+    #[serde(
+        default = "default_ip_location_cache_ttl_secs",
+        rename = "cache_ttl",
+        alias = "cache_ttl_seconds"
+    )]
     pub cache_ttl_seconds: u64,
     #[serde(default = "default_ip_location_cache_ttl_days")]
     pub cache_ttl_days: u32,
@@ -2427,7 +2514,7 @@ impl Default for FileManagerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileConfig {
-    #[serde(default, alias = "display_name")]
+    #[serde(default, rename = "display_name", alias = "nickname")]
     pub nickname: String,
     #[serde(default)]
     pub email: String,
@@ -2486,7 +2573,154 @@ pub fn is_config_revision_match(expected: Option<&str>, current: &str) -> bool {
     norm == normalize_config_revision(current)
 }
 
+/// Extract `<host>:<port>` from `host`, matching Go's `gcfg.StandardSTRMHostForPort`.
+/// Strips any leading `http://`/`https://` scheme, path suffix, and existing port before
+/// joining with `port` (defaulting to `2083` when `port == 0`), properly bracketing IPv6 hosts.
+pub fn standard_strm_host_for_port(host: &str, port: u16) -> String {
+    let raw = host.trim();
+    if raw.is_empty() || raw.contains("请填写") {
+        return String::new();
+    }
+    let eff_port = if port == 0 {
+        default_strm_redirect_port()
+    } else {
+        port
+    };
+    let (_, without_scheme) = strip_http_schemes(raw);
+    let authority = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+    if authority.is_empty() {
+        return String::new();
+    }
+
+    let bare_host = strip_authority_port(authority);
+    if bare_host.is_empty() {
+        return String::new();
+    }
+    if bare_host.contains(':') {
+        format!("[{bare_host}]:{eff_port}")
+    } else {
+        format!("{bare_host}:{eff_port}")
+    }
+}
+
+/// Resolve the effective STRM redirect base URL (no trailing slash, no double scheme):
+/// - If `explicit_redirect_host` is non-empty (e.g. `strm.redirect_host`), preserves its
+///   scheme (`http://` or `https://`, defaulting to `http://`) and any explicit port or path,
+///   appending `:{port}` when no explicit port is present.
+/// - Otherwise derives `http://<system_host>:<port>` matching Go's `Config.RedirectHostForPort`.
+pub fn normalize_strm_redirect_host(
+    explicit_redirect_host: &str,
+    system_host: &str,
+    redirect_port: u16,
+) -> String {
+    let eff_port = if redirect_port == 0 {
+        default_strm_redirect_port()
+    } else {
+        redirect_port
+    };
+
+    let trimmed = explicit_redirect_host.trim().trim_end_matches('/');
+    if !trimmed.is_empty() && !trimmed.contains("请填写") {
+        let (scheme, rest) = strip_http_schemes(trimmed);
+        let (authority, path_suffix) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
+            None => (rest, ""),
+        };
+        let authority = authority.trim();
+        if authority.is_empty() {
+            return String::new();
+        }
+        if authority_has_port(authority) {
+            return format!("{scheme}{authority}{path_suffix}");
+        }
+        let formatted_auth = if authority.contains(':') && !authority.starts_with('[') {
+            format!("[{authority}]")
+        } else {
+            authority.to_owned()
+        };
+        return format!("{scheme}{formatted_auth}:{eff_port}{path_suffix}");
+    }
+
+    let host_port = standard_strm_host_for_port(system_host, eff_port);
+    if host_port.is_empty() {
+        String::new()
+    } else {
+        format!("http://{host_port}")
+    }
+}
+
+fn strip_http_schemes(input: &str) -> (&'static str, &str) {
+    let mut scheme = "http://";
+    let mut rest = input.trim();
+    loop {
+        if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+            scheme = "https://";
+            rest = &rest[8..];
+        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+            scheme = "http://";
+            rest = &rest[7..];
+        } else {
+            break;
+        }
+    }
+    (scheme, rest)
+}
+
+fn authority_has_port(authority: &str) -> bool {
+    if let Some(bracket_end) = authority.find(']') {
+        let after = &authority[bracket_end + 1..];
+        return after
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    if authority.matches(':').count() == 1
+        && let Some((_, p)) = authority.rsplit_once(':')
+    {
+        return !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn strip_authority_port(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return &rest[..end];
+    }
+    if authority.matches(':').count() == 1
+        && let Some((host, p)) = authority.rsplit_once(':')
+        && !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+    {
+        return host;
+    }
+    authority
+}
+
 impl HexgateConfig {
+    /// Return Go-compatible default STRM redirect host (`http://<system.host>:2083`).
+    pub fn redirect_host(&self) -> String {
+        self.redirect_host_for_port(default_strm_redirect_port())
+    }
+
+    /// Return Go-compatible STRM redirect host for `port` (`http://<system.host>:<port>`),
+    /// returning `""` if `system.host` is empty or a placeholder.
+    pub fn redirect_host_for_port(&self, port: u16) -> String {
+        normalize_strm_redirect_host("", &self.system.host, port)
+    }
+
+    /// Resolve the effective STRM redirect host for `task`:
+    /// prefers explicit `strm.redirect_host` when configured, otherwise falls back to
+    /// `http://<system.host>:<task.effective_redirect_port()>` (default port `2083`).
+    pub fn effective_strm_redirect_host(&self, task: &StrmTaskConfig) -> String {
+        task.effective_redirect_host(&self.strm.redirect_host, &self.system.host)
+    }
+
     /// Return the configured payment signing secret: prefers `payment.xorpay.app_secret`,
     /// then `system.payment_secret`. NEVER falls back to `system.webhook_api_key`.
     pub fn effective_payment_secret(&self) -> &str {
@@ -2730,6 +2964,15 @@ impl HexgateConfig {
             self.upload.concurrency = default_upload_concurrency();
         }
         for task in &mut self.upload.tasks {
+            if task.account_name.trim().is_empty()
+                && let Some(legacy_cookie) = task
+                    .extra
+                    .get("cookie_name")
+                    .and_then(serde_yaml_ng::Value::as_str)
+                && !legacy_cookie.trim().is_empty()
+            {
+                task.account_name = legacy_cookie.trim().to_owned();
+            }
             if task.conflict_mode.trim().is_empty() {
                 task.conflict_mode = default_upload_conflict_mode();
             }
@@ -2904,186 +3147,189 @@ impl HexgateConfig {
         }
     }
 
-    /// Return a sanitized copy safe for `GET /api/config` responses without leaking raw secrets.
+    /// Return a sanitized copy safe for `GET /api/config` responses without leaking raw secrets,
+    /// while preserving frontend-required 115 cookie strings (for UID/device grouping),
+    /// `system.webhook_api_key` (for Emby/WeChat Work copyable webhook URLs), and Bark/Webhook URLs.
     pub fn masked_for_api(&self) -> Self {
-        self.masked_for_api_with_options(true)
+        self.masked_for_api_with_options(false)
     }
 
     /// Sanitize all secrets across structured fields AND recursively across all `extra` maps.
-    /// When `mask_cookies` is `false`, raw 115 cookie strings are preserved (for internal callers
-    /// that need `UID` grouping metadata) while all other secrets remain strictly masked.
+    /// When `mask_cookies` is `false` (default for [`Self::masked_for_api`]), 115 cookie strings
+    /// in `cookies.main_cookies` / `cookies.guest_cookies` are preserved for frontend UID grouping
+    /// (matching Go's `GET /api/config`), while passwords/tokens/API keys/payment secrets and
+    /// secret keys inside `extra` maps remain masked.
     pub fn masked_for_api_with_options(&self, mask_cookies: bool) -> Self {
         let mut out = self.clone();
 
         mask_if_nonempty(&mut out.server.admin_password);
         mask_if_nonempty(&mut out.server.jwt_secret);
-        mask_extra_map(&mut out.server.extra, mask_cookies);
+        mask_extra_map(&mut out.server.extra, true);
 
         if let Some(admin) = &mut out.admin {
             mask_if_nonempty(&mut admin.password);
-            mask_extra_map(&mut admin.extra, mask_cookies);
+            mask_extra_map(&mut admin.extra, true);
         }
 
-        mask_if_nonempty(&mut out.system.webhook_api_key);
+        // Preserve `system.webhook_api_key` (Go does not mask it and the frontend embeds it
+        // directly into copyable Emby Webhook and WeChat Work callback URLs).
         mask_if_nonempty(&mut out.system.shortcut_token);
         mask_if_nonempty(&mut out.system.payment_secret);
-        mask_extra_map(&mut out.system.extra, mask_cookies);
+        mask_extra_map(&mut out.system.extra, true);
 
         mask_if_nonempty(&mut out.emby.api_key);
         mask_if_nonempty(&mut out.emby.media_segments.todb_api_key);
-        mask_extra_map(&mut out.emby.media_segments.extra, mask_cookies);
+        mask_extra_map(&mut out.emby.media_segments.extra, true);
         for srv in &mut out.emby.additional_servers {
             mask_if_nonempty(&mut srv.api_key);
-            mask_extra_map(&mut srv.extra, mask_cookies);
+            mask_extra_map(&mut srv.extra, true);
         }
-        mask_extra_map(&mut out.emby.extra, mask_cookies);
+        mask_extra_map(&mut out.emby.extra, true);
 
         mask_if_nonempty(&mut out.lux.api_token);
-        mask_extra_map(&mut out.lux.extra, mask_cookies);
+        mask_extra_map(&mut out.lux.extra, true);
 
         mask_if_nonempty(&mut out.organizer.tmdb_api_key);
-        mask_extra_map(&mut out.organizer.share_transfer.extra, mask_cookies);
+        mask_extra_map(&mut out.organizer.share_transfer.extra, true);
         for task in &mut out.organizer.tasks {
             mask_if_nonempty(&mut task.metadata.fanart_api_key);
-            mask_extra_map(&mut task.metadata.extra, mask_cookies);
-            mask_extra_map(&mut task.extra, mask_cookies);
+            mask_extra_map(&mut task.metadata.extra, true);
+            mask_extra_map(&mut task.extra, true);
         }
-        mask_extra_map(&mut out.organizer.extra, mask_cookies);
+        mask_extra_map(&mut out.organizer.extra, true);
 
         for acc in &mut out.cookies.main_cookies {
             if mask_cookies {
                 mask_if_nonempty(&mut acc.cookie);
             }
-            mask_extra_map(&mut acc.extra, mask_cookies);
+            mask_extra_map(&mut acc.extra, true);
         }
         for acc in &mut out.cookies.guest_cookies {
             if mask_cookies {
                 mask_if_nonempty(&mut acc.cookie);
             }
-            mask_extra_map(&mut acc.extra, mask_cookies);
+            mask_extra_map(&mut acc.extra, true);
         }
-        mask_extra_map(&mut out.cookies.extra, mask_cookies);
+        mask_extra_map(&mut out.cookies.extra, true);
 
         mask_if_nonempty(&mut out.open_platform.client_secret);
         for acc in &mut out.open_platform.accounts {
             mask_if_nonempty(&mut acc.refresh_token);
             mask_if_nonempty(&mut acc.access_token);
-            mask_extra_map(&mut acc.extra, mask_cookies);
+            mask_extra_map(&mut acc.extra, true);
         }
-        mask_extra_map(&mut out.open_platform.extra, mask_cookies);
+        mask_extra_map(&mut out.open_platform.extra, true);
 
         for inst in &mut out.plugins.instances {
             mask_if_nonempty(&mut inst.password);
             mask_if_nonempty(&mut inst.token);
-            mask_extra_map(&mut inst.extra, mask_cookies);
-            mask_extra_map(&mut inst.unknown_fields, mask_cookies);
-            mask_extra_map(&mut inst.host_policy.extra, mask_cookies);
+            mask_extra_map(&mut inst.extra, true);
+            mask_extra_map(&mut inst.unknown_fields, true);
+            mask_extra_map(&mut inst.host_policy.extra, true);
         }
-        mask_extra_map(&mut out.plugins.extra, mask_cookies);
+        mask_extra_map(&mut out.plugins.extra, true);
 
         for ch in &mut out.notifications.channels {
             mask_if_nonempty(&mut ch.bot_token);
             mask_if_nonempty(&mut ch.send_key);
-            mask_if_nonempty(&mut ch.webhook_url);
             mask_if_nonempty(&mut ch.secret);
-            mask_if_nonempty(&mut ch.endpoint);
-            mask_extra_map(&mut ch.extra, mask_cookies);
+            // Preserve webhook/endpoint URLs so notification UIs remain editable.
+            mask_extra_map(&mut ch.extra, true);
         }
-        mask_extra_map(&mut out.notifications.extra, mask_cookies);
+        mask_extra_map(&mut out.notifications.extra, true);
 
-        // Go `notification:` section
+        // Go `notification:` section: preserve Bark/Webhook URLs (plain URL inputs in frontend,
+        // unmasked in Go) while masking SMTP password, ServerChan sendkey, and WeChat Work secrets.
         mask_if_nonempty(&mut out.notification.email.password);
-        mask_extra_map(&mut out.notification.email.extra, mask_cookies);
+        mask_extra_map(&mut out.notification.email.extra, true);
         for b in &mut out.notification.barks {
-            mask_if_nonempty(&mut b.url);
-            mask_extra_map(&mut b.extra, mask_cookies);
+            mask_extra_map(&mut b.extra, true);
         }
         for w in &mut out.notification.webhooks {
-            mask_if_nonempty(&mut w.url);
-            mask_extra_map(&mut w.extra, mask_cookies);
+            mask_extra_map(&mut w.extra, true);
         }
         for s in &mut out.notification.serverchans {
             mask_if_nonempty(&mut s.sendkey);
-            mask_extra_map(&mut s.extra, mask_cookies);
+            mask_extra_map(&mut s.extra, true);
         }
         for wc in &mut out.notification.wechat_work_apps {
             mask_if_nonempty(&mut wc.secret);
             mask_if_nonempty(&mut wc.token);
             mask_if_nonempty(&mut wc.encoding_aes_key);
-            mask_extra_map(&mut wc.extra, mask_cookies);
+            mask_extra_map(&mut wc.extra, true);
         }
-        mask_extra_map(&mut out.notification.extra, mask_cookies);
+        mask_extra_map(&mut out.notification.extra, true);
 
         // Payment section
         mask_if_nonempty(&mut out.payment.xorpay.app_secret);
-        mask_extra_map(&mut out.payment.xorpay.extra, mask_cookies);
-        mask_extra_map(&mut out.payment.extra, mask_cookies);
+        mask_extra_map(&mut out.payment.xorpay.extra, true);
+        mask_extra_map(&mut out.payment.extra, true);
 
         // HexPool section
         mask_if_nonempty(&mut out.hexpool.node_token);
         mask_if_nonempty(&mut out.hexpool.apply_secret);
         mask_if_nonempty(&mut out.hexpool.callback_secret);
-        mask_extra_map(&mut out.hexpool.extra, mask_cookies);
+        mask_extra_map(&mut out.hexpool.extra, true);
 
         // IP Location section
         mask_if_nonempty(&mut out.ip_location.iphiofd_token);
-        mask_extra_map(&mut out.ip_location.extra, mask_cookies);
+        mask_extra_map(&mut out.ip_location.extra, true);
 
         // PT Cookie Sync (top-level & nested in subscription)
-        mask_pt_cookie_sync(&mut out.pt_cookie_sync, mask_cookies);
+        mask_pt_cookie_sync(&mut out.pt_cookie_sync, true);
         if let Some(sub_sync) = &mut out.subscription.pt_cookie_sync {
-            mask_pt_cookie_sync(sub_sync, mask_cookies);
+            mask_pt_cookie_sync(sub_sync, true);
         }
 
         // Remaining nested extra maps
-        mask_extra_map(&mut out.strm.life_events.extra, mask_cookies);
+        mask_extra_map(&mut out.strm.life_events.extra, true);
         for t in &mut out.strm.tasks {
-            mask_extra_map(&mut t.extra, mask_cookies);
+            mask_extra_map(&mut t.extra, true);
         }
-        mask_extra_map(&mut out.strm.extra, mask_cookies);
+        mask_extra_map(&mut out.strm.extra, true);
 
         for t in &mut out.upload.tasks {
-            mask_extra_map(&mut t.extra, mask_cookies);
+            mask_extra_map(&mut t.extra, true);
         }
-        mask_extra_map(&mut out.upload.extra, mask_cookies);
+        mask_extra_map(&mut out.upload.extra, true);
 
         for r in &mut out.movie.0 {
-            mask_extra_map(&mut r.extra, mask_cookies);
+            mask_extra_map(&mut r.extra, true);
         }
         for r in &mut out.tv.0 {
-            mask_extra_map(&mut r.extra, mask_cookies);
+            mask_extra_map(&mut r.extra, true);
         }
 
-        mask_extra_map(&mut out.subscription.seed_guard.extra, mask_cookies);
+        mask_extra_map(&mut out.subscription.seed_guard.extra, true);
         for m in &mut out.subscription.downloader_path_mappings {
-            mask_extra_map(&mut m.extra, mask_cookies);
+            mask_extra_map(&mut m.extra, true);
         }
         for v in &mut out.subscription.rule_sets {
-            mask_yaml_value(v, mask_cookies);
+            mask_yaml_value(v, true);
         }
-        mask_extra_map(&mut out.subscription.extra, mask_cookies);
+        mask_extra_map(&mut out.subscription.extra, true);
 
-        mask_extra_map(&mut out.emby_monitor.concurrent_stream.extra, mask_cookies);
-        mask_extra_map(&mut out.emby_monitor.client_control.extra, mask_cookies);
+        mask_extra_map(&mut out.emby_monitor.concurrent_stream.extra, true);
+        mask_extra_map(&mut out.emby_monitor.client_control.extra, true);
         for r in &mut out.emby_monitor.client_control.rules {
-            mask_extra_map(&mut r.extra, mask_cookies);
+            mask_extra_map(&mut r.extra, true);
         }
-        mask_extra_map(&mut out.emby_monitor.extra, mask_cookies);
+        mask_extra_map(&mut out.emby_monitor.extra, true);
 
         for r in &mut out.file_manager.local_roots {
-            mask_extra_map(&mut r.extra, mask_cookies);
+            mask_extra_map(&mut r.extra, true);
         }
-        mask_extra_map(&mut out.file_manager.extra, mask_cookies);
-        mask_extra_map(&mut out.profile.extra, mask_cookies);
+        mask_extra_map(&mut out.file_manager.extra, true);
+        mask_extra_map(&mut out.profile.extra, true);
 
         // Recursively mask top-level unknown YAML sections!
-        mask_extra_map(&mut out.extra, mask_cookies);
+        mask_extra_map(&mut out.extra, true);
         out
     }
 
-    /// Restore any masked (`"********"`) or unchanged blank secret fields from `existing`
-    /// so saving via `PUT /api/config` never wipes credentials or legacy YAML sections,
-    /// while ensuring explicit password changes to `server.admin_password` are never rolled back.
+    /// Restore any masked (`"********"`) secret fields from `existing` so saving via
+    /// `PUT /api/config` never wipes untouched masked credentials or legacy YAML sections,
+    /// while explicit empty strings `""` clear the secret instead of restoring the previous value.
     pub fn merge_secrets_from(&mut self, existing: &Self) {
         // Resolve admin / server.admin_password BEFORE normalize_legacy_fields so an explicit
         // edit to server.admin_password is never overwritten by the old admin.password!
@@ -3097,12 +3343,21 @@ impl HexgateConfig {
                 .unwrap_or("")
         };
 
+        let server_pw_default_placeholder = self.server.admin_password == default_admin_password()
+            && !old_effective_pw.is_empty()
+            && old_effective_pw != default_admin_password()
+            && self
+                .admin
+                .as_ref()
+                .is_some_and(|a| is_masked_sentinel(&a.password));
         let server_pw_is_new = !is_masked_or_empty(&self.server.admin_password)
+            && !server_pw_default_placeholder
             && self.server.admin_password != old_effective_pw;
-        let admin_pw_is_new = self
-            .admin
-            .as_ref()
-            .is_some_and(|a| !is_masked_or_empty(&a.password) && a.password != old_effective_pw);
+        let admin_pw_is_new = self.admin.as_ref().is_some_and(|a| {
+            !is_masked_or_empty(&a.password)
+                && a.password != old_effective_pw
+                && (existing.admin.is_some() || a.password != default_admin_password())
+        });
 
         if server_pw_is_new
             && !(self.server.admin_password == default_admin_password() && admin_pw_is_new)
@@ -3122,10 +3377,23 @@ impl HexgateConfig {
             let new_pw = self.admin.as_ref().unwrap().password.clone();
             self.server.admin_password = new_pw;
         } else {
-            restore_secret(&mut self.server.admin_password, old_effective_pw);
+            if server_pw_default_placeholder {
+                self.server.admin_password = old_effective_pw.to_owned();
+            } else {
+                restore_secret(&mut self.server.admin_password, old_effective_pw);
+            }
             if let Some(admin) = &mut self.admin {
-                restore_secret(&mut admin.password, old_effective_pw);
-            } else if let Some(old_admin) = &existing.admin {
+                if existing.admin.is_none()
+                    && admin.password == default_admin_password()
+                    && !self.server.admin_password.trim().is_empty()
+                {
+                    admin.password = self.server.admin_password.clone();
+                } else {
+                    restore_secret(&mut admin.password, old_effective_pw);
+                }
+            } else if let Some(old_admin) = &existing.admin
+                && !self.server.admin_password.trim().is_empty()
+            {
                 self.admin = Some(old_admin.clone());
             }
         }
@@ -3669,7 +3937,10 @@ fn merge_pt_cookie_sync_missing(dst: &mut PtCookieSyncConfig, src: &PtCookieSync
     if dst.cookiecloud_uuid.trim().is_empty() && !src.cookiecloud_uuid.trim().is_empty() {
         dst.cookiecloud_uuid = src.cookiecloud_uuid.clone();
     }
-    if is_masked_or_empty(&dst.cookiecloud_password) && !is_masked_or_empty(&src.cookiecloud_password)
+    if is_masked_sentinel(&dst.cookiecloud_password) && src.cookiecloud_password.trim().is_empty() {
+        dst.cookiecloud_password.clear();
+    } else if is_masked_or_empty(&dst.cookiecloud_password)
+        && !is_masked_or_empty(&src.cookiecloud_password)
     {
         dst.cookiecloud_password = src.cookiecloud_password.clone();
     }
@@ -3686,7 +3957,9 @@ fn merge_pt_cookie_sync_missing(dst: &mut PtCookieSyncConfig, src: &PtCookieSync
     {
         dst.cookiecloud_user_agent = src.cookiecloud_user_agent.clone();
     }
-    if is_masked_or_empty(&dst.extension_sync_token)
+    if is_masked_sentinel(&dst.extension_sync_token) && src.extension_sync_token.trim().is_empty() {
+        dst.extension_sync_token.clear();
+    } else if is_masked_or_empty(&dst.extension_sync_token)
         && !is_masked_or_empty(&src.extension_sync_token)
     {
         dst.extension_sync_token = src.extension_sync_token.clone();
@@ -3722,11 +3995,13 @@ fn is_secret_key_for_masking(key: &str, mask_cookies: bool) -> bool {
     if lower.contains("secret")
         || lower.contains("password")
         || lower.contains("passwd")
+        || lower.contains("passkey")
         || lower.contains("token")
         || lower.contains("sendkey")
         || lower.contains("send_key")
         || lower.contains("api_key")
         || lower.contains("apikey")
+        || lower.contains("api_hash")
         || lower.contains("encoding_aes_key")
         || lower.contains("aes_key")
         || lower.contains("private_key")
@@ -3814,7 +4089,7 @@ fn restore_yaml_entry(
     old: &serde_yaml_ng::Value,
 ) {
     if is_secret_key_for_masking(key, true)
-        && next.as_str().is_some_and(is_masked_or_empty)
+        && next.as_str().is_some_and(is_masked_sentinel)
         && old.as_str().is_some_and(|s| !s.trim().is_empty())
     {
         *next = old.clone();
@@ -3844,13 +4119,19 @@ fn mask_if_nonempty(slot: &mut String) {
     }
 }
 
+fn is_masked_sentinel(s: &str) -> bool {
+    s.trim() == MASKED_SECRET_SENTINEL
+}
+
 fn is_masked_or_empty(s: &str) -> bool {
     let t = s.trim();
     t.is_empty() || t == MASKED_SECRET_SENTINEL
 }
 
+/// Restore `old` into `next` ONLY when `next` equals [`MASKED_SECRET_SENTINEL`].
+/// An explicit empty string `""` clears the secret instead of restoring `old`.
 fn restore_secret(next: &mut String, old: &str) {
-    if is_masked_or_empty(next) && !old.trim().is_empty() {
+    if is_masked_sentinel(next) && !old.trim().is_empty() {
         *next = old.to_owned();
     }
 }
@@ -4007,6 +4288,9 @@ fn default_strm_media_type() -> String {
 }
 fn default_strm_redirect_port() -> u16 {
     2083
+}
+fn default_strm_task_index() -> i64 {
+    -1
 }
 fn default_storage_type() -> String {
     "115".to_owned()
@@ -4349,8 +4633,11 @@ mod tests {
         assert_eq!(StrmTaskConfig::default().mode, "skip");
         assert_eq!(StrmTaskConfig::default().strm_format, "pickcode");
         assert_eq!(StrmTaskConfig::default().redirect_port, 2083);
+        assert!(StrmTaskConfig::default().clean_orphans);
         assert_eq!(UploadTaskConfig::default().conflict_mode, "skip");
         assert!(UploadTaskConfig::default().enabled);
+        assert_eq!(UploadTaskConfig::default().strm_task_index, -1);
+        assert_eq!(OrganizerTaskConfig::default().strm_task_index, -1);
         assert_eq!(PaymentConfig::default().provider, "xorpay");
         assert_eq!(PaymentConfig::default().max_amount_cents, 100_000);
         assert_eq!(HexPoolConfig::default().auto_sync_interval_min, 1440);
@@ -4451,7 +4738,22 @@ admin:
             ..Default::default()
         });
 
-        let mut edited = existing.masked_for_api();
+        // Default masked_for_api() preserves 115 cookie strings (for frontend UID/device grouping)
+        // while masking payment and other high-security secrets.
+        existing.payment.xorpay.app_secret = "xor-secret".into();
+        let api_view = existing.masked_for_api();
+        assert_eq!(
+            api_view.cookies.main_cookies[0].cookie,
+            "UID=42_A1_1; CID=secret-cid; SEID=secret-seid"
+        );
+        assert_eq!(
+            api_view.payment.xorpay.app_secret,
+            MASKED_SECRET_SENTINEL
+        );
+
+        // Strict masked_for_api_with_options(true) masks 115 cookies too, and renaming still
+        // restores the previous cookie when the mask sentinel is returned.
+        let mut edited = existing.masked_for_api_with_options(true);
         assert_eq!(edited.cookies.main_cookies[0].cookie, MASKED_SECRET_SENTINEL);
         edited.cookies.main_cookies[0].name = "renamed-main".into();
         edited.merge_secrets_from(&existing);
@@ -4459,18 +4761,6 @@ admin:
         assert_eq!(
             edited.cookies.main_cookies[0].cookie,
             "UID=42_A1_1; CID=secret-cid; SEID=secret-seid"
-        );
-
-        // masked_for_api_with_options(false) preserves cookies while masking other secrets
-        existing.payment.xorpay.app_secret = "xor-secret".into();
-        let unmasked_cookies = existing.masked_for_api_with_options(false);
-        assert_eq!(
-            unmasked_cookies.cookies.main_cookies[0].cookie,
-            "UID=42_A1_1; CID=secret-cid; SEID=secret-seid"
-        );
-        assert_eq!(
-            unmasked_cookies.payment.xorpay.app_secret,
-            MASKED_SECRET_SENTINEL
         );
     }
 
@@ -4742,12 +5032,22 @@ plugins:
         assert_eq!(no_pay_secret.effective_payment_secret(), "");
         assert_eq!(no_pay_secret.system.effective_payment_secret(), "");
 
-        // Masking must redact ALL secrets across notification/payment/hexpool/plugins/etc.
-        let masked_yaml = serde_yaml_ng::to_string(&cfg.masked_for_api()).unwrap();
+        // Masking must redact ALL high-security secrets across notification/payment/hexpool/plugins/etc.,
+        // while preserving 115 cookie strings, system.webhook_api_key, and Bark/Webhook URLs for frontend UIs.
+        let masked_cfg = cfg.masked_for_api();
+        assert_eq!(masked_cfg.system.webhook_api_key, "hook-only-key");
+        assert_eq!(
+            masked_cfg.cookies.main_cookies[0].cookie,
+            "UID=1001_A1_1; CID=c1; SEID=s1"
+        );
+        assert_eq!(
+            masked_cfg.notification.barks[0].url,
+            "https://api.day.app/bark-secret-key"
+        );
+        let masked_yaml = serde_yaml_ng::to_string(&masked_cfg).unwrap();
         for secret in [
             "go-password",
             "open-sec",
-            "hook-only-key",
             "sc-tok",
             "emby-key",
             "sub-key",
@@ -4756,7 +5056,6 @@ plugins:
             "fanart-sec",
             "cc-pass",
             "ext-tok",
-            "bark-secret-key",
             "SCT-secret-key",
             "wecom-secret",
             "wecom-tok",
@@ -4883,5 +5182,453 @@ strm:
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_go_json_serialization_prevents_merge_defaults_duplicate_field_errors() {
+        let mut cfg = HexgateConfig::default();
+        cfg.emby.detail_preheat_debounce_ms = 1200;
+        cfg.emby.media_segments.theintrodb_base_url = "https://custom.todb".into();
+        cfg.emby_monitor.poll_interval_seconds = 15;
+        cfg.emby_monitor.max_concurrent_ips = 3;
+        cfg.emby_monitor.action = "stop_session".into();
+        cfg.ip_location.timeout_seconds = 12;
+        cfg.ip_location.cache_ttl_seconds = 3600;
+        cfg.organizer.tmdb_language = "en-US".into();
+        cfg.subscription.delivery_order = vec!["cloud".into(), "pt".into()];
+        cfg.profile.nickname = "Qoo".into();
+        cfg.strm.tasks.push(StrmTaskConfig {
+            name: "Movies".into(),
+            path: "/Movies".into(),
+            storage_name: "主号".into(),
+            ..Default::default()
+        });
+        cfg.upload.tasks.push(UploadTaskConfig {
+            name: "Uploads".into(),
+            local_dir: "/local".into(),
+            remote_dir: "/remote".into(),
+            account_name: "主号".into(),
+            strm_task_index: -1,
+            ..Default::default()
+        });
+        cfg.organizer.tasks.push(OrganizerTaskConfig {
+            name: "Org".into(),
+            strm_task_index: -1,
+            ..Default::default()
+        });
+
+        let mut val = serde_json::to_value(&cfg).unwrap();
+
+        // Confirm exact Go/frontend canonical keys are emitted (and NOT old Rust field names!)
+        assert_eq!(val["emby"]["detail_preheat_delay_ms"], 1200);
+        assert!(val["emby"].get("detail_preheat_debounce_ms").is_none());
+        assert_eq!(
+            val["emby"]["media_segments"]["todb_base_url"],
+            "https://custom.todb"
+        );
+        assert!(val["emby"]["media_segments"]
+            .get("theintrodb_base_url")
+            .is_none());
+
+        assert_eq!(val["emby_monitor"]["check_interval"], 15);
+        assert_eq!(val["emby_monitor"]["alert_threshold"], 3);
+        assert_eq!(val["emby_monitor"]["risk_action"], "stop_session");
+        assert!(val["emby_monitor"].get("poll_interval_seconds").is_none());
+        assert!(val["emby_monitor"].get("max_concurrent_ips").is_none());
+        assert!(val["emby_monitor"].get("action").is_none());
+
+        assert_eq!(val["ip_location"]["timeout"], 12);
+        assert_eq!(val["ip_location"]["cache_ttl"], 3600);
+        assert!(val["ip_location"].get("timeout_seconds").is_none());
+        assert!(val["ip_location"].get("cache_ttl_seconds").is_none());
+
+        assert_eq!(val["strm"]["tasks"][0]["driver_name"], "主号");
+        assert!(val["strm"]["tasks"][0].get("storage_name").is_none());
+
+        assert_eq!(val["upload"]["tasks"][0]["local_path"], "/local");
+        assert_eq!(val["upload"]["tasks"][0]["remote_path"], "/remote");
+        assert_eq!(val["upload"]["tasks"][0]["driver_name"], "主号");
+        assert_eq!(val["upload"]["tasks"][0]["strm_task_index"], -1);
+        assert!(val["upload"]["tasks"][0].get("local_dir").is_none());
+        assert!(val["upload"]["tasks"][0].get("remote_dir").is_none());
+        assert!(val["upload"]["tasks"][0].get("account_name").is_none());
+
+        assert_eq!(val["organizer"]["language"], "en-US");
+        assert!(val["organizer"].get("tmdb_language").is_none());
+        assert_eq!(val["organizer"]["tasks"][0]["strm_task_index"], -1);
+
+        assert_eq!(
+            val["subscription"]["default_delivery_order"],
+            serde_json::json!(["cloud", "pt"])
+        );
+        assert!(val["subscription"].get("delivery_order").is_none());
+
+        assert_eq!(val["profile"]["display_name"], "Qoo");
+        assert!(val["profile"].get("nickname").is_none());
+
+        // Simulate frontend mergeDefaults spreading returned object AND overwriting Go canonical keys:
+        // must round-trip cleanly into HexgateConfig with ZERO duplicate-field errors!
+        val["emby"]["detail_preheat_delay_ms"] = serde_json::json!(900);
+        val["emby"]["media_segments"]["todb_base_url"] =
+            serde_json::json!("https://api.theintrodb.org");
+        val["emby_monitor"]["check_interval"] = serde_json::json!(20);
+        val["emby_monitor"]["alert_threshold"] = serde_json::json!(4);
+        val["emby_monitor"]["risk_action"] = serde_json::json!("audit");
+        val["ip_location"]["timeout"] = serde_json::json!(15);
+        val["ip_location"]["cache_ttl"] = serde_json::json!(7200);
+        val["strm"]["tasks"][0]["driver_name"] = serde_json::json!("副号");
+        val["upload"]["tasks"][0]["local_path"] = serde_json::json!("/dl2");
+        val["upload"]["tasks"][0]["remote_path"] = serde_json::json!("/rm2");
+        val["upload"]["tasks"][0]["driver_name"] = serde_json::json!("副号");
+        val["organizer"]["language"] = serde_json::json!("zh-TW");
+        val["profile"]["display_name"] = serde_json::json!("Admin");
+
+        let roundtripped: HexgateConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtripped.emby.detail_preheat_debounce_ms, 900);
+        assert_eq!(roundtripped.emby_monitor.poll_interval_seconds, 20);
+        assert_eq!(roundtripped.emby_monitor.max_concurrent_ips, 4);
+        assert_eq!(roundtripped.emby_monitor.action, "audit");
+        assert_eq!(roundtripped.ip_location.timeout_seconds, 15);
+        assert_eq!(roundtripped.ip_location.cache_ttl_seconds, 7200);
+        assert_eq!(roundtripped.strm.tasks[0].storage_name, "副号");
+        assert_eq!(roundtripped.upload.tasks[0].local_dir, "/dl2");
+        assert_eq!(roundtripped.upload.tasks[0].remote_dir, "/rm2");
+        assert_eq!(roundtripped.upload.tasks[0].account_name, "副号");
+        assert_eq!(roundtripped.upload.tasks[0].strm_task_index, -1);
+        assert_eq!(roundtripped.organizer.tmdb_language, "zh-TW");
+        assert_eq!(roundtripped.organizer.tasks[0].strm_task_index, -1);
+        assert_eq!(roundtripped.profile.nickname, "Admin");
+
+        // Legacy Rust field names still deserialize cleanly via serde alias!
+        let legacy_rust_yaml = r#"
+emby:
+  detail_preheat_debounce_ms: 1500
+  media_segments:
+    theintrodb_base_url: https://legacy.todb
+emby_monitor:
+  poll_interval_seconds: 25
+  max_concurrent_ips: 5
+  action: audit
+ip_location:
+  timeout_seconds: 18
+  cache_ttl_seconds: 4000
+strm:
+  tasks:
+    - name: LegacyStrm
+      path: /Videos
+      storage_name: legacy-115
+upload:
+  tasks:
+    - name: LegacyUpload
+      local_dir: /old-local
+      remote_dir: /old-remote
+      account_name: legacy-acc
+organizer:
+  tmdb_language: ja-JP
+subscription:
+  delivery_order: ["pt"]
+profile:
+  nickname: LegacyNick
+"#;
+        let legacy: HexgateConfig = serde_yaml_ng::from_str(legacy_rust_yaml).unwrap();
+        assert_eq!(legacy.emby.detail_preheat_debounce_ms, 1500);
+        assert_eq!(
+            legacy.emby.media_segments.theintrodb_base_url,
+            "https://legacy.todb"
+        );
+        assert_eq!(legacy.emby_monitor.poll_interval_seconds, 25);
+        assert_eq!(legacy.emby_monitor.max_concurrent_ips, 5);
+        assert_eq!(legacy.emby_monitor.action, "audit");
+        assert_eq!(legacy.ip_location.timeout_seconds, 18);
+        assert_eq!(legacy.ip_location.cache_ttl_seconds, 4000);
+        assert_eq!(legacy.strm.tasks[0].storage_name, "legacy-115");
+        assert_eq!(legacy.upload.tasks[0].local_dir, "/old-local");
+        assert_eq!(legacy.upload.tasks[0].remote_dir, "/old-remote");
+        assert_eq!(legacy.upload.tasks[0].account_name, "legacy-acc");
+        assert_eq!(legacy.organizer.tmdb_language, "ja-JP");
+        assert_eq!(legacy.subscription.delivery_order, vec!["pt"]);
+        assert_eq!(legacy.profile.nickname, "LegacyNick");
+
+        // Go YAML containing BOTH driver_name and cookie_name in UploadTask must not duplicate-field!
+        let go_dual_upload = r#"
+upload:
+  tasks:
+    - name: DualFields
+      local_path: /a
+      remote_path: /b
+      driver_name: primary-115
+      cookie_name: ""
+    - name: LegacyCookieOnly
+      local_path: /c
+      remote_path: /d
+      driver_name: ""
+      cookie_name: legacy-cookie-driver
+"#;
+        let mut dual: HexgateConfig = serde_yaml_ng::from_str(go_dual_upload).unwrap();
+        dual.normalize_legacy_fields();
+        assert_eq!(dual.upload.tasks[0].account_name, "primary-115");
+        assert_eq!(dual.upload.tasks[1].account_name, "legacy-cookie-driver");
+        assert_eq!(
+            dual.upload.tasks[1].effective_driver_name(),
+            "legacy-cookie-driver"
+        );
+    }
+
+    #[test]
+    fn strm_task_index_supports_negative_one_and_clean_orphans_defaults_true() {
+        let yaml = r#"
+strm:
+  tasks:
+    - name: DefaultOrphans
+      path: /Movies
+    - name: OptOutOrphans
+      path: /TV
+      clean_orphans: false
+organizer:
+  tasks:
+    - name: AutoMatch
+    - name: ExplicitNeg
+      strm_task_index: -1
+    - name: ExplicitIdx
+      strm_task_index: 2
+upload:
+  tasks:
+    - name: AutoUpload
+    - name: ExplicitNegUpload
+      strm_task_index: -1
+    - name: ExplicitIdxUpload
+      strm_task_index: 1
+"#;
+        let cfg: HexgateConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(cfg.strm.tasks[0].clean_orphans);
+        assert!(!cfg.strm.tasks[1].clean_orphans);
+
+        assert_eq!(cfg.organizer.tasks[0].strm_task_index, -1);
+        assert_eq!(cfg.organizer.tasks[0].explicit_strm_task_index(), None);
+        assert_eq!(cfg.organizer.tasks[1].strm_task_index, -1);
+        assert_eq!(cfg.organizer.tasks[1].explicit_strm_task_index(), None);
+        assert_eq!(cfg.organizer.tasks[2].strm_task_index, 2);
+        assert_eq!(cfg.organizer.tasks[2].explicit_strm_task_index(), Some(2));
+
+        assert_eq!(cfg.upload.tasks[0].strm_task_index, -1);
+        assert_eq!(cfg.upload.tasks[0].explicit_strm_task_index(), None);
+        assert_eq!(cfg.upload.tasks[1].strm_task_index, -1);
+        assert_eq!(cfg.upload.tasks[1].explicit_strm_task_index(), None);
+        assert_eq!(cfg.upload.tasks[2].strm_task_index, 1);
+        assert_eq!(cfg.upload.tasks[2].explicit_strm_task_index(), Some(1));
+
+        // JSON round-trip preserves -1 cleanly
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: HexgateConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.organizer.tasks[0].strm_task_index, -1);
+        assert_eq!(back.upload.tasks[0].strm_task_index, -1);
+    }
+
+    #[test]
+    fn effective_strm_redirect_host_matches_go_fallback_and_edge_cases() {
+        let mut cfg = HexgateConfig::default();
+        cfg.system.host = "192.168.1.10".into();
+
+        let default_task = StrmTaskConfig::default();
+        assert_eq!(cfg.redirect_host(), "http://192.168.1.10:2083");
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&default_task),
+            "http://192.168.1.10:2083"
+        );
+
+        let custom_port_task = StrmTaskConfig {
+            redirect_port: 2077,
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&custom_port_task),
+            "http://192.168.1.10:2077"
+        );
+
+        // Strips existing scheme, panel port, and trailing slash on system.host (Go parity)
+        cfg.system.host = "http://192.168.1.10:2084/".into();
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&default_task),
+            "http://192.168.1.10:2083"
+        );
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&custom_port_task),
+            "http://192.168.1.10:2077"
+        );
+
+        // IPv6 host
+        cfg.system.host = "::1".into();
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&default_task),
+            "http://[::1]:2083"
+        );
+        cfg.system.host = "http://[2001:db8::1]:2084/".into();
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&custom_port_task),
+            "http://[2001:db8::1]:2077"
+        );
+
+        // Explicit strm.redirect_host overrides system.host, preserves https & avoids double scheme/trailing slash
+        cfg.strm.redirect_host = "https://strm.example.com/".into();
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&default_task),
+            "https://strm.example.com:2083"
+        );
+        cfg.strm.redirect_host = "http://http://10.0.0.5:2099///".into();
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&default_task),
+            "http://10.0.0.5:2099"
+        );
+
+        // Empty or placeholder system.host with empty redirect_host returns ""
+        cfg.strm.redirect_host.clear();
+        cfg.system.host.clear();
+        assert_eq!(cfg.effective_strm_redirect_host(&default_task), "");
+        cfg.system.host = "请填写本机IP".into();
+        assert_eq!(cfg.effective_strm_redirect_host(&default_task), "");
+    }
+
+    #[test]
+    fn secret_restoration_preserves_on_sentinel_and_clears_on_empty_string() {
+        let mut existing = HexgateConfig::default();
+        existing.server.admin_password = "real-admin-pw".into();
+        existing.server.jwt_secret = "real-jwt".into();
+        existing.system.webhook_api_key = "real-webhook-key".into();
+        existing.system.payment_secret = "real-pay-sec".into();
+        existing.emby.api_key = "real-emby-key".into();
+        existing.organizer.tmdb_api_key = "real-tmdb-key".into();
+        existing.payment.xorpay.app_secret = "real-xorpay-secret".into();
+        existing.hexpool.node_token = "real-node-tok".into();
+        existing.pt_cookie_sync.cookiecloud_password = "real-cc-pw".into();
+        existing.pt_cookie_sync.extension_sync_token = "real-ext-tok".into();
+        existing.cookies.main_cookies.push(CookieAccount {
+            name: "main".into(),
+            cookie: "UID=12345_A1_999; CID=c1; SEID=s1".into(),
+            ..Default::default()
+        });
+        existing.notification.barks.push(BarkNotificationConfig {
+            name: "Bark".into(),
+            enabled: true,
+            url: "https://api.day.app/my-bark-key".into(),
+            ..Default::default()
+        });
+        existing
+            .notification
+            .webhooks
+            .push(WebhookNotificationConfig {
+                name: "Hook".into(),
+                enabled: true,
+                url: "https://hooks.example.com/notify".into(),
+                ..Default::default()
+            });
+        existing
+            .notification
+            .serverchans
+            .push(ServerChanNotificationConfig {
+                name: "SC".into(),
+                enabled: true,
+                sendkey: "SCT-real".into(),
+                ..Default::default()
+            });
+        existing.extra.insert(
+            "custom_secret".into(),
+            serde_yaml_ng::Value::String("real-extra-secret".into()),
+        );
+        existing.normalize_legacy_fields();
+
+        // 1. masked_for_api() preserves 115 cookie, webhook_api_key, Bark/Webhook URLs; masks secrets.
+        let masked = existing.masked_for_api();
+        assert_eq!(
+            masked.cookies.main_cookies[0].cookie,
+            "UID=12345_A1_999; CID=c1; SEID=s1"
+        );
+        assert_eq!(masked.system.webhook_api_key, "real-webhook-key");
+        assert_eq!(
+            masked.notification.barks[0].url,
+            "https://api.day.app/my-bark-key"
+        );
+        assert_eq!(
+            masked.notification.webhooks[0].url,
+            "https://hooks.example.com/notify"
+        );
+        assert_eq!(masked.emby.api_key, MASKED_SECRET_SENTINEL);
+        assert_eq!(masked.organizer.tmdb_api_key, MASKED_SECRET_SENTINEL);
+        assert_eq!(masked.payment.xorpay.app_secret, MASKED_SECRET_SENTINEL);
+        assert_eq!(masked.system.payment_secret, MASKED_SECRET_SENTINEL);
+        assert_eq!(masked.notification.serverchans[0].sendkey, MASKED_SECRET_SENTINEL);
+        assert_eq!(
+            masked.extra["custom_secret"],
+            serde_yaml_ng::Value::String(MASKED_SECRET_SENTINEL.into())
+        );
+
+        // 2. Round-trip with mask sentinels restores ALL secrets cleanly
+        //    (even when frontend mergeDefaults injects default admin.password = "admin123").
+        let mut untouched = masked.clone();
+        untouched.admin = Some(AdminConfig {
+            user: "admin".into(),
+            password: default_admin_password(),
+            extra: BTreeMap::new(),
+        });
+        untouched.merge_secrets_from(&existing);
+        assert_eq!(untouched.server.admin_password, "real-admin-pw");
+        assert_eq!(untouched.admin.as_ref().unwrap().password, "real-admin-pw");
+        assert_eq!(untouched.server.jwt_secret, "real-jwt");
+        assert_eq!(untouched.emby.api_key, "real-emby-key");
+        assert_eq!(untouched.organizer.tmdb_api_key, "real-tmdb-key");
+        assert_eq!(untouched.payment.xorpay.app_secret, "real-xorpay-secret");
+        assert_eq!(untouched.hexpool.node_token, "real-node-tok");
+        assert_eq!(untouched.pt_cookie_sync.cookiecloud_password, "real-cc-pw");
+        assert_eq!(
+            untouched.notification.serverchans[0].sendkey,
+            "SCT-real"
+        );
+        assert_eq!(
+            untouched.extra["custom_secret"],
+            serde_yaml_ng::Value::String("real-extra-secret".into())
+        );
+
+        // 3. Explicit empty string "" CLEARS secrets instead of restoring old values!
+        let mut cleared = masked.clone();
+        cleared.emby.api_key = String::new();
+        cleared.organizer.tmdb_api_key = String::new();
+        cleared.payment.xorpay.app_secret = String::new();
+        cleared.system.payment_secret = String::new();
+        cleared.hexpool.node_token = String::new();
+        cleared.pt_cookie_sync.cookiecloud_password = String::new();
+        cleared.notification.serverchans[0].sendkey = String::new();
+        cleared.cookies.main_cookies[0].cookie = String::new();
+        cleared.notification.barks[0].url = String::new();
+        cleared.extra.insert(
+            "custom_secret".into(),
+            serde_yaml_ng::Value::String(String::new()),
+        );
+        cleared.merge_secrets_from(&existing);
+
+        assert_eq!(cleared.emby.api_key, "");
+        assert_eq!(cleared.organizer.tmdb_api_key, "");
+        assert_eq!(cleared.payment.xorpay.app_secret, "");
+        assert_eq!(cleared.system.payment_secret, "");
+        assert_eq!(cleared.hexpool.node_token, "");
+        assert_eq!(cleared.pt_cookie_sync.cookiecloud_password, "");
+        assert_eq!(
+            cleared
+                .subscription
+                .pt_cookie_sync
+                .as_ref()
+                .unwrap()
+                .cookiecloud_password,
+            ""
+        );
+        assert_eq!(cleared.notification.serverchans[0].sendkey, "");
+        assert_eq!(cleared.cookies.main_cookies[0].cookie, "");
+        assert_eq!(cleared.notification.barks[0].url, "");
+        assert_eq!(
+            cleared.extra["custom_secret"],
+            serde_yaml_ng::Value::String(String::new())
+        );
+        // Meanwhile untouched sentinel fields were still restored!
+        assert_eq!(cleared.server.admin_password, "real-admin-pw");
+        assert_eq!(cleared.server.jwt_secret, "real-jwt");
+        assert_eq!(cleared.pt_cookie_sync.extension_sync_token, "real-ext-tok");
     }
 }

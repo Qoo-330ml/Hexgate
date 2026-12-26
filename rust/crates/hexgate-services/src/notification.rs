@@ -58,7 +58,9 @@ pub struct NotificationMessage {
 /// Rich Go-parity notification payload supporting image, icon, and deep-link card rendering.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RichNotificationMessage {
+    #[serde(default)]
     pub title: String,
+    #[serde(default, alias = "body")]
     pub content: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub image: String,
@@ -66,6 +68,28 @@ pub struct RichNotificationMessage {
     pub icon: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub link: String,
+}
+
+/// Request payload for `POST /api/notification/test` supporting both `content` and legacy `body`,
+/// plus optional `image`, `icon`, and `link`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestNotificationRequest {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "body")]
+    pub content: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub link: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestNotificationResult {
+    pub sent: usize,
+    pub message: String,
 }
 
 impl From<&NotificationMessage> for RichNotificationMessage {
@@ -359,6 +383,43 @@ impl NotificationService {
             });
         }
         Ok(sent)
+    }
+
+    /// Dispatch a test notification matching Go `testNotification`:
+    /// accepts `content` (or compat `body`) and optional `image` URL, fills sensible defaults,
+    /// and returns a human-readable `message`.
+    pub async fn send_test_notification(
+        &self,
+        cfg: &GoNotificationConfig,
+        req: &TestNotificationRequest,
+    ) -> Result<TestNotificationResult> {
+        if !cfg.enabled {
+            return Err(HexError::InvalidInput("通知未启用".into()));
+        }
+        let title = if req.title.trim().is_empty() {
+            "测试通知".to_owned()
+        } else {
+            req.title.trim().to_owned()
+        };
+        let content = if req.content.trim().is_empty() {
+            "这是一条来自 Hexgate 的测试通知".to_owned()
+        } else {
+            req.content.trim().to_owned()
+        };
+        let msg = RichNotificationMessage {
+            title,
+            content,
+            image: req.image.trim().to_owned(),
+            icon: req.icon.trim().to_owned(),
+            link: req.link.trim().to_owned(),
+        };
+        let sent = self.send_go_config(cfg, None, &msg).await?;
+        let message = if sent == 1 {
+            "测试通知已发送".to_owned()
+        } else {
+            format!("测试通知已发送到 {sent} 个通道")
+        };
+        Ok(TestNotificationResult { sent, message })
     }
 
     pub async fn send_bark_config(
@@ -1018,15 +1079,130 @@ pub fn extract_serverchan3_uid(send_key: &str) -> Option<String> {
     }
 }
 
-/// Check `Notification.Events` whitelist (empty list allows all events; `"*"` / `"all"` matches all).
+/// Map any Hexgate notification category or event name to Go's canonical notification event keys
+/// (`playback`, `strm`, `organizer`, `upload`, `resource_subscriber`, `account`, `emby`, `system`).
+///
+/// Ensures domain events such as `media_arrival`, `115`, `pt`, `subscription`, `payment`,
+/// `playback.start`, and `library.new` are properly matched against `Notification.Events`
+/// instead of being silently dropped.
+pub fn canonical_notification_event(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    if lower == "*" || lower == "all" {
+        return lower;
+    }
+    match lower.as_str() {
+        // Organizer & media arrival
+        "organizer"
+        | "media_arrival"
+        | "media_arrived"
+        | "arrival"
+        | "share_transfer"
+        | "share"
+        | "pipeline" => "organizer".to_owned(),
+        // STRM & life events
+        "strm" | "life_event" | "life_events" => "strm".to_owned(),
+        // Upload
+        "upload" => "upload".to_owned(),
+        // Resource subscriber / subscriptions / PT / downloader
+        "resource_subscriber"
+        | "subscription"
+        | "subscriptions"
+        | "pt"
+        | "downloader"
+        | "download"
+        | "media_request"
+        | "request" => "resource_subscriber".to_owned(),
+        // Account / 115 / cookies
+        "account"
+        | "115"
+        | "115open"
+        | "p115"
+        | "user"
+        | "profile"
+        | "cookie"
+        | "cookiesync"
+        | "cookiecloud"
+        | "auth" => "account".to_owned(),
+        // Emby / library / segments
+        "emby" | "mediasegments" | "segments" | "library.new" => "emby".to_owned(),
+        // Playback / monitor / risk / ban
+        "playback" | "ban" | "risk" | "monitor" | "emby_monitor" => "playback".to_owned(),
+        // System / payment / economy / hexpool / infra
+        "system"
+        | "payment"
+        | "economy"
+        | "hexpool"
+        | "backup"
+        | "config"
+        | "license"
+        | "server"
+        | "storage"
+        | "filemanager" => "system".to_owned(),
+        _ => {
+            if lower.starts_with("playback.") || lower.starts_with("playback_") || lower.starts_with("ban.") || lower.starts_with("risk.") {
+                "playback".to_owned()
+            } else if lower.starts_with("strm.") || lower.starts_with("strm_") {
+                "strm".to_owned()
+            } else if lower.starts_with("organizer.")
+                || lower.starts_with("organizer_")
+                || lower.starts_with("share.")
+                || lower.starts_with("media_arrival")
+            {
+                "organizer".to_owned()
+            } else if lower.starts_with("upload.") || lower.starts_with("upload_") {
+                "upload".to_owned()
+            } else if lower.starts_with("subscription.")
+                || lower.starts_with("subscription_")
+                || lower.starts_with("pt.")
+                || lower.starts_with("pt_")
+                || lower.starts_with("resource_subscriber.")
+            {
+                "resource_subscriber".to_owned()
+            } else if lower.starts_with("account.")
+                || lower.starts_with("115.")
+                || lower.starts_with("115_")
+                || lower.starts_with("p115.")
+                || lower.starts_with("cookie")
+            {
+                "account".to_owned()
+            } else if lower.starts_with("emby.")
+                || lower.starts_with("library.")
+                || lower.starts_with("item.")
+            {
+                "emby".to_owned()
+            } else if lower.starts_with("system.")
+                || lower.starts_with("payment.")
+                || lower.starts_with("economy.")
+                || lower.starts_with("hexpool.")
+            {
+                "system".to_owned()
+            } else {
+                lower
+            }
+        }
+    }
+}
+
+/// Check `Notification.Events` whitelist using canonical Go event mapping
+/// (empty list allows all events; `"*"` / `"all"` matches all).
 pub fn is_notification_event_enabled(cfg: &GoNotificationConfig, event: &str) -> bool {
     let ev = event.trim();
     if ev.is_empty() || cfg.events.is_empty() {
         return true;
     }
+    let canonical_ev = canonical_notification_event(ev);
     cfg.events.iter().any(|allowed| {
         let a = allowed.trim();
-        a == "*" || a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case(ev)
+        if a.is_empty() {
+            return false;
+        }
+        if a == "*" || a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case(ev) {
+            return true;
+        }
+        canonical_notification_event(a) == canonical_ev
     })
 }
 

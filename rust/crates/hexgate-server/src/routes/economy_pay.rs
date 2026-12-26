@@ -14,10 +14,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use hexgate_core::HexError;
 use hexgate_db::parse_compat_timestamp;
 use hexgate_services::{
-    build_epay_pay_url, cents_to_yuan, inspect_notify_url, CreateAdminCouponRequest,
+    build_epay_pay_url, cents_to_yuan, inspect_notify_url, CheckinError, CreateAdminCouponRequest,
     CreateOrderFullRequest, CreatePayRequest, CreateUserRedPacketRequest, EconomySettings,
-    EmbyHttpClient, PaymentProductRow, PaymentReconciler, PointsShopItemRow, RefundOrderRequest,
-    BAN_REASON_EXPIRED_GRACE,
+    EmbyHttpClient, PaymentProductRow, PointsShopItemRow, RefundOrderRequest,
+    BAN_REASON_EXPIRED_GRACE, ERR_ALREADY_CHECKED_IN,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -221,6 +221,7 @@ fn payment_display_status(pay_status: &str, grant_status: &str) -> &'static str 
         "paid" => match grant_status {
             "done" | "granted" => "fulfilled",
             "failed" => "failed",
+            "revoked" => "revoked",
             _ => "paid",
         },
         "expired" => "expired",
@@ -247,10 +248,54 @@ fn map_hex_error_status(err: &HexError) -> StatusCode {
         HexError::RateLimited(_) | HexError::RateLimitCooldown { .. } => {
             StatusCode::TOO_MANY_REQUESTS
         }
-        HexError::InvalidInput(_) | HexError::Parse(_) => StatusCode::BAD_REQUEST,
+        HexError::InvalidInput(_) | HexError::Parse(_) | HexError::Unsupported(_) => {
+            StatusCode::BAD_REQUEST
+        }
         HexError::Config(_) => StatusCode::SERVICE_UNAVAILABLE,
         HexError::Network(_) | HexError::Upstream { .. } => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Synchronize reserved usernames, Emby client config, and payment switches into `PaymentService`
+/// without resetting the IP sliding-window rate limiter on every request.
+fn sync_payment_runtime_if_needed(state: &AppState) {
+    let (pay_cfg, emby_cfg, notify_base, reserved) = {
+        let cfg = state.config.read();
+        let notify_base = if !cfg.payment.xorpay.notify_base_url.trim().is_empty() {
+            cfg.payment.xorpay.notify_base_url.trim().to_owned()
+        } else if !cfg.system.public_host.trim().is_empty() {
+            cfg.system.public_host.trim().to_owned()
+        } else {
+            cfg.system.host.trim().to_owned()
+        };
+        let mut reserved = Vec::new();
+        let admin_u = cfg.server.admin_username.trim();
+        if !admin_u.is_empty() {
+            reserved.push(admin_u.to_owned());
+        }
+        if let Some(ref admin) = cfg.admin {
+            let u = admin.user.trim();
+            if !u.is_empty() && !reserved.iter().any(|x| x.eq_ignore_ascii_case(u)) {
+                reserved.push(u.to_owned());
+            }
+        }
+        (cfg.payment.clone(), cfg.emby.clone(), notify_base, reserved)
+    };
+    state.services.payment.set_reserved_usernames(reserved);
+    state.services.payment.configure_emby(emby_cfg.clone());
+    let current = state.services.payment.payment_config();
+    if current.enabled != pay_cfg.enabled
+        || current.refund_enabled != pay_cfg.refund_enabled
+        || current.xorpay.aid != pay_cfg.xorpay.aid
+        || current.xorpay.app_secret != pay_cfg.xorpay.app_secret
+        || current.xorpay.api_base != pay_cfg.xorpay.api_base
+        || current.xorpay.notify_base_url != pay_cfg.xorpay.notify_base_url
+    {
+        let _ = state
+            .services
+            .payment
+            .configure(pay_cfg, Some(emby_cfg), notify_base, &[]);
     }
 }
 
@@ -292,59 +337,72 @@ async fn authenticate_emby_or_fallback(
 
     if !emby_url.is_empty() {
         let base = normalize_emby_base_url(&emby_url);
-        let auth_url = format!("{base}/emby/Users/AuthenticateByName");
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
-        let mut http_req = client
-            .post(&auth_url)
-            .header(
-                "X-Emby-Authorization",
-                r#"MediaBrowser Client="Hexgate", Device="Web", DeviceId="hexgate-portal", Version="1.0""#,
-            )
-            .json(&json!({ "Username": username, "Pw": password }));
-        if !emby_api_key.is_empty() {
-            http_req = http_req.header("X-Emby-Token", &emby_api_key);
-        }
+        for auth_path in ["/emby/Users/AuthenticateByName", "/Users/AuthenticateByName"] {
+            let auth_url = format!("{base}{auth_path}");
+            let mut http_req = client
+                .post(&auth_url)
+                .header(
+                    "X-Emby-Authorization",
+                    r#"MediaBrowser Client="Hexgate", Device="Web", DeviceId="hexgate-portal", Version="1.0""#,
+                )
+                .json(&json!({ "Username": username, "Pw": password }));
+            if !emby_api_key.is_empty() {
+                http_req = http_req.header("X-Emby-Token", &emby_api_key);
+            }
 
-        if let Ok(resp) = http_req.send().await
-            && resp.status().is_success()
-            && let Ok(parsed) = resp.json::<EmbyAuthResp>().await
-            && let Some(emby_user) = parsed.user.filter(|u| !u.id.trim().is_empty())
-        {
-            let _ = state
-                .services
-                .economy
-                .ensure_user_account(&emby_user.id, &emby_user.name)
-                .await;
-            let _ = state
-                .services
-                .economy
-                .set_portal_password(&emby_user.id, password)
-                .await;
-            let now = Utc::now().to_rfc3339();
-            let _ = sqlx::query(
-                "UPDATE emby_user_accounts SET last_login_at = ?, updated_at = ? WHERE emby_user_id = ?",
-            )
-            .bind(&now)
-            .bind(&now)
-            .bind(&emby_user.id)
-            .execute(state.store.pool())
-            .await;
-            return Ok((emby_user.id, emby_user.name, false));
+            if let Ok(resp) = http_req.send().await {
+                let status = resp.status();
+                if status.is_success()
+                    && let Ok(parsed) = resp.json::<EmbyAuthResp>().await
+                    && let Some(emby_user) = parsed.user.filter(|u| !u.id.trim().is_empty())
+                {
+                    let _ = state
+                        .services
+                        .economy
+                        .ensure_user_account(&emby_user.id, &emby_user.name)
+                        .await;
+                    let _ = state
+                        .services
+                        .economy
+                        .set_portal_password(&emby_user.id, password)
+                        .await;
+                    let now = Utc::now().to_rfc3339();
+                    let _ = sqlx::query(
+                        "UPDATE emby_user_accounts SET last_login_at = ?, updated_at = ? WHERE emby_user_id = ?",
+                    )
+                    .bind(&now)
+                    .bind(&now)
+                    .bind(&emby_user.id)
+                    .execute(state.store.pool())
+                    .await;
+                    return Ok((emby_user.id, emby_user.name, false));
+                }
+                if status != StatusCode::NOT_FOUND {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
     }
 
-    // Automatic PBKDF2 fallback so grace-banned / expired accounts can still log into /my to renew or self-unban!
+    // Strict PBKDF2 fallback (P0 #8, #10.6): ONLY permits accounts with an active exclusive
+    // `expired_grace_exhausted` ban state to log into /my to renew or self-unban.
+    // Manually banned users and active users whose Emby password changed are strictly rejected.
     match state
         .services
         .economy
         .verify_portal_fallback_login(username, password)
         .await
     {
-        Ok(Some(res)) => Ok((res.emby_user_id, res.emby_user_name, true)),
-        Ok(None) => {
+        Ok(Some(res)) if res.is_grace_banned => {
+            Ok((res.emby_user_id, res.emby_user_name, true))
+        }
+        Ok(_) => {
             if emby_url.is_empty() {
                 Err((
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -577,18 +635,24 @@ async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Res
             days: Vec::new(),
         });
 
-    let ban_row: Option<(String, String)> = sqlx::query_as(
-        "SELECT reason, message FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
+    let ban_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT reason, message FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
     )
     .bind(uid)
-    .fetch_optional(state.store.pool())
+    .fetch_all(state.store.pool())
     .await
-    .ok()
-    .flatten();
-    let (has_ban, ban_reason, ban_message) = match ban_row {
-        Some((r, m)) => (true, r, m),
-        None => (false, String::new(), String::new()),
-    };
+    .unwrap_or_default();
+    let has_ban = !ban_rows.is_empty();
+    let can_self_unban = has_ban
+        && ban_rows
+            .iter()
+            .all(|(r, _)| r.trim() == BAN_REASON_EXPIRED_GRACE);
+    let (ban_reason, ban_message) = ban_rows
+        .iter()
+        .find(|(r, _)| r.trim() != BAN_REASON_EXPIRED_GRACE)
+        .or_else(|| ban_rows.first())
+        .cloned()
+        .unwrap_or_default();
 
     let active_perks: Vec<Value> = sqlx::query_as::<_, FullRedeemRow>(
         r#"SELECT id, emby_user_id, emby_user_name, item_id, item_name, item_type,
@@ -669,7 +733,7 @@ async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Res
             "active": has_ban,
             "reason": ban_reason,
             "message": ban_message,
-            "can_self_unban": has_ban && ban_reason == BAN_REASON_EXPIRED_GRACE,
+            "can_self_unban": can_self_unban,
             "unban_cost": settings.unban_cost,
             "unban_buffer_days": settings.unban_buffer_days,
         },
@@ -712,7 +776,7 @@ async fn my_checkin(UserAuth(claims): UserAuth, State(state): State<AppState>) -
     match state
         .services
         .economy
-        .daily_checkin_detailed(&claims.emby_user_id, &claims.user)
+        .daily_checkin_strict(&claims.emby_user_id, &claims.user)
         .await
     {
         Ok(res) => api_ok(json!({
@@ -722,7 +786,16 @@ async fn my_checkin(UserAuth(claims): UserAuth, State(state): State<AppState>) -
             "streak_days": res.streak,
             "balance_after": res.balance_after,
         })),
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(CheckinError::AlreadyCheckedIn(res)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": ERR_ALREADY_CHECKED_IN,
+                "data": res,
+                "already_checked_in": true,
+            })),
+        )
+            .into_response(),
+        Err(CheckinError::Other(e)) => api_err(map_hex_error_status(&e), e.to_string()),
     }
 }
 
@@ -855,14 +928,30 @@ async fn my_redeem_inner(
                 .as_ref()
                 .and_then(|r| serde_json::from_str::<Value>(&r.result_json).ok())
                 .unwrap_or(Value::Null);
-            if let Some(obj) = parsed_result.as_object_mut()
-                && let Some(code) = obj.get("invite_code").and_then(Value::as_str).map(str::to_owned)
-            {
-                let path = format!("/register/{code}");
-                obj.entry("invite_path").or_insert(Value::String(path.clone()));
-                let base = resolve_public_base_url(&state, &headers);
-                if !base.is_empty() {
-                    obj.insert("invite_url".into(), Value::String(format!("{base}{path}")));
+            if let Some(obj) = parsed_result.as_object_mut() {
+                let invite_path = obj
+                    .get("invite_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        obj.get("invite_token")
+                            .or_else(|| obj.get("token"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|tok| format!("/invite/{tok}"))
+                    });
+                if let Some(path) = invite_path {
+                    obj.insert("invite_path".into(), Value::String(path.clone()));
+                    let base = resolve_public_base_url(&state, &headers);
+                    let invite_url = if base.is_empty() {
+                        path
+                    } else {
+                        format!("{base}{path}")
+                    };
+                    obj.insert("invite_url".into(), Value::String(invite_url));
                 }
             }
             let ord_json = full_row
@@ -1061,75 +1150,20 @@ async fn my_orders(UserAuth(claims): UserAuth, State(state): State<AppState>) ->
     }))
 }
 
-#[derive(FromRow)]
-struct UserInviteRow {
-    code: String,
-    token_prefix: String,
-    expires_at: String,
-    max_uses: i64,
-    used_count: i64,
-    account_valid_days: i64,
-    cost_granules: i64,
-    is_active: bool,
-    created_at: String,
-    used_at: Option<String>,
-}
-
 async fn my_list_invites(
     UserAuth(claims): UserAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let rows: Vec<UserInviteRow> = sqlx::query_as(
-        r#"SELECT code, token_prefix, expires_at, max_uses, used_count,
-                  account_valid_days, cost_granules, is_active, created_at, used_at
-           FROM emby_invites
-           WHERE inviter_emby_user_id = ? OR created_by = ?
-           ORDER BY created_at DESC
-           LIMIT 100"#,
-    )
-    .bind(&claims.emby_user_id)
-    .bind(&claims.emby_user_id)
-    .fetch_all(state.store.pool())
-    .await
-    .unwrap_or_default();
-
-    let now = Utc::now();
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            let expired = parse_compat_timestamp(&r.expires_at).is_some_and(|dt| dt <= now);
-            let status = if !r.is_active {
-                "revoked"
-            } else if r.max_uses > 0 && r.used_count >= r.max_uses {
-                "used"
-            } else if expired {
-                "expired"
-            } else {
-                "active"
-            };
-            json!({
-                "code": r.code,
-                "token_prefix": r.token_prefix,
-                "status": status,
-                "expires_at": r.expires_at,
-                "account_valid_days": r.account_valid_days,
-                "cost_granules": r.cost_granules,
-                "rebate_granules": 0,
-                "rebate_paid": false,
-                "created_at": r.created_at,
-                "used_at": r.used_at,
-            })
-        })
-        .collect();
-
-    let total_rebate: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(amount_granules), 0) FROM wallet_transactions WHERE emby_user_id = ? AND type = 'invite_rebate'",
-    )
-    .bind(&claims.emby_user_id)
-    .fetch_one(state.store.pool())
-    .await
-    .unwrap_or(0);
+    let (items, total_rebate) = match state
+        .services
+        .economy
+        .list_user_invites(&claims.emby_user_id)
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
 
     let settings = state
         .services
@@ -1153,76 +1187,29 @@ async fn my_create_invite(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let settings = state
-        .services
-        .economy
-        .get_economy_settings()
-        .await
-        .unwrap_or_default();
-    let (charged, balance_after) = match state
-        .services
-        .economy
-        .charge_for_user_invite(&claims.emby_user_id, settings.invite_code_cost)
-        .await
-    {
-        Ok(res) => res,
-        Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-
-    let expire_hours = settings.invite_code_expire_hours.max(1);
-    let account_days = settings.invite_code_account_days.max(1);
     match state
         .services
-        .monitor
-        .create_invite(
-            1,
-            expire_hours,
-            account_days,
-            "",
-            &claims.emby_user_id,
-            &claims.emby_user_id,
-            "user invite",
-        )
+        .economy
+        .create_personal_invite(&claims.emby_user_id, &claims.user)
         .await
     {
-        Ok(inv) => {
-            let invite_path = format!("/register/{}", inv.code);
+        Ok(res) => {
             let base = resolve_public_base_url(&state, &headers);
             let invite_url = if base.is_empty() {
-                invite_path.clone()
+                res.invite_path.clone()
             } else {
-                format!("{base}{invite_path}")
+                format!("{base}{}", res.invite_path)
             };
             api_ok(json!({
-                "data": {
-                    "code": inv.code,
-                    "token": inv.code,
-                    "invite_path": invite_path,
-                    "cost_granules": charged,
-                    "expires_at": inv.expires_at,
-                    "account_valid_days": account_days,
-                    "balance_after": balance_after,
-                },
+                "data": res,
                 "invite_url": invite_url,
-                "code": inv.code,
-                "balance_after": balance_after,
+                "invite_path": res.invite_path,
+                "code": res.code,
+                "token": res.token,
+                "balance_after": res.balance_after,
             }))
         }
-        Err(e) => {
-            if charged > 0 {
-                let _ = state
-                    .services
-                    .economy
-                    .admin_airdrop(
-                        std::slice::from_ref(&claims.emby_user_id),
-                        charged,
-                        "invite create failed refund",
-                        "system",
-                    )
-                    .await;
-            }
-            api_err(StatusCode::BAD_REQUEST, e.to_string())
-        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1968,20 +1955,7 @@ async fn admin_points_stats(_auth: AdminAuth, State(state): State<AppState>) -> 
             });
             api_ok(json!({
                 "data": stats_json,
-                "grace_worker": {
-                    "running": true,
-                    "interval_seconds": 3600,
-                    "run_count": 0,
-                    "last_summary": {
-                        "date": Utc::now().format("%Y-%m-%d").to_string(),
-                        "expired_scanned": 0,
-                        "grace_deducted": 0,
-                        "grace_warned": 0,
-                        "auto_banned": 0,
-                        "temp_perks_reverted": 0,
-                        "errors": 0,
-                    }
-                }
+                "grace_worker": state.grace_worker.stats(),
             }))
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2034,20 +2008,14 @@ async fn admin_put_points_settings(
 }
 
 async fn admin_run_grace(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    match state.services.economy.run_grace_and_expiry_pass().await {
+    match state.grace_worker.run_now().await {
         Ok(summary) => {
             let processed =
                 summary.grace_deducted + summary.auto_banned + summary.temp_perks_reverted;
             api_ok(json!({
                 "data": summary,
                 "processed": processed,
-                "grace_worker": {
-                    "running": true,
-                    "interval_seconds": 3600,
-                    "last_run_at": Utc::now().to_rfc3339(),
-                    "run_count": 1,
-                    "last_summary": summary,
-                }
+                "grace_worker": state.grace_worker.status(),
             }))
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2206,6 +2174,14 @@ async fn public_pay_products(State(state): State<AppState>) -> Response {
         let cfg = state.config.read();
         (cfg.payment.enabled, cfg.payment.support_contact.clone())
     };
+    if !pay_enabled {
+        return api_ok(json!({
+            "pay_enabled": false,
+            "support_contact": support_contact,
+            "categories": [],
+            "data": [],
+        }));
+    }
     let rows = match state.services.payment.list_products(false).await {
         Ok(r) => r,
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2270,7 +2246,7 @@ async fn public_pay_products(State(state): State<AppState>) -> Response {
         .unwrap_or_default();
 
     api_ok(json!({
-        "pay_enabled": pay_enabled || !views.is_empty(),
+        "pay_enabled": true,
         "support_contact": support_contact,
         "points_discount_enabled": es.enabled && es.max_points_discount_pct > 0,
         "points_per_yuan": es.points_per_yuan,
@@ -2301,11 +2277,17 @@ async fn public_preview_discount(
     extensions: Extensions,
     Json(req): Json<PreviewDiscountReq>,
 ) -> Response {
-    let client_ip = {
+    let (client_ip, pay_enabled, rate_limit) = {
         let cfg = state.config.read();
-        extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions))
+        (
+            extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions)),
+            cfg.payment.enabled,
+            cfg.payment.effective_rate_limit_per_ip(),
+        )
     };
-    let rate_limit = state.config.read().payment.effective_rate_limit_per_ip();
+    if !pay_enabled {
+        return api_err(StatusCode::FORBIDDEN, "在线支付暂未开启");
+    }
     if let Err(rej) = state.rate_limiter.check_public(&client_ip, rate_limit) {
         return rej.into_response();
     }
@@ -2419,6 +2401,7 @@ async fn public_create_order(
     extensions: Extensions,
     Json(req): Json<PublicCreateOrderReq>,
 ) -> Response {
+    sync_payment_runtime_if_needed(&state);
     let (client_ip, pay_cfg, emby_url, epay_secret) = {
         let cfg = state.config.read();
         (
@@ -2428,6 +2411,9 @@ async fn public_create_order(
             cfg.system.effective_payment_secret().to_owned(),
         )
     };
+    if !pay_cfg.enabled {
+        return api_err(StatusCode::FORBIDDEN, "在线支付暂未开启");
+    }
     if let Err(rej) = state
         .rate_limiter
         .check_public(&client_ip, pay_cfg.effective_rate_limit_per_ip())
@@ -2455,43 +2441,49 @@ async fn public_create_order(
         .and_then(|tok| decode_token(&state.jwt_secret(), &tok).ok())
         .filter(|c| c.role == "user" && !c.emby_user_id.trim().is_empty());
 
-    let (bound_uid, bound_uname, prov_password) = match user_claims {
-        Some(claims) => {
-            if is_plan_new && !req.username.trim().is_empty() {
-                (String::new(), req.username.trim().to_owned(), req.password.clone())
-            } else {
-                (claims.emby_user_id, claims.user, String::new())
-            }
+    let (bound_uid, bound_uname, prov_password) = if is_plan_new {
+        let desired_username = if !req.username.trim().is_empty() {
+            req.username.trim().to_owned()
+        } else {
+            req.emby_user_name.trim().to_owned()
+        };
+        if desired_username.is_empty() || req.password.trim().is_empty() {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                "新用户开号需要填写用户名与密码",
+            );
         }
-        None => {
-            if is_plan_new {
-                if req.username.trim().is_empty() || req.password.trim().is_empty() {
-                    return api_err(
-                        StatusCode::BAD_REQUEST,
-                        "新用户开号需要填写用户名与密码",
-                    );
+        if user_claims.is_none() && req.use_points > 0 {
+            return api_err(
+                StatusCode::UNAUTHORIZED,
+                "user portal authentication required to spend points",
+            );
+        }
+        (String::new(), desired_username, req.password.clone())
+    } else {
+        match user_claims {
+            Some(claims) => (claims.emby_user_id, claims.user, String::new()),
+            None => {
+                if !req.username.trim().is_empty() && !req.password.is_empty() {
+                    match authenticate_emby_or_fallback(&state, req.username.trim(), &req.password)
+                        .await
+                    {
+                        Ok((id, name, _)) => (id, name, String::new()),
+                        Err((status, msg)) => return api_err(status, msg),
+                    }
+                } else {
+                    if req.use_points > 0 || !req.emby_user_id.trim().is_empty() {
+                        return api_err(
+                            StatusCode::UNAUTHORIZED,
+                            "user portal authentication required to bind emby_user_id or spend points",
+                        );
+                    }
+                    (
+                        String::new(),
+                        req.emby_user_name.trim().to_owned(),
+                        String::new(),
+                    )
                 }
-                if req.use_points > 0 {
-                    return api_err(
-                        StatusCode::UNAUTHORIZED,
-                        "user portal authentication required to spend points",
-                    );
-                }
-                (String::new(), req.username.trim().to_owned(), req.password.clone())
-            } else if !req.username.trim().is_empty() && !req.password.is_empty() {
-                match authenticate_emby_or_fallback(&state, req.username.trim(), &req.password).await
-                {
-                    Ok((id, name, _)) => (id, name, String::new()),
-                    Err((status, msg)) => return api_err(status, msg),
-                }
-            } else {
-                if req.use_points > 0 || !req.emby_user_id.trim().is_empty() {
-                    return api_err(
-                        StatusCode::UNAUTHORIZED,
-                        "user portal authentication required to bind emby_user_id or spend points",
-                    );
-                }
-                (String::new(), req.emby_user_name.trim().to_owned(), String::new())
             }
         }
     };
@@ -3413,21 +3405,28 @@ async fn admin_close_pay_order(
     match state
         .services
         .payment
-        .expire_order(&order_id, &actor, reason)
+        .close_order_with_reason(&order_id, &actor, reason)
         .await
     {
-        Ok(closed) => {
+        Ok(true) => {
             let ord = load_full_order(&state, &order_id)
                 .await
                 .map(|o| o.to_admin_json())
                 .unwrap_or(Value::Null);
             api_ok(json!({
-                "closed": closed,
+                "closed": true,
                 "data": ord,
                 "message": "订单已关闭并释放预占库存",
             }))
         }
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(false) => {
+            if load_full_order(&state, &order_id).await.is_none() {
+                api_err(StatusCode::NOT_FOUND, "订单不存在")
+            } else {
+                api_err(StatusCode::CONFLICT, "仅待支付订单可以手动关闭")
+            }
+        }
+        Err(e) => api_err(map_hex_error_status(&e), e.to_string()),
     }
 }
 
@@ -3449,15 +3448,19 @@ async fn admin_refund_pay_order(
     Path(order_id): Path<String>,
     Json(req): Json<RefundReq>,
 ) -> Response {
-    let call_gateway = req
-        .call_gateway
-        .unwrap_or_else(|| state.services.payment.xorpay_client().is_some());
+    sync_payment_runtime_if_needed(&state);
+    if !state.config.read().payment.refund_enabled {
+        return api_err(StatusCode::FORBIDDEN, "系统未开启退款功能");
+    }
+    if req.call_gateway == Some(false) {
+        return api_err(StatusCode::BAD_REQUEST, "禁止跳过支付通道执行本地假退款");
+    }
     let refund_req = RefundOrderRequest {
         order_id: order_id.clone(),
         amount_cents: req.amount_cents,
         reason: req.reason,
         revoke_entitlement: req.revoke_entitlement.unwrap_or(true),
-        call_gateway,
+        call_gateway: true,
         operator: format!("admin:{}", claims.user),
     };
     match state.services.payment.refund_order_full(&refund_req).await {
@@ -3646,7 +3649,7 @@ async fn admin_pay_reconcile_report(
                 anom.insert("refund_issues".into(), Value::Array(refund_issues));
             }
 
-            let rec_status = PaymentReconciler::new(state.services.payment.clone()).status();
+            let rec_status = state.payment_reconciler.status();
             api_ok(json!({
                 "data": {
                     "report": report_val,
@@ -3659,10 +3662,9 @@ async fn admin_pay_reconcile_report(
 }
 
 async fn admin_run_pay_reconcile(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let reconciler = PaymentReconciler::new(state.services.payment.clone());
-    match reconciler.run_once().await {
+    match state.payment_reconciler.run_once().await {
         Ok(summary) => {
-            let status = reconciler.status();
+            let status = state.payment_reconciler.status();
             state.emit_system_log(
                 "info",
                 "payment",
@@ -3995,7 +3997,7 @@ async fn admin_pay_readiness(
         }
     }
 
-    let rec_status = PaymentReconciler::new(state.services.payment.clone()).status();
+    let rec_status = state.payment_reconciler.status();
     api_ok(json!({
         "ready": fail_count == 0,
         "webhook_secret_configured": has_webhook_secret,

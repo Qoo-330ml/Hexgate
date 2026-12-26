@@ -14,13 +14,17 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
-use hexgate_core::config::{extract_cookie_field, parse_user_id_from_uid};
-use hexgate_core::{normalize_cloud_path, CategoryPolicyConfig, StorageDriver};
-use hexgate_db::UploadRecordQuery;
-use hexgate_organizer::{LocalOrganizer, LocalOrganizerOptions, OrganizerEngine};
-use hexgate_p115::sdk::UserInfo;
-use hexgate_p115::{Driver115, Open115Client, Pan115Client, QRCodeSession};
-use hexgate_strm::StrmRunOptions;
+use hexgate_core::config::{
+    extract_cookie_field, normalize_rapid_cooldown_minutes, parse_user_id_from_uid,
+};
+use hexgate_core::{normalize_cloud_path, HexError, StorageDriver, VfsKind};
+use hexgate_db::{binding_scope_for_strm_task, UploadRecordQuery};
+use hexgate_organizer::{
+    LocalOrganizer, LocalOrganizerOptions, OrganizeRunOptions, OrganizerEngine, TmdbClient,
+};
+use hexgate_p115::{AccountInfo, Driver115, Open115Client, Pan115Client, QRCodeSession};
+use hexgate_services::normalize_storage_id;
+use hexgate_strm::{check_strm_ready, StrmRunOptions};
 use hexgate_upload::{TaskKind, TaskStatus, UploadRunOptions};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -122,13 +126,15 @@ pub fn routes() -> Router<AppState> {
             post(cancel_indexed_task),
         )
         .route("/api/tasks/{task_type}/{index}", delete(delete_indexed_task))
-        // STRM Records & Incremental Life Events
+        // STRM Records, Readiness Check & Incremental Life Events
+        .route("/api/strm/check", get(check_strm_ready_endpoint))
         .route("/api/strm/records", get(list_strm_records))
         .route("/api/strm/life-events/sync", post(sync_life_events))
         .route("/api/strm/life-events/poll", post(sync_life_events))
         .route("/api/strm/life-events/status", get(life_events_status))
         .route("/api/strm/life-events/reset", post(life_events_reset))
-        // Upload Queue, Records & Real-Driver Retry
+        // Upload Queue, Progress, Records & Real-Driver Retry
+        .route("/api/upload/progress", get(get_upload_progress))
         .route(
             "/api/upload/records",
             get(list_upload_records).delete(clear_upload_records),
@@ -431,6 +437,7 @@ struct AccountInfoReq {
     #[serde(default, alias = "name")]
     account_name: String,
     #[serde(default)]
+    #[allow(dead_code)]
     force: bool,
 }
 
@@ -470,41 +477,61 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
     };
     let raw_cookie = req.cookie.trim();
     let is_raw_unmasked = !raw_cookie.is_empty() && !raw_cookie.contains("***");
+    let acct_name = req.account_name.trim();
 
-    // 1. Direct raw cookie query (used when testing/inspecting a newly scanned or unsaved cookie)
+    // 1. Direct raw cookie query (used when testing/inspecting a newly scanned or saved cookie).
+    //    If it matches an active pooled driver for the same account, reuse the paced driver so
+    //    rate-limiting & daily budget accounting remain authoritative (2 minimal calls).
     if is_raw_unmasked {
-        let client = match Pan115Client::from_cookie(raw_cookie, proxy.as_deref()) {
-            Ok(c) => c,
-            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
-        };
-        let user = match client.get_user().await {
-            Ok(u) => u,
-            Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-        };
-        let space = client.space_info().await.ok();
-        let label = if !req.account_name.trim().is_empty() {
-            req.account_name.trim().to_owned()
+        let matched_pool_driver = if !acct_name.is_empty() {
+            let cfg = state.config.read();
+            find_configured_cookie_by_name(&cfg.cookies, acct_name).and_then(|(label, stored)| {
+                if stored.trim() == raw_cookie {
+                    state.pool115.driver_by_name(&label)
+                } else {
+                    None
+                }
+            })
         } else {
-            user.user_name.clone()
+            None
         };
-        return Json(build_account_info_json(&label, &user, space.as_ref())).into_response();
+
+        let (label, info) = if let Some(driver) = matched_pool_driver {
+            match driver.get_account_info().await {
+                Ok(info) => (driver.account_name().to_owned(), info),
+                Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        } else {
+            let client = match Pan115Client::from_cookie(raw_cookie, proxy.as_deref()) {
+                Ok(c) => c,
+                Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+            };
+            match client.get_account_info().await {
+                Ok(info) => {
+                    let lbl = if !acct_name.is_empty() {
+                        acct_name.to_owned()
+                    } else {
+                        info.user_name.clone()
+                    };
+                    (lbl, info)
+                }
+                Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        };
+
+        sync_account_vip_expire(&state, &label, acct_name, &info);
+        return Json(build_account_info_json(&label, &info)).into_response();
     }
 
     // 2. Named account lookup in Pool115 or configured cookies (handles masked cookies cleanly)
-    let acct_name = req.account_name.trim();
     if !acct_name.is_empty() {
         if let Some(driver) = state.pool115.driver_by_name(acct_name) {
-            let user = match driver.get_user_info_cached(req.force).await {
-                Ok(u) => u,
+            let info = match driver.get_account_info().await {
+                Ok(i) => i,
                 Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             };
-            let space = driver.space_info().await.ok();
-            return Json(build_account_info_json(
-                driver.account_name(),
-                &user,
-                space.as_ref(),
-            ))
-            .into_response();
+            sync_account_vip_expire(&state, driver.account_name(), acct_name, &info);
+            return Json(build_account_info_json(driver.account_name(), &info)).into_response();
         }
         // Fallback: check configured main/guest cookies matching `account_name` or index label
         let found_cookie = {
@@ -516,12 +543,12 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
                 Ok(c) => c,
                 Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
             };
-            let user = match client.get_user().await {
-                Ok(u) => u,
+            let info = match client.get_account_info().await {
+                Ok(i) => i,
                 Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             };
-            let space = client.space_info().await.ok();
-            return Json(build_account_info_json(&label, &user, space.as_ref())).into_response();
+            sync_account_vip_expire(&state, &label, acct_name, &info);
+            return Json(build_account_info_json(&label, &info)).into_response();
         }
     }
 
@@ -530,17 +557,24 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
         Ok(d) => d,
         Err(e) => return api_err(StatusCode::NOT_FOUND, e.to_string()),
     };
-    let user = match driver.get_user_info_cached(req.force).await {
-        Ok(u) => u,
+    let info = match driver.get_account_info().await {
+        Ok(i) => i,
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
-    let space = driver.space_info().await.ok();
-    Json(build_account_info_json(
-        driver.account_name(),
-        &user,
-        space.as_ref(),
-    ))
-    .into_response()
+    sync_account_vip_expire(&state, driver.account_name(), acct_name, &info);
+    Json(build_account_info_json(driver.account_name(), &info)).into_response()
+}
+
+fn sync_account_vip_expire(state: &AppState, label: &str, requested_name: &str, info: &AccountInfo) {
+    let vip_exp = info.effective_vip_expire_at();
+    if !label.trim().is_empty() {
+        let _ = state.pool115.update_account_vip_expire(label, vip_exp);
+    }
+    if !requested_name.trim().is_empty() && requested_name.trim() != label.trim() {
+        let _ = state
+            .pool115
+            .update_account_vip_expire(requested_name.trim(), vip_exp);
+    }
 }
 
 fn find_configured_cookie_by_name(
@@ -575,33 +609,33 @@ fn find_configured_cookie_by_name(
     None
 }
 
-fn build_account_info_json(
-    account_name: &str,
-    user: &UserInfo,
-    space: Option<&hexgate_core::SpaceInfo>,
-) -> Value {
-    let (all_total, all_use, all_remain) = match space {
-        Some(sp) => (sp.total_bytes, sp.used_bytes, sp.free_bytes),
-        None => (0, 0, 0),
-    };
+fn build_account_info_json(account_name: &str, info: &AccountInfo) -> Value {
     json!({
         "account_name": account_name,
-        "user_id": user.user_id,
-        "user_name": user.user_name,
-        "is_vip": user.is_vip,
-        "vip_expire": user.vip_expire,
-        "face": user.face,
-        "avatar": user.face,
-        "all_total": all_total,
-        "all_use": all_use,
-        "all_remain": all_remain,
+        "user_id": info.user_id,
+        "user_name": info.user_name,
+        "face": info.face,
+        "avatar": info.face,
+        "level_name": info.level_name,
+        "is_vip": info.is_vip,
+        "forever": info.forever,
+        "expire": info.expire,
+        "vip_expire": info.expire,
+        "total_size": info.total_size,
+        "used_size": info.used_size,
+        "free_size": info.free_size,
+        "all_total": info.total_size,
+        "all_use": info.used_size,
+        "all_remain": info.free_size,
+        "ssoent": info.ssoent,
+        "login_devices": info.login_devices,
         "space": {
-            "total": all_total,
-            "used": all_use,
-            "remain": all_remain,
-            "total_bytes": all_total,
-            "used_bytes": all_use,
-            "free_bytes": all_remain,
+            "total": info.total_size,
+            "used": info.used_size,
+            "remain": info.free_size,
+            "total_bytes": info.total_size,
+            "used_bytes": info.used_size,
+            "free_bytes": info.free_size,
         },
     })
 }
@@ -610,8 +644,8 @@ fn build_account_info_json(
 struct SignInReq {
     #[serde(default)]
     cookie_type: String,
-    #[serde(default)]
-    account_name: String,
+    #[serde(default, alias = "account_name")]
+    name: String,
 }
 
 fn extract_115_uid_key(cookie: &str) -> Option<String> {
@@ -646,7 +680,7 @@ async fn p115_signin(
     };
 
     let want_type = req.cookie_type.trim().to_ascii_lowercase();
-    let want_name = req.account_name.trim().to_owned();
+    let want_name = req.name.trim().to_owned();
 
     let (targets, proxy) = {
         let cfg = state.config.read();
@@ -733,6 +767,7 @@ async fn p115_signin(
                 total_points += pts;
                 success_count += 1;
                 results.push(json!({
+                    "name": label,
                     "account_name": label,
                     "role": role,
                     "uid": uid,
@@ -744,12 +779,14 @@ async fn p115_signin(
             }
             Err(e) => {
                 results.push(json!({
+                    "name": label,
                     "account_name": label,
                     "role": role,
                     "uid": uid,
                     "success": false,
                     "points": 0,
                     "msg": e.to_string(),
+                    "error": e.to_string(),
                 }));
             }
         }
@@ -792,16 +829,288 @@ async fn p115_signin(
     .into_response()
 }
 
+const FOLDER_CACHE_TTL_SECS: i64 = 600;
+
 #[derive(Deserialize, Default)]
 struct FolderQuery {
     #[serde(default)]
     cid: String,
     #[serde(default)]
     path: String,
-    #[serde(default, alias = "account_name", alias = "storage")]
+    #[serde(default)]
     driver_name: String,
     #[serde(default)]
-    refresh: bool,
+    storage: String,
+    #[serde(default)]
+    account_name: String,
+    #[serde(default)]
+    refresh: String,
+}
+
+fn parse_loose_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn driver_kind_label(kind: VfsKind) -> &'static str {
+    match kind {
+        VfsKind::P115 | VfsKind::P115Open => "115",
+        VfsKind::WebDav => "webdav",
+        VfsKind::OpenList => "openlist",
+        VfsKind::Alipan => "alipan",
+        VfsKind::Pan123 => "123pan",
+        VfsKind::Cloud189 => "cloud189",
+        VfsKind::Guangya => "guangyapan",
+        VfsKind::Local => "local",
+    }
+}
+
+fn resolve_non_115_folder_driver(
+    state: &AppState,
+    requested: &str,
+) -> Option<(Arc<dyn StorageDriver>, String, String)> {
+    let norm = normalize_storage_id(requested).trim();
+    let cfg = state.config.read();
+
+    if !norm.is_empty() {
+        let low = norm.to_ascii_lowercase();
+        if low == "115" || low == "p115" || low == "dual115" {
+            return None;
+        }
+        if state.pool115.driver_by_name(norm).is_some() {
+            return None;
+        }
+
+        // 1. Check configured non-115 storage plugin instances by id or name
+        for inst in &cfg.plugins.instances {
+            let ptype = inst.plugin_type.trim().to_ascii_lowercase();
+            if ptype == "115" || ptype == "p115" {
+                continue;
+            }
+            if (inst.id.eq_ignore_ascii_case(norm) || inst.name.eq_ignore_ascii_case(norm))
+                && let Some(drv) = state
+                    .drivers
+                    .get(&inst.id)
+                    .or_else(|| state.drivers.get(&inst.name))
+            {
+                let display = if !inst.name.trim().is_empty() {
+                    inst.name.trim().to_owned()
+                } else {
+                    inst.id.trim().to_owned()
+                };
+                let dtype = if !ptype.is_empty() {
+                    ptype
+                } else {
+                    driver_kind_label(drv.kind()).to_owned()
+                };
+                return Some((drv, display, dtype));
+            }
+        }
+
+        // 2. Direct lookup in DriverRegistry for any non-115 driver (e.g. "local" or runtime-registered)
+        if let Some(drv) = state.drivers.get(norm)
+            && !matches!(drv.kind(), VfsKind::P115 | VfsKind::P115Open)
+        {
+            let dtype = driver_kind_label(drv.kind()).to_owned();
+            return Some((drv, norm.to_owned(), dtype));
+        }
+        return None;
+    }
+
+    // Fallback when no 115 account is configured and caller left driver_name empty
+    if state.pool115.primary_driver().is_none() {
+        for inst in &cfg.plugins.instances {
+            if !inst.enabled {
+                continue;
+            }
+            let ptype = inst.plugin_type.trim().to_ascii_lowercase();
+            if !matches!(
+                ptype.as_str(),
+                "webdav" | "openlist" | "alist" | "alipan" | "aliyun" | "123pan" | "pan123"
+                    | "cloud189" | "189" | "guangyapan" | "guangya" | "local" | "localfs"
+            ) {
+                continue;
+            }
+            if let Some(drv) = state
+                .drivers
+                .get(&inst.id)
+                .or_else(|| state.drivers.get(&inst.name))
+            {
+                let display = if !inst.name.trim().is_empty() {
+                    inst.name.trim().to_owned()
+                } else {
+                    inst.id.trim().to_owned()
+                };
+                let dtype = driver_kind_label(drv.kind()).to_owned();
+                return Some((drv, display, dtype));
+            }
+        }
+    }
+    None
+}
+
+async fn load_folder_browser_cache(
+    state: &AppState,
+    cache_keys: &[String],
+    parent_path: &str,
+) -> Option<(String, String, Vec<Value>)> {
+    let now = Utc::now();
+    for key in cache_keys {
+        if key.trim().is_empty() {
+            continue;
+        }
+        let dir_row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT folder_id, driver_type, updated_at FROM remote_dir_cache WHERE driver_name = ? AND path = ? LIMIT 1",
+        )
+        .bind(key)
+        .bind(parent_path)
+        .fetch_optional(state.store.pool())
+        .await
+        .ok()
+        .flatten();
+
+        let Some((folder_id, driver_type, updated_at)) = dir_row else {
+            continue;
+        };
+        if let Some(ts) = hexgate_db::parse_compat_timestamp(&updated_at)
+            && (now - ts).num_seconds() > FOLDER_CACHE_TTL_SECS
+        {
+            continue;
+        }
+
+        let children: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT folder_id, name, path FROM remote_folder_cache WHERE driver_name = ? AND parent_path = ? ORDER BY LOWER(name) ASC",
+        )
+        .bind(key)
+        .bind(parent_path)
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap_or_default();
+
+        let folders: Vec<Value> = children
+            .into_iter()
+            .map(|(fid, name, path)| {
+                json!({
+                    "id": fid,
+                    "name": name,
+                    "path": path,
+                    "is_dir": true,
+                    "parent_id": folder_id,
+                })
+            })
+            .collect();
+        return Some((folder_id, driver_type, folders));
+    }
+    None
+}
+
+async fn lookup_cached_folder_id(
+    state: &AppState,
+    cache_keys: &[String],
+    path: &str,
+) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let now = Utc::now();
+    for key in cache_keys {
+        if key.trim().is_empty() {
+            continue;
+        }
+        if let Ok(Some((fid, updated_at))) = sqlx::query_as::<_, (String, String)>(
+            "SELECT folder_id, updated_at FROM remote_dir_cache WHERE driver_name = ? AND path = ? LIMIT 1",
+        )
+        .bind(key)
+        .bind(path)
+        .fetch_optional(state.store.pool())
+        .await
+            && !fid.trim().is_empty()
+            && hexgate_db::parse_compat_timestamp(&updated_at)
+                .is_none_or(|ts| (now - ts).num_seconds() <= FOLDER_CACHE_TTL_SECS)
+        {
+            return Some(fid);
+        }
+        if let Ok(Some((fid, updated_at))) = sqlx::query_as::<_, (String, String)>(
+            "SELECT folder_id, updated_at FROM remote_folder_cache WHERE driver_name = ? AND path = ? LIMIT 1",
+        )
+        .bind(key)
+        .bind(path)
+        .fetch_optional(state.store.pool())
+        .await
+            && !fid.trim().is_empty()
+            && hexgate_db::parse_compat_timestamp(&updated_at)
+                .is_none_or(|ts| (now - ts).num_seconds() <= FOLDER_CACHE_TTL_SECS)
+        {
+            return Some(fid);
+        }
+    }
+    None
+}
+
+async fn save_folder_browser_cache(
+    state: &AppState,
+    cache_key: &str,
+    driver_type: &str,
+    parent_path: &str,
+    folder_id: &str,
+    children: &[(String, String, String)], // (id, name, path)
+) {
+    if cache_key.trim().is_empty() {
+        return;
+    }
+    let now = Utc::now().to_rfc3339();
+    let Ok(mut tx) = state.store.pool().begin().await else {
+        return;
+    };
+    let _ = sqlx::query(
+        r#"INSERT INTO remote_dir_cache (driver_name, driver_type, path, folder_id, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(driver_name, path) DO UPDATE SET
+             driver_type = excluded.driver_type,
+             folder_id = excluded.folder_id,
+             updated_at = excluded.updated_at"#,
+    )
+    .bind(cache_key)
+    .bind(driver_type)
+    .bind(parent_path)
+    .bind(folder_id)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await;
+
+    let _ = sqlx::query(
+        "DELETE FROM remote_folder_cache WHERE driver_name = ? AND parent_path = ?",
+    )
+    .bind(cache_key)
+    .bind(parent_path)
+    .execute(&mut *tx)
+    .await;
+
+    for (fid, name, child_path) in children {
+        let _ = sqlx::query(
+            r#"INSERT INTO remote_folder_cache
+               (driver_name, driver_type, parent_path, path, folder_id, name, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(driver_name, path) DO UPDATE SET
+                 driver_type = excluded.driver_type,
+                 parent_path = excluded.parent_path,
+                 folder_id = excluded.folder_id,
+                 name = excluded.name,
+                 updated_at = excluded.updated_at"#,
+        )
+        .bind(cache_key)
+        .bind(driver_type)
+        .bind(parent_path)
+        .bind(child_path)
+        .bind(fid)
+        .bind(name)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await;
+    }
+    let _ = tx.commit().await;
 }
 
 async fn p115_folders(
@@ -809,62 +1118,223 @@ async fn p115_folders(
     State(state): State<AppState>,
     Query(q): Query<FolderQuery>,
 ) -> Response {
-    let driver = match resolve_115_driver(&state, &q.driver_name) {
+    let refresh = parse_loose_bool(&q.refresh);
+    let raw_requested = if !q.driver_name.trim().is_empty() {
+        q.driver_name.trim()
+    } else if !q.storage.trim().is_empty() {
+        q.storage.trim()
+    } else {
+        q.account_name.trim()
+    };
+    let normalized_req = normalize_storage_id(raw_requested).trim().to_owned();
+    let trimmed_path = q.path.trim().trim_matches('/').to_owned();
+    let norm_cloud_path = if trimmed_path.is_empty() {
+        "/".to_owned()
+    } else {
+        normalize_cloud_path(&trimmed_path)
+    };
+
+    // 1. Non-115 managed storage driver path (WebDAV / OpenList / AliPan / 123Pan / Cloud189 / GuangyaPan / Local)
+    if let Some((driver, driver_label, driver_type)) =
+        resolve_non_115_folder_driver(&state, &normalized_req)
+    {
+        let cache_key = format!("{driver_type}:{driver_label}");
+        let cache_keys = vec![cache_key.clone(), driver_label.clone()];
+        if !refresh
+            && q.cid.trim().is_empty()
+            && let Some((cached_id, cached_dtype, folders)) =
+                load_folder_browser_cache(&state, &cache_keys, &trimmed_path).await
+        {
+            let total = folders.len();
+            return Json(json!({
+                "path": trimmed_path,
+                "id": cached_id,
+                "driver_name": driver_label,
+                "driver_type": if cached_dtype.is_empty() { driver_type } else { cached_dtype },
+                "folders": folders,
+                "items": folders,
+                "total": total,
+                "cached": true,
+            }))
+            .into_response();
+        }
+
+        let (target_id, list_ref) = if !q.cid.trim().is_empty() {
+            let cid = q.cid.trim().to_owned();
+            (cid.clone(), cid)
+        } else if trimmed_path.is_empty() {
+            ("/".to_owned(), "/".to_owned())
+        } else {
+            match driver.get_dir_by_path(&norm_cloud_path).await {
+                Ok(dir) => {
+                    let id = if dir.id.trim().is_empty() {
+                        norm_cloud_path.clone()
+                    } else {
+                        dir.id
+                    };
+                    (id.clone(), id)
+                }
+                Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("目录不存在: {e}")),
+            }
+        };
+
+        return match driver.list_dir(&list_ref).await {
+            Ok(items) => {
+                let total = items.len();
+                let mut dir_items: Vec<_> = items.iter().filter(|it| it.is_dir).collect();
+                dir_items.sort_by(|a, b| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                });
+                let mut cache_rows = Vec::with_capacity(dir_items.len());
+                let folders: Vec<Value> = dir_items
+                    .into_iter()
+                    .map(|it| {
+                        let child_path = if trimmed_path.is_empty() {
+                            it.name.clone()
+                        } else {
+                            format!("{trimmed_path}/{}", it.name)
+                        };
+                        cache_rows.push((it.id.clone(), it.name.clone(), child_path.clone()));
+                        json!({
+                            "id": it.id,
+                            "name": it.name,
+                            "path": child_path,
+                            "is_dir": true,
+                            "parent_id": it.parent_id,
+                            "pick_code": it.pick_code,
+                        })
+                    })
+                    .collect();
+
+                save_folder_browser_cache(
+                    &state,
+                    &cache_key,
+                    &driver_type,
+                    &trimmed_path,
+                    &target_id,
+                    &cache_rows,
+                )
+                .await;
+
+                Json(json!({
+                    "path": trimmed_path,
+                    "id": target_id,
+                    "driver_name": driver_label,
+                    "driver_type": driver_type,
+                    "folders": folders,
+                    "items": items,
+                    "total": total,
+                    "cached": false,
+                }))
+                .into_response()
+            }
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("读取目录失败: {e}")),
+        };
+    }
+
+    // 2. 115 Cookie / Pool driver with SQLite directory cache (obeys minimal-request discipline)
+    let driver = match resolve_115_driver(&state, &normalized_req) {
         Ok(d) => d,
         Err(resp) => return resp,
     };
 
-    let (target_cid, resolved_path) = if !q.cid.trim().is_empty() {
-        let p = if q.path.trim().is_empty() {
-            "/".to_owned()
-        } else {
-            normalize_cloud_path(&q.path)
-        };
-        (q.cid.trim().to_owned(), p)
-    } else if !q.path.trim().is_empty() && q.path.trim() != "/" {
-        let norm = normalize_cloud_path(&q.path);
-        match driver.get_dir_by_path(&norm).await {
-            Ok(dir) => (dir.id, norm),
+    let primary_cache_key = if !driver.quota_key().trim().is_empty() {
+        driver.quota_key().trim().to_owned()
+    } else {
+        driver.account_name().to_owned()
+    };
+    let mut cache_keys = vec![primary_cache_key.clone()];
+    if driver.account_name() != primary_cache_key {
+        cache_keys.push(driver.account_name().to_owned());
+    }
+
+    if !refresh
+        && q.cid.trim().is_empty()
+        && let Some((cached_id, _cached_dtype, folders)) =
+            load_folder_browser_cache(&state, &cache_keys, &trimmed_path).await
+    {
+        let total = folders.len();
+        return Json(json!({
+            "path": trimmed_path,
+            "id": if cached_id.is_empty() && trimmed_path.is_empty() { "0".to_owned() } else { cached_id },
+            "driver_name": driver.account_name(),
+            "driver_type": "115",
+            "folders": folders,
+            "items": folders,
+            "total": total,
+            "cached": true,
+        }))
+        .into_response();
+    }
+
+    let target_cid = if !q.cid.trim().is_empty() {
+        q.cid.trim().to_owned()
+    } else if trimmed_path.is_empty() {
+        "0".to_owned()
+    } else if !refresh
+        && let Some(cached_fid) =
+            lookup_cached_folder_id(&state, &cache_keys, &trimmed_path).await
+    {
+        cached_fid
+    } else {
+        match driver.get_dir_by_path(&norm_cloud_path).await {
+            Ok(dir) => dir.id,
             Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
         }
-    } else {
-        ("0".to_owned(), "/".to_owned())
     };
 
     match driver.list_dir_page(&target_cid, 0, 1150).await {
         Ok((items, total)) => {
-            let folders: Vec<Value> = items
-                .iter()
-                .filter(|it| it.is_dir)
+            let mut dir_items: Vec<_> = items.iter().filter(|it| it.is_dir).collect();
+            dir_items.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            });
+            let mut cache_rows = Vec::with_capacity(dir_items.len());
+            let folders: Vec<Value> = dir_items
+                .into_iter()
                 .map(|it| {
-                    let item_path = if it.path.is_empty() {
-                        if resolved_path == "/" {
-                            format!("/{}", it.name)
-                        } else {
-                            format!("{}/{}", resolved_path.trim_end_matches('/'), it.name)
-                        }
+                    let child_path = if trimmed_path.is_empty() {
+                        it.name.clone()
                     } else {
-                        it.path.clone()
+                        format!("{trimmed_path}/{}", it.name)
                     };
+                    cache_rows.push((it.id.clone(), it.name.clone(), child_path.clone()));
                     json!({
                         "id": it.id,
                         "name": it.name,
-                        "path": item_path,
+                        "path": child_path,
                         "is_dir": true,
                         "parent_id": it.parent_id,
                         "pick_code": it.pick_code,
                     })
                 })
                 .collect();
+
+            if q.cid.trim().is_empty() {
+                save_folder_browser_cache(
+                    &state,
+                    &primary_cache_key,
+                    "115",
+                    &trimmed_path,
+                    &target_cid,
+                    &cache_rows,
+                )
+                .await;
+            }
+
             Json(json!({
-                "path": resolved_path,
+                "path": trimmed_path,
                 "id": target_cid,
                 "driver_name": driver.account_name(),
                 "driver_type": "115",
                 "folders": folders,
                 "items": items,
                 "total": total,
-                "cached": !q.refresh,
+                "cached": false,
             }))
             .into_response()
         }
@@ -1598,9 +2068,144 @@ async fn open115_oauth_callback(
     Html(html).into_response()
 }
 
+fn is_storage_plugin_instance(inst: &hexgate_core::config::PluginInstanceConfig) -> bool {
+    let cat = inst.category.trim().to_ascii_lowercase();
+    if cat == "storage" {
+        return true;
+    }
+    if !cat.is_empty() && cat != "other" {
+        return false;
+    }
+    matches!(
+        inst.plugin_type.trim().to_ascii_lowercase().as_str(),
+        "webdav"
+            | "openlist"
+            | "alist"
+            | "alipan"
+            | "aliyun"
+            | "123pan"
+            | "pan123"
+            | "cloud189"
+            | "189"
+            | "guangyapan"
+            | "guangya"
+            | "local"
+            | "localfs"
+    )
+}
+
+fn normalize_storage_account_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "alist" | "openlist" => "openlist".into(),
+        "aliyun" | "alipan" => "alipan".into(),
+        "pan123" | "123pan" => "123pan".into(),
+        "189" | "cloud189" => "cloud189".into(),
+        "guangya" | "guangyapan" => "guangyapan".into(),
+        "localfs" | "local" => "local".into(),
+        "" => "storage".into(),
+        other => other.to_owned(),
+    }
+}
+
 async fn list_accounts(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
     let cfg = state.config.read();
+    let mut accounts: Vec<Value> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for (idx, a) in cfg.cookies.main_cookies.iter().enumerate() {
+        if a.cookie.trim().is_empty() {
+            continue;
+        }
+        let name = if a.name.trim().is_empty() {
+            format!("主账号 #{}", idx + 1)
+        } else {
+            a.name.trim().to_owned()
+        };
+        seen_keys.insert(name.to_ascii_lowercase());
+        accounts.push(json!({
+            "id": name,
+            "name": name,
+            "enabled": a.enabled,
+            "type": "cookie",
+            "role": "main",
+            "quota_key": a.quota_key(),
+            "daily_budget": a.daily_budget,
+        }));
+    }
+
+    for (idx, a) in cfg.cookies.guest_cookies.iter().enumerate() {
+        if a.cookie.trim().is_empty() {
+            continue;
+        }
+        let name = if a.name.trim().is_empty() {
+            format!("客号 #{}", idx + 1)
+        } else {
+            a.name.trim().to_owned()
+        };
+        seen_keys.insert(name.to_ascii_lowercase());
+        accounts.push(json!({
+            "id": name,
+            "name": name,
+            "enabled": a.enabled,
+            "type": "cookie",
+            "role": "guest",
+            "quota_key": a.quota_key(),
+            "daily_budget": a.daily_budget,
+        }));
+    }
+
+    for inst in &cfg.plugins.instances {
+        let raw_type = inst.plugin_type.trim().to_ascii_lowercase();
+        if raw_type == "115" || raw_type == "p115" || !is_storage_plugin_instance(inst) {
+            continue;
+        }
+        let name = if !inst.name.trim().is_empty() {
+            inst.name.trim().to_owned()
+        } else {
+            inst.id.trim().to_owned()
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let id = if !inst.id.trim().is_empty() {
+            inst.id.trim().to_owned()
+        } else {
+            name.clone()
+        };
+        seen_keys.insert(id.to_ascii_lowercase());
+        seen_keys.insert(name.to_ascii_lowercase());
+        accounts.push(json!({
+            "id": id,
+            "name": name,
+            "enabled": inst.enabled,
+            "type": normalize_storage_account_type(&inst.plugin_type),
+            "role": "storage",
+        }));
+    }
+
+    for drv in state.drivers.list() {
+        let dname = drv.name.trim();
+        if dname.is_empty()
+            || dname.eq_ignore_ascii_case("115")
+            || seen_keys.contains(&dname.to_ascii_lowercase())
+        {
+            continue;
+        }
+        if matches!(drv.kind, VfsKind::P115 | VfsKind::P115Open) {
+            continue;
+        }
+        seen_keys.insert(dname.to_ascii_lowercase());
+        accounts.push(json!({
+            "id": dname,
+            "name": dname,
+            "enabled": true,
+            "type": driver_kind_label(drv.kind),
+            "role": "storage",
+        }));
+    }
+
     Json(json!({
+        "accounts": accounts,
         "main_cookies": cfg.cookies.main_cookies.iter().map(|a| json!({
             "name": a.name,
             "enabled": a.enabled,
@@ -1638,6 +2243,91 @@ struct DirectCacheDeleteQuery {
     key: String,
 }
 
+async fn enrich_direct_cache_pickcode_labels(
+    state: &AppState,
+    pick_codes: &[String],
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut display_by_pc = HashMap::new();
+    let mut file_by_pc = HashMap::new();
+    if pick_codes.is_empty() {
+        return (display_by_pc, file_by_pc);
+    }
+
+    for pc in pick_codes {
+        let clean = pc.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        // 1. Read-only lookup in organizer_records for scraped media title & filename
+        if let Ok(Some((title, year, season, episode, target_name, orig_name))) =
+            sqlx::query_as::<_, (String, i64, i64, i64, String, String)>(
+                "SELECT tmdb_title, tmdb_year, season, episode, target_name, original_name \
+                 FROM organizer_records WHERE pick_code = ? ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(clean)
+            .fetch_optional(state.store.pool())
+            .await
+        {
+            let t = title.trim();
+            if !t.is_empty() {
+                let dn = if season > 0 && episode > 0 {
+                    format!("{t} S{season:02}E{episode:02}")
+                } else if episode > 0 {
+                    format!("{t} E{episode:02}")
+                } else if season > 0 {
+                    format!("{t} S{season:02}")
+                } else if year > 0 && !t.contains(&year.to_string()) {
+                    format!("{t} ({year})")
+                } else {
+                    t.to_owned()
+                };
+                display_by_pc.insert(clean.to_owned(), dn);
+            }
+            let fn_val = if !target_name.trim().is_empty() {
+                target_name.trim().to_owned()
+            } else {
+                orig_name.trim().to_owned()
+            };
+            if !fn_val.is_empty() {
+                file_by_pc.insert(clean.to_owned(), fn_val);
+            }
+        }
+
+        // 2. Fallback read-only filename lookup across remote_file_cache -> path_pickcode
+        if !file_by_pc.contains_key(clean)
+            && let Ok(Some((name, path))) = sqlx::query_as::<_, (String, String)>(
+                "SELECT name, path FROM remote_file_cache WHERE pick_code = ? ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(clean)
+            .fetch_optional(state.store.pool())
+            .await
+        {
+            let base = if !name.trim().is_empty() {
+                name.trim().to_owned()
+            } else {
+                path.rsplit('/').next().unwrap_or("").trim().to_owned()
+            };
+            if !base.is_empty() {
+                file_by_pc.insert(clean.to_owned(), base);
+            }
+        }
+        if !file_by_pc.contains_key(clean)
+            && let Ok(Some((path,))) = sqlx::query_as::<_, (String,)>(
+                "SELECT path FROM path_pickcode WHERE pick_code = ? ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(clean)
+            .fetch_optional(state.store.pool())
+            .await
+        {
+            let base = path.rsplit('/').next().unwrap_or("").trim().to_owned();
+            if !base.is_empty() {
+                file_by_pc.insert(clean.to_owned(), base);
+            }
+        }
+    }
+    (display_by_pc, file_by_pc)
+}
+
 async fn direct_cache_list(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -1653,110 +2343,97 @@ async fn direct_cache_list(
         )
     };
 
-    let now_inst = Instant::now();
-    let now_utc = Utc::now();
-    let needle = q.q.trim().to_ascii_lowercase();
-    let mut items: Vec<Value> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    // Read strictly LIVE direct URL cache entries from Pool115 (NEVER dump historical path_pickcode rows).
+    let live_entries = state.pool115.list_direct_cache_entries();
+    let missing_pcs: Vec<String> = live_entries
+        .iter()
+        .filter(|e| !e.pick_code.trim().is_empty())
+        .map(|e| e.pick_code.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let (display_by_pc, file_by_pc) =
+        enrich_direct_cache_pickcode_labels(&state, &missing_pcs).await;
 
-    // 1. Active in-memory Emby item -> source resolution cache (`state.emby_source_cache`)
-    for entry in state.emby_source_cache.iter() {
-        let key = entry.key().clone();
-        let (source, exp_inst) = entry.value();
-        if *exp_inst <= now_inst {
-            continue;
-        }
-        let ttl_rem = exp_inst.saturating_duration_since(now_inst).as_secs();
-        let exp_utc = now_utc + chrono::Duration::seconds(ttl_rem as i64);
-        let file_name = source
-            .rsplit('/')
-            .next()
+    let needle = q.q.trim().to_ascii_lowercase();
+    let mut items: Vec<Value> = Vec::with_capacity(live_entries.len());
+
+    for entry in live_entries {
+        let file_name = if !entry.file_name.trim().is_empty() {
+            entry.file_name.clone()
+        } else {
+            file_by_pc
+                .get(entry.pick_code.trim())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let display_name = display_by_pc
+            .get(entry.pick_code.trim())
+            .cloned()
             .filter(|s| !s.is_empty())
-            .unwrap_or(source)
-            .to_owned();
-        let pick_code = source
-            .strip_prefix("pickcode:")
-            .map(str::to_owned)
-            .unwrap_or_default();
-        let item_key = format!("emby:{key}");
+            .unwrap_or_else(|| {
+                if !file_name.is_empty() {
+                    file_name.clone()
+                } else {
+                    entry.pick_code.clone()
+                }
+            });
+        let source = if !entry.pick_code.trim().is_empty() {
+            format!("pickcode:{}", entry.pick_code)
+        } else {
+            entry.key.clone()
+        };
+        let driver_name = if !entry.account_name.trim().is_empty() {
+            entry.account_name.clone()
+        } else {
+            "115".to_owned()
+        };
+        let driver_type = if !entry.driver_type.trim().is_empty() {
+            entry.driver_type.clone()
+        } else {
+            "115".to_owned()
+        };
+
         if !needle.is_empty()
-            && !item_key.to_ascii_lowercase().contains(&needle)
+            && !entry.key.to_ascii_lowercase().contains(&needle)
+            && !display_name.to_ascii_lowercase().contains(&needle)
             && !file_name.to_ascii_lowercase().contains(&needle)
+            && !entry.pick_code.to_ascii_lowercase().contains(&needle)
+            && !entry.account_name.to_ascii_lowercase().contains(&needle)
+            && !driver_name.to_ascii_lowercase().contains(&needle)
+            && !entry.cdn_host.to_ascii_lowercase().contains(&needle)
+            && !entry.user_agent.to_ascii_lowercase().contains(&needle)
+            && !entry.ua_hash.to_ascii_lowercase().contains(&needle)
             && !source.to_ascii_lowercase().contains(&needle)
-            && !pick_code.to_ascii_lowercase().contains(&needle)
         {
             continue;
         }
-        seen_keys.insert(item_key.clone());
+
         items.push(json!({
-            "key": item_key,
-            "display_name": file_name,
+            "key": entry.key,
+            "display_name": display_name,
             "file_name": file_name,
             "source": source,
-            "pick_code": pick_code,
-            "user_agent": "",
-            "driver_name": "115",
-            "driver_type": "115",
-            "account_name": "",
-            "cdn_host": "",
-            "created_at": now_utc.to_rfc3339(),
-            "expires_at": exp_utc.to_rfc3339(),
-            "ttl_remaining_sec": ttl_rem,
-            "endpoint": "hexgate-rs",
-        }));
-    }
-
-    // 2. Recent `path_pickcode` cache entries persisted in SQLite (up to 200 latest)
-    let db_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT path, pick_code, updated_at FROM path_pickcode ORDER BY updated_at DESC LIMIT 200",
-    )
-    .fetch_all(state.store.pool())
-    .await
-    .unwrap_or_default();
-    let ttl_secs = cache_ttl.max(60) as i64;
-    for (path, pick_code, updated_at) in db_rows {
-        let item_key = format!("pickcode:{pick_code}");
-        if seen_keys.contains(&item_key) {
-            continue;
-        }
-        let file_name = path
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&path)
-            .to_owned();
-        if !needle.is_empty()
-            && !item_key.to_ascii_lowercase().contains(&needle)
-            && !file_name.to_ascii_lowercase().contains(&needle)
-            && !path.to_ascii_lowercase().contains(&needle)
-            && !pick_code.to_ascii_lowercase().contains(&needle)
-        {
-            continue;
-        }
-        let created_dt = hexgate_db::parse_compat_timestamp(&updated_at).unwrap_or(now_utc);
-        let expires_dt = created_dt + chrono::Duration::seconds(ttl_secs);
-        let rem = (expires_dt - now_utc).num_seconds().max(0);
-        seen_keys.insert(item_key.clone());
-        items.push(json!({
-            "key": item_key,
-            "display_name": file_name,
-            "file_name": file_name,
-            "source": path,
-            "pick_code": pick_code,
-            "user_agent": "",
-            "driver_name": "115",
-            "driver_type": "115",
-            "account_name": "",
-            "cdn_host": "",
-            "created_at": created_dt.to_rfc3339(),
-            "expires_at": expires_dt.to_rfc3339(),
-            "ttl_remaining_sec": rem,
+            "pick_code": entry.pick_code,
+            "url": entry.url,
+            "user_agent": entry.user_agent,
+            "ua_hash": entry.ua_hash,
+            "driver_name": driver_name,
+            "driver_type": driver_type,
+            "account_name": entry.account_name,
+            "cdn_host": entry.cdn_host,
+            "trace": entry.trace,
+            "created_at": entry.created_at.to_rfc3339(),
+            "expires_at": entry.expires_at.to_rfc3339(),
+            "ttl_seconds": entry.ttl_seconds,
+            "remaining_seconds": entry.remaining_seconds,
+            "ttl_remaining_sec": entry.remaining_seconds,
             "endpoint": "hexgate-rs",
         }));
     }
 
     let pool_stats = state.pool115.stats();
-    let count = items.len().max(pool_stats.cached_urls);
+    let count = items.len();
     Json(json!({
         "available": true,
         "reachable_endpoints": 1,
@@ -1781,14 +2458,20 @@ async fn direct_cache_delete_query_or_all(
         return delete_single_direct_cache_key(&state, key).await;
     }
 
-    let removed = state.pool115.stats().cached_urls + state.emby_source_cache.len();
-    state.pool115.invalidate_all();
+    // Clear ONLY in-memory live direct URL caches (NEVER truncate/delete SQLite `path_pickcode`).
+    let removed = state.pool115.clear_direct_cache();
     state.emby_source_cache.clear();
     state.emby_item_user_cache.clear();
-    state.emit_topic_event("playback", json!({ "direct_cache_cleared": true }));
+    state.emit_topic_event(
+        "playback",
+        json!({ "action": "direct_cache_invalidated", "direct_cache_cleared": true, "removed": removed }),
+    );
     Json(json!({
+        "status": "ok",
+        "available": true,
         "cleared": true,
         "scope": "all",
+        "key": "",
         "removed": removed,
     }))
 }
@@ -1804,79 +2487,86 @@ async fn direct_cache_delete_by_path(
     delete_single_direct_cache_key(&state, &decoded).await
 }
 
-/// Precision single-key direct cache deletion: removes ONLY the targeted key and NEVER clears
-/// the entire 115 pool cache (`invalidate_all` is strictly forbidden here).
+/// Precision single-key direct cache deletion: evicts ONLY the targeted in-memory direct URL entry
+/// (exact key first, then pickcode fallback) and NEVER deletes from SQLite `path_pickcode`.
 async fn delete_single_direct_cache_key(state: &AppState, raw_key: &str) -> Json<Value> {
     let key = raw_key.trim();
-    let mut removed: u64 = 0;
+    let mut removed: usize = 0;
 
+    if state.pool115.evict_direct_cache_key(key) {
+        removed += 1;
+    } else {
+        removed += state.pool115.evict_direct_cache_by_pickcode(key);
+    }
+
+    // Also clear matching ephemeral in-memory Emby source resolution entries (never SQLite path_pickcode).
     if state.emby_source_cache.remove(key).is_some() {
         removed += 1;
     }
-    if let Some(emby_id) = key.strip_prefix("emby:") {
-        if state.emby_source_cache.remove(emby_id).is_some() {
-            removed += 1;
-        }
-        if let Ok(n) = state.store.delete_emby_path_cache(emby_id).await {
-            removed += n;
-        }
-    } else if let Some(pc) = key.strip_prefix("pickcode:") {
-        let clean_pc = pc.trim();
-        if !clean_pc.is_empty() {
-            let res = sqlx::query("DELETE FROM path_pickcode WHERE pick_code = ?")
-                .bind(clean_pc)
-                .execute(state.store.pool())
-                .await;
-            if let Ok(r) = res {
-                removed += r.rows_affected();
-            }
-            // Remove any emby_source_cache entry pointing to this pickcode
-            let matching: Vec<String> = state
-                .emby_source_cache
-                .iter()
-                .filter(|e| e.value().0 == key || e.value().0.ends_with(clean_pc))
-                .map(|e| e.key().clone())
-                .collect();
-            for mk in matching {
-                if state.emby_source_cache.remove(&mk).is_some() {
-                    removed += 1;
-                }
-            }
-        }
-    } else if let Some(acct) = key.strip_prefix("account:") {
-        let clean_acct = acct.trim();
-        if !clean_acct.is_empty() {
-            state.pool115.purge_caches_for_account(clean_acct);
-            removed += 1;
-        }
-    } else if let Some((acct, _rest)) = key.split_once('|') {
-        let clean_acct = acct.trim();
-        if !clean_acct.is_empty() {
-            state.pool115.purge_caches_for_account(clean_acct);
-            removed += 1;
-        }
-    } else {
-        // Generic key match across path_pickcode (by path or pick_code) and emby_path_cache
-        if let Ok(r) = sqlx::query("DELETE FROM path_pickcode WHERE path = ? OR pick_code = ?")
-            .bind(key)
-            .bind(key)
-            .execute(state.store.pool())
-            .await
-        {
-            removed += r.rows_affected();
-        }
-        if let Ok(n) = state.store.delete_emby_path_cache(key).await {
-            removed += n;
-        }
+    if let Some(emby_id) = key.strip_prefix("emby:")
+        && state.emby_source_cache.remove(emby_id).is_some()
+    {
+        removed += 1;
     }
 
-    state.emit_topic_event("playback", json!({ "direct_cache_evicted": key }));
+    state.emit_topic_event(
+        "playback",
+        json!({ "action": "direct_cache_invalidated", "direct_cache_evicted": key, "removed": removed }),
+    );
     Json(json!({
+        "status": "ok",
+        "available": true,
         "cleared": true,
         "scope": "single",
         "key": key,
         "removed": removed,
     }))
+}
+
+// =============================================================================
+// Unified Scheduler API (`GET /api/tasks/scheduler`, `POST /api/tasks/scheduler/{id}/run`)
+// =============================================================================
+
+pub(crate) async fn list_scheduler_tasks(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Response {
+    let jobs = state
+        .scheduler_bridge()
+        .map(|b| b.list_jobs())
+        .unwrap_or_default();
+    Json(json!({
+        "tasks": jobs,
+        "jobs": jobs,
+        "data": jobs,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn run_scheduler_task(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "scheduler task id is required");
+    }
+    let Some(bridge) = state.scheduler_bridge() else {
+        return api_err(StatusCode::SERVICE_UNAVAILABLE, "scheduler is not running");
+    };
+    match bridge.trigger_job(trimmed).await {
+        Ok(res) => Json(json!({
+            "ok": true,
+            "id": trimmed,
+            "result": res,
+            "data": res,
+        }))
+        .into_response(),
+        Err(HexError::NotFound(msg)) => api_err(StatusCode::NOT_FOUND, msg),
+        Err(HexError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 // =============================================================================
@@ -1907,6 +2597,19 @@ async fn list_tasks_by_type(
     State(state): State<AppState>,
     Path(task_type): Path<String>,
 ) -> Response {
+    if task_type.trim().eq_ignore_ascii_case("scheduler") {
+        let jobs = state
+            .scheduler_bridge()
+            .map(|b| b.list_jobs())
+            .unwrap_or_default();
+        return Json(json!({
+            "type": "scheduler",
+            "tasks": jobs,
+            "jobs": jobs,
+            "data": jobs,
+        }))
+        .into_response();
+    }
     let Some(kind) = parse_task_kind(&task_type) else {
         return api_err(
             StatusCode::BAD_REQUEST,
@@ -1921,8 +2624,48 @@ async fn list_tasks_by_type(
                 .into_response()
         }
         TaskKind::Upload => {
-            Json(json!({ "type": "upload", "tasks": cfg.upload.tasks, "runtime": runtime }))
-                .into_response()
+            let tasks: Vec<Value> = cfg
+                .upload
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(index, t)| {
+                    let running = state.upload.is_task_running(index);
+                    let progress = state.upload.task_progress(index);
+                    let driver_name = t.effective_driver_name().to_owned();
+                    let cookie_name = t
+                        .extra
+                        .get("cookie_name")
+                        .and_then(serde_yaml_ng::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| driver_name.clone());
+                    json!({
+                        "index": index,
+                        "name": t.name,
+                        "enabled": t.enabled,
+                        "local_path": t.local_dir,
+                        "remote_path": t.remote_dir,
+                        "conflict_mode": t.conflict_mode,
+                        "driver_name": driver_name,
+                        "cookie_name": cookie_name,
+                        "watch": t.watch,
+                        "rapid_upload": t.rapid_upload,
+                        "generate_strm": t.generate_strm,
+                        "strm_task_index": t.strm_task_index,
+                        "include_exts": t.include_exts,
+                        "exclude_exts": t.exclude_exts,
+                        "exclude_dirs": t.exclude_dirs,
+                        "delete_after_upload": t.delete_after_upload,
+                        "rapid_cooldown_mode": t.effective_rapid_cooldown_mode(),
+                        "rapid_cooldown_minutes": normalize_rapid_cooldown_minutes(&t.rapid_cooldown_minutes),
+                        "running": running,
+                        "progress": progress,
+                    })
+                })
+                .collect();
+            Json(json!({ "type": "upload", "tasks": tasks, "runtime": runtime })).into_response()
         }
         TaskKind::Organize => {
             let tasks: Vec<Value> = if cfg.organizer.tasks.is_empty() {
@@ -1964,6 +2707,11 @@ async fn get_task_status(
         .clone()
         .or_else(|| snapshots.iter().max_by(|a, b| a.updated_at.cmp(&b.updated_at)).cloned());
     let running = running_snap.is_some();
+    let task_index: i64 = running_snap
+        .as_ref()
+        .and_then(|s| s.task_index)
+        .map(|i| i as i64)
+        .unwrap_or(-1);
 
     let (status_str, processed, total, bytes_done, bytes_total, current_item, message, started_at, finished_at, error) =
         match &latest_snap {
@@ -1997,6 +2745,7 @@ async fn get_task_status(
         "type": task_type,
         "kind": kind.as_str(),
         "running": running,
+        "task_index": task_index,
         "status": status_str,
         "active_count": snapshots.iter().filter(|s| s.status == TaskStatus::Running).count(),
         "processed": processed,
@@ -2014,10 +2763,84 @@ async fn get_task_status(
     .into_response()
 }
 
+#[derive(Deserialize, Default)]
+struct StrmCheckQuery {
+    #[serde(default)]
+    task_index: Option<usize>,
+}
+
+fn has_active_cloud_driver(state: &AppState) -> bool {
+    if state.pool115.primary_driver().is_some() || state.drivers.default_115().is_some() {
+        return true;
+    }
+    state
+        .drivers
+        .list()
+        .iter()
+        .any(|d| !d.name.eq_ignore_ascii_case("local"))
+}
+
+async fn check_strm_ready_inner(state: &AppState, task_index: Option<usize>) -> Response {
+    let cfg = state.config.read().clone();
+    if let Some(idx) = task_index {
+        let Some(task) = cfg.strm.tasks.get(idx).cloned() else {
+            return api_err(
+                StatusCode::NOT_FOUND,
+                format!("strm task #{idx} not found"),
+            );
+        };
+        let storage_key = if task.storage_name.trim().is_empty() {
+            "115"
+        } else {
+            task.storage_name.trim()
+        };
+        let Some(driver) = resolve_storage_driver(state, storage_key) else {
+            return api_err(
+                StatusCode::NOT_FOUND,
+                format!("storage driver not found: {storage_key}"),
+            );
+        };
+        return match state.strm.check_task(driver, &cfg.strm, &task).await {
+            Ok(report) => Json(json!({
+                "type": "strm",
+                "ready": report.missing.is_empty(),
+                "task_index": idx,
+                "task_name": report.task_name,
+                "total_remote_media": report.total_remote_media,
+                "existing_strm": report.existing_strm,
+                "missing": report.missing,
+                "orphans": report.orphans,
+            }))
+            .into_response(),
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        };
+    }
+
+    let has_driver = has_active_cloud_driver(state);
+    let readiness = check_strm_ready(&cfg, has_driver);
+    Json(json!({
+        "type": "strm",
+        "ready": readiness.ready,
+        "missing": readiness.missing,
+        "task_count": cfg.strm.tasks.len(),
+        "running": state.runtime_tasks.is_kind_running(TaskKind::Strm),
+    }))
+    .into_response()
+}
+
+async fn check_strm_ready_endpoint(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<StrmCheckQuery>,
+) -> Response {
+    check_strm_ready_inner(&state, q.task_index).await
+}
+
 async fn check_task_ready(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(task_type): Path<String>,
+    Query(q): Query<StrmCheckQuery>,
 ) -> Response {
     let Some(kind) = parse_task_kind(&task_type) else {
         return api_err(
@@ -2025,21 +2848,34 @@ async fn check_task_ready(
             format!("unsupported task type: {task_type}"),
         );
     };
+    if kind == TaskKind::Strm {
+        return check_strm_ready_inner(&state, q.task_index).await;
+    }
     let cfg = state.config.read();
-    let has_driver = state.drivers.default_115().is_some() || !state.drivers.list().is_empty();
+    let has_driver = has_active_cloud_driver(&state) || !state.drivers.list().is_empty();
     let task_count = match kind {
         TaskKind::Strm => cfg.strm.tasks.len(),
         TaskKind::Upload => cfg.upload.tasks.len(),
         TaskKind::Organize => cfg.organizer.tasks.len(),
     };
     let running = state.runtime_tasks.is_kind_running(kind);
+    let missing: Vec<String> = if has_driver {
+        Vec::new()
+    } else {
+        vec!["没有可用的存储驱动".to_owned()]
+    };
     Json(json!({
         "type": task_type,
         "ready": has_driver,
+        "missing": missing,
         "task_count": task_count,
         "running": running,
     }))
     .into_response()
+}
+
+async fn get_upload_progress(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    Json(state.upload.task_progress_map()).into_response()
 }
 
 async fn get_task_progress(
@@ -2053,6 +2889,10 @@ async fn get_task_progress(
             format!("unsupported task type: {task_type}"),
         );
     };
+    // Frontend `/api/tasks/upload/progress` expects `Record<number, TaskProgress>` directly.
+    if kind == TaskKind::Upload {
+        return Json(state.upload.task_progress_map()).into_response();
+    }
     let snapshots = state.runtime_tasks.list(Some(kind));
     let running_snap = snapshots
         .iter()
@@ -2112,8 +2952,23 @@ async fn cancel_task_by_type(
             format!("unsupported task type: {task_type}"),
         );
     };
-    let cancelled_count = state.runtime_tasks.cancel_kind(kind);
-    if cancelled_count > 0 {
+    let mut organizer_token_cancelled: usize = 0;
+    if kind == TaskKind::Organize {
+        let active_indices: Vec<usize> = state
+            .organizer_cancels
+            .iter()
+            .map(|e| *e.key())
+            .collect();
+        for idx in active_indices {
+            if state.cancel_organizer_task(idx) {
+                organizer_token_cancelled += 1;
+            }
+        }
+    }
+    let runtime_cancelled = state.runtime_tasks.cancel_kind(kind);
+    let cancelled_count = organizer_token_cancelled.max(runtime_cancelled);
+    let cancelled = cancelled_count > 0;
+    if cancelled {
         state.emit_system_log(
             "info",
             kind.as_str(),
@@ -2121,10 +2976,16 @@ async fn cancel_task_by_type(
             None,
         );
     }
+    let message = if cancelled {
+        "停止请求已发送"
+    } else {
+        "没有正在运行的任务"
+    };
     Json(json!({
         "type": task_type,
-        "cancelled": cancelled_count > 0,
+        "cancelled": cancelled,
         "cancelled_count": cancelled_count,
+        "message": message,
     }))
     .into_response()
 }
@@ -2141,7 +3002,12 @@ async fn cancel_indexed_task(
         );
     };
     let tid = task_runtime_id(kind, index);
-    let mut cancelled = state.runtime_tasks.cancel(&tid);
+    let mut cancelled = if kind == TaskKind::Organize {
+        state.cancel_organizer_task(index)
+    } else {
+        false
+    };
+    cancelled |= state.runtime_tasks.cancel(&tid);
     if !cancelled {
         // Also check any running task matching kind + task_index
         for snap in state.runtime_tasks.list(Some(kind)) {
@@ -2150,11 +3016,17 @@ async fn cancel_indexed_task(
             }
         }
     }
+    let message = if cancelled {
+        "停止请求已发送"
+    } else {
+        "任务未在运行"
+    };
     Json(json!({
         "type": task_type,
         "index": index,
         "task_id": tid,
         "cancelled": cancelled,
+        "message": message,
     }))
     .into_response()
 }
@@ -2164,7 +3036,19 @@ async fn delete_indexed_task(
     State(state): State<AppState>,
     Path((task_type, index)): Path<(String, usize)>,
 ) -> Response {
-    let mut next = state.config.read().clone();
+    if task_type == "upload" {
+        if state.upload.is_task_running(index) {
+            return api_err(StatusCode::CONFLICT, "任务正在运行中，无法删除");
+        }
+        if state.upload.has_running_at_or_after(index) {
+            return api_err(
+                StatusCode::CONFLICT,
+                "后续上传任务正在运行中，为避免索引错位请等待运行完成后再删除",
+            );
+        }
+    }
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
     match task_type.as_str() {
         "strm" if index < next.strm.tasks.len() => {
             next.strm.tasks.remove(index);
@@ -2177,8 +3061,15 @@ async fn delete_indexed_task(
         }
         _ => return api_err(StatusCode::NOT_FOUND, "task not found"),
     }
-    match state.persist_config(None, next) {
-        Ok(_) => Json(json!({ "deleted": true })).into_response(),
+    match state.persist_config(None, next.clone()) {
+        Ok(_) => {
+            if task_type == "upload" {
+                state.upload.remove_task_state(index);
+            }
+            state.after_config_saved(&old_cfg, &next).await;
+            Json(json!({ "deleted": true, "message": format!("任务 #{index} 已删除") }))
+                .into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2211,7 +3102,7 @@ async fn run_indexed_task(
 }
 
 async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
-    let (task, strm_cfg, lux_cfg, emby_cfg) = {
+    let (task, strm_cfg, system_host, lux_cfg, emby_cfg) = {
         let cfg = state.config.read();
         let Some(task) = cfg.strm.tasks.get(index).cloned() else {
             return api_err(
@@ -2219,7 +3110,13 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                 format!("strm task #{index} not found"),
             );
         };
-        (task, cfg.strm.clone(), cfg.lux.clone(), cfg.emby.clone())
+        (
+            task,
+            cfg.strm.clone(),
+            cfg.system.host.clone(),
+            cfg.lux.clone(),
+            cfg.emby.clone(),
+        )
     };
 
     let storage_key = if task.storage_name.trim().is_empty() {
@@ -2261,12 +3158,16 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                 .filter(|d| !d.trim().is_empty())
                 .collect(),
             cancel: Some(handle.cancel_token().subscribe()),
+            system_host,
             ..Default::default()
         };
+        let scope = binding_scope_for_strm_task(index);
         let bg_gen = bg_state
             .store
-            .get_binding_generation_high_water()
+            .get_binding_generation(&scope)
             .await
+            .ok()
+            .filter(|&g| g > 0)
             .unwrap_or(1);
 
         match bg_state
@@ -2360,15 +3261,16 @@ async fn spawn_upload_task_inner(state: AppState, index: usize) -> Response {
         t
     };
 
-    let Some(driver) = resolve_storage_driver(&state, &task.account_name) else {
+    let target_driver = task.effective_driver_name().to_owned();
+    let Some(driver) = resolve_storage_driver(&state, &target_driver) else {
         return api_err(
             StatusCode::NOT_FOUND,
             format!(
                 "upload storage driver not found: {}",
-                if task.account_name.trim().is_empty() {
+                if target_driver.is_empty() {
                     "115"
                 } else {
-                    task.account_name.trim()
+                    target_driver.as_str()
                 }
             ),
         );
@@ -2392,13 +3294,19 @@ async fn spawn_upload_task_inner(state: AppState, index: usize) -> Response {
     let bg_task_name = task_name.clone();
     let bg_task_id = task_id.clone();
     tokio::spawn(async move {
+        let binding_gen = bg_state
+            .store
+            .get_binding_generation_high_water()
+            .await
+            .unwrap_or(1);
         let opts = UploadRunOptions {
+            task_index: Some(index),
             task_handle: Some(handle.clone()),
             ..Default::default()
         };
         match bg_state
             .upload
-            .run_task_with_options(driver, &task, 0, opts)
+            .run_task_with_options(driver, &task, binding_gen, opts)
             .await
         {
             Ok(summary) => {
@@ -2468,8 +3376,88 @@ async fn spawn_upload_task_inner(state: AppState, index: usize) -> Response {
     .into_response()
 }
 
+struct OrganizerCancelGuard {
+    state: AppState,
+    index: usize,
+}
+
+impl Drop for OrganizerCancelGuard {
+    fn drop(&mut self) {
+        self.state.finish_organizer_cancel_token(self.index);
+    }
+}
+
+fn path_is_under_root(path: &str, root: &str) -> bool {
+    let norm_path = normalize_cloud_path(path);
+    let norm_root = normalize_cloud_path(root);
+    if norm_root == "/" {
+        return true;
+    }
+    norm_path == norm_root || norm_path.starts_with(&format!("{norm_root}/"))
+}
+
+fn matching_strm_tasks_for_organizer(
+    state: &AppState,
+    strm_cfg: &hexgate_core::StrmConfig,
+    task: &hexgate_core::OrganizerTaskConfig,
+    strm_paths: &[String],
+) -> Vec<(usize, hexgate_core::StrmTaskConfig)> {
+    if let Some(idx) = task.explicit_strm_task_index() {
+        return strm_cfg
+            .tasks
+            .get(idx)
+            .filter(|t| !t.path.trim().is_empty())
+            .cloned()
+            .map(|t| vec![(idx, t)])
+            .unwrap_or_default();
+    }
+
+    let org_drv = normalize_storage_id(&task.driver_name).trim();
+    let is_115_name = |name: &str| {
+        let t = normalize_storage_id(name).trim();
+        t.is_empty()
+            || t.eq_ignore_ascii_case("115")
+            || t.eq_ignore_ascii_case("p115")
+            || t.eq_ignore_ascii_case("dual115")
+            || state.pool115.driver_by_name(t).is_some()
+    };
+    let org_is_115 = is_115_name(org_drv);
+
+    strm_cfg
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, st)| {
+            if !st.enabled || st.path.trim().is_empty() {
+                return false;
+            }
+            let st_drv = if !st.storage_name.trim().is_empty() {
+                st.storage_name.trim()
+            } else {
+                st.storage_type.trim()
+            };
+            let driver_ok = if org_is_115 && is_115_name(st_drv) {
+                true
+            } else {
+                normalize_storage_id(st_drv).eq_ignore_ascii_case(org_drv)
+            };
+            if !driver_ok {
+                return false;
+            }
+            (!task.movie_dest_path.trim().is_empty()
+                && path_is_under_root(&task.movie_dest_path, &st.path))
+                || (!task.tv_dest_path.trim().is_empty()
+                    && path_is_under_root(&task.tv_dest_path, &st.path))
+                || strm_paths
+                    .iter()
+                    .any(|p| path_is_under_root(p, &st.path))
+        })
+        .map(|(i, st)| (i, st.clone()))
+        .collect()
+}
+
 async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
-    let (task, org_cfg) = {
+    let (task, org_cfg, movie_policy, tv_policy, proxy_url, strm_cfg, system_host, emby_cfg, lux_cfg) = {
         let cfg = state.config.read();
         let Some(t) = cfg.organizer.tasks.get(index).cloned() else {
             return api_err(
@@ -2477,7 +3465,18 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                 "use POST /api/organizer/run with an explicit source_dir or configure organizer.tasks first",
             );
         };
-        (t, cfg.organizer.clone())
+        let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
+        (
+            t,
+            cfg.organizer.clone(),
+            cfg.movie.clone(),
+            cfg.tv.clone(),
+            proxy,
+            cfg.strm.clone(),
+            cfg.system.host.clone(),
+            cfg.emby.clone(),
+            cfg.lux.clone(),
+        )
     };
     if task.source_path.trim().is_empty() {
         return api_err(
@@ -2513,31 +3512,70 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
         Ok(h) => h,
         Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
     };
+    let cancel_token = state.start_organizer_cancel_token(index);
 
     let bg_state = state.clone();
     let bg_task_name = task_name.clone();
     let bg_task_id = task_id.clone();
     tokio::spawn(async move {
+        let _cancel_guard = OrganizerCancelGuard {
+            state: bg_state.clone(),
+            index,
+        };
         handle.set_current_item(&task.source_path, "正在执行媒体整理...");
-        let tmdb = Arc::new(bg_state.tmdb_client());
-        let douban = Arc::new(bg_state.douban_client());
-        let res_msg = if is_local {
+        let tmdb = bg_state.shared_tmdb_client().unwrap_or_else(|| {
+            Arc::new(TmdbClient::with_options(
+                &org_cfg.tmdb_api_key,
+                &org_cfg.tmdb_language,
+                &org_cfg.region,
+                proxy_url.as_deref(),
+            ))
+        });
+        let douban = bg_state.shared_douban_client();
+
+        let res_outcome: Result<(String, bool), String> = if is_local {
             let local_org = LocalOrganizer::new(
                 bg_state.store.clone(),
                 bg_state.events.clone(),
                 tmdb,
                 douban,
             );
-            let default_policy = CategoryPolicyConfig::default();
-            let opts = LocalOrganizerOptions::default();
+            let opts = LocalOrganizerOptions {
+                cancel: Some(cancel_token.clone()),
+                ..Default::default()
+            };
             match local_org
-                .run_task(index, &task, &default_policy, &default_policy, None, &opts)
+                .run_task(index, &task, &movie_policy, &tv_policy, None, &opts)
                 .await
             {
-                Ok(rep) => Ok(format!(
-                    "本地整理「{bg_task_name}」完成：成功 {}，失败 {}，跳过 {}",
-                    rep.succeeded, rep.failed, rep.skipped
-                )),
+                Ok(rep) => {
+                    if !task.dry_run && rep.succeeded > 0 {
+                        if lux_cfg.enabled {
+                            let _ = bg_state.notifier.notify_lux(&lux_cfg, None).await;
+                        }
+                        if !emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty() {
+                            let local_paths: Vec<String> = rep
+                                .items
+                                .iter()
+                                .filter(|i| i.status == "success" && !i.target_path.as_os_str().is_empty())
+                                .map(|i| i.target_path.to_string_lossy().into_owned())
+                                .collect();
+                            if !local_paths.is_empty() {
+                                let _ = bg_state
+                                    .notifier
+                                    .notify_emby_grouped(&emby_cfg, &local_paths, &[])
+                                    .await;
+                            }
+                        }
+                    }
+                    Ok((
+                        format!(
+                            "本地整理「{bg_task_name}」完成：成功 {}，失败 {}，跳过 {}",
+                            rep.succeeded, rep.failed, rep.skipped
+                        ),
+                        rep.cancelled,
+                    ))
+                }
                 Err(e) => Err(e.to_string()),
             }
         } else {
@@ -2546,22 +3584,114 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                 bg_state.store.clone(),
                 bg_state.events.clone(),
                 org_cfg.clone(),
-            );
+            )
+            .with_policies(movie_policy.clone(), tv_policy.clone())
+            .with_tmdb_client(tmdb)
+            .with_douban_client(douban);
+            let opts = OrganizeRunOptions {
+                task_index: index as i64,
+                task_config: Some(task.clone()),
+                movie_policy: Some(movie_policy.clone()),
+                tv_policy: Some(tv_policy.clone()),
+                min_video_size_mb: task.min_video_size_mb,
+                cancel: Some(cancel_token.clone()),
+                ..Default::default()
+            };
             match engine
-                .organize_directory(driver, &bg_task_name, &task.source_path, task.dry_run)
+                .organize_with_options(
+                    driver.clone(),
+                    &bg_task_name,
+                    &task.source_path,
+                    task.dry_run,
+                    opts,
+                )
                 .await
             {
-                Ok(rep) => Ok(format!(
-                    "云端整理「{bg_task_name}」完成：成功 {}，失败 {}，跳过 {}",
-                    rep.succeeded, rep.failed, rep.skipped
-                )),
+                Ok(rep) => {
+                    // Auto-generate incremental STRM with system_host when configured
+                    if task.auto_generate_strm
+                        && !task.dry_run
+                        && !rep.cancelled
+                        && !rep.strm_paths.is_empty()
+                    {
+                        let matched_strm = matching_strm_tasks_for_organizer(
+                            &bg_state,
+                            &strm_cfg,
+                            &task,
+                            &rep.strm_paths,
+                        );
+                        let mut strm_reports = Vec::new();
+                        for (strm_idx, strm_task) in matched_strm {
+                            let strm_drv_key = if !strm_task.storage_name.trim().is_empty() {
+                                strm_task.storage_name.trim()
+                            } else {
+                                task.driver_name.trim()
+                            };
+                            let strm_drv = resolve_storage_driver(&bg_state, strm_drv_key)
+                                .unwrap_or_else(|| driver.clone());
+                            let scope = binding_scope_for_strm_task(strm_idx);
+                            let bg_gen = bg_state
+                                .store
+                                .get_binding_generation(&scope)
+                                .await
+                                .unwrap_or(1);
+                            let strm_opts = StrmRunOptions {
+                                system_host: system_host.clone(),
+                                ..Default::default()
+                            };
+                            match bg_state
+                                .strm
+                                .apply_targeted_paths_with_options(
+                                    strm_drv,
+                                    &strm_cfg,
+                                    &strm_task,
+                                    &rep.strm_paths,
+                                    bg_gen,
+                                    strm_opts,
+                                )
+                                .await
+                            {
+                                Ok(srep) => strm_reports.push(srep),
+                                Err(se) => {
+                                    bg_state.emit_system_log(
+                                        "error",
+                                        "strm",
+                                        format!(
+                                            "整理任务「{bg_task_name}」联动 STRM「{}」失败: {se}",
+                                            strm_task.name
+                                        ),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if !strm_reports.is_empty() {
+                            crate::scheduler::notify_media_servers_if_changed(
+                                &bg_state,
+                                &strm_reports,
+                            )
+                            .await;
+                            bg_state.emit_topic_event(
+                                "strm",
+                                json!({ "origin": "organizer_auto_strm", "task_index": index }),
+                            );
+                        }
+                    }
+                    Ok((
+                        format!(
+                            "云端整理「{bg_task_name}」完成：成功 {}，失败 {}，跳过 {}",
+                            rep.succeeded, rep.failed, rep.skipped
+                        ),
+                        rep.cancelled,
+                    ))
+                }
                 Err(e) => Err(e.to_string()),
             }
         };
 
-        match res_msg {
-            Ok(summary) => {
-                if handle.is_cancelled() {
+        match res_outcome {
+            Ok((summary, was_cancelled)) => {
+                if was_cancelled || handle.is_cancelled() {
                     handle.mark_cancelled(&summary);
                 } else {
                     handle.complete(&summary);
@@ -2569,7 +3699,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                 bg_state.emit_system_log("info", "organizer", &summary, None);
                 bg_state.emit_topic_event(
                     "downloads",
-                    json!({ "task_id": bg_task_id, "done": true }),
+                    json!({ "task_id": bg_task_id, "task_index": index, "done": true }),
                 );
             }
             Err(err_str) => {
@@ -2582,7 +3712,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                 );
                 bg_state.emit_topic_event(
                     "downloads",
-                    json!({ "task_id": bg_task_id, "error": err_str }),
+                    json!({ "task_id": bg_task_id, "task_index": index, "error": err_str }),
                 );
             }
         }
@@ -2595,6 +3725,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
         "task_id": task_id,
         "task_name": task_name,
         "index": index,
+        "task_index": index,
         "status": "running",
         "message": format!("整理任务「{task_name}」已在后台启动"),
     }))
@@ -2602,7 +3733,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
 }
 
 fn resolve_storage_driver(state: &AppState, name: &str) -> Option<Arc<dyn StorageDriver>> {
-    let trimmed = name.trim();
+    let trimmed = normalize_storage_id(name).trim();
     if trimmed.is_empty() || trimmed == "115" {
         return state
             .drivers

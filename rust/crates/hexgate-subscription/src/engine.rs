@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_db::{
-    MediaItemRow, MediaSeasonRow, OrganizerRecordQuery, Store, SubscriptionActivityRow,
-    SubscriptionRow, SubscriptionWantedItemRow,
+    EmbyShadowEpisodeRow, MediaItemRow, MediaSeasonRow, OrganizerRecordQuery, Store,
+    SubscriptionActivityRow, SubscriptionRow, SubscriptionWantedItemRow,
 };
+use hexgate_organizer::{TmdbMatch, TmdbSubscriptionDetails};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -18,14 +19,27 @@ use crate::identity::{
     match_candidate_to_pending_units, match_prepared_identity, parse_candidate,
     prepare_media_identity, CandidateIdentityInput, IdentityTwin, MediaIdentity,
 };
-use crate::orchestrator::{classify_resource_link, is_third_party_cloud_share};
-use crate::ruleset::{evaluate_rule_set_for_media, load_rule_set_by_id};
+use crate::orchestrator::{
+    classify_resource_link, is_third_party_cloud_share, load_wanted_selection_state,
+    save_wanted_selection_state,
+};
+use crate::ruleset::{
+    evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id,
+    rule_upgrade_cutoff_reached, snapshot_from_parsed, QualitySnapshot,
+};
 use crate::schedules::{sync_schedule_obligations, DEFAULT_MOVIE_GRACE_DAYS};
 use crate::scorer::{score_candidate, CandidateInput, QualityPreference, ScoredCandidate};
 use crate::shares::has_active_part_followup_window;
+use crate::smart::{
+    estimate_import_lead_time, evaluate_smart_wait_decision, is_smart_upgrade, load_smart_memory,
+    season_locked_series_key, series_key, smart_eligible, watchable, ReleaseFact, SmartPolicy,
+    SmartWaitAction, WantedSelectionState,
+};
+use crate::upgrade::{build_wash_target_info, evaluate_upgrade, WashTargetInfo};
 
 pub const MAX_EPISODE_FLOOR: i64 = 2000;
 const SUB_META_USER_KEY: &str = "__subscription_meta__";
+const EMBY_SHADOW_MOVIE_IMDB_USER_KEY: &str = "__emby_shadow_movie_imdb__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeGap {
@@ -113,9 +127,19 @@ pub struct ExpectedUnit {
     pub is_placeholder: bool,
 }
 
-/// Extended L1 identity metadata persisted for a `MediaItemRow`.
+/// Extended L1 identity metadata persisted for a `MediaItemRow` / subscription.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaIdentityMeta {
+    #[serde(default)]
+    pub tmdb_id: i64,
+    #[serde(default)]
+    pub imdb_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub original_title: String,
+    #[serde(default)]
+    pub year: i32,
     #[serde(default)]
     pub original_language: String,
     #[serde(default)]
@@ -126,6 +150,137 @@ pub struct MediaIdentityMeta {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub identity_twins: Vec<IdentityTwin>,
+}
+
+fn dedup_non_empty_strings<I: IntoIterator<Item = String>>(items: I) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+impl MediaIdentityMeta {
+    /// Build a complete L1 identity metadata record directly from TMDB movie/TV subscription details.
+    pub fn from_tmdb_subscription_details(details: &TmdbSubscriptionDetails) -> Self {
+        let mut all_aliases = Vec::with_capacity(details.aliases.len() + 2);
+        if !details.title.trim().is_empty() {
+            all_aliases.push(details.title.clone());
+        }
+        if !details.original_title.trim().is_empty() {
+            all_aliases.push(details.original_title.clone());
+        }
+        all_aliases.extend(details.aliases.iter().cloned());
+        Self {
+            tmdb_id: details.tmdb_id,
+            imdb_id: details.imdb_id.trim().to_owned(),
+            title: details.title.trim().to_owned(),
+            original_title: details.original_title.trim().to_owned(),
+            year: details.year.unwrap_or(0),
+            original_language: details.original_language.trim().to_owned(),
+            origin_countries: dedup_non_empty_strings(details.origin_countries.clone()),
+            genre_ids: details.genre_ids.clone(),
+            aliases: dedup_non_empty_strings(all_aliases),
+            identity_twins: Vec::new(),
+        }
+    }
+
+    /// Build a L1 identity metadata record from a [`TmdbMatch`] and optional extra aliases.
+    pub fn from_tmdb_match(m: &TmdbMatch, extra_aliases: &[String]) -> Self {
+        let mut all_aliases = Vec::with_capacity(extra_aliases.len() + 2);
+        if !m.title.trim().is_empty() {
+            all_aliases.push(m.title.clone());
+        }
+        if !m.original_title.trim().is_empty() {
+            all_aliases.push(m.original_title.clone());
+        }
+        all_aliases.extend(extra_aliases.iter().cloned());
+        Self {
+            tmdb_id: m.tmdb_id,
+            imdb_id: m.imdb_id.trim().to_owned(),
+            title: m.title.trim().to_owned(),
+            original_title: m.original_title.trim().to_owned(),
+            year: m.year.unwrap_or(0),
+            original_language: m.original_language.trim().to_owned(),
+            origin_countries: dedup_non_empty_strings(m.origin_country.clone()),
+            genre_ids: m.genre_ids.clone(),
+            aliases: dedup_non_empty_strings(all_aliases),
+            identity_twins: Vec::new(),
+        }
+    }
+
+    /// Build a L1 identity metadata record from explicit TMDB/IMDb fields and aliases.
+    pub fn from_parts(
+        tmdb_id: i64,
+        imdb_id: impl Into<String>,
+        title: impl Into<String>,
+        original_title: impl Into<String>,
+        year: Option<i32>,
+        aliases: Vec<String>,
+    ) -> Self {
+        let title_s = title.into().trim().to_owned();
+        let orig_s = original_title.into().trim().to_owned();
+        let mut all_aliases = Vec::with_capacity(aliases.len() + 2);
+        if !title_s.is_empty() {
+            all_aliases.push(title_s.clone());
+        }
+        if !orig_s.is_empty() {
+            all_aliases.push(orig_s.clone());
+        }
+        all_aliases.extend(aliases);
+        Self {
+            tmdb_id,
+            imdb_id: imdb_id.into().trim().to_owned(),
+            title: title_s,
+            original_title: orig_s,
+            year: year.unwrap_or(0),
+            original_language: String::new(),
+            origin_countries: Vec::new(),
+            genre_ids: Vec::new(),
+            aliases: dedup_non_empty_strings(all_aliases),
+            identity_twins: Vec::new(),
+        }
+    }
+
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.original_language = language.into().trim().to_owned();
+        self
+    }
+
+    pub fn with_origin_countries(mut self, countries: Vec<String>) -> Self {
+        self.origin_countries = dedup_non_empty_strings(countries);
+        self
+    }
+
+    pub fn with_genre_ids(mut self, genre_ids: Vec<i32>) -> Self {
+        self.genre_ids = genre_ids;
+        self
+    }
+
+    pub fn with_identity_twins(mut self, twins: Vec<IdentityTwin>) -> Self {
+        self.identity_twins = twins;
+        self
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string(self)
+            .map_err(|e| HexError::Other(format!("encode media identity meta: {e}")))
+    }
+
+    pub fn from_json(raw: &str) -> Self {
+        if raw.trim().is_empty() {
+            return Self::default();
+        }
+        serde_json::from_str(raw).unwrap_or_default()
+    }
 }
 
 /// Extended per-subscription gap-tracking metadata (floors, caps, evidence).
@@ -154,10 +309,33 @@ pub struct ReconcileReport {
     pub updated_units: usize,
 }
 
-/// Optional Emby movie library existence lookup backend for 3-source reconciliation.
+/// Optional Emby library / shadow existence lookup backend for 3-source reconciliation
+/// covering BOTH movies (by TMDB/IMDb ID) and TV episodes (by TMDB ID + S/E).
 #[async_trait]
 pub trait EmbyLibraryLookup: Send + Sync {
     async fn movie_in_emby_library(&self, tmdb_id: i64) -> Result<bool>;
+
+    /// Locate a movie in Emby by TMDB ID and/or IMDb ID, returning `Some(path)` if owned.
+    async fn find_movie_in_emby(
+        &self,
+        tmdb_id: i64,
+        _imdb_id: &str,
+    ) -> Result<Option<String>> {
+        if self.movie_in_emby_library(tmdb_id).await? {
+            Ok(Some(String::new()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Optional lookup returning `(season, episode) -> path` for a TV show in Emby.
+    /// Returning `Ok(None)` delegates directly to `Store`'s `emby_shadow_episodes` table.
+    async fn tv_episodes_in_emby(
+        &self,
+        _tmdb_id: i64,
+    ) -> Result<Option<HashMap<(i64, i64), String>>> {
+        Ok(None)
+    }
 }
 
 /// Default no-op Emby movie lookup.
@@ -169,6 +347,188 @@ impl EmbyLibraryLookup for NoopEmbyLibraryLookup {
     async fn movie_in_emby_library(&self, _tmdb_id: i64) -> Result<bool> {
         Ok(false)
     }
+}
+
+/// SQLite-backed Emby shadow lookup querying `emby_shadow_episodes` (and IMDb movie shadow index)
+/// directly from `Store` for BOTH movies (by TMDB/IMDb ID) and TV episodes (by TMDB ID + S/E).
+#[derive(Clone)]
+pub struct StoreEmbyShadowLookup {
+    store: Store,
+}
+
+impl StoreEmbyShadowLookup {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    /// Record a movie present in Emby into the local SQLite shadow store (`season=0, episode=0`),
+    /// indexing both `tmdb_id` and optional `imdb_id` so movie subscriptions dedupe offline.
+    pub async fn record_movie_shadow(
+        &self,
+        item_id: &str,
+        tmdb_id: i64,
+        imdb_id: &str,
+        title: &str,
+        path: &str,
+    ) -> Result<()> {
+        let now_iso = Utc::now().to_rfc3339();
+        if tmdb_id > 0 {
+            self.store
+                .upsert_emby_shadow_episodes_batch(&[EmbyShadowEpisodeRow {
+                    id: 0,
+                    item_id: item_id.trim().to_owned(),
+                    series_id: imdb_id.trim().to_ascii_lowercase(),
+                    series_name: title.trim().to_owned(),
+                    tmdb_id,
+                    season_number: 0,
+                    episode_number: 0,
+                    path: path.trim().to_owned(),
+                    emby_date_created: Some(now_iso.clone()),
+                    emby_date_last_saved: Some(now_iso.clone()),
+                    seen_at: now_iso.clone(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso,
+                }])
+                .await?;
+        }
+        let imdb_norm = imdb_id.trim().to_ascii_lowercase();
+        if !imdb_norm.is_empty() {
+            let payload = serde_json::json!({
+                "item_id": item_id.trim(),
+                "tmdb_id": tmdb_id,
+                "path": path.trim(),
+            })
+            .to_string();
+            self.store
+                .put_user_preference(EMBY_SHADOW_MOVIE_IMDB_USER_KEY, &imdb_norm, &payload)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl EmbyLibraryLookup for StoreEmbyShadowLookup {
+    async fn movie_in_emby_library(&self, tmdb_id: i64) -> Result<bool> {
+        Ok(self.find_movie_in_emby(tmdb_id, "").await?.is_some())
+    }
+
+    async fn find_movie_in_emby(
+        &self,
+        tmdb_id: i64,
+        imdb_id: &str,
+    ) -> Result<Option<String>> {
+        if tmdb_id > 0 {
+            let rows = self
+                .store
+                .list_emby_shadow_episodes_by_tmdb(tmdb_id, None)
+                .await?;
+            if let Some(movie_row) = rows
+                .into_iter()
+                .find(|r| r.season_number == 0 && r.episode_number == 0)
+            {
+                return Ok(Some(movie_row.path));
+            }
+        }
+        let imdb_norm = imdb_id.trim().to_ascii_lowercase();
+        if !imdb_norm.is_empty()
+            && let Some(pref) = self
+                .store
+                .get_user_preference(EMBY_SHADOW_MOVIE_IMDB_USER_KEY, &imdb_norm)
+                .await?
+        {
+            let path = serde_json::from_str::<serde_json::Value>(&pref.value_json)
+                .ok()
+                .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_owned))
+                .unwrap_or_default();
+            return Ok(Some(path));
+        }
+        Ok(None)
+    }
+
+    async fn tv_episodes_in_emby(
+        &self,
+        tmdb_id: i64,
+    ) -> Result<Option<HashMap<(i64, i64), String>>> {
+        if tmdb_id <= 0 {
+            return Ok(Some(HashMap::new()));
+        }
+        let rows = self
+            .store
+            .list_emby_shadow_episodes_by_tmdb(tmdb_id, None)
+            .await?;
+        let mut map = HashMap::new();
+        for ep in rows {
+            if ep.episode_number > 0 {
+                map.insert((ep.season_number, ep.episode_number), ep.path);
+            }
+        }
+        Ok(Some(map))
+    }
+}
+
+/// Evaluation options for [`SubscriptionEngine::evaluate_candidates_with_smart_and_upgrade`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CandidateEvalOptions {
+    #[serde(default)]
+    pub pref: QualityPreference,
+    /// Optional explicit SmartPolicy override (defaults to `smart_subscription_memory.defaults`).
+    #[serde(default)]
+    pub smart_policy: Option<SmartPolicy>,
+    /// Optional historical episode arrival facts for statistical `predict_release`.
+    #[serde(default)]
+    pub release_history: Vec<ReleaseFact>,
+    /// Bypass smart waiting timers (e.g. manual "grab now").
+    #[serde(default)]
+    pub force_immediate: bool,
+    /// Minimum score delta for legacy fallback upgrade checks.
+    #[serde(default = "default_upgrade_min_delta")]
+    pub upgrade_min_delta: i32,
+    /// Optional score cutoff for legacy fallback upgrade checks.
+    #[serde(default)]
+    pub upgrade_cutoff_score: Option<i32>,
+    /// Optional explicit clock override for deterministic tests.
+    #[serde(default)]
+    pub now: Option<DateTime<Utc>>,
+}
+
+fn default_upgrade_min_delta() -> i32 {
+    15
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitEvalAction {
+    Dispatch,
+    UpgradeWash,
+    Waiting,
+    AwaitingSubtitles,
+    NoMatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnitCandidateDecision {
+    pub wanted_id: i64,
+    pub season_number: i64,
+    pub episode_number: i64,
+    pub action: UnitEvalAction,
+    pub selected_candidate: Option<ScoredCandidate>,
+    pub target_quality: Option<QualitySnapshot>,
+    pub locked_series_key: String,
+    pub smart_state: Option<WantedSelectionState>,
+    pub wash_target: Option<WashTargetInfo>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CandidateEvalReport {
+    pub subscription_id: i64,
+    pub selection_mode: String,
+    pub decisions: Vec<UnitCandidateDecision>,
+    pub dispatch_count: usize,
+    pub upgrade_wash_count: usize,
+    pub waiting_count: usize,
+    pub awaiting_subtitles_count: usize,
 }
 
 /// Expands `E = (selected_seasons ∩ EpisodeCap[s] ∪ EpisodeFloor[s])` for TV, or `(0, 0)` for movies.
@@ -335,6 +695,33 @@ impl SubscriptionEngine {
             return Ok(MediaIdentityMeta::default());
         };
         Ok(serde_json::from_str(&row.value_json).unwrap_or_default())
+    }
+
+    /// Persist L1 identity metadata keyed by `subscription_id` (resolving its `media_item_id`).
+    pub async fn save_subscription_identity_meta(
+        &self,
+        subscription_id: i64,
+        meta: &MediaIdentityMeta,
+    ) -> Result<()> {
+        let sub = self
+            .store
+            .get_subscription(subscription_id)
+            .await?
+            .ok_or_else(|| {
+                HexError::NotFound(format!("subscription {subscription_id} not found"))
+            })?;
+        self.save_media_identity_meta(sub.media_item_id, meta).await
+    }
+
+    /// Load L1 identity metadata for a `subscription_id`.
+    pub async fn load_subscription_identity_meta(
+        &self,
+        subscription_id: i64,
+    ) -> Result<MediaIdentityMeta> {
+        let Some(sub) = self.store.get_subscription(subscription_id).await? else {
+            return Ok(MediaIdentityMeta::default());
+        };
+        self.load_media_identity_meta(sub.media_item_id).await
     }
 
     pub async fn save_gap_meta(
@@ -1026,28 +1413,62 @@ impl SubscriptionEngine {
         Ok(next_status.to_owned())
     }
 
+    /// Convenience wrapper running 3-source reconciliation with [`StoreEmbyShadowLookup`]
+    /// covering both movies (TMDB/IMDb shadow) and TV episodes (`emby_shadow_episodes`).
+    pub async fn reconcile_subscription_with_shadow(
+        &self,
+        subscription_id: i64,
+    ) -> Result<ReconcileReport> {
+        let lookup = StoreEmbyShadowLookup::new(self.store.clone());
+        self.reconcile_subscription(subscription_id, Some(&lookup))
+            .await
+    }
+
     async fn load_emby_owned_map(
         &self,
         media: &MediaItemRow,
         emby_lookup: Option<&dyn EmbyLibraryLookup>,
     ) -> Result<HashMap<(i64, i64), String>> {
         let mut map = HashMap::new();
-        if media.tmdb_id <= 0 {
-            return Ok(map);
-        }
+        let store_shadow = StoreEmbyShadowLookup::new(self.store.clone());
         if media.kind.eq_ignore_ascii_case("tv") {
-            let rows = self
-                .store
-                .list_emby_shadow_episodes_by_tmdb(media.tmdb_id, None)
-                .await?;
-            for ep in rows {
-                map.insert((ep.season_number, ep.episode_number), ep.path);
+            if media.tmdb_id > 0 {
+                let rows = self
+                    .store
+                    .list_emby_shadow_episodes_by_tmdb(media.tmdb_id, None)
+                    .await?;
+                for ep in rows {
+                    if ep.episode_number > 0 {
+                        map.insert((ep.season_number, ep.episode_number), ep.path);
+                    }
+                }
+                if let Some(lookup) = emby_lookup
+                    && let Ok(Some(extra)) = lookup.tv_episodes_in_emby(media.tmdb_id).await
+                {
+                    for (coord, path) in extra {
+                        map.entry(coord).or_insert(path);
+                    }
+                }
             }
-        } else if media.kind.eq_ignore_ascii_case("movie")
-            && let Some(lookup) = emby_lookup
-            && lookup.movie_in_emby_library(media.tmdb_id).await.unwrap_or(false)
-        {
-            map.insert((0, 0), String::new());
+        } else if media.kind.eq_ignore_ascii_case("movie") {
+            let mut found_path: Option<String> = None;
+            if let Some(lookup) = emby_lookup
+                && let Ok(Some(path)) = lookup
+                    .find_movie_in_emby(media.tmdb_id, &media.imdb_id)
+                    .await
+            {
+                found_path = Some(path);
+            }
+            if found_path.is_none()
+                && let Ok(Some(path)) = store_shadow
+                    .find_movie_in_emby(media.tmdb_id, &media.imdb_id)
+                    .await
+            {
+                found_path = Some(path);
+            }
+            if let Some(path) = found_path {
+                map.insert((0, 0), path);
+            }
         }
         Ok(map)
     }
@@ -1254,6 +1675,487 @@ impl SubscriptionEngine {
                 report.skipped_already_claimed += 1;
             }
         }
+        Ok(report)
+    }
+
+    /// Unified candidate evaluation facade combining:
+    /// 1. Level-1 `MediaIdentityMeta` verification (aliases, language, country, animation isolation, twins)
+    /// 2. Level-2 `RuleSet` hard filtering & upgrade ladder
+    /// 3. `SmartWaiting` deferral/release (`waiting` / `awaiting_subtitles` persisted to `WantedSelectionState`)
+    /// 4. Upgrade / wash decision for already-fulfilled units, resolving old cloud `remote_file_id`
+    ///    via Stage 2A `Store::resolve_remote_file_id_by_path` (`remote_file_cache` / `files`).
+    pub async fn evaluate_candidates_with_smart_and_upgrade(
+        &self,
+        subscription_id: i64,
+        candidates: &[CandidateInput],
+        opts: &CandidateEvalOptions,
+    ) -> Result<CandidateEvalReport> {
+        let Some(sub) = self.store.get_subscription(subscription_id).await? else {
+            return Ok(CandidateEvalReport {
+                subscription_id,
+                ..Default::default()
+            });
+        };
+        let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
+            return Ok(CandidateEvalReport {
+                subscription_id,
+                selection_mode: sub.selection_mode,
+                ..Default::default()
+            });
+        };
+
+        let now = opts.now.unwrap_or_else(Utc::now);
+        let seasons = self.store.list_media_seasons(media.id).await?;
+        let media_meta = self.load_media_identity_meta(media.id).await?;
+        let mut ident = MediaIdentity::from_media_row(&media, &seasons);
+        if !media_meta.original_language.trim().is_empty() {
+            ident.original_language = media_meta.original_language.clone();
+        }
+        if !media_meta.origin_countries.is_empty() {
+            ident.origin_countries = media_meta.origin_countries.clone();
+        }
+        if !media_meta.genre_ids.is_empty() {
+            ident.genre_ids = media_meta.genre_ids.clone();
+        }
+        if !media_meta.aliases.is_empty() {
+            ident.aliases.extend(media_meta.aliases.iter().cloned());
+        }
+        if !media_meta.identity_twins.is_empty() {
+            ident.identity_twins = media_meta.identity_twins.clone();
+        }
+        let prepared = prepare_media_identity(ident);
+
+        let bound_rule_set = if let Some(rs_id) = sub.rule_set_id {
+            load_rule_set_by_id(&self.store, rs_id).await?
+        } else {
+            None
+        };
+
+        let smart_policy = if let Some(ref custom) = opts.smart_policy {
+            custom.clone()
+        } else {
+            let mem = load_smart_memory(&self.store).await.unwrap_or_default();
+            let mut pol = mem.defaults;
+            if !mem.watchable_languages.is_empty() {
+                pol.watchable_languages = mem.watchable_languages;
+            }
+            pol
+        };
+
+        let is_smart_mode = sub.selection_mode.trim().is_empty()
+            || sub.selection_mode.trim().eq_ignore_ascii_case("smart");
+        let allow_upgrade = sub.upgrade_enabled
+            || bound_rule_set
+                .as_ref()
+                .is_some_and(|rs| rs.upgrade_enabled)
+            || (is_smart_mode && smart_policy.allow_upgrade && sub.upgrade_enabled);
+
+        let all_wanted = self.store.list_wanted_items(subscription_id).await?;
+        let blacklisted = self
+            .store
+            .list_blacklisted_fingerprints(subscription_id)
+            .await?;
+        let import_lead = estimate_import_lead_time(&all_wanted);
+
+        let mut prev_states: HashMap<i64, WantedSelectionState> = HashMap::new();
+        let mut locked_keys: Vec<(i64, i64, String)> = Vec::new();
+        for w in &all_wanted {
+            if let Some(st) = load_wanted_selection_state(&self.store, w.id).await? {
+                if !st.locked_series_key.trim().is_empty() {
+                    locked_keys.push((
+                        w.season_number,
+                        w.episode_number,
+                        st.locked_series_key.clone(),
+                    ));
+                }
+                prev_states.insert(w.id, st);
+            }
+        }
+
+        let open_units: Vec<SubscriptionWantedItemRow> = all_wanted
+            .iter()
+            .filter(|w| {
+                w.in_scope
+                    && matches!(
+                        w.status.as_str(),
+                        "wanted" | "waiting" | "awaiting_subtitles"
+                    )
+            })
+            .cloned()
+            .collect();
+
+        let upgrade_units: Vec<SubscriptionWantedItemRow> = if allow_upgrade {
+            all_wanted
+                .iter()
+                .filter(|w| {
+                    w.in_scope
+                        && w.status == "fulfilled"
+                        && !w.current_file_path.trim().is_empty()
+                        && !prev_states
+                            .get(&w.id)
+                            .is_some_and(|s| s.upgrade_pending)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut match_scope_units = open_units.clone();
+        match_scope_units.extend(upgrade_units.iter().cloned());
+
+        let mut report = CandidateEvalReport {
+            subscription_id,
+            selection_mode: sub.selection_mode.clone(),
+            ..Default::default()
+        };
+        if match_scope_units.is_empty() || candidates.is_empty() {
+            return Ok(report);
+        }
+
+        let target_is_115 = sub.target_storage_id.trim().is_empty()
+            || sub.target_storage_id.to_ascii_lowercase().contains("115");
+
+        struct EvalCand {
+            cand_in: CandidateIdentityInput,
+            parsed: crate::identity::ParsedCandidate,
+            scored: ScoredCandidate,
+            matched_unit_ids: HashSet<i64>,
+            is_cloud: bool,
+            is_watchable: bool,
+        }
+
+        let mut evaluated: Vec<EvalCand> = Vec::new();
+        for c in candidates {
+            if blacklisted.contains(&c.fingerprint) {
+                continue;
+            }
+            let link_kind = classify_resource_link(&c.download_url, &c.source_kind);
+            if target_is_115 && is_third_party_cloud_share(link_kind) {
+                continue;
+            }
+            let cand_in = CandidateIdentityInput::from(c);
+            let parsed = parse_candidate(&cand_in);
+            let id_match = match_prepared_identity(&prepared, &cand_in, &parsed);
+            if !id_match.matched || id_match.id_conflict {
+                continue;
+            }
+            if let Some(ref rs) = bound_rule_set {
+                let verdict =
+                    evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
+                if !verdict.accepted {
+                    continue;
+                }
+            } else if is_smart_mode && smart_eligible(&cand_in, &parsed, &smart_policy).is_err() {
+                continue;
+            }
+
+            let matched = match_candidate_to_pending_units(
+                now,
+                &media.kind,
+                media.year as i32,
+                &cand_in,
+                &parsed,
+                &id_match,
+                &seasons,
+                &match_scope_units,
+            );
+            if matched.is_empty() {
+                continue;
+            }
+            let matched_unit_ids: HashSet<i64> = matched.iter().map(|u| u.id).collect();
+            let scored = score_candidate(c, &opts.pref);
+            let is_cloud = matches!(
+                c.source_kind.trim().to_ascii_lowercase().as_str(),
+                "hexpool"
+                    | "hexpool_rapid"
+                    | "115_share"
+                    | "cloud_share"
+                    | "pansou"
+                    | "dian115"
+                    | "tg"
+            );
+            let is_watchable =
+                watchable(&prepared.media, &parsed, &smart_policy.watchable_languages);
+            evaluated.push(EvalCand {
+                cand_in,
+                parsed,
+                scored,
+                matched_unit_ids,
+                is_cloud,
+                is_watchable,
+            });
+        }
+
+        // Cloud-First ordering, then descending score.
+        evaluated.sort_by(|a, b| {
+            b.is_cloud
+                .cmp(&a.is_cloud)
+                .then_with(|| b.scored.score.cmp(&a.scored.score))
+        });
+
+        // 1. Evaluate open gaps (with SmartWaiting deferral/release when in smart mode)
+        for mut w in open_units {
+            let matching: Vec<&EvalCand> = evaluated
+                .iter()
+                .filter(|e| e.matched_unit_ids.contains(&w.id))
+                .collect();
+            if matching.is_empty() {
+                report.decisions.push(UnitCandidateDecision {
+                    wanted_id: w.id,
+                    season_number: w.season_number,
+                    episode_number: w.episode_number,
+                    action: UnitEvalAction::NoMatch,
+                    selected_candidate: None,
+                    target_quality: None,
+                    locked_series_key: String::new(),
+                    smart_state: None,
+                    wash_target: None,
+                    reason: "无符合 L1 身份与规则集的候选源".into(),
+                });
+                continue;
+            }
+
+            let best_watchable = matching.iter().copied().find(|e| e.is_watchable);
+            let best_raw_title = matching
+                .iter()
+                .find(|e| !e.is_watchable)
+                .map(|e| e.cand_in.title.as_str())
+                .unwrap_or("");
+
+            if is_smart_mode && bound_rule_set.is_none() {
+                let locked_sk = season_locked_series_key(w.season_number, &locked_keys);
+                let decision = evaluate_smart_wait_decision(
+                    &media.kind,
+                    w.episode_number as i32,
+                    &w.air_date,
+                    prev_states.get(&w.id),
+                    best_watchable.map(|e| (&e.cand_in, &e.parsed)),
+                    best_raw_title,
+                    &smart_policy,
+                    &opts.release_history,
+                    &locked_sk,
+                    import_lead,
+                    now,
+                    opts.force_immediate,
+                );
+                match decision.action {
+                    SmartWaitAction::Waiting => {
+                        w.status = "waiting".into();
+                        let _ = self.store.upsert_wanted_item(&w).await;
+                        let _ = save_wanted_selection_state(
+                            &self.store,
+                            w.id,
+                            decision.state.as_ref(),
+                        )
+                        .await;
+                        report.waiting_count += 1;
+                        let reason = decision
+                            .state
+                            .as_ref()
+                            .map(|s| s.reason.clone())
+                            .unwrap_or_default();
+                        report.decisions.push(UnitCandidateDecision {
+                            wanted_id: w.id,
+                            season_number: w.season_number,
+                            episode_number: w.episode_number,
+                            action: UnitEvalAction::Waiting,
+                            selected_candidate: best_watchable.map(|e| e.scored.clone()),
+                            target_quality: best_watchable
+                                .map(|e| snapshot_from_parsed(&e.parsed)),
+                            locked_series_key: best_watchable
+                                .map(|e| series_key(&e.parsed))
+                                .unwrap_or_default(),
+                            smart_state: decision.state,
+                            wash_target: None,
+                            reason,
+                        });
+                    }
+                    SmartWaitAction::AwaitingSubtitles => {
+                        w.status = "awaiting_subtitles".into();
+                        let _ = self.store.upsert_wanted_item(&w).await;
+                        let _ = save_wanted_selection_state(
+                            &self.store,
+                            w.id,
+                            decision.state.as_ref(),
+                        )
+                        .await;
+                        report.awaiting_subtitles_count += 1;
+                        let reason = decision
+                            .state
+                            .as_ref()
+                            .map(|s| s.reason.clone())
+                            .unwrap_or_default();
+                        report.decisions.push(UnitCandidateDecision {
+                            wanted_id: w.id,
+                            season_number: w.season_number,
+                            episode_number: w.episode_number,
+                            action: UnitEvalAction::AwaitingSubtitles,
+                            selected_candidate: None,
+                            target_quality: None,
+                            locked_series_key: String::new(),
+                            smart_state: decision.state,
+                            wash_target: None,
+                            reason,
+                        });
+                    }
+                    SmartWaitAction::Dispatch => {
+                        if let Some(best) = best_watchable {
+                            report.dispatch_count += 1;
+                            report.decisions.push(UnitCandidateDecision {
+                                wanted_id: w.id,
+                                season_number: w.season_number,
+                                episode_number: w.episode_number,
+                                action: UnitEvalAction::Dispatch,
+                                selected_candidate: Some(best.scored.clone()),
+                                target_quality: Some(snapshot_from_parsed(&best.parsed)),
+                                locked_series_key: series_key(&best.parsed),
+                                smart_state: None,
+                                wash_target: None,
+                                reason: "智能选源放行投递".into(),
+                            });
+                        } else {
+                            report.decisions.push(UnitCandidateDecision {
+                                wanted_id: w.id,
+                                season_number: w.season_number,
+                                episode_number: w.episode_number,
+                                action: UnitEvalAction::NoMatch,
+                                selected_candidate: None,
+                                target_quality: None,
+                                locked_series_key: String::new(),
+                                smart_state: None,
+                                wash_target: None,
+                                reason: "无可用可看候选源".into(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let best = best_watchable.unwrap_or(matching[0]);
+                report.dispatch_count += 1;
+                report.decisions.push(UnitCandidateDecision {
+                    wanted_id: w.id,
+                    season_number: w.season_number,
+                    episode_number: w.episode_number,
+                    action: UnitEvalAction::Dispatch,
+                    selected_candidate: Some(best.scored.clone()),
+                    target_quality: Some(snapshot_from_parsed(&best.parsed)),
+                    locked_series_key: series_key(&best.parsed),
+                    smart_state: None,
+                    wash_target: None,
+                    reason: "规则集/手动模式匹配放行".into(),
+                });
+            }
+        }
+
+        // 2. Evaluate fulfilled units eligible for quality upgrade / wash
+        for w in upgrade_units {
+            let matching: Vec<&EvalCand> = evaluated
+                .iter()
+                .filter(|e| e.matched_unit_ids.contains(&w.id) && e.is_watchable)
+                .collect();
+            let Some(best) = matching.first().copied() else {
+                continue;
+            };
+
+            let current_quality = prev_states
+                .get(&w.id)
+                .and_then(|s| s.current_quality.clone())
+                .unwrap_or_else(|| {
+                    let cur_parsed = parse_candidate(&CandidateIdentityInput {
+                        title: w.current_file_path.clone(),
+                        ..Default::default()
+                    });
+                    snapshot_from_parsed(&cur_parsed)
+                });
+            let incoming_quality = snapshot_from_parsed(&best.parsed);
+
+            let (should_wash, wash_reason) = if let Some(ref rs) = bound_rule_set
+                && rs.upgrade_enabled
+            {
+                if rule_upgrade_cutoff_reached(&current_quality, &rs.spec, &rs.upgrade_ladder) {
+                    (false, "已达规则集洗版截止画质".to_owned())
+                } else if is_rule_upgrade(
+                    &incoming_quality,
+                    &current_quality,
+                    &rs.spec,
+                    &rs.upgrade_ladder,
+                ) {
+                    (
+                        true,
+                        format!(
+                            "规则集洗版升级：{} {} -> {} {}",
+                            current_quality.resolution,
+                            current_quality.source_tier,
+                            incoming_quality.resolution,
+                            incoming_quality.source_tier
+                        ),
+                    )
+                } else {
+                    (false, "未满足规则集洗版阶梯".to_owned())
+                }
+            } else if is_smart_mode {
+                if is_smart_upgrade(
+                    &prepared.media,
+                    &incoming_quality,
+                    &current_quality,
+                    &smart_policy,
+                ) {
+                    (
+                        true,
+                        format!(
+                            "智能洗版升级：{} {} -> {} {}",
+                            current_quality.resolution,
+                            current_quality.source_tier,
+                            incoming_quality.resolution,
+                            incoming_quality.source_tier
+                        ),
+                    )
+                } else {
+                    (false, "未达到智能洗版升级条件".to_owned())
+                }
+            } else {
+                let d = evaluate_upgrade(
+                    &w.current_file_path,
+                    &best.scored.input,
+                    &opts.pref,
+                    opts.upgrade_min_delta,
+                    opts.upgrade_cutoff_score,
+                );
+                (d.should_upgrade, d.reason)
+            };
+
+            if should_wash {
+                let old_storage = if !w.current_storage_id.trim().is_empty() {
+                    w.current_storage_id.as_str()
+                } else {
+                    sub.target_storage_id.as_str()
+                };
+                let wash_target = build_wash_target_info(
+                    &self.store,
+                    old_storage,
+                    &w.current_file_path,
+                    Some(current_quality),
+                    incoming_quality.clone(),
+                    wash_reason.clone(),
+                )
+                .await?;
+                report.upgrade_wash_count += 1;
+                report.decisions.push(UnitCandidateDecision {
+                    wanted_id: w.id,
+                    season_number: w.season_number,
+                    episode_number: w.episode_number,
+                    action: UnitEvalAction::UpgradeWash,
+                    selected_candidate: Some(best.scored.clone()),
+                    target_quality: Some(incoming_quality),
+                    locked_series_key: series_key(&best.parsed),
+                    smart_state: None,
+                    wash_target: Some(wash_target),
+                    reason: wash_reason,
+                });
+            }
+        }
+
         Ok(report)
     }
 }
@@ -1647,5 +2549,336 @@ mod tests {
             store.get_subscription(sub_id).await.unwrap().unwrap().status,
             "paused"
         );
+    }
+
+    #[tokio::test]
+    async fn smart_waiting_upgrade_wash_remote_id_emby_shadow_movies_and_identity_meta_builder() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+        let now = Utc::now();
+
+        // 1. Test MediaIdentityMeta builder from TmdbSubscriptionDetails + persistence by subscription_id
+        let details = TmdbSubscriptionDetails {
+            kind: "tv".into(),
+            tmdb_id: 95396,
+            imdb_id: "tt11280740".into(),
+            title: "人生切割术".into(),
+            original_title: "Severance".into(),
+            year: Some(2022),
+            original_language: "en".into(),
+            origin_countries: vec!["US".into()],
+            genre_ids: vec![18, 9648],
+            aliases: vec!["人生切割术".into(), "Severance".into(), "离职".into()],
+            ..Default::default()
+        };
+        let built_meta = MediaIdentityMeta::from_tmdb_subscription_details(&details);
+        assert_eq!(built_meta.tmdb_id, 95396);
+        assert_eq!(built_meta.imdb_id, "tt11280740");
+        assert_eq!(built_meta.original_language, "en");
+        assert!(built_meta.aliases.contains(&"离职".to_owned()));
+
+        let tv = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 95396,
+            imdb_id: "tt11280740".into(),
+            douban_id: String::new(),
+            title: "人生切割术".into(),
+            original_title: "Severance".into(),
+            year: 2022,
+            status: "Returning Series".into(),
+            release_date: "2022-02-18".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let sub_id = engine
+            .subscribe_media(&tv, &[(2, 2)], "115-main")
+            .await
+            .unwrap();
+        engine
+            .save_subscription_identity_meta(sub_id, &built_meta)
+            .await
+            .unwrap();
+        let loaded_meta = engine
+            .load_subscription_identity_meta(sub_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded_meta.imdb_id, "tt11280740");
+        assert_eq!(loaded_meta.original_language, "en");
+
+        // Enable upgrades on this subscription & mark Ep2 as fulfilled 1080p with remote_file_cache entry
+        let mut sub_row = store.get_subscription(sub_id).await.unwrap().unwrap();
+        sub_row.upgrade_enabled = true;
+        // Re-create or update via wanted items & smart policy
+        let mut wanted = store.list_wanted_items(sub_id).await.unwrap();
+        // Ep1 aired today -> smart wait applies!
+        wanted[0].air_date = now.format("%Y-%m-%d").to_string();
+        store.upsert_wanted_item(&wanted[0]).await.unwrap();
+        // Ep2 already fulfilled at 1080p WEB-DL with Chinese subs
+        wanted[1].status = "fulfilled".into();
+        wanted[1].current_storage_id = "115-main".into();
+        wanted[1].current_file_path =
+            "/Media/TV/Severance (2022)/Season 2/Severance - S02E02 - 1080p.WEB-DL.中字.mkv".into();
+        store.upsert_wanted_item(&wanted[1]).await.unwrap();
+        store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                driver_name: "115-main".into(),
+                parent_path: "/Media/TV/Severance (2022)/Season 2".into(),
+                path: "/Media/TV/Severance (2022)/Season 2/Severance - S02E02 - 1080p.WEB-DL.中字.mkv"
+                    .into(),
+                file_id: "fid-old-1080p".into(),
+                parent_id: "dir-sev-s2".into(),
+                name: "Severance - S02E02 - 1080p.WEB-DL.中字.mkv".into(),
+                is_dir: false,
+                size: 2_000_000_000,
+                pick_code: "pc-old-1080p".into(),
+                sha1: "OLDSHA1080".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 2a. Foreign raw candidate (no zh subs) for Ep1 with zh-only watchable policy -> AwaitingSubtitles!
+        let raw_cand = vec![CandidateInput {
+            fingerprint: "fp-raw-e1".into(),
+            source_kind: "115_share".into(),
+            title: "Severance.S02E01.2160p.WEB-DL.HEVC.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_raw_e1".into(),
+            receive_code: "1234".into(),
+            size_bytes: 4_000_000_000,
+            seeders: None,
+            hit_and_run: None,
+            download_factor: None,
+        }];
+        let eval_opts = CandidateEvalOptions {
+            smart_policy: Some(SmartPolicy::default()), // watchable_languages = ["zh"], target = 2160p web-dl
+            now: Some(now),
+            ..Default::default()
+        };
+        let rep_raw = engine
+            .evaluate_candidates_with_smart_and_upgrade(sub_id, &raw_cand, &eval_opts)
+            .await
+            .unwrap();
+        assert_eq!(rep_raw.awaiting_subtitles_count, 1);
+        assert_eq!(rep_raw.decisions[0].action, UnitEvalAction::AwaitingSubtitles);
+
+        // 2b. Watchable 1080p candidate for Ep1 (below 2160p target, aired today) -> Waiting!
+        let sub_1080p_cand = vec![CandidateInput {
+            fingerprint: "fp-1080-e1".into(),
+            source_kind: "115_share".into(),
+            title: "Severance.S02E01.1080p.WEB-DL.HEVC.中字.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_1080_e1".into(),
+            receive_code: "1234".into(),
+            size_bytes: 2_000_000_000,
+            seeders: None,
+            hit_and_run: None,
+            download_factor: None,
+        }];
+        let rep_wait = engine
+            .evaluate_candidates_with_smart_and_upgrade(sub_id, &sub_1080p_cand, &eval_opts)
+            .await
+            .unwrap();
+        assert_eq!(rep_wait.waiting_count, 1);
+        assert_eq!(rep_wait.decisions[0].action, UnitEvalAction::Waiting);
+
+        // 2c. Watchable 2160p candidate for Ep1 -> Dispatch immediately!
+        let target_2160p_cand = vec![CandidateInput {
+            fingerprint: "fp-2160-e1".into(),
+            source_kind: "115_share".into(),
+            title: "Severance.S02E01.2160p.WEB-DL.HEVC.中字.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_2160_e1".into(),
+            receive_code: "1234".into(),
+            size_bytes: 5_000_000_000,
+            seeders: None,
+            hit_and_run: None,
+            download_factor: None,
+        }];
+        let rep_disp = engine
+            .evaluate_candidates_with_smart_and_upgrade(sub_id, &target_2160p_cand, &eval_opts)
+            .await
+            .unwrap();
+        assert_eq!(rep_disp.dispatch_count, 1);
+        assert_eq!(rep_disp.decisions[0].action, UnitEvalAction::Dispatch);
+
+        // 2d. Fulfilled 1080p movie with upgrade_enabled -> UpgradeWash resolving real remote_file_id from remote_file_cache!
+        let sub_upgrade_media = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 693134,
+            imdb_id: "tt15239678".into(),
+            douban_id: String::new(),
+            title: "沙丘2".into(),
+            original_title: "Dune: Part Two".into(),
+            year: 2024,
+            status: "Released".into(),
+            release_date: "2024-03-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let um_id = store.upsert_media_item(&sub_upgrade_media).await.unwrap();
+        let u_sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: um_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: u_sub_id,
+                media_item_id: um_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2024-03-01".into(),
+                status: "fulfilled".into(),
+                search_attempts: 1,
+                current_file_path: "/Movies/Dune Part Two (2024)/Dune.Part.Two.2024.1080p.WEB-DL.中字.mkv"
+                    .into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: true,
+                grabbed_at: None,
+                fulfilled_at: Some(now.to_rfc3339()),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
+                driver_name: "115-main".into(),
+                parent_path: "/Movies/Dune Part Two (2024)".into(),
+                path: "/Movies/Dune Part Two (2024)/Dune.Part.Two.2024.1080p.WEB-DL.中字.mkv"
+                    .into(),
+                file_id: "fid-dune-1080p".into(),
+                parent_id: "dir-dune".into(),
+                name: "Dune.Part.Two.2024.1080p.WEB-DL.中字.mkv".into(),
+                is_dir: false,
+                size: 8_000_000_000,
+                pick_code: "pc-dune-1080".into(),
+                sha1: "SHADUNE1080".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let cand_4k = vec![CandidateInput {
+            fingerprint: "fp-dune-4k".into(),
+            source_kind: "115_share".into(),
+            title: "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.中字.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_dune4k".into(),
+            receive_code: "8888".into(),
+            size_bytes: 20_000_000_000,
+            seeders: None,
+            hit_and_run: None,
+            download_factor: None,
+        }];
+        let wash_rep = engine
+            .evaluate_candidates_with_smart_and_upgrade(u_sub_id, &cand_4k, &eval_opts)
+            .await
+            .unwrap();
+        assert_eq!(wash_rep.upgrade_wash_count, 1);
+        assert_eq!(wash_rep.decisions[0].action, UnitEvalAction::UpgradeWash);
+        let wash_target = wash_rep.decisions[0]
+            .wash_target
+            .as_ref()
+            .expect("wash_target must be populated");
+        assert_eq!(
+            wash_target.old_remote_file_id.as_deref(),
+            Some("fid-dune-1080p")
+        );
+
+        // 3. Emby shadow dedup for BOTH movies (by TMDB ID & IMDb ID) and TV episodes via StoreEmbyShadowLookup!
+        let shadow = StoreEmbyShadowLookup::new(store.clone());
+        shadow
+            .record_movie_shadow(
+                "emby-movie-1",
+                27205,
+                "tt1375666",
+                "Inception",
+                "/Movies/Inception (2010)/Inception (2010).strm",
+            )
+            .await
+            .unwrap();
+        // Record another movie indexed ONLY by IMDb ID
+        shadow
+            .record_movie_shadow(
+                "emby-movie-imdb-only",
+                0,
+                "tt0816692",
+                "Interstellar",
+                "/Movies/Interstellar (2014)/Interstellar (2014).strm",
+            )
+            .await
+            .unwrap();
+
+        let movie_tmdb = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 27205,
+            imdb_id: "tt1375666".into(),
+            douban_id: String::new(),
+            title: "Inception".into(),
+            original_title: "Inception".into(),
+            year: 2010,
+            status: "Released".into(),
+            release_date: "2010-07-16".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let m_sub_tmdb = engine.subscribe_media(&movie_tmdb, &[], "115").await.unwrap();
+        let m_rep_tmdb = engine
+            .reconcile_subscription_with_shadow(m_sub_tmdb)
+            .await
+            .unwrap();
+        assert_eq!(m_rep_tmdb.emby_fulfilled, 1);
+        assert_eq!(m_rep_tmdb.new_status, "completed");
+
+        // IMDb-matched movie ALSO deduped automatically even when passing `None`!
+        let movie_imdb = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 157336,
+            imdb_id: "tt0816692".into(),
+            douban_id: String::new(),
+            title: "Interstellar".into(),
+            original_title: "Interstellar".into(),
+            year: 2014,
+            status: "Released".into(),
+            release_date: "2014-11-07".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let m_sub_imdb = engine.subscribe_media(&movie_imdb, &[], "115").await.unwrap();
+        let m_rep_imdb = engine.reconcile_subscription(m_sub_imdb, None).await.unwrap();
+        assert_eq!(m_rep_imdb.emby_fulfilled, 1);
+        assert_eq!(m_rep_imdb.new_status, "completed");
     }
 }

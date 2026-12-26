@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use hexgate_core::config::{extract_cookie_field, parse_user_id_from_uid};
+use hexgate_core::config::{extract_cookie_field, parse_sso_ent_from_uid, parse_user_id_from_uid};
 use hexgate_core::vfs::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsFile};
 use hexgate_core::{HexError, Result};
 use md5::{Digest as _, Md5};
@@ -270,6 +270,95 @@ pub struct UserInfo {
     pub vip_expire: i64,
     #[serde(default)]
     pub face: String,
+    #[serde(default)]
+    pub forever: bool,
+    #[serde(default)]
+    pub level_name: String,
+}
+
+impl UserInfo {
+    /// Compute the effective VIP expiry unix timestamp for V2 guest playback gating:
+    /// - Lifetime VIP (`forever == true`) returns `Some(i64::MAX)` (always playable).
+    /// - Active timed VIP (`is_vip && vip_expire > 0`) returns `Some(vip_expire)`.
+    /// - Free / expired user returns `Some(0)` so `GuestAccountSpec::is_playable_at` blocks playback.
+    pub fn effective_vip_expire_at(&self) -> Option<i64> {
+        if self.forever {
+            Some(i64::MAX)
+        } else if self.is_vip && self.vip_expire > 0 {
+            Some(self.vip_expire)
+        } else {
+            Some(0)
+        }
+    }
+}
+
+/// Active login device item parsed from `GET https://webapi.115.com/files/index_info`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginDeviceInfo {
+    #[serde(default)]
+    pub is_current: i32,
+    #[serde(default)]
+    pub ssoent: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub utime: i64,
+    #[serde(default)]
+    pub is_unusual: i32,
+}
+
+/// Combined space + active login devices payload returned in 1 request by `GET /files/index_info`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IndexInfo {
+    pub space: SpaceInfo,
+    #[serde(default)]
+    pub login_devices: Vec<LoginDeviceInfo>,
+}
+
+/// Full 115 Cookie account profile matching Go `drivers/115/internal/p115.AccountInfoResponse`
+/// and `/api/115/cookie/account/info` contract (fetched in 2 minimal requests: `get_user` + `index_info`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub user_id: String,
+    pub user_name: String,
+    pub face: String,
+    pub level_name: String,
+    pub is_vip: bool,
+    pub forever: bool,
+    pub expire: i64,
+    pub total_size: u64,
+    pub used_size: u64,
+    pub free_size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssoent: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_devices: Vec<LoginDeviceInfo>,
+}
+
+impl AccountInfo {
+    /// Compute the effective VIP expiry unix timestamp for `Pool115` V2 guest gating.
+    pub fn effective_vip_expire_at(&self) -> Option<i64> {
+        if self.forever {
+            Some(i64::MAX)
+        } else if self.is_vip && self.expire > 0 {
+            Some(self.expire)
+        } else {
+            Some(0)
+        }
+    }
+}
+
+/// Extract uppercased terminal/device SSOEnt tag (e.g. `A1`, `R1`, `D1`) from a 115 Cookie string.
+pub fn parse_sso_ent_from_cookie(cookie: &str) -> String {
+    extract_cookie_field(cookie, "UID")
+        .and_then(|uid| parse_sso_ent_from_uid(&uid))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -899,26 +988,25 @@ impl Pan115Client {
         if user_id > 0 {
             self.upload_meta.write().user_id = user_id;
         }
-        let forever = json_i64(data, &["forever"]).unwrap_or(0) > 0;
-        let is_priv = json_i64(data, &["is_privilege"]).unwrap_or(0) > 0;
+        let forever = json_bool(data, &["forever"]);
+        let is_priv = json_bool(data, &["is_privilege"]);
         let priv_obj = data.get("privilege").filter(|v| v.is_object());
-        let priv_state = priv_obj
-            .and_then(|p| p.get("state"))
-            .map(|v| match v {
-                Value::Bool(b) => *b,
-                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                Value::String(s) => s == "true" || s == "1",
-                _ => false,
-            })
-            .unwrap_or(false);
+        let priv_state = priv_obj.is_some_and(|p| json_bool(p, &["state"]));
         let priv_expire = priv_obj
             .and_then(|p| json_i64(p, &["expire"]))
             .unwrap_or(0);
-        let vip_num = json_i64(data, &["vip", "is_vip"]).unwrap_or(0) > 0;
-        let vip_expire = json_i64(data, &["expire"])
-            .filter(|&e| e > 0)
-            .unwrap_or(priv_expire);
-        let is_vip = forever || vip_num || is_priv || priv_state;
+        let vip_num = json_i64(data, &["vip", "is_vip"]).unwrap_or(0);
+        let raw_expire = json_i64(data, &["expire"]).unwrap_or(0);
+        let max_expire = raw_expire.max(priv_expire);
+        let (level_name, vip_expire, is_vip) = if forever {
+            ("永久 VIP".to_owned(), max_expire, true)
+        } else if is_priv || priv_state {
+            ("超级 VIP".to_owned(), max_expire, true)
+        } else if vip_num > 0 {
+            ("VIP".to_owned(), max_expire, true)
+        } else {
+            ("普通用户".to_owned(), 0, false)
+        };
         let face = json_str(data, &["face"]).unwrap_or_default();
         Ok(UserInfo {
             user_id,
@@ -926,10 +1014,14 @@ impl Pan115Client {
             is_vip,
             vip_expire,
             face,
+            forever,
+            level_name,
         })
     }
 
-    pub async fn space_info(&self) -> Result<SpaceInfo> {
+    /// Single-request fetch of full-drive capacity AND active login devices (`GET /files/index_info`),
+    /// strictly honoring `docs/115-api-reference.md` minimal-request principles.
+    pub async fn index_info(&self) -> Result<IndexInfo> {
         let url = self.endpoints.read().file_index_info.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
@@ -942,27 +1034,110 @@ impl Pan115Client {
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
         let json = self.parse_checked_json_for_client(status, &body)?;
-        let space = json
-            .get("data")
-            .and_then(|d| d.get("space_info"))
-            .unwrap_or(&json);
-        let total = space
+        let data = json.get("data").filter(|d| d.is_object()).unwrap_or(&json);
+        let space_obj = data
+            .get("space_info")
+            .filter(|s| s.is_object())
+            .unwrap_or(data);
+        let total = space_obj
             .get("all_total")
             .and_then(|v| json_i64(v, &["size"]))
-            .unwrap_or(0) as u64;
-        let used = space
+            .unwrap_or(0)
+            .max(0) as u64;
+        let used = space_obj
             .get("all_use")
             .and_then(|v| json_i64(v, &["size"]))
-            .unwrap_or(0) as u64;
-        let free = space
+            .unwrap_or(0)
+            .max(0) as u64;
+        let free = space_obj
             .get("all_remain")
             .and_then(|v| json_i64(v, &["size"]))
-            .unwrap_or_else(|| total.saturating_sub(used) as i64) as u64;
-        Ok(SpaceInfo {
-            total_bytes: total,
-            used_bytes: used,
-            free_bytes: free,
+            .map(|n| n.max(0) as u64)
+            .unwrap_or_else(|| total.saturating_sub(used));
+
+        let mut login_devices = Vec::new();
+        if let Some(list) = data
+            .get("login_devices_info")
+            .filter(|v| v.is_object())
+            .and_then(|v| v.get("list"))
+            .and_then(Value::as_array)
+        {
+            for dev in list {
+                if !dev.is_object() {
+                    continue;
+                }
+                let ssoent = json_str(dev, &["ssoent"])
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                login_devices.push(LoginDeviceInfo {
+                    is_current: json_i64(dev, &["is_current"]).unwrap_or(0) as i32,
+                    ssoent,
+                    device: json_str(dev, &["device"]).unwrap_or_default(),
+                    name: json_str(dev, &["name"]).unwrap_or_default(),
+                    ip: json_str(dev, &["ip"]).unwrap_or_default(),
+                    city: json_str(dev, &["city"]).unwrap_or_default(),
+                    utime: json_i64(dev, &["utime"]).unwrap_or(0),
+                    is_unusual: json_i64(dev, &["is_unusual"]).unwrap_or(0) as i32,
+                });
+            }
+        }
+
+        Ok(IndexInfo {
+            space: SpaceInfo {
+                total_bytes: total,
+                used_bytes: used,
+                free_bytes: free,
+            },
+            login_devices,
         })
+    }
+
+    pub async fn space_info(&self) -> Result<SpaceInfo> {
+        self.index_info().await.map(|i| i.space)
+    }
+
+    /// Fetch complete 115 account info (profile, VIP level/expiry, space, ssoent, login_devices)
+    /// using 2 minimal calls (`get_user` + `index_info`), 1:1 with Go `Driver115.GetAccountInfo`.
+    pub async fn get_account_info(&self) -> Result<AccountInfo> {
+        let user = self.get_user().await?;
+        let idx = self.index_info().await?;
+        Ok(self.assemble_account_info(&user, idx))
+    }
+
+    pub(crate) fn assemble_account_info(&self, user: &UserInfo, idx: IndexInfo) -> AccountInfo {
+        let cred = self.cred.read().clone();
+        let user_id = if user.user_id > 0 {
+            user.user_id.to_string()
+        } else {
+            cred.as_ref()
+                .and_then(Credential::numeric_user_id)
+                .map(|id| id.to_string())
+                .unwrap_or_default()
+        };
+        let mut ssoent = cred
+            .as_ref()
+            .and_then(|c| parse_sso_ent_from_uid(&c.uid))
+            .unwrap_or_default();
+        for dev in &idx.login_devices {
+            if dev.is_current == 1 && !dev.ssoent.trim().is_empty() {
+                ssoent = dev.ssoent.trim().to_ascii_uppercase();
+                break;
+            }
+        }
+        AccountInfo {
+            user_id,
+            user_name: user.user_name.clone(),
+            face: user.face.clone(),
+            level_name: user.level_name.clone(),
+            is_vip: user.is_vip,
+            forever: user.forever,
+            expire: user.vip_expire,
+            total_size: idx.space.total_bytes,
+            used_size: idx.space.used_bytes,
+            free_size: idx.space.free_bytes,
+            ssoent,
+            login_devices: idx.login_devices,
+        }
     }
 
     pub async fn qrcode_start(&self) -> Result<QRCodeSession> {
@@ -2125,10 +2300,11 @@ impl Pan115Client {
             .map_err(|e| HexError::Serialization(e.to_string()))?;
         let encoded = m115::encode(&payload, key);
 
-        let ua = if user_agent.trim().is_empty() {
+        let trimmed_ua = user_agent.trim();
+        let ua = if trimmed_ua.is_empty() {
             UA_DEFAULT
         } else {
-            user_agent.trim()
+            trimmed_ua
         };
         let url = self.endpoints.read().download_get_url.clone();
         let headers = self.auth_headers(Some(ua))?;
@@ -2142,7 +2318,6 @@ impl Pan115Client {
             .await
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let response_cookie = extract_set_cookie_header(resp.headers());
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
@@ -2154,8 +2329,17 @@ impl Pan115Client {
                 message: "115 download response missing encrypted data".into(),
             })?;
         let decoded = m115::decode(encoded_data, key)?;
+        Self::parse_chrome_download_payload(pick_code, user_agent, &decoded)
+    }
+
+    pub(crate) fn parse_chrome_download_payload(
+        pick_code: &str,
+        user_agent: &str,
+        decoded: &[u8],
+    ) -> Result<DownloadInfo> {
         let map: HashMap<String, Value> =
-            serde_json::from_slice(&decoded).map_err(|e| HexError::Serialization(e.to_string()))?;
+            serde_json::from_slice(decoded).map_err(|e| HexError::Serialization(e.to_string()))?;
+        let trimmed_ua = user_agent.trim();
 
         for (_fid, info) in map {
             let file_size = json_i64(&info, &["file_size"]).unwrap_or(0);
@@ -2170,11 +2354,15 @@ impl Pan115Client {
             if url.is_empty() {
                 continue;
             }
-            let file_name = json_str(&info, &["file_name"]).unwrap_or_default();
+            let file_name = json_str(&info, &["file_name"])
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| extract_file_name_from_download_url(&url));
+            // 115 proapi CDN links are UA-signed and do NOT require Cookie on the CDN request.
+            // Never attach `Cookie` to DownloadInfo.headers, and keep User-Agent matching the
+            // caller's requested UA so genuine 302 redirects are served without forcing proxy mode.
             let mut out_headers = HashMap::new();
-            out_headers.insert("User-Agent".to_owned(), ua.to_owned());
-            if let Some(ref c) = response_cookie {
-                out_headers.insert("Cookie".to_owned(), c.clone());
+            if !trimmed_ua.is_empty() {
+                out_headers.insert("User-Agent".to_owned(), trimmed_ua.to_owned());
             }
             return Ok(DownloadInfo {
                 url,
@@ -2200,10 +2388,11 @@ impl Pan115Client {
             .map_err(|e| HexError::Serialization(e.to_string()))?;
         let encoded = m115::encode(&payload, key);
 
-        let ua = if user_agent.trim().is_empty() {
+        let trimmed_ua = user_agent.trim();
+        let ua = if trimmed_ua.is_empty() {
             UA_DEFAULT
         } else {
-            user_agent.trim()
+            trimmed_ua
         };
         let url = self.endpoints.read().download_android_url.clone();
         let headers = self.auth_headers(Some(ua))?;
@@ -2217,7 +2406,6 @@ impl Pan115Client {
             .await
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
-        let response_cookie = extract_set_cookie_header(resp.headers());
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
@@ -2229,17 +2417,28 @@ impl Pan115Client {
                 message: "115 android download missing encrypted data".into(),
             })?;
         let decoded = m115::decode(encoded_data, key)?;
+        Self::parse_android_download_payload(pick_code, user_agent, &decoded)
+    }
+
+    pub(crate) fn parse_android_download_payload(
+        pick_code: &str,
+        user_agent: &str,
+        decoded: &[u8],
+    ) -> Result<DownloadInfo> {
         let info: Value =
-            serde_json::from_slice(&decoded).map_err(|e| HexError::Serialization(e.to_string()))?;
+            serde_json::from_slice(decoded).map_err(|e| HexError::Serialization(e.to_string()))?;
+        let trimmed_ua = user_agent.trim();
         let url = json_str(&info, &["url"]).unwrap_or_default();
         if url.is_empty() {
             return Err(HexError::NotFound("android download URL empty".into()));
         }
-        let file_name = json_str(&info, &["file_name", "fn"]).unwrap_or_default();
+        let file_name = json_str(&info, &["file_name", "fn"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| extract_file_name_from_download_url(&url));
+        // 115 Android CDN links are UA-signed and do NOT require Cookie; keep headers 302-clean.
         let mut out_headers = HashMap::new();
-        out_headers.insert("User-Agent".to_owned(), ua.to_owned());
-        if let Some(c) = response_cookie {
-            out_headers.insert("Cookie".to_owned(), c);
+        if !trimmed_ua.is_empty() {
+            out_headers.insert("User-Agent".to_owned(), trimmed_ua.to_owned());
         }
         Ok(DownloadInfo {
             url,
@@ -2845,21 +3044,49 @@ fn unescape_html_entities(input: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-fn extract_set_cookie_header(headers: &HeaderMap) -> Option<String> {
-    let mut parts = Vec::new();
-    for val in headers.get_all(reqwest::header::SET_COOKIE) {
-        if let Ok(raw) = val.to_str()
-            && let Some(kv) = raw.split(';').next().map(str::trim)
-            && !kv.is_empty()
-        {
-            parts.push(kv.to_owned());
+fn extract_file_name_from_download_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return String::new();
+    };
+    let path = parsed.path();
+    if path.is_empty() || path.ends_with('/') {
+        return String::new();
+    }
+    let base = path.rsplit('/').next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return String::new();
+    }
+    let decoded = urlencoding::decode(base)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| base.to_owned());
+    let Some((_, ext)) = decoded.rsplit_once('.') else {
+        return String::new();
+    };
+    if ext.is_empty() || ext.len() > 9 || decoded.len() <= ext.len() + 1 {
+        return String::new();
+    }
+    decoded
+}
+
+fn json_bool(v: &Value, keys: &[&str]) -> bool {
+    for &k in keys {
+        if let Some(val) = v.get(k) {
+            match val {
+                Value::Bool(b) => return *b,
+                Value::Number(n) => return n.as_i64().unwrap_or(0) != 0,
+                Value::String(s) => {
+                    let t = s.trim();
+                    return t.eq_ignore_ascii_case("true") || t == "1";
+                }
+                _ => {}
+            }
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("; "))
-    }
+    false
 }
 
 fn parse_file_item(v: &Value) -> Option<VfsFile> {
@@ -3248,5 +3475,110 @@ mod tests {
         assert_eq!(snap["oss_endpoint_dynamic"], true);
         assert_eq!(snap["auth_failures"], 1);
         assert_eq!(snap["cookie_failure_hooks_fired"], 1);
+    }
+
+    #[test]
+    fn download_info_does_not_attach_cookie_or_force_proxy_for_same_ua() {
+        let chrome_payload = br#"{"12345":{"file_name":"Movie.mkv","file_size":"4096","pick_code":"pc99","url":{"url":"https://cdnfhnfile.115cdn.com/Movie.mkv?t=1999999999"}}}"#;
+        let dl = Pan115Client::parse_chrome_download_payload("pc99", "  Infuse/8.0  ", chrome_payload)
+            .unwrap();
+        assert_eq!(dl.file_name, "Movie.mkv");
+        assert_eq!(dl.file_size, 4096);
+        assert!(!dl.headers.contains_key("Cookie"));
+        assert_eq!(
+            dl.headers.get("User-Agent").map(String::as_str),
+            Some("Infuse/8.0")
+        );
+        assert!(!dl.requires_proxy_headers());
+        assert!(!dl.requires_proxy_for_client_ua("Infuse/8.0"));
+        assert!(dl.requires_proxy_for_client_ua("VLC/3.0"));
+
+        // Empty UA keeps headers empty so empty-UA clients don't get forced into proxy mode.
+        let dl_empty_ua =
+            Pan115Client::parse_chrome_download_payload("pc99", "", chrome_payload).unwrap();
+        assert!(dl_empty_ua.headers.is_empty());
+        assert!(!dl_empty_ua.requires_proxy_for_client_ua(""));
+
+        // Android payload also stays Cookie-free and falls back to filename from URL.
+        let android_payload =
+            br#"{"url":"https://cdnfhnfile.115cdn.com/path/Demo%20Clip.mkv?t=1999999999"}"#;
+        let dl_and =
+            Pan115Client::parse_android_download_payload("pc99", "Infuse/8.0", android_payload)
+                .unwrap();
+        assert_eq!(dl_and.file_name, "Demo Clip.mkv");
+        assert!(!dl_and.headers.contains_key("Cookie"));
+        assert!(!dl_and.requires_proxy_headers());
+        assert!(!dl_and.requires_proxy_for_client_ua("Infuse/8.0"));
+    }
+
+    #[tokio::test]
+    async fn get_account_info_parses_vip_levels_space_ssoent_and_login_devices() {
+        use axum::Router;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/nav_super_vip",
+                get(|| async {
+                    r#"{"state":true,"data":{"user_id":10086,"user_name":"HexMaster","face":"https://face/1.png","vip":1,"expire":1800000000,"forever":0,"is_privilege":true,"privilege":{"state":true,"expire":1900000000}}}"#
+                }),
+            )
+            .route(
+                "/nav_free",
+                get(|| async {
+                    r#"{"state":true,"data":{"user_id":10087,"user_name":"FreeUser","vip":0,"expire":0,"forever":0,"is_privilege":false,"privilege":[]}}"#
+                }),
+            )
+            .route(
+                "/index_info",
+                get(|| async {
+                    r#"{"state":true,"data":{"space_info":{"all_total":{"size":1099511627776.0},"all_use":{"size":21474836480.0},"all_remain":{"size":1078036791296.0}},"login_devices_info":{"list":[{"is_current":0,"ssoent":"a1","device":"android","name":"Phone","ip":"1.1.1.1","city":"SH","utime":1700000000,"is_unusual":0},{"is_current":1,"ssoent":"r1","device":"web","name":"Chrome","ip":"2.2.2.2","city":"BJ","utime":1700000100,"is_unusual":0}]}}}"#
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Pan115Client::from_cookie("UID=10086_A1_1700000000; CID=c1; SEID=s1", None)
+            .unwrap();
+        client.set_api_endpoints(ApiEndpoints {
+            user_info: format!("{base}/nav_super_vip"),
+            file_index_info: format!("{base}/index_info"),
+            ..Default::default()
+        });
+
+        let acct = client.get_account_info().await.unwrap();
+        assert_eq!(acct.user_id, "10086");
+        assert_eq!(acct.user_name, "HexMaster");
+        assert_eq!(acct.face, "https://face/1.png");
+        assert_eq!(acct.level_name, "超级 VIP");
+        assert!(acct.is_vip);
+        assert!(!acct.forever);
+        assert_eq!(acct.expire, 1_900_000_000);
+        assert_eq!(acct.total_size, 1_099_511_627_776);
+        assert_eq!(acct.used_size, 21_474_836_480);
+        assert_eq!(acct.free_size, 1_078_036_791_296);
+        assert_eq!(acct.ssoent, "R1"); // overridden by current device's ssoent
+        assert_eq!(acct.login_devices.len(), 2);
+        assert_eq!(acct.login_devices[0].ssoent, "A1");
+        assert_eq!(acct.effective_vip_expire_at(), Some(1_900_000_000));
+
+        // Free user with PHP empty array `privilege: []`
+        client.set_api_endpoints(ApiEndpoints {
+            user_info: format!("{base}/nav_free"),
+            file_index_info: format!("{base}/index_info"),
+            ..Default::default()
+        });
+        let free_user = client.get_user().await.unwrap();
+        assert_eq!(free_user.level_name, "普通用户");
+        assert!(!free_user.is_vip);
+        assert_eq!(free_user.vip_expire, 0);
+        assert_eq!(free_user.effective_vip_expire_at(), Some(0));
+        assert_eq!(parse_sso_ent_from_cookie("UID=10086_d1_123; CID=c; SEID=s"), "D1");
     }
 }

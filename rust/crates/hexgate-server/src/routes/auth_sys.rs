@@ -20,12 +20,13 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use futures_util::stream::Stream;
-use hexgate_core::config::{AdminConfig, MASKED_SECRET_SENTINEL};
-use hexgate_core::HexgateConfig;
+use hexgate_core::config::{AdminConfig, GoNotificationConfig, MASKED_SECRET_SENTINEL};
+use hexgate_core::hexlog::{format_narrative_export, HexLogExportEntry};
+use hexgate_core::{HexError, HexgateConfig};
 use hexgate_db::SystemLogQuery;
 use hexgate_services::{
     decrypt_wechat_work_callback, extract_wechat_work_xml_encrypt, NotificationChannel,
-    NotificationMessage, RichNotificationMessage,
+    NotificationMessage, TestNotificationRequest,
 };
 use hexgate_sources::SearchQuery;
 use serde::Deserialize;
@@ -37,7 +38,7 @@ use crate::auth::{
     constant_time_eq, extract_bearer_header, extract_client_ip, hash_password, issue_admin_token,
     verify_password, AdminAuth,
 };
-use crate::routes::{api_err, api_ok, load_stored_token, verify_webhook_or_admin};
+use crate::routes::{api_err, api_ok, verify_webhook_or_admin};
 use crate::state::AppState;
 
 const CONFIG_REVISION_HEADER: &str = "x-hexgate-config-revision";
@@ -476,11 +477,14 @@ fn profile_response_json(cfg: &HexgateConfig, fallback_user: &str) -> Value {
 
 async fn get_profile(AdminAuth(claims): AdminAuth, State(state): State<AppState>) -> Response {
     let cfg = state.config_snapshot();
-    let prefs = state
+    let prefs: Vec<_> = state
         .store
         .list_user_preferences(&claims.sub)
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| !is_reserved_pref_key(&row.pref_key))
+        .collect();
     let mut body = profile_response_json(&cfg, &claims.sub);
     if let Some(obj) = body.as_object_mut() {
         obj.insert("preferences".into(), json!(prefs));
@@ -801,15 +805,77 @@ fn is_valid_pref_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn effective_pref_scope(claims_user: &str, requested_scope: &str) -> String {
-    let s = requested_scope.trim();
-    if !s.is_empty() && s.len() <= 64 && !s.contains(['/', '\\', '\0']) {
-        s.to_owned()
-    } else if !claims_user.trim().is_empty() {
+fn is_reserved_pref_scope(scope: &str) -> bool {
+    let low = scope.trim().to_ascii_lowercase();
+    low.starts_with("__")
+        || matches!(
+            low.as_str(),
+            "system"
+                | "internal"
+                | "secrets"
+                | "tokens"
+                | "scheduler"
+                | "pt_extension"
+                | "pt_cookie_sync"
+                | "pt_manual_login"
+                | "sub_smart_memory"
+                | "plugin_ui_config"
+        )
+}
+
+fn is_reserved_pref_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    low.starts_with("__")
+        || matches!(
+            low.as_str(),
+            "shortcut_token"
+                | "jwt_secret"
+                | "strm_sign_secret"
+                | "payment_secret"
+                | "webhook_api_key"
+                | "cookie_sync_token"
+                | "pt_extension_token"
+                | "extension_token"
+                | "admin_password"
+                | "api_key"
+                | "node_token"
+                | "callback_secret"
+                | "apply_secret"
+        )
+}
+
+fn resolve_pref_scope(claims_user: &str, requested_scope: &str) -> Result<String, Response> {
+    let owner = if !claims_user.trim().is_empty() {
         claims_user.trim().to_owned()
     } else {
         "admin".to_owned()
+    };
+    let req = requested_scope.trim();
+    if req.is_empty() {
+        if is_reserved_pref_scope(&owner) {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "禁止通过用户偏好接口访问系统内部作用域",
+            ));
+        }
+        return Ok(owner);
     }
+    if is_reserved_pref_scope(req) {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "禁止通过用户偏好接口访问系统内部作用域",
+        ));
+    }
+    if req.len() > 64 || req.contains(['/', '\\', '\0']) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "偏好作用域格式无效"));
+    }
+    if !req.eq_ignore_ascii_case(&owner) {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "禁止跨作用域访问其他用户或系统偏好",
+        ));
+    }
+    Ok(owner)
 }
 
 async fn list_user_preferences(
@@ -817,11 +883,18 @@ async fn list_user_preferences(
     State(state): State<AppState>,
     Query(q): Query<PrefScopeQuery>,
 ) -> Response {
-    let scope = effective_pref_scope(&claims.sub, &q.scope);
+    let scope = match resolve_pref_scope(&claims.sub, &q.scope) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     match state.store.list_user_preferences(&scope).await {
         Ok(rows) => {
+            let visible_rows: Vec<_> = rows
+                .into_iter()
+                .filter(|row| !is_reserved_pref_key(&row.pref_key))
+                .collect();
             let mut data_map = serde_json::Map::new();
-            for row in &rows {
+            for row in &visible_rows {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&row.value_json) {
                     data_map.insert(row.pref_key.clone(), parsed);
                 }
@@ -829,7 +902,7 @@ async fn list_user_preferences(
             api_ok(json!({
                 "scope": scope,
                 "data": Value::Object(data_map),
-                "items": rows,
+                "items": visible_rows,
             }))
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -846,7 +919,10 @@ async fn put_user_preferences_bulk(
         .get("scope")
         .and_then(Value::as_str)
         .unwrap_or(&q.scope);
-    let scope = effective_pref_scope(&claims.sub, body_scope);
+    let scope = match resolve_pref_scope(&claims.sub, body_scope) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
 
     // Support { key, value, scope? } single-key update
     if let Some(key) = raw
@@ -855,6 +931,12 @@ async fn put_user_preferences_bulk(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if is_reserved_pref_key(key) {
+            return api_err(
+                StatusCode::FORBIDDEN,
+                "禁止通过用户偏好接口读写系统内部敏感键",
+            );
+        }
         if !is_valid_pref_key(key) {
             return api_err(StatusCode::BAD_REQUEST, "偏好键名格式无效");
         }
@@ -891,10 +973,17 @@ async fn put_user_preferences_bulk(
         return api_err(StatusCode::BAD_REQUEST, "偏好请求必须为 JSON 对象");
     };
 
-    let mut saved_keys = Vec::new();
+    // Validate all keys and payload sizes before persisting any row.
+    let mut pending = Vec::with_capacity(map.len());
     for (k, v) in map {
         if k == "scope" {
             continue;
+        }
+        if is_reserved_pref_key(k) {
+            return api_err(
+                StatusCode::FORBIDDEN,
+                format!("禁止通过用户偏好接口读写系统内部敏感键: {k}"),
+            );
         }
         if !is_valid_pref_key(k) {
             return api_err(StatusCode::BAD_REQUEST, format!("偏好键名格式无效: {k}"));
@@ -903,14 +992,19 @@ async fn put_user_preferences_bulk(
         if serialized.len() > MAX_PREF_VALUE_BYTES {
             return api_err(StatusCode::BAD_REQUEST, "偏好数据超过大小上限（64KB）");
         }
+        pending.push((k.clone(), serialized));
+    }
+
+    let mut saved_keys = Vec::with_capacity(pending.len());
+    for (k, serialized) in pending {
         if let Err(e) = state
             .store
-            .put_user_preference(&scope, k, &serialized)
+            .put_user_preference(&scope, &k, &serialized)
             .await
         {
             return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
-        saved_keys.push(k.clone());
+        saved_keys.push(k);
     }
     state.emit_topic_event(
         "preferences",
@@ -930,10 +1024,19 @@ async fn get_user_preference(
     Query(q): Query<PrefScopeQuery>,
 ) -> Response {
     let key = key.trim().to_owned();
+    if is_reserved_pref_key(&key) {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "禁止通过用户偏好接口读取系统内部敏感键",
+        );
+    }
     if !is_valid_pref_key(&key) {
         return api_err(StatusCode::BAD_REQUEST, "偏好键名格式无效");
     }
-    let scope = effective_pref_scope(&claims.sub, &q.scope);
+    let scope = match resolve_pref_scope(&claims.sub, &q.scope) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     match state.store.get_user_preference(&scope, &key).await {
         Ok(Some(row)) => {
             let decoded: Value = serde_json::from_str(&row.value_json)
@@ -966,10 +1069,19 @@ async fn put_user_preference(
     Json(raw): Json<Value>,
 ) -> Response {
     let key = key.trim().to_owned();
+    if is_reserved_pref_key(&key) {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "禁止通过用户偏好接口修改系统内部敏感键",
+        );
+    }
     if !is_valid_pref_key(&key) {
         return api_err(StatusCode::BAD_REQUEST, "偏好键名格式无效");
     }
-    let scope = effective_pref_scope(&claims.sub, &q.scope);
+    let scope = match resolve_pref_scope(&claims.sub, &q.scope) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let effective_value = match raw {
         Value::Object(ref obj) if obj.contains_key("value") && obj.len() <= 2 => {
             obj.get("value").cloned().unwrap_or(Value::Null)
@@ -1007,10 +1119,19 @@ async fn delete_user_preference(
     Query(q): Query<PrefScopeQuery>,
 ) -> Response {
     let key = key.trim().to_owned();
+    if is_reserved_pref_key(&key) {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "禁止通过用户偏好接口删除系统内部敏感键",
+        );
+    }
     if !is_valid_pref_key(&key) {
         return api_err(StatusCode::BAD_REQUEST, "偏好键名格式无效");
     }
-    let scope = effective_pref_scope(&claims.sub, &q.scope);
+    let scope = match resolve_pref_scope(&claims.sub, &q.scope) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     match state.store.delete_user_preference(&scope, &key).await {
         Ok(n) => {
             state.emit_topic_event(
@@ -1505,7 +1626,14 @@ async fn dashboard_overview(
     }
 
     let pool = state.pool115.stats();
-    let monitor = state.services.monitor.status();
+    let monitor_snapshots = state.services.monitor.active_session_snapshots();
+    let active_playback_sessions = monitor_snapshots.len();
+    let active_playback_users = monitor_snapshots
+        .iter()
+        .map(|s| s.user_id.as_str())
+        .filter(|uid| !uid.is_empty())
+        .collect::<HashSet<_>>()
+        .len();
     let drivers = state.drivers.list();
     let hexpool = state.services.hexpool.stats().await.ok();
     let subscriptions = state.store.list_subscriptions().await.unwrap_or_default();
@@ -1536,8 +1664,7 @@ async fn dashboard_overview(
         .map(|p| p.entries)
         .unwrap_or_default();
 
-    let monitor_sessions: Vec<Value> = monitor
-        .sessions
+    let monitor_sessions: Vec<Value> = monitor_snapshots
         .iter()
         .map(|s| {
             let poster_url = if !s.item_id.is_empty() {
@@ -1545,26 +1672,54 @@ async fn dashboard_overview(
             } else {
                 String::new()
             };
+            let ip_type = if !s.ip_type.is_empty() {
+                s.ip_type.clone()
+            } else if s.ip.contains(':') {
+                "IPv6".to_owned()
+            } else if !s.ip.is_empty() {
+                "IPv4".to_owned()
+            } else {
+                String::new()
+            };
+            let network = if !s.network.is_empty() {
+                s.network.as_str()
+            } else {
+                s.ip.as_str()
+            };
             json!({
                 "session_id": s.session_id,
                 "user_id": s.user_id,
                 "user_name": s.user_name,
-                "ip": s.client_ip,
-                "ip_type": if s.client_ip.contains(':') { "ipv6" } else { "ipv4" },
-                "network": s.client_ip,
-                "location": "",
+                "item_id": s.item_id,
+                "series_name": s.series_name,
+                "ip": s.ip,
+                "ip_type": ip_type,
+                "network": network,
+                "location": s.location,
                 "device": s.device_name,
-                "client": s.client_name,
+                "device_name": s.device_name,
+                "client": s.client,
                 "media": s.item_name,
-                "driver": "",
+                "driver": s.driver,
+                "play_method": s.play_method,
                 "poster_url": poster_url,
-                "position_ticks": 0,
-                "runtime_ticks": 0,
-                "progress_percent": 0.0,
+                "position_ticks": s.position_ticks,
+                "runtime_ticks": s.runtime_ticks,
+                "progress": s.progress,
+                "progress_percent": s.progress,
                 "started_at": s.started_at,
+                "last_seen_at": s.last_seen_at,
             })
         })
         .collect();
+
+    let scheduler_bridge = state.scheduler_bridge();
+    let monitor_running = cfg.emby_monitor.enabled
+        && emby_configured
+        && (state.services.monitor.is_running() || scheduler_bridge.is_none());
+    let scheduled_tasks = scheduler_bridge
+        .map(|bridge| bridge.list_jobs())
+        .unwrap_or_else(|| build_scheduled_tasks_summary(&cfg));
 
     let strm_running = state
         .runtime_tasks
@@ -1602,7 +1757,7 @@ async fn dashboard_overview(
         },
         "emby_monitor": {
             "enabled": cfg.emby_monitor.enabled,
-            "running": cfg.emby_monitor.enabled && emby_configured,
+            "running": monitor_running,
             "emby_configured": emby_configured,
             "sessions": monitor_sessions,
         },
@@ -1611,7 +1766,7 @@ async fn dashboard_overview(
                 "events": [],
             },
         },
-        "scheduled_tasks": build_scheduled_tasks_summary(&cfg),
+        "scheduled_tasks": scheduled_tasks,
         "playback_heatmap": playback_heatmap,
         "recent_activities": recent_logs,
         "storage_summary": {
@@ -1624,8 +1779,8 @@ async fn dashboard_overview(
         },
         // Backward-compatible top-level summary fields
         "pool": pool,
-        "active_playback_sessions": monitor.active_sessions,
-        "active_playback_users": monitor.active_users,
+        "active_playback_sessions": active_playback_sessions,
+        "active_playback_users": active_playback_users,
         "drivers": drivers,
         "strm_task_count": cfg.strm.tasks.len(),
         "upload_task_count": cfg.upload.tasks.len(),
@@ -1733,14 +1888,21 @@ async fn update_config(
         );
     }
 
-    next.normalize_legacy_fields();
+    // Resolve masked ("********") secrets BEFORE normalization so explicit "" clears a secret
+    // and explicit server.admin_password updates are never shadowed by legacy admin.password.
     next.merge_secrets_from(&existing);
 
     let masked = next.masked_for_api();
-    match state.persist_config(expected_rev.as_deref(), next) {
+    match state.persist_config(expected_rev.as_deref(), next.clone()) {
         Ok(new_rev) => {
+            state.after_config_saved(&existing, &next).await;
             state.emit_topic_event("dashboard", json!({ "source": "config" }));
-            state.emit_system_log("info", "config", "系统配置已保存并热生效", None);
+            state.emit_system_log(
+                "info",
+                "config",
+                "系统配置已保存并热生效",
+                Some(json!({ "action": "config.saved", "revision": new_rev })),
+            );
             let mut resp = api_ok(json!({
                 "saved": true,
                 "message": "配置已保存",
@@ -1881,20 +2043,47 @@ async fn test_config_proxy(
 // Notification Test
 // =============================================================================
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct NotifyTestReq {
-    #[serde(default = "default_test_title")]
+    #[serde(default)]
     title: String,
-    #[serde(default = "default_test_body")]
-    body: String,
+    #[serde(default, alias = "body")]
+    content: String,
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    link: String,
     #[serde(default)]
     channel: Option<NotificationChannel>,
+    #[serde(default)]
+    channel_id: String,
+    #[serde(default, alias = "type")]
+    channel_type: String,
+    #[serde(default, alias = "config")]
+    notification: Option<GoNotificationConfig>,
 }
-fn default_test_title() -> String {
-    "Hexgate 通知测试".into()
-}
-fn default_test_body() -> String {
-    "Notification channel check OK".into()
+
+fn notification_public_base_url(cfg: &HexgateConfig) -> Option<String> {
+    let mut base = cfg.system.public_host.trim().to_owned();
+    if base.is_empty() || base.contains("请填写") {
+        base = cfg.system.host.trim().to_owned();
+        if base.is_empty() || base.contains("请填写") {
+            return None;
+        }
+        if !base.contains("://") && !base.contains(':') && !base.starts_with('[') {
+            let port = parse_port_from_addr(&cfg.server.listen_addr);
+            if port > 0 {
+                base = format!("{base}:{port}");
+            }
+        }
+    }
+    if !base.contains("://") {
+        base = format!("http://{base}");
+    }
+    let trimmed = base.trim_end_matches('/').to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 async fn test_notification(
@@ -1902,19 +2091,68 @@ async fn test_notification(
     State(state): State<AppState>,
     Json(req): Json<NotifyTestReq>,
 ) -> Response {
-    let msg = NotificationMessage {
-        title: req.title,
-        body: req.body,
+    let effective_title = if req.title.trim().is_empty() {
+        "测试通知".to_owned()
+    } else {
+        req.title.trim().to_owned()
+    };
+    let effective_content = if req.content.trim().is_empty() {
+        "这是一条来自 Hexgate 的测试通知".to_owned()
+    } else {
+        req.content.trim().to_owned()
+    };
+
+    let legacy_msg = NotificationMessage {
+        title: effective_title.clone(),
+        body: effective_content.clone(),
         throttle_key: None,
         throttle_secs: 0,
     };
 
     if let Some(ch) = req.channel {
-        return match state.services.notifications.send(&ch, &msg).await {
+        return match state.services.notifications.send(&ch, &legacy_msg).await {
+            Ok(sent) => {
+                let message = if sent {
+                    "测试通知已发送"
+                } else {
+                    "测试通知已跳过（限流中）"
+                };
+                api_ok(json!({
+                    "sent": sent,
+                    "delivered": usize::from(sent),
+                    "title": legacy_msg.title,
+                    "message": message,
+                }))
+            }
+            Err(e) => api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("notification send failed: {e}"),
+            ),
+        };
+    }
+
+    let cfg = state.config_snapshot();
+    let target_channel_id = req.channel_id.trim();
+    let target_channel_type = req.channel_type.trim();
+    let has_inline_go = req.notification.is_some();
+
+    // Direct single-channel test matching a Rust `notifications.channels` entry by id/name.
+    if !target_channel_id.is_empty()
+        && !has_inline_go
+        && let Some(matched) = cfg.notifications.channels.iter().find(|c| {
+            c.id.trim().eq_ignore_ascii_case(target_channel_id)
+                || c.name.trim().eq_ignore_ascii_case(target_channel_id)
+        })
+    {
+        let Some(ch) = AppState::build_notification_channel(matched) else {
+            return api_err(StatusCode::BAD_REQUEST, "目标通知通道配置不完整");
+        };
+        return match state.services.notifications.send(&ch, &legacy_msg).await {
             Ok(sent) => api_ok(json!({
                 "sent": sent,
                 "delivered": usize::from(sent),
-                "title": msg.title,
+                "title": legacy_msg.title,
+                "message": if sent { "测试通知已发送" } else { "测试通知已跳过（限流中）" },
             })),
             Err(e) => api_err(
                 StatusCode::BAD_GATEWAY,
@@ -1923,59 +2161,141 @@ async fn test_notification(
         };
     }
 
-    let (go_enabled, rust_count) = {
-        let cfg = state.config.read();
-        let rc = cfg
-            .notifications
-            .channels
-            .iter()
-            .filter(|c| c.enabled && AppState::build_notification_channel(c).is_some())
-            .count();
-        (cfg.notification.enabled, rc)
+    let mut go_cfg = if let Some(inline_go) = req.notification {
+        let mut merged_cfg = cfg.clone();
+        merged_cfg.notification = inline_go;
+        merged_cfg.merge_secrets_from(&cfg);
+        merged_cfg.notification
+    } else {
+        cfg.notification.clone()
     };
-    if !go_enabled && rust_count == 0 {
-        return api_err(
-            StatusCode::BAD_REQUEST,
-            "no enabled notification channel configured",
-        );
+
+    if !target_channel_type.is_empty() {
+        go_cfg.channel_type = target_channel_type.to_owned();
+    }
+    if !target_channel_id.is_empty() {
+        go_cfg
+            .barks
+            .retain(|b| b.name.trim().eq_ignore_ascii_case(target_channel_id));
+        go_cfg
+            .webhooks
+            .retain(|w| w.name.trim().eq_ignore_ascii_case(target_channel_id));
+        go_cfg
+            .serverchans
+            .retain(|s| s.name.trim().eq_ignore_ascii_case(target_channel_id));
+        go_cfg
+            .wechat_work_apps
+            .retain(|wc| wc.name.trim().eq_ignore_ascii_case(target_channel_id));
     }
 
-    let (delivered, errors) = state.notify_configured_channels(&msg).await;
-    if delivered > 0 {
-        api_ok(json!({
-            "sent": true,
-            "delivered": delivered,
-            "total": rust_count + usize::from(go_enabled),
-            "errors": errors,
-            "title": msg.title,
-        }))
-    } else if go_enabled {
-        let go_cfg = state.config.read().notification.clone();
-        let rich = RichNotificationMessage::from(&msg);
+    let rust_channels: Vec<(String, NotificationChannel)> =
+        if !has_inline_go && target_channel_id.is_empty() && target_channel_type.is_empty() {
+            cfg.notifications
+                .channels
+                .iter()
+                .filter(|c| c.enabled)
+                .filter_map(|c| {
+                    let ch = AppState::build_notification_channel(c)?;
+                    let label = if !c.name.is_empty() {
+                        c.name.clone()
+                    } else if !c.id.is_empty() {
+                        c.id.clone()
+                    } else {
+                        c.kind.clone()
+                    };
+                    Some((label, ch))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    if !go_cfg.enabled && rust_channels.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "通知未启用或未配置可用通知通道");
+    }
+
+    let mut image = req.image.trim().to_owned();
+    let mut icon = req.icon.trim().to_owned();
+    if let Some(base) = notification_public_base_url(&cfg) {
+        if image.is_empty() {
+            image = format!("{base}/notification-default.png");
+        }
+        if icon.is_empty() {
+            icon = format!("{base}/icons.png");
+        }
+    }
+
+    let test_req = TestNotificationRequest {
+        title: effective_title.clone(),
+        content: effective_content,
+        image,
+        icon,
+        link: req.link.trim().to_owned(),
+    };
+
+    let mut delivered = 0usize;
+    let mut go_sent = 0usize;
+    let mut go_message: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
+    let mut config_error: Option<String> = None;
+
+    if go_cfg.enabled {
         match state
             .services
             .notifications
-            .send_go_config(&go_cfg, None, &rich)
+            .send_test_notification(&go_cfg, &test_req)
             .await
         {
-            Ok(n) if n > 0 => api_ok(json!({
-                "sent": true,
-                "delivered": n,
-                "title": msg.title,
-            })),
-            Ok(_) => api_err(
-                StatusCode::BAD_REQUEST,
-                "no enabled notification channel configured",
-            ),
-            Err(e) => api_err(
-                StatusCode::BAD_GATEWAY,
-                format!("notification send failed: {e}"),
-            ),
+            Ok(res) => {
+                go_sent = res.sent;
+                delivered += res.sent;
+                go_message = Some(res.message);
+            }
+            Err(HexError::InvalidInput(msg) | HexError::Config(msg)) => {
+                config_error = Some(msg);
+            }
+            Err(e) => errors.push(e.to_string()),
         }
-    } else {
+    }
+
+    let rust_count = rust_channels.len();
+    for (label, ch) in rust_channels {
+        match state.services.notifications.send(&ch, &legacy_msg).await {
+            Ok(true) => delivered += 1,
+            Ok(false) => {}
+            Err(e) => errors.push(format!("{label}: {e}")),
+        }
+    }
+
+    if delivered > 0 {
+        let message = if !errors.is_empty() {
+            format!("测试通知已发送到 {delivered} 个通道（部分通道失败）")
+        } else if delivered == go_sent
+            && let Some(msg) = go_message
+        {
+            msg
+        } else if delivered == 1 {
+            "测试通知已发送".to_owned()
+        } else {
+            format!("测试通知已发送到 {delivered} 个通道")
+        };
+        api_ok(json!({
+            "sent": true,
+            "delivered": delivered,
+            "total": rust_count + go_sent,
+            "errors": errors,
+            "title": effective_title,
+            "message": message,
+        }))
+    } else if !errors.is_empty() {
         api_err(
             StatusCode::BAD_GATEWAY,
-            format!("all notification channels failed: {}", errors.join("; ")),
+            format!("notification send failed: {}", errors.join("; ")),
+        )
+    } else {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            config_error.unwrap_or_else(|| "通知未启用或未配置可用通知通道".to_owned()),
         )
     }
 }
@@ -2109,6 +2429,7 @@ async fn list_logs(
     State(state): State<AppState>,
     Query(q): Query<LogsListQuery>,
 ) -> Response {
+    state.logs.flush().await;
     let include_total = q
         .include_total
         .as_deref()
@@ -2179,6 +2500,7 @@ async fn export_logs(
     State(state): State<AppState>,
     Query(q): Query<ExportLogsQuery>,
 ) -> Response {
+    state.logs.flush().await;
     let query = SystemLogQuery {
         level: q.level,
         category: q.category,
@@ -2206,20 +2528,13 @@ async fn export_logs(
         return resp;
     }
 
-    let mut out = String::new();
-    for entry in &entries {
-        if !entry.metadata.trim().is_empty() {
-            out.push_str(&format!(
-                "[{}] #{} {} [{}] {} | meta={}\n",
-                entry.time, entry.id, entry.level, entry.category, entry.message, entry.metadata
-            ));
-        } else {
-            out.push_str(&format!(
-                "[{}] #{} {} [{}] {}\n",
-                entry.time, entry.id, entry.level, entry.category, entry.message
-            ));
-        }
-    }
+    let out = format_narrative_export(entries.iter().map(|entry| HexLogExportEntry {
+        timestamp: &entry.time,
+        level: &entry.level,
+        category: &entry.category,
+        message: &entry.message,
+        metadata_json: &entry.metadata,
+    }));
     let disposition = format!("attachment; filename=\"hexgate-logs-{stamp}.log\"");
     (
         StatusCode::OK,
@@ -2422,24 +2737,14 @@ struct ShortcutSearchQuery {
     token: String,
 }
 
-async fn verify_shortcut_token(
+fn verify_shortcut_token(
     state: &AppState,
     headers: &HeaderMap,
     query_or_body_token: &str,
 ) -> Result<(), Response> {
-    let expected = match load_stored_token(state, "system", "shortcut_token").await? {
-        Some(tok) => tok,
-        None => {
-            let from_cfg = state.config.read().system.shortcut_token.trim().to_owned();
-            if from_cfg.is_empty() {
-                return Err(api_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "shortcut token is not configured",
-                ));
-            }
-            from_cfg
-        }
-    };
+    // Strictly read from config.yaml (`system.shortcut_token`) — never fall back to
+    // `user_preferences`, preventing revoked tokens from continuing to work.
+    let expected = state.config.read().system.shortcut_token.trim().to_owned();
     let presented = headers
         .get("x-shortcut-token")
         .or_else(|| headers.get("x-api-key"))
@@ -2452,9 +2757,26 @@ async fn verify_shortcut_token(
             let t = query_or_body_token.trim();
             (!t.is_empty()).then(|| t.to_owned())
         });
+
+    if expected.is_empty() {
+        return match presented {
+            Some(_) => Err(api_err(
+                StatusCode::UNAUTHORIZED,
+                "快捷指令令牌无效或已吊销",
+            )),
+            None => Err(api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shortcut token is not configured",
+            )),
+        };
+    }
+
     match presented {
         Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => Ok(()),
-        _ => Err(api_err(StatusCode::UNAUTHORIZED, "invalid shortcut token")),
+        _ => Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "快捷指令令牌无效或已吊销",
+        )),
     }
 }
 
@@ -2463,7 +2785,7 @@ async fn shortcut_search(
     headers: HeaderMap,
     Query(q): Query<ShortcutSearchQuery>,
 ) -> Response {
-    if let Err(resp) = verify_shortcut_token(&state, &headers, &q.token).await {
+    if let Err(resp) = verify_shortcut_token(&state, &headers, &q.token) {
         return resp;
     }
     let query = SearchQuery {
@@ -2498,7 +2820,7 @@ async fn shortcut_transfer(
     headers: HeaderMap,
     Json(req): Json<ShareTransferReq>,
 ) -> Response {
-    if let Err(resp) = verify_shortcut_token(&state, &headers, &req.token).await {
+    if let Err(resp) = verify_shortcut_token(&state, &headers, &req.token) {
         return resp;
     }
     match state
@@ -2519,27 +2841,618 @@ async fn shortcut_transfer(
 
 async fn rotate_shortcut_token(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let token = format!("hxsc_{}", Uuid::new_v4().simple());
-    match state
-        .store
-        .put_user_preference(
-            "system",
-            "shortcut_token",
-            &json!({ "token": token }).to_string(),
-        )
-        .await
-    {
-        Ok(()) => api_ok(json!({ "token": token })),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let mut cfg = state.config_snapshot();
+    cfg.system.shortcut_token = token.clone();
+    if let Err(e) = state.persist_config(None, cfg) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    // Clear any legacy user_preferences row so config.yaml is the sole source of truth.
+    let _ = state
+        .store
+        .delete_user_preference("system", "shortcut_token")
+        .await;
+    state.emit_system_log(
+        "info",
+        "system",
+        "已轮换 iOS 快捷指令专用令牌，旧令牌已即时失效",
+        Some(json!({ "action": "shortcut.token_rotated" })),
+    );
+    api_ok(json!({
+        "token": token,
+        "message": "快捷指令令牌已轮换",
+    }))
 }
 
 async fn revoke_shortcut_token(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    match state
+    let mut cfg = state.config_snapshot();
+    cfg.system.shortcut_token = String::new();
+    if let Err(e) = state.persist_config(None, cfg) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = state
         .store
         .delete_user_preference("system", "shortcut_token")
         .await
     {
-        Ok(_) => api_ok(json!({ "revoked": true })),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.emit_system_log(
+        "info",
+        "system",
+        "已吊销 iOS 快捷指令专用令牌",
+        Some(json!({ "action": "shortcut.token_revoked" })),
+    );
+    api_ok(json!({
+        "revoked": true,
+        "message": "快捷指令令牌已吊销",
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use hexgate_core::config::{BarkNotificationConfig, CookieAccount};
+    use hexgate_core::hexlog::{HexLogEvent, HexLogFact};
+    use hexgate_db::Database;
+    use hexgate_services::ActivePlaybackSession;
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::state::SchedulerBridge;
+
+    async fn setup_app() -> (tempfile::TempDir, AppState, Router, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = routes().with_state(state.clone());
+        let token = issue_admin_token(&state.jwt_secret(), "admin").unwrap();
+        (dir, state, app, token)
+    }
+
+    async fn send_req(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        let req = match body {
+            Some(v) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    #[tokio::test]
+    async fn config_get_put_preserves_cookies_clears_empty_secret_and_runs_after_config_saved() {
+        let (_dir, state, app, tok) = setup_app().await;
+
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.emby.url = "http://127.0.0.1:8096".into();
+            cfg.emby.api_key = "emby-real-secret".into();
+            cfg.system.payment_secret = "pay-real-secret".into();
+            cfg.cookies.main_cookies = vec![CookieAccount {
+                name: "main1".into(),
+                cookie: "UID=123456_A1_abc; CID=cid1; SEID=seid1".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+            cfg.notification.barks = vec![BarkNotificationConfig {
+                name: "my-bark".into(),
+                url: "https://api.day.app/my-bark-key".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+            state.persist_config(None, cfg.clone()).unwrap();
+            state
+                .after_config_saved(&HexgateConfig::default(), &cfg)
+                .await;
+        }
+        assert!(state.services.segments.emby_config().is_some());
+
+        // 1. GET /api/config preserves 115 cookie & Bark URL, masks high-security secrets
+        let (st, headers, bytes) =
+            send_req(&app, "GET", "/api/config", Some(&tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let rev = headers
+            .get(CONFIG_REVISION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut got: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            got["data"]["cookies"]["main_cookies"][0]["cookie"],
+            "UID=123456_A1_abc; CID=cid1; SEID=seid1"
+        );
+        assert_eq!(
+            got["data"]["notification"]["barks"][0]["url"],
+            "https://api.day.app/my-bark-key"
+        );
+        assert_eq!(
+            got["data"]["system"]["payment_secret"],
+            MASKED_SECRET_SENTINEL
+        );
+        assert_eq!(got["data"]["emby"]["api_key"], MASKED_SECRET_SENTINEL);
+
+        // 2. PUT /api/config: keep payment_secret masked, explicitly clear emby.api_key & emby.url
+        got["data"]["emby"]["api_key"] = json!("");
+        got["data"]["emby"]["url"] = json!("");
+        got["data"]["system"]["host"] = json!("http://192.168.1.99:2083");
+
+        let (st, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/config",
+            Some(&tok),
+            &[(CONFIG_REVISION_HEADER, &rev)],
+            Some(json!({ "data": got["data"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let saved = state.config_snapshot();
+        assert_eq!(saved.system.payment_secret, "pay-real-secret");
+        assert_eq!(saved.emby.api_key, "");
+        assert_eq!(saved.emby.url, "");
+        assert_eq!(saved.system.host, "http://192.168.1.99:2083");
+        // Verified `after_config_saved` cleared MediaSegments Emby config when URL became blank
+        assert!(state.services.segments.emby_config().is_none());
+    }
+
+    #[tokio::test]
+    async fn shortcut_token_uses_config_only_and_revoke_blocks_old_and_legacy_tokens() {
+        let (_dir, state, app, tok) = setup_app().await;
+
+        // Seed legacy user_preferences row that used to bypass revocation
+        state
+            .store
+            .put_user_preference(
+                "system",
+                "shortcut_token",
+                &json!({ "token": "legacy-pref-token" }).to_string(),
+            )
+            .await
+            .unwrap();
+
+        // Legacy user_preferences token MUST NOT work when config.yaml has no shortcut_token
+        let (st, _, _) = send_req(
+            &app,
+            "GET",
+            "/api/shortcut/search?q=dune",
+            None,
+            &[("x-shortcut-token", "legacy-pref-token")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Rotate token -> saved strictly to config.yaml AND clears legacy pref row
+        let (st, _, bytes) = send_req(
+            &app,
+            "POST",
+            "/api/shortcut/token/rotate",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rot: Value = serde_json::from_slice(&bytes).unwrap();
+        let issued = rot["token"].as_str().unwrap().to_owned();
+        assert!(!issued.is_empty());
+        assert_eq!(state.config_snapshot().system.shortcut_token, issued);
+        assert!(state
+            .store
+            .get_user_preference("system", "shortcut_token")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Valid token works
+        let (st, _, _) = send_req(
+            &app,
+            "GET",
+            "/api/shortcut/search?q=dune",
+            None,
+            &[("x-shortcut-token", &issued)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Re-seed legacy row to verify revoke clears BOTH config.yaml AND user_preferences
+        state
+            .store
+            .put_user_preference(
+                "system",
+                "shortcut_token",
+                &json!({ "token": issued }).to_string(),
+            )
+            .await
+            .unwrap();
+
+        // Revoke token
+        let (st, _, bytes) = send_req(
+            &app,
+            "DELETE",
+            "/api/shortcut/token",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rev_json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rev_json["revoked"], true);
+        assert!(state.config_snapshot().system.shortcut_token.is_empty());
+        assert!(state
+            .store
+            .get_user_preference("system", "shortcut_token")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Verify disk config.yaml also cleared shortcut_token
+        let on_disk = HexgateConfig::load_or_default(&state.config_path).unwrap();
+        assert!(on_disk.system.shortcut_token.is_empty());
+
+        // Old token is immediately rejected (401); unconfigured without token returns 503
+        let (st, _, _) = send_req(
+            &app,
+            "GET",
+            "/api/shortcut/search?q=dune",
+            None,
+            &[("x-shortcut-token", &issued)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, _, _) =
+            send_req(&app, "GET", "/api/shortcut/search?q=dune", None, &[], None).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn user_preferences_isolates_system_scopes_and_sensitive_keys() {
+        let (_dir, state, app, tok) = setup_app().await;
+
+        state
+            .store
+            .put_user_preference("system", "shortcut_token", r#"{"token":"secret"}"#)
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference("pt_extension", "token", r#"{"token":"pt-secret"}"#)
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference("__scheduler_meta__", "job1", r#"{"ok":true}"#)
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference("admin", "shortcut_token", r#""leaked""#)
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference("admin", "ui_density", r#""compact""#)
+            .await
+            .unwrap();
+
+        // Reserved scopes return 403 across list / get / put / delete
+        for scope in ["system", "__scheduler_meta__", "pt_extension", "pt_manual_login"] {
+            let (st, _, _) = send_req(
+                &app,
+                "GET",
+                &format!("/api/user/preferences?scope={scope}"),
+                Some(&tok),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "scope={scope} list must 403");
+
+            let (st, _, _) = send_req(
+                &app,
+                "GET",
+                &format!("/api/user/preferences/token?scope={scope}"),
+                Some(&tok),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "scope={scope} get must 403");
+
+            let (st, _, _) = send_req(
+                &app,
+                "PUT",
+                &format!("/api/user/preferences/token?scope={scope}"),
+                Some(&tok),
+                &[],
+                Some(json!({ "value": "pwned" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "scope={scope} put must 403");
+
+            let (st, _, _) = send_req(
+                &app,
+                "DELETE",
+                &format!("/api/user/preferences/token?scope={scope}"),
+                Some(&tok),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "scope={scope} delete must 403");
+        }
+
+        // Sensitive keys return 403 even on caller's own scope
+        for key in [
+            "shortcut_token",
+            "__scheduler_meta__",
+            "__internal_flag",
+            "jwt_secret",
+            "payment_secret",
+            "cookie_sync_token",
+        ] {
+            let (st, _, _) = send_req(
+                &app,
+                "GET",
+                &format!("/api/user/preferences/{key}"),
+                Some(&tok),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "key={key} get must 403");
+
+            let (st, _, _) = send_req(
+                &app,
+                "PUT",
+                &format!("/api/user/preferences/{key}"),
+                Some(&tok),
+                &[],
+                Some(json!({ "value": "x" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "key={key} put must 403");
+        }
+
+        // Bulk write with forbidden key fails atomically without partial writes
+        let (st, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/user/preferences",
+            Some(&tok),
+            &[],
+            Some(json!({ "data": { "safe_key": "ok", "jwt_secret": "bad" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(state
+            .store
+            .get_user_preference("admin", "safe_key")
+            .await
+            .unwrap()
+            .is_none());
+
+        // List filters out sensitive keys and returns normal preferences
+        let (st, _, bytes) =
+            send_req(&app, "GET", "/api/user/preferences", Some(&tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let listed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(listed["data"]["ui_density"], "compact");
+        assert!(listed["data"].get("shortcut_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn notification_test_honors_content_image_body_alias_and_returns_message() {
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec_clone = received.clone();
+        let mock_bark = Router::new().route(
+            "/push",
+            post(move |Json(payload): Json<Value>| {
+                let rec = rec_clone.clone();
+                async move {
+                    rec.lock().unwrap().push(payload);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_bark).await;
+        });
+
+        let (_dir, state, app, tok) = setup_app().await;
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.notification.enabled = true;
+            cfg.notification.barks = vec![BarkNotificationConfig {
+                name: "bark-main".into(),
+                url: format!("http://{addr}/push"),
+                enabled: true,
+                ..Default::default()
+            }];
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // Frontend contract: title + content + image -> returns clear `message`
+        let (st, _, bytes) = send_req(
+            &app,
+            "POST",
+            "/api/notification/test",
+            Some(&tok),
+            &[],
+            Some(json!({
+                "title": "Hexgate 测试通知",
+                "content": "通知通道配置成功",
+                "image": "https://img.example/poster.jpg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp["sent"], true);
+        assert_eq!(resp["delivered"], 1);
+        assert_eq!(resp["message"], "测试通知已发送");
+
+        // Legacy `body` alias also works
+        let (st, _, bytes) = send_req(
+            &app,
+            "POST",
+            "/api/notification/test",
+            Some(&tok),
+            &[],
+            Some(json!({
+                "title": "Legacy Title",
+                "body": "Legacy Body"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let resp2: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp2["message"], "测试通知已发送");
+
+        let payloads = received.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["title"], "Hexgate 测试通知");
+        assert_eq!(payloads[0]["body"], "通知通道配置成功");
+        assert_eq!(payloads[0]["image"], "https://img.example/poster.jpg");
+        assert_eq!(payloads[1]["title"], "Legacy Title");
+        assert_eq!(payloads[1]["body"], "Legacy Body");
+    }
+
+    #[tokio::test]
+    async fn export_logs_renders_hexlog_v1_chinese_narrative() {
+        let (_dir, state, app, tok) = setup_app().await;
+        let ev = HexLogEvent::new("success", "organizer", "organizer.move")
+            .narrative("已整理电影《沙丘》")
+            .flow("/inbox/Dune.mkv", "/Movies/Dune (2021)/Dune.mkv")
+            .metric("文件", "1 个")
+            .group("归属", [HexLogFact::text("TMDB", "438631")]);
+        state.emit_hexlog(&ev);
+
+        let (st, headers, bytes) =
+            send_req(&app, "GET", "/api/logs/export", Some(&tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/plain"));
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("◈ Hexgate · "));
+        assert!(text.contains("整理 [SUCCESS]"));
+        assert!(text.contains("已整理电影《沙丘》"));
+        assert!(text.contains("  · 路径：/inbox/Dune.mkv ➔ /Movies/Dune (2021)/Dune.mkv"));
+        assert!(text.contains("  · 归属：TMDB 438631"));
+        assert!(text.contains("  · 指标：文件 1 个"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_overview_uses_live_monitor_snapshots_and_scheduler_bridge() {
+        struct MockSchedulerBridge;
+        impl SchedulerBridge for MockSchedulerBridge {
+            fn list_jobs(&self) -> Vec<Value> {
+                vec![json!({
+                    "id": 42,
+                    "kind": "strm",
+                    "name": "Live STRM Job",
+                    "next_at": "2026-12-26T12:00:00Z"
+                })]
+            }
+            fn trigger_job<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<Value>> + Send + 'a>> {
+                Box::pin(async { Ok(json!({ "ok": true })) })
+            }
+        }
+
+        let (_dir, state, app, tok) = setup_app().await;
+        state.set_scheduler_bridge(Arc::new(MockSchedulerBridge));
+        state
+            .services
+            .monitor
+            .record_playback(
+                ActivePlaybackSession {
+                    session_id: "sess-live-1".into(),
+                    user_id: "u-1".into(),
+                    user_name: "Neo".into(),
+                    item_id: "item-99".into(),
+                    item_name: "The Matrix".into(),
+                    client_ip: "203.0.113.10".into(),
+                    network: "203.0.113.10".into(),
+                    location: "上海 · 电信".into(),
+                    driver: "115-main".into(),
+                    device_name: "Apple TV".into(),
+                    client_name: "Infuse".into(),
+                    progress: 42.5,
+                    position_ticks: 10_000_000,
+                    runtime_ticks: 23_529_411,
+                    started_at: "2026-12-26T06:00:00Z".into(),
+                    ..Default::default()
+                },
+                5,
+            )
+            .await
+            .unwrap();
+
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/dashboard/overview?scope=panels",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let overview: Value = serde_json::from_slice(&bytes).unwrap();
+        let sess = &overview["emby_monitor"]["sessions"][0];
+        assert_eq!(sess["session_id"], "sess-live-1");
+        assert_eq!(sess["location"], "上海 · 电信");
+        assert_eq!(sess["driver"], "115-main");
+        assert_eq!(sess["progress_percent"], 42.5);
+        assert_eq!(sess["position_ticks"], 10_000_000);
+        assert_eq!(sess["runtime_ticks"], 23_529_411);
+
+        assert_eq!(overview["scheduled_tasks"][0]["id"], 42);
+        assert_eq!(overview["scheduled_tasks"][0]["name"], "Live STRM Job");
     }
 }

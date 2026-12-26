@@ -9,6 +9,7 @@ use hexgate_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::confidence::CONFIDENCE_LOCKED;
+use crate::episode_plan::{enrich_episode_plan_meta, EpisodePlanEnrichedMeta};
 use crate::media_context::normalized_media_type;
 use crate::naming::{
     category_dest_path, category_policy_needs_tmdb_metadata, format_episode_filename_with_fields,
@@ -67,6 +68,71 @@ pub struct DirectTargetFile {
 pub struct DirectTargetPlan {
     pub remote_root: String,
     pub files: Vec<DirectTargetFile>,
+    #[serde(default)]
+    pub total_files: usize,
+    #[serde(default)]
+    pub selected_files: usize,
+    #[serde(default)]
+    pub completed_files: usize,
+    #[serde(default)]
+    pub split_package_reason: String,
+    #[serde(default)]
+    pub item_metas: Vec<EpisodePlanEnrichedMeta>,
+}
+
+fn enrich_direct_target_meta(f: &DirectTargetFile) -> EpisodePlanEnrichedMeta {
+    let synthetic = hexgate_db::DownloadEpisodePlanRow {
+        id: 0,
+        plan_key: String::new(),
+        subscription_id: None,
+        attempt_id: None,
+        pipeline_job_id: None,
+        organizer_record_id: None,
+        tmdb_id: f.tmdb_id,
+        media_type: f.media_type.clone(),
+        media_title: f.tmdb_title.clone(),
+        file_index: 0,
+        file_path: f.source_path.clone(),
+        file_size: 0,
+        source_season: i64::from(f.season),
+        source_episode: i64::from(f.episode),
+        library_season: i64::from(f.season),
+        library_episode: i64::from(f.episode),
+        canonical_season: i64::from(f.season),
+        canonical_episode: i64::from(f.episode),
+        selected: !f.skip,
+        organize_status: if f.skip {
+            "skipped".to_owned()
+        } else {
+            "planned".to_owned()
+        },
+        target_path: f.remote_target_path.clone(),
+        split_package_detected: false,
+        split_package_reason: String::new(),
+        note: f.skip_reason.clone(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    enrich_episode_plan_meta(&synthetic)
+}
+
+fn finalize_direct_plan_summary(plan: &mut DirectTargetPlan) {
+    plan.total_files = plan.files.len();
+    plan.selected_files = plan.files.iter().filter(|f| !f.skip).count();
+    plan.completed_files = 0;
+    plan.item_metas = plan.files.iter().map(enrich_direct_target_meta).collect();
+    let distinct_seasons: HashSet<i32> = plan
+        .files
+        .iter()
+        .filter(|f| !f.skip && f.season > 0)
+        .map(|f| f.season)
+        .collect();
+    if distinct_seasons.len() > 1 {
+        plan.split_package_reason = format!(
+            "检测到多季混合资源包（覆盖 {} 个季）",
+            distinct_seasons.len()
+        );
+    }
 }
 
 /// Compute canonical cloud target paths for a batch of local/share files using the exact same
@@ -113,6 +179,7 @@ pub async fn plan_direct_targets(
     let mut plan = DirectTargetPlan {
         remote_root: dest_root.clone(),
         files: Vec::with_capacity(input.files.len()),
+        ..Default::default()
     };
 
     if media_type == "movie" {
@@ -166,6 +233,7 @@ pub async fn plan_direct_targets(
         if active_count == 0 {
             return Err(HexError::InvalidInput("没有可上传的电影正片文件".into()));
         }
+        finalize_direct_plan_summary(&mut plan);
         return Ok(plan);
     }
 
@@ -310,6 +378,7 @@ pub async fn plan_direct_targets(
     if active_count == 0 {
         return Err(HexError::InvalidInput("没有可上传的剧集正片文件".into()));
     }
+    finalize_direct_plan_summary(&mut plan);
     Ok(plan)
 }
 
@@ -476,5 +545,11 @@ mod tests {
         );
         assert!(plan.files[2].remote_target_path.contains("/extras/"));
         assert!(plan.files[3].skip);
+        assert_eq!(plan.total_files, 4);
+        assert_eq!(plan.selected_files, 3);
+        assert_eq!(plan.completed_files, 0);
+        assert_eq!(plan.item_metas.len(), 4);
+        assert_eq!(plan.item_metas[2].archive_target, "extras");
+        assert_eq!(plan.item_metas[3].archive_target, "skip");
     }
 }

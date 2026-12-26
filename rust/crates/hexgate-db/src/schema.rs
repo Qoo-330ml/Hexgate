@@ -77,6 +77,8 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
     )"#,
     "CREATE INDEX IF NOT EXISTS idx_remote_file_cache_parent ON remote_file_cache(driver_name, parent_path)",
     "CREATE INDEX IF NOT EXISTS idx_remote_file_cache_pick_code ON remote_file_cache(pick_code)",
+    "CREATE INDEX IF NOT EXISTS idx_remote_file_cache_driver_file_id ON remote_file_cache(driver_name, file_id)",
+    "CREATE INDEX IF NOT EXISTS idx_remote_file_cache_file_id ON remote_file_cache(file_id)",
     r#"CREATE TABLE IF NOT EXISTS path_pickcode (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         path TEXT NOT NULL UNIQUE,

@@ -11,9 +11,11 @@ pub use baseline::{
     BaselineDiff, BaselineFileEntry, BaselineSnapshot, LoadedBaseline, ObservedFile,
 };
 pub use generator::{
-    collect_excluded_nested_roots, effective_redirect_host, render_strm_content,
-    resolve_sidecar_output_path, resolve_strm_output_path, write_bytes_atomic, StrmGenerator,
-    StrmRunOptions, StrmRunReport,
+    check_strm_ready, check_strm_task, collect_excluded_nested_roots, effective_redirect_host,
+    effective_redirect_host_with_fallback, render_strm_content,
+    render_strm_content_with_system_host, resolve_sidecar_output_path, resolve_strm_output_path,
+    write_bytes_atomic, StrmGenerateOptions, StrmGenerator, StrmMissingEntry, StrmReadyCheckResult,
+    StrmRunOptions, StrmRunReport, StrmTaskCheckReport,
 };
 pub use incremental::{
     is_strm_relevant_event_type, resolve_account_key, scoped_baseline_task_key, AccountSyncTarget,

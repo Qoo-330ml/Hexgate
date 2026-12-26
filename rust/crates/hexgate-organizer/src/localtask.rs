@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use hexgate_core::{
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::confidence::{assess_match_confidence, CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED};
 use crate::douban::DoubanClient;
+use crate::engine::{ManualReorganizeRequest, ReorganizeResult};
 use crate::media_context::MediaHint;
 use crate::metadata::MetadataScraper;
 use crate::naming::{
@@ -23,10 +25,11 @@ use crate::naming::{
     format_movie_filename_with_fields, movie_base_name, season_dir_name,
 };
 use crate::parser::{
-    contains_cjk, is_episode_name, is_extra_or_sample_video, is_generic_container_dir,
-    is_hard_sample_or_trailer, is_parsed_episode, is_season_directory_name, is_sidecar_file,
-    is_video_file, parse_media_with_context, should_archive_to_extras,
-    should_ignore_local_entry_name, should_skip_episode, MediaKind, ParsedMedia,
+    contains_cjk, has_explicit_season_marker, is_episode_name, is_extra_or_sample_video,
+    is_generic_container_dir, is_hard_sample_or_trailer, is_parsed_episode,
+    is_season_directory_name, is_sidecar_file, is_video_file, parse_media_filename,
+    parse_media_with_context, should_archive_to_extras, should_ignore_local_entry_name,
+    should_skip_episode, MediaKind, ParsedMedia,
 };
 use crate::tmdb::{normalized_tmdb_title, TmdbClient, TmdbMatch};
 use crate::variety::normalize_episode_sequence_for_match;
@@ -77,6 +80,15 @@ pub struct LocalOrganizerOptions {
     pub follow_sidecars: bool,
     pub cross_device_policy: CrossDevicePolicy,
     pub overwrite_existing: bool,
+    /// Optional cooperative cancellation token checked between directories and files.
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// When `Some`, strictly organize ONLY files matching these paths (or inside these selected directories).
+    #[serde(default)]
+    pub only_source_paths: Option<HashSet<String>>,
+    /// When `Some`, strictly organize ONLY files matching these selected item IDs/paths.
+    #[serde(default)]
+    pub only_source_ids: Option<HashSet<String>>,
 }
 
 impl Default for LocalOrganizerOptions {
@@ -86,8 +98,78 @@ impl Default for LocalOrganizerOptions {
             follow_sidecars: true,
             cross_device_policy: CrossDevicePolicy::CopyFallback,
             overwrite_existing: false,
+            cancel: None,
+            only_source_paths: None,
+            only_source_ids: None,
         }
     }
+}
+
+fn is_local_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn normalize_local_filter_set(raw: Option<&HashSet<String>>) -> Option<HashSet<String>> {
+    raw.map(|set| {
+        set.iter()
+            .map(|s| normalize_local_match_path(s))
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+fn normalize_local_match_path(raw: &str) -> String {
+    let cleaned = raw.trim().replace('\\', "/");
+    if cleaned == "/" {
+        "/".to_owned()
+    } else {
+        cleaned.trim_end_matches('/').to_owned()
+    }
+}
+
+fn matches_local_source_filter(
+    video_path: &Path,
+    only_paths: Option<&HashSet<String>>,
+    only_ids: Option<&HashSet<String>>,
+) -> bool {
+    if only_paths.is_none() && only_ids.is_none() {
+        return true;
+    }
+    let fp = normalize_local_match_path(&video_path.to_string_lossy());
+    let canon = std::fs::canonicalize(video_path)
+        .ok()
+        .map(|p| normalize_local_match_path(&p.to_string_lossy()));
+
+    let check_set = |set: &HashSet<String>| -> bool {
+        for sel in set {
+            if fp == *sel || fp.starts_with(&format!("{sel}/")) {
+                return true;
+            }
+            if let Some(ref c) = canon
+                && (c == sel || c.starts_with(&format!("{sel}/")))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    if let Some(paths) = only_paths
+        && check_set(paths)
+    {
+        return true;
+    }
+    if let Some(ids) = only_ids {
+        if check_set(ids) {
+            return true;
+        }
+        if let Some(name) = video_path.file_name().and_then(|s| s.to_str())
+            && ids.contains(name)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,6 +198,8 @@ pub struct LocalOrganizeReport {
     pub strm_paths: Vec<String>,
     pub items: Vec<LocalOrganizeItemResult>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// Skip index preventing duplicate re-processing of already organized local files (Go `localSkipIndex`).
@@ -232,6 +316,20 @@ impl LocalOrganizer {
             ..Default::default()
         };
 
+        let cancel_ref = opts.cancel.as_ref();
+        let norm_only_paths = normalize_local_filter_set(opts.only_source_paths.as_ref());
+        let norm_only_ids = normalize_local_filter_set(opts.only_source_ids.as_ref());
+        let selective_mode = norm_only_paths.is_some() || norm_only_ids.is_some();
+
+        if is_local_cancelled(cancel_ref) {
+            report.cancelled = true;
+            self.events.publish(
+                "organize.local.cancelled",
+                serde_json::json!({ "task_name": task.name, "mode": mode.label(), "succeeded": 0 }),
+            );
+            return Ok(report);
+        }
+
         let mut skip_index = if opts.overwrite_existing || hint.is_some_and(|h| h.overwrite_existing)
         {
             None
@@ -240,7 +338,26 @@ impl LocalOrganizer {
         };
 
         let mut discovered_videos = Vec::new();
-        collect_local_videos(&src_root, task.min_video_size_mb, &mut discovered_videos)?;
+        let scan_cancelled = collect_local_videos(
+            &src_root,
+            task.min_video_size_mb,
+            cancel_ref,
+            &mut discovered_videos,
+        )?;
+        if scan_cancelled || is_local_cancelled(cancel_ref) {
+            report.cancelled = true;
+            self.events.publish(
+                "organize.local.cancelled",
+                serde_json::json!({ "task_name": task.name, "mode": mode.label(), "succeeded": 0 }),
+            );
+            return Ok(report);
+        }
+
+        if selective_mode {
+            discovered_videos.retain(|(path, _)| {
+                matches_local_source_filter(path, norm_only_paths.as_ref(), norm_only_ids.as_ref())
+            });
+        }
 
         if let Some(h) = hint {
             let paths: Vec<String> = discovered_videos
@@ -305,6 +422,10 @@ impl LocalOrganizer {
 
         // Process Movies
         for (video_path, file_size, parsed) in movie_files {
+            if is_local_cancelled(cancel_ref) {
+                report.cancelled = true;
+                break;
+            }
             if task.movie_dest_path.trim().is_empty() {
                 report.skipped += 1;
                 continue;
@@ -486,7 +607,11 @@ impl LocalOrganizer {
         }
 
         // Process TV Groups (with batch variety alignment!)
-        for (_group_key, mut group_items) in tv_groups {
+        'tv_groups: for (_group_key, mut group_items) in tv_groups {
+            if report.cancelled || is_local_cancelled(cancel_ref) {
+                report.cancelled = true;
+                break;
+            }
             if task.tv_dest_path.trim().is_empty() {
                 report.skipped += group_items.len();
                 continue;
@@ -507,6 +632,13 @@ impl LocalOrganizer {
 
             let mut any_tv_ok = false;
             for ((video_path, file_size, _), ep) in group_items.into_iter().zip(aligned_batch) {
+                if is_local_cancelled(cancel_ref) {
+                    report.cancelled = true;
+                    if any_tv_ok {
+                        report.tv_count += 1;
+                    }
+                    break 'tv_groups;
+                }
                 let file_name = video_path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -700,13 +832,34 @@ impl LocalOrganizer {
             }
         }
 
-        // Optional cleanup of empty source subdirectories (never removes `src_root` itself)
-        if !task.dry_run && opts.clean_empty_source_dirs && mode == LocalTransferMode::Move {
-            report.empty_dirs_removed = cleanup_empty_subdirs(&src_root);
+        // Optional cleanup of empty source subdirectories (never removes `src_root` itself;
+        // skipped when cancelled, and restricted to selected dirs when selective filtering is active)
+        if !report.cancelled
+            && !task.dry_run
+            && opts.clean_empty_source_dirs
+            && mode == LocalTransferMode::Move
+        {
+            if selective_mode {
+                if let Some(ref paths) = norm_only_paths {
+                    for p_str in paths {
+                        let p = Path::new(p_str);
+                        if p.is_dir() && p != src_root {
+                            report.empty_dirs_removed += cleanup_empty_subdirs(p);
+                        }
+                    }
+                }
+            } else {
+                report.empty_dirs_removed = cleanup_empty_subdirs(&src_root);
+            }
         }
 
+        let event_topic = if report.cancelled {
+            "organize.local.cancelled"
+        } else {
+            "organize.local.completed"
+        };
         self.events.publish(
-            "organize.local.completed",
+            event_topic,
             serde_json::json!({
                 "task_name": task.name,
                 "mode": mode.label(),
@@ -714,10 +867,322 @@ impl LocalOrganizer {
                 "skipped": report.skipped,
                 "needs_review": report.needs_review,
                 "failed": report.failed,
+                "cancelled": report.cancelled,
             }),
         );
 
         Ok(report)
+    }
+
+    /// Manually reorganize an existing local `organizer_records` entry:
+    /// locates file (`current_path` -> `target_path` -> `original_path`), transfers/moves it
+    /// (with EXDEV atomic copy+remove fallback), follows sidecar subtitles, refreshes NFO/artwork,
+    /// updates DB record + locked meta + manual correction memory, and returns [`ReorganizeResult`]
+    /// carrying both `old_path` and `new_path` so `hexgate-server` can prune old `.strm` and trigger incremental STRM.
+    pub async fn reorganize_local_record(
+        &self,
+        record_id: i64,
+        task: &OrganizerTaskConfig,
+        movie_policy: &CategoryPolicyConfig,
+        tv_policy: &CategoryPolicyConfig,
+        req: &ManualReorganizeRequest,
+    ) -> Result<ReorganizeResult> {
+        let rec = self
+            .store
+            .get_organizer_record(record_id)
+            .await?
+            .ok_or_else(|| HexError::NotFound(format!("organizer record {record_id} not found")))?;
+
+        let (src_path, was_original_only) = resolve_local_record_path(&rec)?;
+        if src_path.is_dir() {
+            return Err(HexError::InvalidInput(format!(
+                "当前路径是目录: {}",
+                src_path.display()
+            )));
+        }
+
+        let old_path = clean_local_path(&src_path.to_string_lossy());
+        let old_name = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rec.original_name.as_str())
+            .to_owned();
+
+        let mut parsed = parse_media_filename(&old_name);
+        if parsed.title.trim().is_empty() {
+            parsed = parse_media_filename(&rec.original_name);
+        }
+        if let Some(s) = req.season {
+            parsed.season = Some(s);
+            parsed.season_explicit = true;
+            parsed.kind = Some(MediaKind::Tv);
+        }
+        if let Some(e) = req.episode {
+            parsed.episode = Some(e);
+            parsed.kind = Some(MediaKind::Tv);
+            if parsed.season.is_none() && !has_explicit_season_marker(&old_name) {
+                parsed.season = Some(if rec.season > 0 { rec.season as i32 } else { 1 });
+            }
+        }
+
+        let media_type = if !req.media_type.trim().is_empty() {
+            req.media_type.trim().to_ascii_lowercase()
+        } else if parsed.kind == Some(MediaKind::Tv) || rec.media_type.eq_ignore_ascii_case("tv") {
+            "tv".to_owned()
+        } else {
+            "movie".to_owned()
+        };
+        if media_type != "movie" && media_type != "tv" {
+            return Err(HexError::InvalidInput(format!(
+                "类型必须是 movie 或 tv: {media_type}"
+            )));
+        }
+        if media_type == "tv" && parsed.episode.unwrap_or(0) <= 0 {
+            if rec.episode > 0 {
+                parsed.episode = Some(rec.episode as i32);
+                if parsed.season.is_none() {
+                    parsed.season = Some(if rec.season > 0 { rec.season as i32 } else { 1 });
+                }
+            } else {
+                return Err(HexError::InvalidInput("剧集必须填写集数".into()));
+            }
+        }
+
+        let tmdb_match = if self.tmdb.is_configured() && req.tmdb_id > 0 {
+            match self.tmdb.get_by_id(&media_type, req.tmdb_id).await {
+                Ok(Some(mut m)) => {
+                    if !req.corrected_title.trim().is_empty() {
+                        m.title = req.corrected_title.trim().to_owned();
+                    }
+                    m
+                }
+                _ => TmdbMatch {
+                    tmdb_id: req.tmdb_id,
+                    title: req.corrected_title.clone(),
+                    original_title: req.corrected_title.clone(),
+                    year: if rec.tmdb_year > 0 {
+                        Some(rec.tmdb_year as i32)
+                    } else {
+                        parsed.year
+                    },
+                    media_type: media_type.clone(),
+                    ..Default::default()
+                },
+            }
+        } else {
+            TmdbMatch {
+                tmdb_id: req.tmdb_id,
+                title: req.corrected_title.clone(),
+                original_title: req.corrected_title.clone(),
+                year: if rec.tmdb_year > 0 {
+                    Some(rec.tmdb_year as i32)
+                } else {
+                    parsed.year
+                },
+                media_type: media_type.clone(),
+                ..Default::default()
+            }
+        };
+
+        let title = if !tmdb_match.title.trim().is_empty() {
+            tmdb_match.title.trim()
+        } else if !req.corrected_title.trim().is_empty() {
+            req.corrected_title.trim()
+        } else {
+            parsed.title.as_str()
+        };
+        let year = tmdb_match.year.or(parsed.year);
+        let ext = src_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{s}"))
+            .unwrap_or_else(|| parsed.ext.clone());
+
+        let (dest_path, new_name) = if media_type == "movie" {
+            if task.movie_dest_path.trim().is_empty() {
+                return Err(HexError::Config("整理任务未配置电影目标目录".into()));
+            }
+            let name = format_movie_filename_with_fields(
+                title,
+                year,
+                &parsed,
+                &ext,
+                &task.movie_naming_fields,
+            );
+            let cat_dir =
+                category_dest_path(&task.movie_dest_path, Some(&tmdb_match), movie_policy);
+            (
+                PathBuf::from(cat_dir)
+                    .join(movie_base_name(title, year))
+                    .join(&name),
+                name,
+            )
+        } else {
+            if task.tv_dest_path.trim().is_empty() {
+                return Err(HexError::Config("整理任务未配置剧集目标目录".into()));
+            }
+            let name = format_episode_filename_with_fields(
+                title,
+                &parsed,
+                &ext,
+                &task.tv_naming_fields,
+            );
+            let cat_dir = category_dest_path(&task.tv_dest_path, Some(&tmdb_match), tv_policy);
+            (
+                PathBuf::from(cat_dir)
+                    .join(movie_base_name(title, year))
+                    .join(season_dir_name(parsed.season.unwrap_or(1)))
+                    .join(&name),
+                name,
+            )
+        };
+
+        // Already-organized files in the library are moved (with EXDEV copy+remove fallback) so
+        // the old wrongly-named file isn't left behind; untouched original inbox files honor `local_mode`.
+        let effective_mode = if was_original_only {
+            LocalTransferMode::parse(&task.local_mode)?
+        } else {
+            LocalTransferMode::Move
+        };
+
+        if let Err(e) = transfer_local_file(
+            &src_path,
+            &dest_path,
+            effective_mode,
+            CrossDevicePolicy::CopyFallback,
+        ) {
+            let msg = format!("手动{}失败: {e}", effective_mode.label());
+            let _ = self
+                .store
+                .update_organizer_record_reorganized(
+                    record_id,
+                    &old_path,
+                    &rec.target_name,
+                    &rec.target_path,
+                    rec.tmdb_id,
+                    &rec.tmdb_title,
+                    rec.season,
+                    rec.episode,
+                    "failed",
+                    &msg,
+                )
+                .await;
+            return Err(e);
+        }
+
+        let _sidecars = follow_sidecar_files(
+            &src_path,
+            &dest_path,
+            effective_mode,
+            CrossDevicePolicy::CopyFallback,
+        );
+
+        // If relocating inside the media destination directory, prune empty old media folder cleanly
+        if !was_original_only
+            && effective_mode == LocalTransferMode::Move
+            && let Some(old_parent) = src_path.parent()
+            && old_parent != dest_path.parent().unwrap_or(old_parent)
+        {
+            let dest_roots: Vec<PathBuf> = [task.movie_dest_path.trim(), task.tv_dest_path.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            let mut cur = Some(old_parent);
+            while let Some(dir) = cur {
+                if dest_roots.iter().any(|r| r == dir) {
+                    break;
+                }
+                if !dest_roots.iter().any(|r| dir.starts_with(r)) {
+                    break;
+                }
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+
+        let new_path_str = clean_local_path(&dest_path.to_string_lossy());
+        let season_i64 = parsed.season.unwrap_or(0) as i64;
+        let episode_i64 = parsed.episode.unwrap_or(0) as i64;
+        let final_title = title.to_owned();
+        let final_year = year.map(|y| y as i64).unwrap_or(rec.tmdb_year);
+
+        self.store
+            .update_organizer_record_reorganized(
+                record_id,
+                &new_path_str,
+                &new_name,
+                &new_path_str,
+                req.tmdb_id,
+                &final_title,
+                season_i64,
+                episode_i64,
+                "success",
+                "手动重新整理完成",
+            )
+            .await?;
+
+        let _ = self
+            .store
+            .upsert_organizer_record_meta(record_id, CONFIDENCE_LOCKED, "", 0)
+            .await;
+
+        let corr_title = if !parsed.title.trim().is_empty() {
+            parsed.title.as_str()
+        } else {
+            rec.original_name.as_str()
+        };
+        let norm_corr = normalize_organizer_correction_title(corr_title);
+        if !norm_corr.is_empty() && req.tmdb_id > 0 {
+            let _ = self
+                .store
+                .upsert_organizer_correction(
+                    &norm_corr,
+                    rec.tmdb_year,
+                    &media_type,
+                    rec.tmdb_id,
+                    req.tmdb_id,
+                    &final_title,
+                )
+                .await;
+        }
+
+        if task.metadata.enabled {
+            let _ = self
+                .scraper
+                .scrape_for_video(&task.metadata, &tmdb_match, &dest_path, &parsed)
+                .await;
+        }
+
+        self.events.publish(
+            "organize.local.reorganized",
+            serde_json::json!({
+                "record_id": record_id,
+                "old_path": old_path,
+                "new_path": new_path_str,
+                "tmdb_id": req.tmdb_id,
+                "media_type": media_type,
+            }),
+        );
+
+        Ok(ReorganizeResult {
+            record_id,
+            old_path,
+            new_path: new_path_str,
+            old_name,
+            new_name,
+            media_type,
+            tmdb_id: req.tmdb_id,
+            tmdb_title: final_title,
+            tmdb_year: final_year,
+            season: season_i64,
+            episode: episode_i64,
+            pick_code: String::new(),
+            remote_file_id: String::new(),
+            status: "success".to_owned(),
+        })
     }
 
     async fn resolve_match(
@@ -1039,11 +1504,41 @@ fn cleanup_empty_subdirs_inner(dir: &Path, is_root: bool) -> usize {
     removed
 }
 
+fn resolve_local_record_path(record: &OrganizerRecordRow) -> Result<(PathBuf, bool)> {
+    let orig_norm = normalize_local_match_path(&record.original_path);
+    let mut last_candidate: Option<String> = None;
+    for raw in [
+        record.current_path.as_str(),
+        record.target_path.as_str(),
+        record.original_path.as_str(),
+    ] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        last_candidate = Some(trimmed.to_owned());
+        let p = PathBuf::from(trimmed);
+        if p.exists() {
+            let norm = normalize_local_match_path(trimmed);
+            let is_original_only = !orig_norm.is_empty() && norm == orig_norm;
+            return Ok((p, is_original_only));
+        }
+    }
+    match last_candidate {
+        Some(p) => Err(HexError::NotFound(format!("file not found: {p}"))),
+        None => Err(HexError::NotFound("file not found: empty local record path".into())),
+    }
+}
+
 fn collect_local_videos(
     dir: &Path,
     min_video_size_mb: u64,
+    cancel: Option<&Arc<AtomicBool>>,
     out: &mut Vec<(PathBuf, i64)>,
-) -> Result<()> {
+) -> Result<bool> {
+    if is_local_cancelled(cancel) {
+        return Ok(true);
+    }
     let min_bytes = (min_video_size_mb * 1024 * 1024) as i64;
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(HexError::Io)?
@@ -1052,6 +1547,9 @@ fn collect_local_videos(
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
+        if is_local_cancelled(cancel) {
+            return Ok(true);
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if should_ignore_local_entry_name(&name) {
             continue;
@@ -1059,7 +1557,9 @@ fn collect_local_videos(
         let path = entry.path();
         if path.is_dir() {
             let _ = is_generic_container_dir(&name); // descend into all dirs recursively
-            collect_local_videos(&path, min_video_size_mb, out)?;
+            if collect_local_videos(&path, min_video_size_mb, cancel, out)? {
+                return Ok(true);
+            }
         } else if is_video_file(&name) {
             let size = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
             if min_bytes > 0 && size > 0 && size < min_bytes {
@@ -1068,7 +1568,7 @@ fn collect_local_videos(
             out.push((path, size));
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn is_cross_device_err(err: &std::io::Error) -> bool {
@@ -1198,6 +1698,149 @@ mod tests {
         assert_eq!(rep3.succeeded, 2);
         assert!(rep3.empty_dirs_removed >= 2);
         assert!(src_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn local_organize_supports_cancel_selective_source_paths_and_reorganize_local_record() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-sel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("inbox");
+        let movie_dst = tmp_root.join("movies");
+        let tv_dst = tmp_root.join("tv");
+        std::fs::create_dir_all(src_dir.join("ShowA")).unwrap();
+
+        let sel_movie = src_dir.join("Inception.2010.2160p.mkv");
+        let sel_sub = src_dir.join("Inception.2010.2160p.zh.srt");
+        let sibling_movie = src_dir.join("Interstellar.2014.2160p.mkv");
+        std::fs::write(&sel_movie, b"inception-video").unwrap();
+        std::fs::write(&sel_sub, b"inception-sub").unwrap();
+        std::fs::write(&sibling_movie, b"interstellar-video").unwrap();
+        std::fs::write(src_dir.join("ShowA/Severance.S01E01.mkv"), b"sev-ep1").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let org = LocalOrganizer::new(
+            db.store().clone(),
+            EventBus::new(16),
+            Arc::new(TmdbClient::new("", "zh-CN")),
+            Arc::new(DoubanClient::new()),
+        );
+
+        let task = OrganizerTaskConfig {
+            name: "local-sel".into(),
+            task_type: "local".into(),
+            local_mode: "move".into(),
+            source_path: src_dir.to_string_lossy().into_owned(),
+            movie_dest_path: movie_dst.to_string_lossy().into_owned(),
+            tv_dest_path: tv_dst.to_string_lossy().into_owned(),
+            min_video_size_mb: 0,
+            ..Default::default()
+        };
+
+        // 1. Pre-cancelled token exits immediately leaving all files untouched
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let rep_cancel = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &LocalOrganizerOptions {
+                    cancel: Some(cancel_flag),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(rep_cancel.cancelled);
+        assert_eq!(rep_cancel.succeeded, 0);
+        assert!(sel_movie.exists());
+        assert!(sibling_movie.exists());
+
+        // 2. Selective `only_source_paths` organizes ONLY Inception + ShowA dir, leaving Interstellar untouched!
+        let sel_opts = LocalOrganizerOptions {
+            only_source_paths: Some(HashSet::from([
+                sel_movie.to_string_lossy().into_owned(),
+                src_dir.join("ShowA").to_string_lossy().into_owned(),
+            ])),
+            ..Default::default()
+        };
+        let rep_sel = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &sel_opts,
+            )
+            .await
+            .unwrap();
+        assert!(!rep_sel.cancelled);
+        assert_eq!(rep_sel.succeeded, 2);
+        assert!(movie_dst.join("Inception (2010)/Inception (2010).mkv").exists());
+        assert!(movie_dst.join("Inception (2010)/Inception (2010).zh.srt").exists());
+        assert!(tv_dst.join("Severance/Season 1/Severance - S01E01.mkv").exists());
+        // Unselected sibling MUST stay untouched!
+        assert!(sibling_movie.exists());
+        assert!(!movie_dst.join("Interstellar (2014)").exists());
+
+        // 3. `reorganize_local_record` relocates organized movie + sidecar subtitle & returns old/new paths!
+        let records = db.store().list_organizer_records(10).await.unwrap();
+        let movie_rec = records
+            .iter()
+            .find(|r| r.media_type == "movie")
+            .expect("movie organizer record should exist");
+
+        let reorg_req = ManualReorganizeRequest {
+            media_type: "movie".into(),
+            tmdb_id: 27205,
+            corrected_title: "盗梦空间".into(),
+            season: None,
+            episode: None,
+            task_config: None,
+            movie_policy: None,
+            tv_policy: None,
+        };
+        let reorg = org
+            .reorganize_local_record(
+                movie_rec.id,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                &reorg_req,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reorg.status, "success");
+        assert!(reorg.old_path.contains("Inception (2010)"));
+        assert!(reorg.new_path.contains("盗梦空间 (2010)"));
+        assert!(!Path::new(&reorg.old_path).exists());
+        assert!(Path::new(&reorg.new_path).exists());
+        assert!(movie_dst.join("盗梦空间 (2010)/盗梦空间 (2010).zh.srt").exists());
+
+        let updated = db
+            .store()
+            .get_organizer_record(movie_rec.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.tmdb_id, 27205);
+        assert_eq!(updated.tmdb_title, "盗梦空间");
+        assert_eq!(updated.current_path, reorg.new_path);
+
+        let corr = db
+            .store()
+            .find_organizer_correction("inception", 2010, "movie")
+            .await
+            .unwrap()
+            .expect("manual correction memory must be recorded");
+        assert_eq!(corr.corrected_tmdb_id, 27205);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

@@ -1,8 +1,91 @@
+use hexgate_core::{normalize_cloud_path, Result};
+use hexgate_db::{OrganizerRecordQuery, Store};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
-use crate::scorer::{CandidateInput, QualityPreference, score_candidate};
+use crate::ruleset::QualitySnapshot;
+use crate::scorer::{score_candidate, CandidateInput, QualityPreference};
+
+/// Resolved target metadata for upgrading/washing an already-fulfilled cloud file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WashTargetInfo {
+    pub old_storage_id: String,
+    pub old_remote_path: String,
+    /// Real cloud `remote_file_id` resolved via Stage 2A `Store::resolve_remote_file_id_by_path`
+    /// (with fallback to `organizer_records`).
+    pub old_remote_file_id: Option<String>,
+    pub old_quality: Option<QualitySnapshot>,
+    pub target_quality: QualitySnapshot,
+    pub reason: String,
+}
+
+/// Resolve the cloud `remote_file_id` for an existing file slated for subscription wash deletion.
+///
+/// Lookup order:
+/// 1. `Store::resolve_remote_file_id_by_path(storage_id, remote_path)` (`remote_file_cache` -> `files`)
+/// 2. Driver-agnostic `Store::resolve_remote_file_id_by_path("", remote_path)` if `storage_id` was non-empty
+/// 3. Succeeded `organizer_records` matching normalized `current_path` or `target_path`.
+pub async fn resolve_wash_target_remote_file_id(
+    store: &Store,
+    storage_id: &str,
+    remote_path: &str,
+) -> Result<Option<String>> {
+    let norm = normalize_cloud_path(remote_path);
+    if norm == "/" {
+        return Ok(None);
+    }
+    if let Some(fid) = store.resolve_remote_file_id_by_path(storage_id, &norm).await?
+        && !fid.trim().is_empty()
+    {
+        return Ok(Some(fid));
+    }
+    if !storage_id.trim().is_empty()
+        && let Some(fid) = store.resolve_remote_file_id_by_path("", &norm).await?
+        && !fid.trim().is_empty()
+    {
+        return Ok(Some(fid));
+    }
+    // Fallback to organizer_records when the file was organized before cache population
+    if let Ok((rows, _)) = store
+        .query_organizer_records_with_meta(&OrganizerRecordQuery {
+            status: Some("success".into()),
+            limit: Some(200),
+            ..Default::default()
+        })
+        .await
+    {
+        for r in rows {
+            let cur = normalize_cloud_path(&r.record.current_path);
+            let tgt = normalize_cloud_path(&r.record.target_path);
+            if (cur == norm || tgt == norm) && !r.record.remote_file_id.trim().is_empty() {
+                return Ok(Some(r.record.remote_file_id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Construct a [`WashTargetInfo`] with `old_remote_file_id` automatically resolved from `Store`.
+pub async fn build_wash_target_info(
+    store: &Store,
+    storage_id: &str,
+    old_remote_path: &str,
+    old_quality: Option<QualitySnapshot>,
+    target_quality: QualitySnapshot,
+    reason: impl Into<String>,
+) -> Result<WashTargetInfo> {
+    let old_remote_file_id =
+        resolve_wash_target_remote_file_id(store, storage_id, old_remote_path).await?;
+    Ok(WashTargetInfo {
+        old_storage_id: storage_id.trim().to_owned(),
+        old_remote_path: old_remote_path.trim().to_owned(),
+        old_remote_file_id,
+        old_quality,
+        target_quality,
+        reason: reason.into(),
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeDecision {
