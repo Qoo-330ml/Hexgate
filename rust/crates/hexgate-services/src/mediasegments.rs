@@ -1,16 +1,67 @@
-//! Media Segments (Intro / Credits / Recap) resolution service with IntroDB/TODB lookup,
-//! per-source circuit breaker, and manual season-level override marks.
+//! Media Segments (Intro / Credits / Recap / Preview) resolution, Emby client injection,
+//! multi-source complementary IntroDB + TheIntroDB v4 fetcher, persistent tiered circuit breaker,
+//! and Stage 1B `segment_backfill_queue` worker.
+//!
+//! Safety & Go parity:
+//! - **P0-09**: `inject_emby_media_segments` converts `ms * 10_000 -> Ticks` and merges
+//!   manual season marks > local `ok` cache > upstream Emby segments.
+//! - Open-ended trailing credits (`end_ms: null` from TheIntroDB v4) are normalized to
+//!   `run_time_ms` (if `> start_ms`) or `start_ms + 60_000` — **NEVER** stored as `-1`.
+//! - `inject_emby_chapters` injects `IntroStart`/`IntroEnd`/`CreditsStart` into Emby Item
+//!   `Chapters` JSON arrays with stable tick sorting and `ChapterIndex` re-indexing.
+//! - Persistent tiered circuit breaker backed by `segment_source_circuit_state`:
+//!   401/403 -> `auth` (30m); 429 -> `rate_limit` (max(10m, Retry-After) <= 60m);
+//!   transient >= 3 failures -> 2m / 5m / 15m / 30m; never shortens a longer open window.
 
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
+use hexgate_core::config::{EmbyConfig, MediaSegmentsConfig};
 use hexgate_core::{HexError, Result};
-use hexgate_db::{MediaSegmentRow, Store};
+use hexgate_db::{
+    parse_compat_timestamp, MediaSegmentRow, SegmentBackfillQueueRow,
+    SegmentSourceCircuitStateRow, Store,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use sqlx::FromRow;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use crate::emby_client::EmbyHttpClient;
+
+pub const TICKS_PER_MILLISECOND: i64 = 10_000;
+pub const SYNTHETIC_CREDITS_DURATION_MS: i64 = 60_000;
+pub const MISSING_RECHECK_TTL_SECS: i64 = 7 * 24 * 3600;
+
+pub const TYPE_INTRO: &str = "intro";
+pub const TYPE_RECAP: &str = "recap";
+pub const TYPE_CREDITS: &str = "credits";
+pub const TYPE_PREVIEW: &str = "preview";
+
+pub const SOURCE_MANUAL: &str = "manual";
+pub const SOURCE_INTRODB: &str = "introdb";
+pub const SOURCE_TODB: &str = "todb";
+pub const SOURCE_UPSTREAM: &str = "upstream";
+
+pub const STATUS_OK: &str = "ok";
+pub const STATUS_MISSING: &str = "missing";
+pub const STATUS_ANOMALY: &str = "anomaly";
+
+pub const CIRCUIT_CATEGORY_TRANSIENT: &str = "transient";
+pub const CIRCUIT_CATEGORY_RATE_LIMIT: &str = "rate_limit";
+pub const CIRCUIT_CATEGORY_AUTH: &str = "auth";
+
+const TRANSIENT_FAILURE_THRESHOLD: i64 = 3;
+const AUTH_OPEN_WINDOW_SECS: i64 = 30 * 60;
+const RATE_LIMIT_DEFAULT_WINDOW_SECS: i64 = 10 * 60;
+const RATE_LIMIT_MAX_WINDOW_SECS: i64 = 60 * 60;
+const HEALTHY_SUCCESS_PERSIST_WINDOW_SECS: i64 = 30;
+const MAX_SEGMENT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const BACKFILL_MAX_ATTEMPTS: i64 = 5;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SegmentLookupQuery {
     pub item_id: String,
     #[serde(default)]
@@ -27,6 +78,163 @@ pub struct SegmentLookupQuery {
     pub season_number: i64,
     #[serde(default)]
     pub episode_number: i64,
+}
+
+/// Full episode metadata used by client injection, multi-source fetcher, and backfill worker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SegmentItemMeta {
+    pub item_id: String,
+    #[serde(default)]
+    pub item_type: String,
+    #[serde(default)]
+    pub series_id: String,
+    #[serde(default)]
+    pub series_key: String,
+    #[serde(default)]
+    pub series_name: String,
+    #[serde(default)]
+    pub episode_name: String,
+    #[serde(default)]
+    pub imdb_id: String,
+    #[serde(default)]
+    pub tmdb_id: i64,
+    #[serde(default)]
+    pub tvdb_id: i64,
+    #[serde(default)]
+    pub season_number: i64,
+    #[serde(default)]
+    pub episode_number: i64,
+    #[serde(default)]
+    pub run_time_ms: i64,
+}
+
+impl SegmentItemMeta {
+    pub fn canonical_series_key(&self) -> String {
+        if !self.series_key.trim().is_empty() {
+            return self.series_key.trim().to_owned();
+        }
+        if self.tmdb_id > 0 {
+            return format!("tmdb:{}", self.tmdb_id);
+        }
+        let imdb = normalize_imdb_id(&self.imdb_id);
+        if !imdb.is_empty() {
+            return format!("imdb:{imdb}");
+        }
+        if self.tvdb_id > 0 {
+            return format!("tvdb:{}", self.tvdb_id);
+        }
+        if !self.series_id.trim().is_empty() {
+            return format!("emby:{}", self.series_id.trim());
+        }
+        String::new()
+    }
+
+    pub fn candidate_series_keys(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut add = |s: String| {
+            let t = s.trim();
+            if !t.is_empty() && seen.insert(t.to_owned()) {
+                out.push(t.to_owned());
+            }
+        };
+        add(self.series_key.clone());
+        if self.tmdb_id > 0 {
+            add(format!("tmdb:{}", self.tmdb_id));
+        }
+        let imdb = normalize_imdb_id(&self.imdb_id);
+        if !imdb.is_empty() {
+            add(format!("imdb:{imdb}"));
+        }
+        if self.tvdb_id > 0 {
+            add(format!("tvdb:{}", self.tvdb_id));
+        }
+        if !self.series_id.trim().is_empty() {
+            add(format!("emby:{}", self.series_id.trim()));
+            add(self.series_id.trim().to_owned());
+        }
+        out
+    }
+
+    pub fn can_fetch_external(&self) -> bool {
+        self.season_number > 0
+            && self.episode_number > 0
+            && (!normalize_imdb_id(&self.imdb_id).is_empty()
+                || self.tmdb_id > 0
+                || self.tvdb_id > 0)
+    }
+
+    pub fn from_lookup_query(q: &SegmentLookupQuery) -> Self {
+        Self {
+            item_id: q.item_id.clone(),
+            item_type: "Episode".into(),
+            series_id: q.series_id.clone(),
+            series_key: String::new(),
+            series_name: q.series_name.clone(),
+            episode_name: q.episode_name.clone(),
+            imdb_id: q.imdb_id.clone(),
+            tmdb_id: q.tmdb_id,
+            tvdb_id: 0,
+            season_number: q.season_number,
+            episode_number: q.episode_number,
+            run_time_ms: 0,
+        }
+    }
+}
+
+/// Emby `/MediaSegments/{item_id}` single segment item (`Ticks = ms * 10_000`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbySegmentItem {
+    #[serde(rename = "Id", default)]
+    pub id: String,
+    #[serde(rename = "ItemId", default)]
+    pub item_id: String,
+    #[serde(rename = "Type", default)]
+    pub segment_type: String,
+    #[serde(rename = "StartTicks", default)]
+    pub start_ticks: i64,
+    #[serde(rename = "EndTicks", default)]
+    pub end_ticks: i64,
+}
+
+/// Emby `/MediaSegments/{item_id}` JSON envelope.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbySegmentsResponse {
+    #[serde(rename = "Items", default)]
+    pub items: Vec<EmbySegmentItem>,
+    #[serde(rename = "TotalRecordCount", default)]
+    pub total_record_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResolvedSegment {
+    pub item_id: String,
+    pub segment_type: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub source: String,
+    pub confidence: f64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub anomaly_reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResolveSegmentsResult {
+    pub segments: Vec<ResolvedSegment>,
+    pub emby_items: Vec<EmbySegmentItem>,
+    /// `manual` | `local` | `merged` | `upstream` | `empty`
+    pub source_tag: String,
+    pub needs_backfill: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SegmentFetchResult {
+    pub segments: Vec<ResolvedSegment>,
+    pub tried_sources: Vec<String>,
+    pub skipped_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -51,40 +259,108 @@ pub struct SegmentStatusSummary {
     pub open_circuits: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackfillRunOutcome {
+    pub item_id: String,
+    pub status: String,
+    pub saved_segments: usize,
+    pub wrote_missing: bool,
+    pub error: String,
+}
+
 #[derive(Debug, Clone)]
 struct CircuitState {
-    consecutive_failures: u32,
     open_until: Option<Instant>,
 }
 
 #[derive(Clone)]
 pub struct MediaSegmentsService {
     store: Store,
-    http: reqwest::Client,
-    circuits: std::sync::Arc<DashMap<String, CircuitState>>,
+    http: Arc<RwLock<reqwest::Client>>,
+    config: Arc<RwLock<MediaSegmentsConfig>>,
+    emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
+    circuits: Arc<DashMap<String, CircuitState>>,
 }
 
 impl MediaSegmentsService {
     pub fn new(store: Store) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
+        let http = build_segment_http_client(None);
         Self {
             store,
-            http,
-            circuits: std::sync::Arc::new(DashMap::new()),
+            http: Arc::new(RwLock::new(http)),
+            config: Arc::new(RwLock::new(MediaSegmentsConfig::default())),
+            emby_cfg: Arc::new(RwLock::new(None)),
+            circuits: Arc::new(DashMap::new()),
         }
     }
 
-    /// Return cached DB segments or fetch from IntroDB / season manual marks.
+    pub fn with_config(self, cfg: MediaSegmentsConfig, proxy_url: Option<&str>) -> Self {
+        self.update_config(cfg, proxy_url);
+        self
+    }
+
+    pub fn with_emby_config(self, cfg: EmbyConfig) -> Self {
+        if let Ok(mut g) = self.emby_cfg.write() {
+            *g = Some(cfg);
+        }
+        self
+    }
+
+    pub fn update_config(&self, cfg: MediaSegmentsConfig, proxy_url: Option<&str>) {
+        if let Ok(mut g) = self.config.write() {
+            *g = cfg;
+        }
+        if let Ok(mut h) = self.http.write() {
+            *h = build_segment_http_client(proxy_url);
+        }
+    }
+
+    pub fn config(&self) -> MediaSegmentsConfig {
+        self.config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| build_segment_http_client(None))
+    }
+
+    fn emby_client(&self) -> Option<EmbyHttpClient> {
+        let cfg = self.emby_cfg.read().ok()?.clone()?;
+        EmbyHttpClient::from_config(&cfg)
+    }
+
+    /// Return cached DB segments or fetch from season manual marks / IntroDB / TheIntroDB v4.
     pub async fn get_or_fetch(&self, query: &SegmentLookupQuery) -> Result<Vec<MediaSegmentRow>> {
         let existing = self.store.get_media_segments(&query.item_id).await?;
-        if !existing.is_empty() {
-            return Ok(existing);
+        let ok_existing: Vec<MediaSegmentRow> = existing
+            .iter()
+            .filter(|r| r.status == STATUS_OK && r.end_ms > r.start_ms)
+            .cloned()
+            .collect();
+        if !ok_existing.is_empty() {
+            return Ok(ok_existing);
         }
 
-        // Check season-level manual override marks first (zero external requests).
+        // Respect 7-day `missing` negative cache.
+        let now = Utc::now();
+        if existing.iter().any(|r| {
+            r.status == STATUS_MISSING
+                && parse_compat_timestamp(&r.checked_at)
+                    .is_some_and(|ts| (now - ts).num_seconds() < MISSING_RECHECK_TTL_SECS)
+        }) {
+            return Ok(Vec::new());
+        }
+
+        let meta = SegmentItemMeta::from_lookup_query(query);
         let series_key = if !query.series_id.is_empty() {
             query.series_id.clone()
         } else if query.tmdb_id > 0 {
@@ -92,133 +368,703 @@ impl MediaSegmentsService {
         } else {
             String::new()
         };
-        if (!series_key.is_empty() || query.tmdb_id > 0) && query.season_number > 0
+
+        // Check season-level manual override marks first (zero external requests).
+        if (!series_key.is_empty() || query.tmdb_id > 0)
+            && query.season_number > 0
             && let Some(mark) = self
                 .find_season_intro_mark(
-                    &series_key,
+                    &meta.candidate_series_keys(),
                     query.tmdb_id,
                     query.season_number,
                     query.episode_number.max(1),
                 )
                 .await?
-            {
-                let row = MediaSegmentRow {
-                    id: 0,
-                    item_id: query.item_id.clone(),
-                    segment_type: "intro".into(),
-                    series_id: query.series_id.clone(),
-                    series_key: format!("{series_key}:S{}", query.season_number),
-                    series_name: query.series_name.clone(),
-                    episode_name: query.episode_name.clone(),
-                    imdb_id: query.imdb_id.clone(),
-                    tmdb_id: query.tmdb_id,
-                    season_number: query.season_number,
-                    episode_number: query.episode_number,
-                    start_ms: mark.0,
-                    end_ms: mark.1,
-                    source: "manual_season".into(),
-                    confidence: 1.0,
-                    status: "ok".into(),
-                    anomaly_reason: String::new(),
-                    checked_at: Utc::now().to_rfc3339(),
-                    created_at: Utc::now().to_rfc3339(),
-                    updated_at: Utc::now().to_rfc3339(),
-                };
-                self.store.upsert_media_segment(&row).await?;
-                return Ok(vec![row]);
-            }
-
-        // Query IntroDB (/segments multi-segment API) if imdb_id is available and circuit is closed.
-        let mut fetched: Vec<(String, i64, i64, f64, &'static str)> = Vec::new();
-        if !query.imdb_id.is_empty()
-            && query.season_number > 0
-            && query.episode_number > 0
-            && !self.is_circuit_open("introdb")
         {
-            match self
-                .fetch_introdb(&query.imdb_id, query.season_number, query.episode_number)
-                .await
-            {
-                Ok(segs) => {
-                    self.record_success("introdb");
-                    for (seg_type, start_ms, end_ms, conf) in segs {
-                        fetched.push((seg_type, start_ms, end_ms, conf, "introdb"));
-                    }
-                }
-                Err(_) => self.record_failure("introdb"),
-            }
+            let now_iso = now.to_rfc3339();
+            let row = MediaSegmentRow {
+                id: 0,
+                item_id: query.item_id.clone(),
+                segment_type: TYPE_INTRO.into(),
+                series_id: query.series_id.clone(),
+                series_key: format!("{series_key}:S{}", query.season_number),
+                series_name: query.series_name.clone(),
+                episode_name: query.episode_name.clone(),
+                imdb_id: query.imdb_id.clone(),
+                tmdb_id: query.tmdb_id,
+                season_number: query.season_number,
+                episode_number: query.episode_number,
+                start_ms: mark.0,
+                end_ms: mark.1,
+                source: "manual_season".into(),
+                confidence: 1.0,
+                status: STATUS_OK.into(),
+                anomaly_reason: String::new(),
+                checked_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            };
+            self.store.upsert_media_segment(&row).await?;
+            return Ok(vec![row]);
         }
 
-        // Fallback to TheIntroDB v4 (/v4/media) when IntroDB returned no segments.
-        if fetched.is_empty()
-            && (query.tmdb_id > 0 || !query.imdb_id.is_empty())
-            && query.season_number > 0
-            && query.episode_number > 0
-            && !self.is_circuit_open("theintrodb")
-        {
-            match self
-                .fetch_theintrodb(
-                    query.tmdb_id,
-                    &query.imdb_id,
-                    query.season_number,
-                    query.episode_number,
-                )
-                .await
-            {
-                Ok(segs) => {
-                    self.record_success("theintrodb");
-                    for (seg_type, start_ms, end_ms, conf) in segs {
-                        fetched.push((seg_type, start_ms, end_ms, conf, "theintrodb"));
-                    }
-                }
-                Err(_) => self.record_failure("theintrodb"),
-            }
+        let fetch_res = self.fetch_episode_segments(&meta).await;
+        let (saved, _) = self.persist_fetch_result(&meta, &fetch_res).await?;
+        if saved {
+            return Ok(self
+                .store
+                .get_media_segments(&query.item_id)
+                .await?
+                .into_iter()
+                .filter(|r| r.status == STATUS_OK)
+                .collect());
         }
-
-        if !fetched.is_empty() {
-            let now_iso = Utc::now().to_rfc3339();
-            let mut rows = Vec::with_capacity(fetched.len());
-            for (seg_type, start_ms, end_ms, confidence, source) in fetched {
-                let row = MediaSegmentRow {
-                    id: 0,
-                    item_id: query.item_id.clone(),
-                    segment_type: seg_type,
-                    series_id: query.series_id.clone(),
-                    series_key: format!("{series_key}:S{}", query.season_number),
-                    series_name: query.series_name.clone(),
-                    episode_name: query.episode_name.clone(),
-                    imdb_id: query.imdb_id.clone(),
-                    tmdb_id: query.tmdb_id,
-                    season_number: query.season_number,
-                    episode_number: query.episode_number,
-                    start_ms,
-                    end_ms,
-                    source: source.into(),
-                    confidence,
-                    status: "ok".into(),
-                    anomaly_reason: String::new(),
-                    checked_at: now_iso.clone(),
-                    created_at: now_iso.clone(),
-                    updated_at: now_iso.clone(),
-                };
-                self.store.upsert_media_segment(&row).await?;
-                rows.push(row);
-            }
-            return Ok(rows);
-        }
-
         Ok(Vec::new())
     }
 
+    // -------------------------------------------------------------------------
+    // Client Response Injection (P0-09): `/MediaSegments/{id}` & `Chapters`
+    // -------------------------------------------------------------------------
+
+    /// Merge segments by priority:
+    /// 1. Manual season override mark (`media_season_intro_marks`) overrides `intro`.
+    /// 2. Local cached valid segments (`media_segments` with `status == "ok"`).
+    /// 3. Upstream Emby segments filling remaining segment types.
+    ///
+    /// Converts all timestamps to `Ticks = ms * 10_000` and respects 7-day `missing` negative cache.
+    pub async fn resolve_for_item(
+        &self,
+        meta: &SegmentItemMeta,
+        upstream: &[EmbySegmentItem],
+    ) -> Result<ResolveSegmentsResult> {
+        let now = Utc::now();
+        let mut by_type: BTreeMap<String, ResolvedSegment> = BTreeMap::new();
+        let mut has_manual = false;
+        let mut has_local = false;
+        let mut has_local_any_row = false;
+        let mut has_fresh_missing = false;
+
+        // 1. Manual season intro mark (highest priority)
+        if meta.season_number > 0
+            && meta.episode_number > 0
+            && let Some(mark) = self
+                .store
+                .match_season_intro_mark(
+                    &meta.candidate_series_keys(),
+                    meta.tmdb_id,
+                    meta.season_number,
+                    meta.episode_number,
+                )
+                .await?
+            && mark.intro_end_ms > mark.intro_start_ms
+        {
+            by_type.insert(
+                TYPE_INTRO.to_owned(),
+                ResolvedSegment {
+                    item_id: meta.item_id.clone(),
+                    segment_type: TYPE_INTRO.to_owned(),
+                    start_ms: mark.intro_start_ms,
+                    end_ms: mark.intro_end_ms,
+                    source: SOURCE_MANUAL.to_owned(),
+                    confidence: 1.0,
+                    status: STATUS_OK.to_owned(),
+                    anomaly_reason: String::new(),
+                },
+            );
+            has_manual = true;
+        }
+
+        // 2. Local DB segments
+        if !meta.item_id.trim().is_empty() {
+            let rows = self.store.get_media_segments(&meta.item_id).await?;
+            if !rows.is_empty() {
+                has_local_any_row = true;
+                for row in rows {
+                    if row.status == STATUS_MISSING
+                        && parse_compat_timestamp(&row.checked_at)
+                            .is_some_and(|ts| (now - ts).num_seconds() < MISSING_RECHECK_TTL_SECS)
+                    {
+                        has_fresh_missing = true;
+                    }
+                    if row.status != STATUS_OK || row.end_ms <= row.start_ms {
+                        continue;
+                    }
+                    let norm = normalize_segment_type(&row.segment_type);
+                    if norm.is_empty() || by_type.contains_key(&norm) {
+                        continue;
+                    }
+                    by_type.insert(
+                        norm.clone(),
+                        ResolvedSegment {
+                            item_id: meta.item_id.clone(),
+                            segment_type: norm,
+                            start_ms: row.start_ms,
+                            end_ms: row.end_ms,
+                            source: row.source,
+                            confidence: row.confidence,
+                            status: STATUS_OK.to_owned(),
+                            anomaly_reason: String::new(),
+                        },
+                    );
+                    has_local = true;
+                }
+            }
+        }
+
+        // 3. Upstream Emby segments
+        let mut has_upstream = false;
+        for up in upstream {
+            let norm = normalize_segment_type(&up.segment_type);
+            if norm.is_empty() || by_type.contains_key(&norm) {
+                continue;
+            }
+            let start_ms = up.start_ticks / TICKS_PER_MILLISECOND;
+            let end_ms = up.end_ticks / TICKS_PER_MILLISECOND;
+            if end_ms <= start_ms {
+                continue;
+            }
+            let item_id = if !up.item_id.trim().is_empty() {
+                up.item_id.clone()
+            } else {
+                meta.item_id.clone()
+            };
+            by_type.insert(
+                norm.clone(),
+                ResolvedSegment {
+                    item_id,
+                    segment_type: norm,
+                    start_ms,
+                    end_ms,
+                    source: SOURCE_UPSTREAM.to_owned(),
+                    confidence: 1.0,
+                    status: STATUS_OK.to_owned(),
+                    anomaly_reason: String::new(),
+                },
+            );
+            has_upstream = true;
+        }
+
+        let mut segments: Vec<ResolvedSegment> = by_type.into_values().collect();
+        segments.sort_by(|a, b| {
+            a.start_ms
+                .cmp(&b.start_ms)
+                .then_with(|| a.segment_type.cmp(&b.segment_type))
+        });
+
+        let emby_items: Vec<EmbySegmentItem> = segments
+            .iter()
+            .map(|seg| EmbySegmentItem {
+                id: format!("hg-{}-{}", seg.item_id, seg.segment_type),
+                item_id: seg.item_id.clone(),
+                segment_type: to_emby_segment_type(&seg.segment_type).to_owned(),
+                start_ticks: seg.start_ms * TICKS_PER_MILLISECOND,
+                end_ticks: seg.end_ms * TICKS_PER_MILLISECOND,
+            })
+            .collect();
+
+        let source_tag = if (has_manual || has_local) && has_upstream {
+            "merged"
+        } else if has_manual {
+            "manual"
+        } else if has_local {
+            "local"
+        } else if has_upstream {
+            "upstream"
+        } else {
+            "empty"
+        }
+        .to_owned();
+
+        let needs_backfill =
+            meta.can_fetch_external() && !has_local && !has_fresh_missing && !has_local_any_row;
+
+        Ok(ResolveSegmentsResult {
+            segments,
+            emby_items,
+            source_tag,
+            needs_backfill,
+        })
+    }
+
+    /// Parse upstream Emby `/MediaSegments/{item_id}` JSON, merge with manual & local segments,
+    /// and produce the injected `EmbySegmentsResponse` (`StartTicks`/`EndTicks` = `ms * 10_000`).
+    pub async fn inject_emby_media_segments(
+        &self,
+        meta: &SegmentItemMeta,
+        upstream_json: &Value,
+    ) -> Result<(EmbySegmentsResponse, ResolveSegmentsResult)> {
+        let upstream_items: Vec<EmbySegmentItem> = upstream_json
+            .get("Items")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let resolved = self.resolve_for_item(meta, &upstream_items).await?;
+        let resp = EmbySegmentsResponse {
+            total_record_count: resolved.emby_items.len(),
+            items: resolved.emby_items.clone(),
+        };
+        Ok((resp, resolved))
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Source Complementary Fetcher (IntroDB + TheIntroDB v4) & Persistence
+    // -------------------------------------------------------------------------
+
+    /// Fetch episode segments from IntroDB -> TheIntroDB v4 (complementary merge, e.g. Intro from
+    /// IntroDB + Credits from TODB), respecting persistent tiered circuit breaker state.
+    pub async fn fetch_episode_segments(&self, meta: &SegmentItemMeta) -> SegmentFetchResult {
+        let mut res = SegmentFetchResult::default();
+        if !meta.can_fetch_external() {
+            return res;
+        }
+        let cfg = self.config();
+        if !cfg.enabled {
+            return res;
+        }
+        let now = Utc::now();
+        let mut by_type: BTreeMap<String, ResolvedSegment> = BTreeMap::new();
+
+        // 1. Primary source: IntroDB (requires imdb_id)
+        if cfg.introdb_enabled && !normalize_imdb_id(&meta.imdb_id).is_empty() {
+            if self.allow_source(SOURCE_INTRODB, now).await {
+                res.tried_sources.push(SOURCE_INTRODB.to_owned());
+                match self.fetch_from_introdb(&cfg, meta, now).await {
+                    Ok(segs) => {
+                        for seg in segs {
+                            by_type.insert(seg.segment_type.clone(), seg);
+                        }
+                    }
+                    Err(e) => {
+                        res.transient_error = Some(e.to_string());
+                    }
+                }
+            } else {
+                res.skipped_sources.push(SOURCE_INTRODB.to_owned());
+            }
+        }
+
+        // 2. Complementary source: TheIntroDB v4 (runs when empty OR missing intro or credits)
+        let needs_more = by_type.is_empty()
+            || !by_type.contains_key(TYPE_INTRO)
+            || !by_type.contains_key(TYPE_CREDITS);
+        if needs_more
+            && cfg.is_todb_enabled()
+            && (meta.tvdb_id > 0
+                || meta.tmdb_id > 0
+                || !normalize_imdb_id(&meta.imdb_id).is_empty())
+        {
+            if self.allow_source(SOURCE_TODB, now).await {
+                res.tried_sources.push(SOURCE_TODB.to_owned());
+                match self.fetch_from_todb(&cfg, meta, now).await {
+                    Ok(segs) => {
+                        for seg in segs {
+                            by_type.entry(seg.segment_type.clone()).or_insert(seg);
+                        }
+                    }
+                    Err(e) => {
+                        if res.transient_error.is_none() {
+                            res.transient_error = Some(e.to_string());
+                        }
+                    }
+                }
+            } else {
+                res.skipped_sources.push(SOURCE_TODB.to_owned());
+            }
+        }
+
+        for kind in [TYPE_RECAP, TYPE_INTRO, TYPE_CREDITS, TYPE_PREVIEW] {
+            if let Some(seg) = by_type.remove(kind) {
+                res.segments.push(seg);
+            }
+        }
+        res
+    }
+
+    /// Persist a `SegmentFetchResult` to `media_segments`:
+    /// - Replaces item rows via Stage 1B `Store::replace_item_media_segments` when segments were found.
+    /// - Writes a `status="missing", source="none"` negative cache row when sources were tried cleanly
+    ///   without transient errors.
+    pub async fn persist_fetch_result(
+        &self,
+        meta: &SegmentItemMeta,
+        res: &SegmentFetchResult,
+    ) -> Result<(bool, bool)> {
+        let item_id = meta.item_id.trim();
+        if item_id.is_empty() {
+            return Ok((false, false));
+        }
+        let now_iso = Utc::now().to_rfc3339();
+        let series_key = meta.canonical_series_key();
+        if !res.segments.is_empty() {
+            let rows: Vec<MediaSegmentRow> = res
+                .segments
+                .iter()
+                .map(|seg| MediaSegmentRow {
+                    id: 0,
+                    item_id: item_id.to_owned(),
+                    segment_type: seg.segment_type.clone(),
+                    series_id: meta.series_id.clone(),
+                    series_key: series_key.clone(),
+                    series_name: meta.series_name.clone(),
+                    episode_name: meta.episode_name.clone(),
+                    imdb_id: normalize_imdb_id(&meta.imdb_id),
+                    tmdb_id: meta.tmdb_id,
+                    season_number: meta.season_number,
+                    episode_number: meta.episode_number,
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    source: seg.source.clone(),
+                    confidence: seg.confidence,
+                    status: seg.status.clone(),
+                    anomaly_reason: seg.anomaly_reason.clone(),
+                    checked_at: now_iso.clone(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                })
+                .collect();
+            self.store.replace_item_media_segments(item_id, &rows).await?;
+            return Ok((true, false));
+        }
+
+        if !res.tried_sources.is_empty() && res.transient_error.is_none() {
+            let sentinel = MediaSegmentRow {
+                id: 0,
+                item_id: item_id.to_owned(),
+                segment_type: TYPE_INTRO.to_owned(),
+                series_id: meta.series_id.clone(),
+                series_key,
+                series_name: meta.series_name.clone(),
+                episode_name: meta.episode_name.clone(),
+                imdb_id: normalize_imdb_id(&meta.imdb_id),
+                tmdb_id: meta.tmdb_id,
+                season_number: meta.season_number,
+                episode_number: meta.episode_number,
+                start_ms: 0,
+                end_ms: 0,
+                source: "none".into(),
+                confidence: 0.0,
+                status: STATUS_MISSING.to_owned(),
+                anomaly_reason: String::new(),
+                checked_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            };
+            self.store.upsert_media_segment(&sentinel).await?;
+            return Ok((false, true));
+        }
+
+        Ok((false, false))
+    }
+
+    async fn fetch_from_introdb(
+        &self,
+        cfg: &MediaSegmentsConfig,
+        meta: &SegmentItemMeta,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ResolvedSegment>> {
+        let imdb = normalize_imdb_id(&meta.imdb_id);
+        if imdb.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!(
+            "{}/segments?imdb_id={}&season={}&episode={}",
+            cfg.effective_introdb_base_url(),
+            urlencoding::encode(&imdb),
+            meta.season_number,
+            meta.episode_number
+        );
+        let resp = match self
+            .http_client()
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Hexgate-MediaSegments/1.0")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self
+                    .record_circuit_failure(SOURCE_INTRODB, 0, &msg, None, now)
+                    .await;
+                return Err(HexError::Network(msg));
+            }
+        };
+        let status = resp.status().as_u16();
+        if status == 404 || status == 204 {
+            let _ = self.record_circuit_success(SOURCE_INTRODB, now).await;
+            return Ok(Vec::new());
+        }
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parse_retry_after(s, now));
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self
+                    .record_circuit_failure(SOURCE_INTRODB, status as i64, &msg, retry_after, now)
+                    .await;
+                return Err(HexError::Network(msg));
+            }
+        };
+        let body = &bytes[..bytes.len().min(MAX_SEGMENT_RESPONSE_BYTES)];
+        if !(200..300).contains(&status) {
+            let snippet = String::from_utf8_lossy(&body[..body.len().min(160)]).trim().to_owned();
+            let msg = format!("IntroDB HTTP {status}: {snippet}");
+            let _ = self
+                .record_circuit_failure(SOURCE_INTRODB, status as i64, &msg, retry_after, now)
+                .await;
+            return Err(HexError::Upstream {
+                code: status as i64,
+                message: msg,
+            });
+        }
+        let _ = self.record_circuit_success(SOURCE_INTRODB, now).await;
+        let json_val: Value = serde_json::from_slice(body)
+            .map_err(|e| HexError::Parse(format!("introdb json parse error: {e}")))?;
+        Ok(parse_external_segments_resolved(
+            &json_val,
+            &meta.item_id,
+            SOURCE_INTRODB,
+            meta.run_time_ms,
+        ))
+    }
+
+    async fn fetch_from_todb(
+        &self,
+        cfg: &MediaSegmentsConfig,
+        meta: &SegmentItemMeta,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ResolvedSegment>> {
+        let endpoint = build_todb_endpoint(cfg.effective_theintrodb_base_url(), meta);
+        let mut req = self
+            .http_client()
+            .get(&endpoint)
+            .header("Accept", "application/json")
+            .header("User-Agent", "Hexgate-MediaSegments/1.0");
+        let api_key = cfg.todb_api_key.trim();
+        if !api_key.is_empty() {
+            req = req
+                .header("Authorization", format!("Bearer {api_key}"))
+                .header("X-API-Key", api_key);
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self
+                    .record_circuit_failure(SOURCE_TODB, 0, &msg, None, now)
+                    .await;
+                return Err(HexError::Network(msg));
+            }
+        };
+        let status = resp.status().as_u16();
+        if status == 404 || status == 204 {
+            let _ = self.record_circuit_success(SOURCE_TODB, now).await;
+            return Ok(Vec::new());
+        }
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parse_retry_after(s, now));
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = self
+                    .record_circuit_failure(SOURCE_TODB, status as i64, &msg, retry_after, now)
+                    .await;
+                return Err(HexError::Network(msg));
+            }
+        };
+        let body = &bytes[..bytes.len().min(MAX_SEGMENT_RESPONSE_BYTES)];
+        if !(200..300).contains(&status) {
+            let snippet = String::from_utf8_lossy(&body[..body.len().min(160)]).trim().to_owned();
+            let msg = format!("TODB HTTP {status}: {snippet}");
+            let _ = self
+                .record_circuit_failure(SOURCE_TODB, status as i64, &msg, retry_after, now)
+                .await;
+            return Err(HexError::Upstream {
+                code: status as i64,
+                message: msg,
+            });
+        }
+        let _ = self.record_circuit_success(SOURCE_TODB, now).await;
+        let json_val: Value = serde_json::from_slice(body)
+            .map_err(|e| HexError::Parse(format!("todb json parse error: {e}")))?;
+        Ok(parse_external_segments_resolved(
+            &json_val,
+            &meta.item_id,
+            SOURCE_TODB,
+            meta.run_time_ms,
+        ))
+    }
+
+    // -------------------------------------------------------------------------
+    // Persistent Tiered Circuit Breaker (`segment_source_circuit_state`)
+    // -------------------------------------------------------------------------
+
+    pub async fn allow_source(&self, source: &str, now: DateTime<Utc>) -> bool {
+        let src = source.trim().to_ascii_lowercase();
+        if let Some(mem) = self.circuits.get(&src)
+            && mem.open_until.is_some_and(|u| Instant::now() < u)
+        {
+            return false;
+        }
+        if let Ok(Some(st)) = self.store.get_segment_circuit_state(&src).await
+            && let Some(ref open_str) = st.open_until
+            && let Some(open_dt) = parse_compat_timestamp(open_str)
+            && open_dt > now
+        {
+            return false;
+        }
+        true
+    }
+
+    pub async fn record_circuit_success(&self, source: &str, now: DateTime<Utc>) -> Result<()> {
+        let src = source.trim().to_ascii_lowercase();
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.circuits.insert(
+            src.clone(),
+            CircuitState {
+                open_until: None,
+            },
+        );
+        if let Ok(Some(prev)) = self.store.get_segment_circuit_state(&src).await
+            && prev.consecutive_failures == 0
+            && prev.open_until.is_none()
+            && prev.category.is_empty()
+            && prev.last_status_code == 200
+            && let Some(ref last_ok) = prev.last_success_at
+            && let Some(last_dt) = parse_compat_timestamp(last_ok)
+            && (now - last_dt).num_seconds() >= 0
+            && (now - last_dt).num_seconds() < HEALTHY_SUCCESS_PERSIST_WINDOW_SECS
+        {
+            return Ok(());
+        }
+        let now_iso = now.to_rfc3339();
+        self.store
+            .upsert_segment_circuit_state(&SegmentSourceCircuitStateRow {
+                source: src,
+                category: String::new(),
+                consecutive_failures: 0,
+                open_until: None,
+                last_error: String::new(),
+                last_status_code: 200,
+                last_failure_at: None,
+                last_success_at: Some(now_iso.clone()),
+                updated_at: now_iso,
+            })
+            .await
+    }
+
+    pub async fn record_circuit_failure(
+        &self,
+        source: &str,
+        status_code: i64,
+        err_msg: &str,
+        retry_after: Option<Duration>,
+        now: DateTime<Utc>,
+    ) -> Result<SegmentSourceCircuitStateRow> {
+        let src = source.trim().to_ascii_lowercase();
+        let prev = self.store.get_segment_circuit_state(&src).await?;
+        let failures = prev.as_ref().map_or(1, |p| p.consecutive_failures + 1);
+        let last_success_at = prev.as_ref().and_then(|p| p.last_success_at.clone());
+
+        let mut category = classify_circuit_category(status_code).to_owned();
+        let mut open_until_dt: Option<DateTime<Utc>> = match category.as_str() {
+            CIRCUIT_CATEGORY_AUTH => Some(now + ChronoDuration::seconds(AUTH_OPEN_WINDOW_SECS)),
+            CIRCUIT_CATEGORY_RATE_LIMIT => {
+                let win = retry_after
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(RATE_LIMIT_DEFAULT_WINDOW_SECS)
+                    .clamp(RATE_LIMIT_DEFAULT_WINDOW_SECS, RATE_LIMIT_MAX_WINDOW_SECS);
+                Some(now + ChronoDuration::seconds(win))
+            }
+            _ => {
+                if failures >= TRANSIENT_FAILURE_THRESHOLD {
+                    Some(now + ChronoDuration::seconds(transient_backoff_secs(failures)))
+                } else {
+                    None
+                }
+            }
+        };
+
+        // Never shorten an existing longer open window (e.g. a concurrent transient error
+        // must never downgrade an active 30m `auth` or 10m `rate_limit` circuit).
+        if let Some(ref p) = prev
+            && let Some(ref prev_open) = p.open_until
+            && let Some(prev_dt) = parse_compat_timestamp(prev_open)
+            && prev_dt > now
+            && open_until_dt.is_none_or(|cand| prev_dt > cand)
+        {
+            open_until_dt = Some(prev_dt);
+            if !p.category.is_empty() && category == CIRCUIT_CATEGORY_TRANSIENT {
+                category = p.category.clone();
+            }
+        }
+
+        let now_iso = now.to_rfc3339();
+        let row = SegmentSourceCircuitStateRow {
+            source: src.clone(),
+            category,
+            consecutive_failures: failures,
+            open_until: open_until_dt.map(|d| d.to_rfc3339()),
+            last_error: err_msg.trim().chars().take(500).collect(),
+            last_status_code: status_code,
+            last_failure_at: Some(now_iso.clone()),
+            last_success_at,
+            updated_at: now_iso,
+        };
+        self.store.upsert_segment_circuit_state(&row).await?;
+
+        let mem_open = open_until_dt.and_then(|dt| {
+            let secs = (dt - now).num_seconds();
+            if secs > 0 {
+                Some(Instant::now() + Duration::from_secs(secs as u64))
+            } else {
+                None
+            }
+        });
+        self.circuits.insert(
+            src,
+            CircuitState {
+                open_until: mem_open,
+            },
+        );
+        Ok(row)
+    }
+
+    pub async fn list_circuit_states(&self) -> Result<Vec<SegmentSourceCircuitStateRow>> {
+        self.store.list_segment_circuit_states().await
+    }
+
+    pub async fn reset_circuit_persistent(&self, source: &str) -> Result<()> {
+        let src = source.trim().to_ascii_lowercase();
+        self.circuits.remove(&src);
+        self.store.reset_segment_circuit_state(&src).await
+    }
+
+    // -------------------------------------------------------------------------
+    // CRUD & Season Marks (Preserved Backward-Compat Public API)
+    // -------------------------------------------------------------------------
+
+    /// Save a manual segment. Strictly rejects `end_ms <= start_ms` (including `-1`!).
     pub async fn save_manual_segment(&self, row: &MediaSegmentRow) -> Result<()> {
         let mut normalized = row.clone();
         if !normalized.segment_type.trim().is_empty() {
-            normalized.segment_type = normalized.segment_type.trim().to_ascii_lowercase();
+            normalized.segment_type = normalize_segment_type(&normalized.segment_type);
         }
-        let open_ended_trailing = normalized.end_ms == -1
-            && matches!(normalized.segment_type.as_str(), "credits" | "outro");
-        if !open_ended_trailing && normalized.end_ms <= normalized.start_ms {
-            return Err(HexError::InvalidInput("segment end_ms must exceed start_ms".into()));
+        if normalized.start_ms < 0 || normalized.end_ms <= normalized.start_ms {
+            return Err(HexError::InvalidInput(
+                "segment end_ms must exceed start_ms (open-ended -1 is forbidden)".into(),
+            ));
         }
         self.store.upsert_media_segment(&normalized).await
     }
@@ -241,13 +1087,25 @@ impl MediaSegmentsService {
                 .fetch_one(self.store.pool())
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
-        let now = Instant::now();
-        let open_circuits = self
+        let now_inst = Instant::now();
+        let now_utc = Utc::now();
+        let mut open_set: HashSet<String> = self
             .circuits
             .iter()
-            .filter(|e| e.value().open_until.is_some_and(|u| now < u))
+            .filter(|e| e.value().open_until.is_some_and(|u| now_inst < u))
             .map(|e| e.key().clone())
             .collect();
+        if let Ok(db_states) = self.store.list_segment_circuit_states().await {
+            for st in db_states {
+                if let Some(ref open_str) = st.open_until
+                    && parse_compat_timestamp(open_str).is_some_and(|dt| dt > now_utc)
+                {
+                    open_set.insert(st.source);
+                }
+            }
+        }
+        let mut open_circuits: Vec<String> = open_set.into_iter().collect();
+        open_circuits.sort();
         Ok(SegmentStatusSummary {
             total_segments,
             total_season_marks,
@@ -256,7 +1114,14 @@ impl MediaSegmentsService {
     }
 
     pub fn reset_circuit(&self, source: &str) {
-        self.circuits.remove(source);
+        let src = source.trim().to_ascii_lowercase();
+        self.circuits.remove(&src);
+        let store = self.store.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = store.reset_segment_circuit_state(&src).await;
+            });
+        }
     }
 
     pub async fn clear_item_segments(&self, item_id: &str) -> Result<u64> {
@@ -324,202 +1189,595 @@ impl MediaSegmentsService {
 
     async fn find_season_intro_mark(
         &self,
-        series_key: &str,
+        series_keys: &[String],
         tmdb_id: i64,
         season_number: i64,
         episode_number: i64,
     ) -> Result<Option<(i64, i64)>> {
-        sqlx::query_as(
-            r#"SELECT intro_start_ms, intro_end_ms
-               FROM media_season_intro_marks
-               WHERE ((? <> '' AND series_key = ?) OR (? > 0 AND tmdb_id = ?))
-                 AND season_number = ? AND from_episode <= ? AND intro_end_ms > intro_start_ms
-               ORDER BY from_episode DESC LIMIT 1"#,
-        )
-        .bind(series_key)
-        .bind(series_key)
-        .bind(tmdb_id)
-        .bind(tmdb_id)
-        .bind(season_number)
-        .bind(episode_number)
-        .fetch_optional(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))
+        let mark = self
+            .store
+            .match_season_intro_mark(series_keys, tmdb_id, season_number, episode_number)
+            .await?;
+        Ok(mark.map(|m| (m.intro_start_ms, m.intro_end_ms)))
+    }
+}
+
+/// Background worker consuming Stage 1B `segment_backfill_queue`.
+#[derive(Clone)]
+pub struct MediaSegmentBackfillWorker {
+    service: MediaSegmentsService,
+}
+
+impl MediaSegmentBackfillWorker {
+    pub fn new(service: MediaSegmentsService) -> Self {
+        Self { service }
     }
 
-    async fn fetch_introdb(
+    pub async fn enqueue(
         &self,
-        imdb_id: &str,
-        season: i64,
-        episode: i64,
-    ) -> Result<Vec<(String, i64, i64, f64)>> {
-        let url = format!(
-            "https://api.introdb.app/segments?imdb_id={}&season={}&episode={}",
-            urlencoding::encode(imdb_id),
-            season,
-            episode
-        );
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
-        if resp.status().as_u16() == 404 {
-            return Ok(Vec::new());
-        }
-        if !resp.status().is_success() {
-            return Err(HexError::Upstream {
-                code: resp.status().as_u16() as i64,
-                message: "introdb error".into(),
-            });
-        }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
-        Ok(parse_introdb_segments(&body))
-    }
-
-    async fn fetch_theintrodb(
-        &self,
-        tmdb_id: i64,
-        imdb_id: &str,
-        season: i64,
-        episode: i64,
-    ) -> Result<Vec<(String, i64, i64, f64)>> {
-        let id_param = if tmdb_id > 0 {
-            format!("tmdbId={tmdb_id}")
-        } else {
-            format!("imdbId={}", urlencoding::encode(imdb_id.trim()))
+        meta: &SegmentItemMeta,
+        reason: &str,
+        priority: i64,
+        force_reset: bool,
+    ) -> Result<()> {
+        let now_iso = Utc::now().to_rfc3339();
+        let row = SegmentBackfillQueueRow {
+            item_id: meta.item_id.clone(),
+            series_id: meta.series_id.clone(),
+            series_key: meta.canonical_series_key(),
+            series_name: meta.series_name.clone(),
+            episode_name: meta.episode_name.clone(),
+            imdb_id: normalize_imdb_id(&meta.imdb_id),
+            tmdb_id: meta.tmdb_id,
+            season_number: meta.season_number,
+            episode_number: meta.episode_number,
+            reason: reason.to_owned(),
+            priority,
+            status: "pending".into(),
+            attempts: 0,
+            next_retry_at: now_iso.clone(),
+            last_error: String::new(),
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
         };
-        let url = format!(
-            "https://api.theintrodb.org/v4/media?{id_param}&season={season}&episode={episode}"
-        );
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        self.service
+            .store()
+            .enqueue_segment_backfill(&row, force_reset)
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
-        if resp.status().as_u16() == 404 {
-            return Ok(Vec::new());
-        }
-        if !resp.status().is_success() {
-            return Err(HexError::Upstream {
-                code: resp.status().as_u16() as i64,
-                message: "theintrodb v4 error".into(),
-            });
-        }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
-        Ok(parse_theintrodb_v4_segments(&body))
     }
 
-    fn is_circuit_open(&self, source: &str) -> bool {
-        if let Some(state) = self.circuits.get(source)
-            && let Some(until) = state.open_until {
-                return Instant::now() < until;
+    pub async fn recover_stale(&self, older_than_secs: i64) -> Result<u64> {
+        self.service
+            .store()
+            .recover_stale_segment_backfill(older_than_secs)
+            .await
+    }
+
+    /// Claim and process a single job from `segment_backfill_queue`.
+    pub async fn process_one(&self) -> Result<Option<BackfillRunOutcome>> {
+        let Some(job) = self.service.store().claim_next_segment_backfill().await? else {
+            return Ok(None);
+        };
+        let parsed_tvdb = job
+            .series_key
+            .trim()
+            .strip_prefix("tvdb:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let mut meta = SegmentItemMeta {
+            item_id: job.item_id.clone(),
+            item_type: "Episode".into(),
+            series_id: job.series_id.clone(),
+            series_key: job.series_key.clone(),
+            series_name: job.series_name.clone(),
+            episode_name: job.episode_name.clone(),
+            imdb_id: job.imdb_id.clone(),
+            tmdb_id: job.tmdb_id,
+            tvdb_id: parsed_tvdb,
+            season_number: job.season_number,
+            episode_number: job.episode_number,
+            run_time_ms: 0,
+        };
+
+        // Enrich missing external IDs or runtime from Emby when configured.
+        if (!meta.can_fetch_external() || meta.run_time_ms <= 0 || meta.tvdb_id <= 0)
+            && let Some(emby) = self.service.emby_client()
+            && let Ok(Some(detail)) = emby.item_detail_metadata(&meta.item_id).await
+        {
+            if meta.imdb_id.is_empty() {
+                meta.imdb_id = detail.imdb_id;
             }
-        false
+            if meta.tmdb_id <= 0 {
+                meta.tmdb_id = detail.tmdb_id;
+            }
+            if meta.tvdb_id <= 0 {
+                meta.tvdb_id = detail.tvdb_id;
+            }
+            if meta.season_number <= 0 {
+                meta.season_number = detail.season_number;
+            }
+            if meta.episode_number <= 0 {
+                meta.episode_number = detail.episode_number;
+            }
+            if meta.run_time_ms <= 0 {
+                meta.run_time_ms = detail.run_time_ms;
+            }
+            if meta.series_id.is_empty() {
+                meta.series_id = detail.series_id;
+            }
+            if meta.series_name.is_empty() {
+                meta.series_name = detail.series_name;
+            }
+            if meta.episode_name.is_empty() {
+                meta.episode_name = detail.name;
+            }
+        }
+
+        if !meta.can_fetch_external() {
+            self.service
+                .store()
+                .complete_segment_backfill(&job.item_id, "done", "insufficient external ids", None)
+                .await?;
+            return Ok(Some(BackfillRunOutcome {
+                item_id: job.item_id,
+                status: "done".into(),
+                saved_segments: 0,
+                wrote_missing: false,
+                error: "insufficient external ids".into(),
+            }));
+        }
+
+        let res = self.service.fetch_episode_segments(&meta).await;
+        let (saved, wrote_missing) = self.service.persist_fetch_result(&meta, &res).await?;
+
+        if saved || wrote_missing {
+            self.service
+                .store()
+                .complete_segment_backfill(&job.item_id, "done", "", None)
+                .await?;
+            return Ok(Some(BackfillRunOutcome {
+                item_id: job.item_id,
+                status: "done".into(),
+                saved_segments: res.segments.len(),
+                wrote_missing,
+                error: String::new(),
+            }));
+        }
+
+        // Transient error or all sources skipped due to open circuits -> quadratic backoff retry.
+        let err_msg = res
+            .transient_error
+            .unwrap_or_else(|| "all segment sources skipped (circuit open)".into());
+        let backoff_secs = (120i64 * job.attempts.max(1) * job.attempts.max(1)).min(6 * 3600);
+        let next_retry = (Utc::now() + ChronoDuration::seconds(backoff_secs)).to_rfc3339();
+        let next_status = if job.attempts >= BACKFILL_MAX_ATTEMPTS {
+            "failed"
+        } else {
+            "pending"
+        };
+        self.service
+            .store()
+            .complete_segment_backfill(&job.item_id, next_status, &err_msg, Some(&next_retry))
+            .await?;
+
+        Ok(Some(BackfillRunOutcome {
+            item_id: job.item_id,
+            status: next_status.into(),
+            saved_segments: 0,
+            wrote_missing: false,
+            error: err_msg,
+        }))
     }
 
-    fn record_success(&self, source: &str) {
-        self.circuits.insert(
-            source.to_owned(),
-            CircuitState {
-                consecutive_failures: 0,
-                open_until: None,
-            },
-        );
+    pub async fn drain_once(&self, max_jobs: usize) -> Result<Vec<BackfillRunOutcome>> {
+        let mut outcomes = Vec::new();
+        for _ in 0..max_jobs.max(1) {
+            match self.process_one().await? {
+                Some(o) => outcomes.push(o),
+                None => break,
+            }
+        }
+        Ok(outcomes)
     }
+}
 
-    fn record_failure(&self, source: &str) {
-        let mut entry = self.circuits.entry(source.to_owned()).or_insert(CircuitState {
-            consecutive_failures: 0,
-            open_until: None,
+// =============================================================================
+// Chapter Injection & Validation Helpers (Go Parity)
+// =============================================================================
+
+/// Inject `IntroStart` / `IntroEnd` / `CreditsStart` into a single Emby `BaseItemDto` JSON object's
+/// `Chapters` array. Manual segments overwrite existing markers; automatic sources only fill missing
+/// markers. Strips any `null` elements, stably sorts by `StartPositionTicks`, and re-indexes `ChapterIndex`.
+pub fn inject_emby_chapters(item_json: &mut Value, segments: &[ResolvedSegment]) -> bool {
+    let Some(obj) = item_json.as_object_mut() else {
+        return false;
+    };
+    if !has_injectable_segments(segments) {
+        return false;
+    }
+    let mut chapters: Vec<Map<String, Value>> = match obj.get("Chapters") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_object().cloned())
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let has_marker = |list: &[Map<String, Value>], marker: &str| -> bool {
+        list.iter().any(|ch| {
+            ch.get("MarkerType")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case(marker))
+        })
+    };
+    let remove_marker = |list: &mut Vec<Map<String, Value>>, marker: &str| {
+        list.retain(|ch| {
+            !ch.get("MarkerType")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case(marker))
         });
-        entry.consecutive_failures += 1;
-        if entry.consecutive_failures >= 3 {
-            entry.open_until = Some(Instant::now() + Duration::from_secs(300));
+    };
+
+    let mut changed = false;
+    for seg in segments {
+        if seg.status != STATUS_OK || seg.end_ms <= seg.start_ms {
+            continue;
+        }
+        let is_manual = seg.source == SOURCE_MANUAL || seg.source == "manual_season";
+        match seg.segment_type.as_str() {
+            TYPE_INTRO => {
+                if is_manual {
+                    remove_marker(&mut chapters, "IntroStart");
+                    remove_marker(&mut chapters, "IntroEnd");
+                }
+                if !has_marker(&chapters, "IntroStart") {
+                    let mut m = Map::new();
+                    m.insert(
+                        "StartPositionTicks".into(),
+                        json!(seg.start_ms * TICKS_PER_MILLISECOND),
+                    );
+                    m.insert("Name".into(), json!("Intro"));
+                    m.insert("MarkerType".into(), json!("IntroStart"));
+                    chapters.push(m);
+                    changed = true;
+                }
+                if !has_marker(&chapters, "IntroEnd") {
+                    let mut m = Map::new();
+                    m.insert(
+                        "StartPositionTicks".into(),
+                        json!(seg.end_ms * TICKS_PER_MILLISECOND),
+                    );
+                    m.insert("Name".into(), json!("Intro End"));
+                    m.insert("MarkerType".into(), json!("IntroEnd"));
+                    chapters.push(m);
+                    changed = true;
+                }
+            }
+            TYPE_CREDITS => {
+                if is_manual {
+                    remove_marker(&mut chapters, "CreditsStart");
+                }
+                if !has_marker(&chapters, "CreditsStart") {
+                    let mut m = Map::new();
+                    m.insert(
+                        "StartPositionTicks".into(),
+                        json!(seg.start_ms * TICKS_PER_MILLISECOND),
+                    );
+                    m.insert("Name".into(), json!("Credits"));
+                    m.insert("MarkerType".into(), json!("CreditsStart"));
+                    chapters.push(m);
+                    changed = true;
+                }
+            }
+            _ => {}
         }
     }
+
+    if !changed {
+        return false;
+    }
+
+    chapters.sort_by_key(|ch| {
+        ch.get("StartPositionTicks")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            .unwrap_or(0)
+    });
+    for (idx, ch) in chapters.iter_mut().enumerate() {
+        ch.insert("ChapterIndex".into(), json!(idx));
+    }
+
+    obj.insert(
+        "Chapters".into(),
+        Value::Array(chapters.into_iter().map(Value::Object).collect()),
+    );
+    true
 }
 
-fn normalize_segment_type(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "intro" | "opening" | "op" => "intro".into(),
-        "recap" => "recap".into(),
-        "credits" | "outro" | "ending" | "ed" => "credits".into(),
-        "preview" => "preview".into(),
-        other => other.to_owned(),
+/// Inject `Chapters` into an Emby `{"Items": [...]}` response (e.g. `/Items`, `/NextUp`, `/Resume`).
+pub fn inject_emby_items_list_chapters<F>(list_json: &mut Value, mut resolve_fn: F) -> bool
+where
+    F: FnMut(&Value) -> Vec<ResolvedSegment>,
+{
+    let Some(items) = list_json.get_mut("Items").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut any_changed = false;
+    for item in items.iter_mut() {
+        let segs = resolve_fn(item);
+        if inject_emby_chapters(item, &segs) {
+            any_changed = true;
+        }
+    }
+    any_changed
+}
+
+fn has_injectable_segments(segments: &[ResolvedSegment]) -> bool {
+    segments.iter().any(|s| {
+        s.status == STATUS_OK
+            && s.end_ms > s.start_ms
+            && matches!(s.segment_type.as_str(), TYPE_INTRO | TYPE_CREDITS)
+    })
+}
+
+/// Validate segment boundaries matching Go `ValidateSegment`.
+/// Rejects invalid types, negative start, `end_ms <= start_ms` (including `-1`),
+/// duration < 2s or > 30m, and intro duration > 12m or start > 20m.
+pub fn validate_segment(seg_type: &str, start_ms: i64, end_ms: i64) -> std::result::Result<(), String> {
+    let norm = normalize_segment_type(seg_type);
+    if norm.is_empty() {
+        return Err("unsupported segment type".into());
+    }
+    if start_ms < 0 {
+        return Err("negative start_ms".into());
+    }
+    if end_ms <= start_ms {
+        return Err("end_ms <= start_ms".into());
+    }
+    let duration_ms = end_ms - start_ms;
+    if duration_ms < 2_000 {
+        return Err("segment shorter than 2s".into());
+    }
+    if duration_ms > 30 * 60 * 1_000 {
+        return Err("segment longer than 30m".into());
+    }
+    if norm == TYPE_INTRO {
+        if duration_ms > 12 * 60 * 1_000 {
+            return Err("intro duration exceeds 12m".into());
+        }
+        if start_ms > 20 * 60 * 1_000 {
+            return Err("intro starts after 20m".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn normalize_imdb_id(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.starts_with("tt") && s.len() > 2 {
+        s
+    } else {
+        String::new()
     }
 }
 
-fn extract_segment_range(
-    obj: &serde_json::Value,
+pub fn normalize_segment_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "intro" | "opening" | "op" | "introstart" => TYPE_INTRO.to_owned(),
+        "recap" | "previously" => TYPE_RECAP.to_owned(),
+        "credits" | "outro" | "ending" | "ed" | "creditsstart" => TYPE_CREDITS.to_owned(),
+        "preview" | "next_episode_preview" => TYPE_PREVIEW.to_owned(),
+        _ => String::new(),
+    }
+}
+
+pub fn to_emby_segment_type(seg_type: &str) -> &'static str {
+    match normalize_segment_type(seg_type).as_str() {
+        TYPE_INTRO => "Intro",
+        TYPE_RECAP => "Recap",
+        TYPE_CREDITS => "Outro",
+        TYPE_PREVIEW => "Preview",
+        _ => "Intro",
+    }
+}
+
+fn classify_circuit_category(status_code: i64) -> &'static str {
+    match status_code {
+        401 | 403 => CIRCUIT_CATEGORY_AUTH,
+        429 => CIRCUIT_CATEGORY_RATE_LIMIT,
+        _ => CIRCUIT_CATEGORY_TRANSIENT,
+    }
+}
+
+fn transient_backoff_secs(failures: i64) -> i64 {
+    match failures {
+        f if f <= 3 => 2 * 60,
+        4 => 5 * 60,
+        5 => 15 * 60,
+        _ => 30 * 60,
+    }
+}
+
+fn parse_retry_after(raw: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<u64>()
+        && secs > 0
+    {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
+        let diff = (dt.with_timezone(&Utc) - now).num_seconds();
+        if diff > 0 {
+            return Some(Duration::from_secs(diff as u64));
+        }
+    }
+    None
+}
+
+fn build_todb_endpoint(base: &str, meta: &SegmentItemMeta) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let lower = base.to_ascii_lowercase();
+    let path = if lower.ends_with("/v4") || lower.ends_with("/v3") || lower.ends_with("/v2") {
+        "/media"
+    } else {
+        "/v4/media"
+    };
+    let id_param = if meta.tvdb_id > 0 {
+        format!("tvdbId={}", meta.tvdb_id)
+    } else if meta.tmdb_id > 0 {
+        format!("tmdbId={}", meta.tmdb_id)
+    } else {
+        format!("imdbId={}", urlencoding::encode(&normalize_imdb_id(&meta.imdb_id)))
+    };
+    format!(
+        "{base}{path}?{id_param}&season={}&episode={}",
+        meta.season_number, meta.episode_number
+    )
+}
+
+fn build_segment_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(10));
+    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(proxy) = reqwest::Proxy::all(p)
+    {
+        b = b.proxy(proxy);
+    }
+    b.build().unwrap_or_default()
+}
+
+fn extract_segment_range_normalized(
+    obj: &Value,
     seg_type: &str,
     allow_null_start: bool,
     allow_null_end_for_credits: bool,
+    run_time_ms: i64,
 ) -> Option<(i64, i64, f64)> {
-    let start_ms = if let Some(v) = obj.get("start_ms") {
-        if v.is_null() && allow_null_start {
-            0
-        } else {
-            v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))?
-        }
-    } else if let Some(v) = obj.get("start_sec") {
-        if v.is_null() && allow_null_start {
-            0
-        } else {
-            (v.as_f64()? * 1000.0).round() as i64
-        }
-    } else if allow_null_start {
-        0
-    } else {
-        return None;
-    };
-
-    let end_ms = if let Some(v) = obj.get("end_ms") {
-        if v.is_null() && allow_null_end_for_credits && seg_type == "credits" {
-            -1
-        } else {
-            v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))?
-        }
-    } else {
-        let v = obj.get("end_sec")?;
-        if v.is_null() && allow_null_end_for_credits && seg_type == "credits" {
-            -1
-        } else {
-            (v.as_f64()? * 1000.0).round() as i64
-        }
-    };
-
-    let valid = (end_ms == -1 && allow_null_end_for_credits && seg_type == "credits")
-        || (start_ms >= 0 && end_ms > start_ms);
-    if !valid {
+    let norm = normalize_segment_type(seg_type);
+    if norm.is_empty() {
         return None;
     }
+
+    let parse_num = |v: &Value| -> Option<f64> {
+        if let Some(f) = v.as_f64() {
+            Some(f)
+        } else if let Some(i) = v.as_i64() {
+            Some(i as f64)
+        } else if let Some(s) = v.as_str() {
+            s.trim().parse::<f64>().ok()
+        } else {
+            None
+        }
+    };
+
+    let resolve_pair = |start_key: &str, end_key: &str, scale: f64| -> Option<(i64, i64)> {
+        let s_present = obj.get(start_key).is_some();
+        let e_present = obj.get(end_key).is_some();
+        if !s_present && !e_present {
+            return None;
+        }
+        let s_val = obj.get(start_key).and_then(parse_num);
+        let e_val = obj.get(end_key).and_then(parse_num);
+        match (s_val, e_val) {
+            (Some(s), Some(e)) => {
+                let s_ms = (s * scale).round() as i64;
+                let e_ms = (e * scale).round() as i64;
+                (s_ms >= 0 && e_ms > s_ms).then_some((s_ms, e_ms))
+            }
+            (None, Some(e)) if s_present && allow_null_start => {
+                let e_ms = (e * scale).round() as i64;
+                (e_ms > 0).then_some((0, e_ms))
+            }
+            (Some(s), None) if e_present && allow_null_end_for_credits && norm == TYPE_CREDITS => {
+                let s_ms = (s * scale).round() as i64;
+                if s_ms < 0 {
+                    return None;
+                }
+                // P0-09: Normalize open-ended credits to run_time_ms or start + 60s — NEVER -1!
+                let e_ms = if run_time_ms > s_ms {
+                    run_time_ms
+                } else {
+                    s_ms + SYNTHETIC_CREDITS_DURATION_MS
+                };
+                Some((s_ms, e_ms))
+            }
+            _ => None,
+        }
+    };
+
+    let (start_ms, end_ms) = resolve_pair("start_ms", "end_ms", 1.0)
+        .or_else(|| {
+            let st = obj.get("StartTicks").and_then(parse_num)?;
+            let et = obj.get("EndTicks").and_then(parse_num)?;
+            let s = (st as i64) / TICKS_PER_MILLISECOND;
+            let e = (et as i64) / TICKS_PER_MILLISECOND;
+            (s >= 0 && e > s).then_some((s, e))
+        })
+        .or_else(|| resolve_pair("start_sec", "end_sec", 1000.0))
+        .or_else(|| resolve_pair("start_seconds", "end_seconds", 1000.0))
+        .or_else(|| resolve_pair("start", "end", 1000.0))?;
+
     let confidence = obj
         .get("confidence")
-        .and_then(|v| v.as_f64())
+        .and_then(parse_num)
         .unwrap_or(0.9);
     Some((start_ms, end_ms, confidence))
 }
 
-/// Parse IntroDB `/segments` (or legacy `/intro`) JSON into `(segment_type, start_ms, end_ms, confidence)`.
-pub fn parse_introdb_segments(body: &serde_json::Value) -> Vec<(String, i64, i64, f64)> {
+fn parse_external_segments_resolved(
+    body: &Value,
+    item_id: &str,
+    source: &str,
+    run_time_ms: i64,
+) -> Vec<ResolvedSegment> {
+    let raw = parse_segments_internal(body, true, true, run_time_ms);
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for (seg_type, start_ms, end_ms, confidence) in raw {
+        if !seen.insert(seg_type.clone()) {
+            continue;
+        }
+        let (status, anomaly_reason) = match validate_segment(&seg_type, start_ms, end_ms) {
+            Ok(()) => (STATUS_OK.to_owned(), String::new()),
+            Err(reason) => (STATUS_ANOMALY.to_owned(), reason),
+        };
+        out.push(ResolvedSegment {
+            item_id: item_id.to_owned(),
+            segment_type: seg_type,
+            start_ms,
+            end_ms,
+            source: source.to_owned(),
+            confidence,
+            status,
+            anomaly_reason,
+        });
+    }
+    out
+}
+
+fn parse_segments_internal(
+    body: &Value,
+    allow_null_start: bool,
+    allow_null_end_for_credits: bool,
+    run_time_ms: i64,
+) -> Vec<(String, i64, i64, f64)> {
     let mut out = Vec::new();
-    let mut push_one = |seg_type: &str, obj: &serde_json::Value| {
+    let mut push_one = |seg_type: &str, obj: &Value| {
         let norm = normalize_segment_type(seg_type);
-        if let Some((s, e, c)) = extract_segment_range(obj, &norm, false, false) {
+        if !norm.is_empty()
+            && let Some((s, e, c)) = extract_segment_range_normalized(
+                obj,
+                &norm,
+                allow_null_start,
+                allow_null_end_for_credits,
+                run_time_ms,
+            )
+        {
             out.push((norm, s, e, c));
         }
     };
 
-    // 1. Named top-level segment fields (`intro`, `recap`, `credits`, `outro`, `preview`)
     for key in ["intro", "recap", "credits", "outro", "preview"] {
         if let Some(val) = body.get(key) {
             if let Some(arr) = val.as_array() {
@@ -532,64 +1790,58 @@ pub fn parse_introdb_segments(body: &serde_json::Value) -> Vec<(String, i64, i64
         }
     }
 
-    // 2. Explicit array of segments (`segments` / `items`)
-    for key in ["segments", "items"] {
-        if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
+    for key in ["segments", "items", "Items"] {
+        if let Some(arr) = body.get(key).and_then(Value::as_array) {
             for item in arr {
                 let kind = item
                     .get("type")
+                    .or_else(|| item.get("Type"))
                     .or_else(|| item.get("segment_type"))
                     .or_else(|| item.get("kind"))
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .unwrap_or("intro");
                 push_one(kind, item);
             }
         }
     }
 
-    // 3. Legacy flat `/intro` object (`{start_sec, end_sec}`)
-    if out.is_empty()
-        && let Some((s, e, c)) = extract_segment_range(body, "intro", false, false)
-    {
-        out.push(("intro".into(), s, e, c));
+    if out.is_empty() {
+        let top_kind = body
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !normalize_segment_type(s).is_empty())
+            .unwrap_or("intro");
+        if let Some((s, e, c)) = extract_segment_range_normalized(
+            body,
+            top_kind,
+            allow_null_start,
+            allow_null_end_for_credits,
+            run_time_ms,
+        ) {
+            out.push((normalize_segment_type(top_kind), s, e, c));
+        }
     }
 
     out
 }
 
-/// Parse TheIntroDB v4 `/v4/media` JSON into `(segment_type, start_ms, end_ms, confidence)`.
-/// Maps `start_ms: null` -> `0` and preserves open-ended trailing `credits`/`outro` (`end_ms: null` -> `-1`).
-pub fn parse_theintrodb_v4_segments(body: &serde_json::Value) -> Vec<(String, i64, i64, f64)> {
-    let mut out = Vec::new();
-    let mut push_one = |seg_type: &str, obj: &serde_json::Value| {
-        let norm = normalize_segment_type(seg_type);
-        if let Some((s, e, c)) = extract_segment_range(obj, &norm, true, true) {
-            out.push((norm, s, e, c));
-        }
-    };
+/// Parse IntroDB `/segments` (or legacy `/intro`) JSON into `(segment_type, start_ms, end_ms, confidence)`.
+pub fn parse_introdb_segments(body: &Value) -> Vec<(String, i64, i64, f64)> {
+    parse_segments_internal(body, false, false, 0)
+}
 
-    for key in ["intro", "recap", "credits", "outro", "preview"] {
-        if let Some(val) = body.get(key) {
-            if let Some(arr) = val.as_array() {
-                for item in arr {
-                    push_one(key, item);
-                }
-            } else if val.is_object() {
-                push_one(key, val);
-            }
-        }
-    }
-    if let Some(arr) = body.get("segments").and_then(|v| v.as_array()) {
-        for item in arr {
-            let kind = item
-                .get("type")
-                .or_else(|| item.get("segment_type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("intro");
-            push_one(kind, item);
-        }
-    }
-    out
+/// Parse TheIntroDB v4 `/v4/media` JSON into `(segment_type, start_ms, end_ms, confidence)`.
+/// Maps `start_ms: null -> 0` and normalizes open-ended `credits`/`outro` (`end_ms: null`)
+/// to `run_time_ms` (if provided and `> start_ms`) or `start_ms + 60_000` (NEVER `-1`).
+pub fn parse_theintrodb_v4_segments(body: &Value) -> Vec<(String, i64, i64, f64)> {
+    parse_theintrodb_v4_segments_with_runtime(body, 0)
+}
+
+pub fn parse_theintrodb_v4_segments_with_runtime(
+    body: &Value,
+    run_time_ms: i64,
+) -> Vec<(String, i64, i64, f64)> {
+    parse_segments_internal(body, true, true, run_time_ms)
 }
 
 #[cfg(test)]
@@ -614,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_theintrodb_v4_with_null_start_and_open_ended_credits() {
+    fn parses_theintrodb_v4_normalizing_open_ended_credits_never_negative_one() {
         let body = json!({
             "intro": [{ "start_ms": null, "end_ms": 88000, "confidence": 0.88 }],
             "credits": [{ "start_ms": 2500000, "end_ms": null }]
@@ -624,6 +1876,59 @@ mod tests {
         assert_eq!(segs[0].0, "intro");
         assert_eq!((segs[0].1, segs[0].2), (0, 88000));
         assert_eq!(segs[1].0, "credits");
-        assert_eq!((segs[1].1, segs[1].2), (2500000, -1));
+        assert_eq!((segs[1].1, segs[1].2), (2500000, 2500000 + SYNTHETIC_CREDITS_DURATION_MS));
+
+        let with_rt = parse_theintrodb_v4_segments_with_runtime(&body, 2680000);
+        assert_eq!((with_rt[1].1, with_rt[1].2), (2500000, 2680000));
+    }
+
+    #[test]
+    fn validates_segments_and_injects_chapters_cleanly() {
+        assert!(validate_segment("intro", 5_000, 95_000).is_ok());
+        assert!(validate_segment("credits", 2_500_000, -1).is_err());
+        assert!(validate_segment("intro", 0, 1_000).is_err()); // < 2s
+        assert!(validate_segment("intro", 25 * 60 * 1000, 26 * 60 * 1000).is_err()); // starts > 20m
+
+        let mut item = json!({
+            "Id": "ep-1",
+            "Chapters": [
+                null,
+                { "StartPositionTicks": 500_000_000_i64, "Name": "Scene 1" }
+            ]
+        });
+        let segs = vec![
+            ResolvedSegment {
+                item_id: "ep-1".into(),
+                segment_type: "intro".into(),
+                start_ms: 10_000,
+                end_ms: 90_000,
+                source: "manual".into(),
+                confidence: 1.0,
+                status: "ok".into(),
+                anomaly_reason: String::new(),
+            },
+            ResolvedSegment {
+                item_id: "ep-1".into(),
+                segment_type: "credits".into(),
+                start_ms: 2_400_000,
+                end_ms: 2_460_000,
+                source: "todb".into(),
+                confidence: 0.9,
+                status: "ok".into(),
+                anomaly_reason: String::new(),
+            },
+        ];
+        assert!(inject_emby_chapters(&mut item, &segs));
+        let chapters = item["Chapters"].as_array().unwrap();
+        assert_eq!(chapters.len(), 4); // Scene 1 + IntroStart + IntroEnd + CreditsStart (null stripped)
+        assert_eq!(chapters[0]["MarkerType"], "IntroStart");
+        assert_eq!(chapters[0]["StartPositionTicks"], 100_000_000);
+        assert_eq!(chapters[0]["ChapterIndex"], 0);
+        assert_eq!(chapters[1]["Name"], "Scene 1");
+        assert_eq!(chapters[1]["ChapterIndex"], 1);
+        assert_eq!(chapters[2]["MarkerType"], "IntroEnd");
+        assert_eq!(chapters[2]["StartPositionTicks"], 900_000_000);
+        assert_eq!(chapters[3]["MarkerType"], "CreditsStart");
+        assert_eq!(chapters[3]["StartPositionTicks"], 24_000_000_000_i64);
     }
 }

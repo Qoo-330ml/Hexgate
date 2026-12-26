@@ -1,14 +1,26 @@
+pub mod chat_transfer;
 pub mod coplay;
 pub mod crypto;
 pub mod driver;
+pub mod guest_cleanup;
 pub mod instant_transfer;
 pub mod open_api;
 pub mod oss;
 pub mod pool;
 pub mod sdk;
 
+pub use chat_transfer::{
+    CHAT_BATCH_MAX_FOLDERS, CHAT_BATCH_MAX_NODES, CHAT_PMSG_BASE_URL, CHAT_SEND_LIMIT_CODE,
+    ChatCancelToken, ChatReceiveParts, ChatSendResult, ChatTransferClient, ChatTransferProgress,
+    ChatTransferRequest, ChatTransferResult, is_chat_send_limit_error, normalize_chat_contact_id,
+    split_chat_batch_entries,
+};
 pub use coplay::{CoPlayFileOperator, CoPlayManager, CoPlaySession, CoPlayStats};
 pub use driver::Driver115;
+pub use guest_cleanup::{
+    GuestCleanupAccountReport, GuestCleanupConfig, GuestCleanupOperator, GuestCleanupReport,
+    GuestCleanupService, is_safe_cleanup_dir_path, select_oldest_files_to_delete,
+};
 pub use instant_transfer::{
     GuestAccountSpec, GuestRoutingTable, InstantTransferAdapter, InstantTransferManager,
     InstantTransferOptions, InstantTransferResult, InstantTransferStats, RapidTransferOutcome,
@@ -18,5 +30,21 @@ pub use open_api::{
     Open115Client, OpenDeviceCodeSession, OpenTokenBundle, OpenUserInfo, OpenVideoPlayInfo,
     derive_code_challenge, generate_code_verifier, is_open_token_expired_code,
 };
-pub use pool::{Pool115, PoolConfig, PoolEntryConfig};
-pub use sdk::{Credential, Pan115Client, QRCodeSession, QRCodeStatus};
+pub use oss::{
+    API_UPLOAD_INFO_V2, CALLBACK_203_RETRY_DELAYS, DynamicOssEndpointCache, OssCredentials,
+    OssUploadParams, OssUploadResult, OssUploader, ResolvedOssEndpoint, is_oss_203_error,
+    is_oss_auth_expired_error, is_oss_callback_failed, match_uploaded_cloud_file,
+    normalize_oss_endpoint, parse_oss_callback_body, parse_upload_endpoint_json,
+    recover_oss_203_upload,
+};
+pub use pool::{
+    PlaybackRouteContext, PlaybackRouteDecision, PlaybackRoutePlan, Pool115, PoolCacheStats,
+    PoolConfig, PoolEntryConfig, PoolGuestCleanupTarget, account_binding_fingerprint,
+    cookie_binding_fingerprint, open115_binding_fingerprint,
+};
+pub use sdk::{
+    ApiEndpoints, CookieFailureHook, Credential, OfflineTaskItem, OfflineTaskListResponse,
+    P115Client, Pan115Client, QRCodeSession, QRCodeStatus, RecycleBinItem, ShareSendInfo,
+    ShareSendOptions, ShareSnapItem, ShareSnapPage, clear_global_cookie_failure_hook,
+    is_deterministic_cookie_failure_code, set_global_cookie_failure_hook,
+};

@@ -379,3 +379,40 @@ help:
 	@echo "  make start-server    - 启动管理服务器 (需要先构建)"
 	@echo "  make clean           - 清理构建文件"
 	@echo "  make help            - 显示帮助信息"
+
+# ==============================================================================
+# Hexgate Rust (hexgate-rs) 构建、检查与容器目标
+# 说明：全部本地 cargo 目标均先 source rust/scripts/rust-env.sh，确保
+# CARGO_TARGET_DIR / CARGO_HOME / TMPDIR / XDG_CACHE_HOME 严格落在外接盘 rust/ 内
+# ==============================================================================
+.PHONY: rust-check rust-clippy rust-test rust-build rust-release docker-rust
+
+RUST_PROJECT_ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+RUST_DIR := $(RUST_PROJECT_ROOT)/rust
+RUST_ENV := $(RUST_DIR)/scripts/rust-env.sh
+RUST_DOCKER_IMAGE ?= hexgate-rs:latest
+DOCKER_BUILD_ARGS ?=
+
+rust-check:
+	@echo "=== Rust 工作区类型与借用检查 (cargo check) ==="
+	bash -c 'source "$(RUST_ENV)" && cd "$(RUST_DIR)" && cargo check --workspace --all-targets'
+
+rust-clippy:
+	@echo "=== Rust 工作区 Clippy 静态检查 ==="
+	bash -c 'source "$(RUST_ENV)" && cd "$(RUST_DIR)" && cargo clippy --workspace --all-targets -- -D warnings'
+
+rust-test:
+	@echo "=== Rust 工作区全量测试 (cargo test) ==="
+	bash -c 'source "$(RUST_ENV)" && cd "$(RUST_DIR)" && cargo test --workspace'
+
+rust-build:
+	@echo "=== Rust Debug 单二进制构建 (hexgate-rs) ==="
+	bash -c 'source "$(RUST_ENV)" && cd "$(RUST_DIR)" && cargo build --bin hexgate-rs'
+
+rust-release:
+	@echo "=== Rust Release 单二进制构建 (hexgate-rs) ==="
+	bash -c 'source "$(RUST_ENV)" && cd "$(RUST_DIR)" && cargo build --release --bin hexgate-rs && ls -lh "$(RUST_DIR)/target/release/hexgate-rs"'
+
+docker-rust:
+	@echo "=== 构建 Hexgate Rust 容器镜像 ($(RUST_DOCKER_IMAGE)) ==="
+	docker build $(DOCKER_BUILD_ARGS) -f "$(RUST_PROJECT_ROOT)/Dockerfile.rust" -t "$(RUST_DOCKER_IMAGE)" "$(RUST_PROJECT_ROOT)"

@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -17,7 +18,9 @@ use sha1::Sha1;
 
 use crate::crypto::{digest, ec115::EcdhCipher, m115};
 use crate::oss::{
-    OSS_MULTIPART_THRESHOLD, OssCredentials, OssUploadParams, OssUploader,
+    API_UPLOAD_INFO_V2, CALLBACK_203_RETRY_DELAYS, DynamicOssEndpointCache, OSS_DEFAULT_ENDPOINT,
+    OSS_INTERNAL_DEFAULT_ENDPOINT, OSS_MULTIPART_THRESHOLD, OssCredentials, OssUploadParams,
+    OssUploader, ResolvedOssEndpoint, parse_upload_endpoint_json,
 };
 
 pub const UA_DEFAULT: &str = "Mozilla/5.0";
@@ -55,6 +58,7 @@ pub const API_OFFLINE_ADD_SINGLE: &str = "https://115.com/web/lixian/?ct=lixian&
 pub const API_OFFLINE_ADD_BATCH: &str = "https://115.com/web/lixian/?ct=lixian&ac=add_task_urls";
 pub const API_OFFLINE_LIST: &str = "https://lixian.115.com/lixian/?ct=lixian&ac=task_lists";
 pub const API_OFFLINE_DEL: &str = "https://lixian.115.com/lixian/?ct=lixian&ac=task_del";
+pub const API_OFFLINE_CLEAR: &str = "https://lixian.115.com/lixian/?ct=lixian&ac=task_clear";
 pub const API_UPLOAD_INFO: &str = "https://proapi.115.com/app/uploadinfo";
 pub const API_UPLOAD_ENDPOINT: &str = "https://uplb.115.com/3.0/getuploadinfo.php";
 pub const API_UPLOAD_INIT: &str = "https://uplb.115.com/4.0/initupload.php";
@@ -66,6 +70,115 @@ pub const API_POINTS_SIGN_IN: &str = "https://proapi.115.com/android/2.0/user/po
 pub const API_RECYCLE_LIST: &str = "https://webapi.115.com/rb";
 pub const API_RECYCLE_CLEAN: &str = "https://webapi.115.com/rb/clean";
 pub const API_RECYCLE_REVERT: &str = "https://webapi.115.com/rb/revert";
+
+/// Callback invoked when the SDK detects a deterministic 115 login/cookie failure.
+/// Arguments: `(account_name, reason)`.
+pub type CookieFailureHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+static GLOBAL_COOKIE_FAILURE_HOOK: RwLock<Option<CookieFailureHook>> = RwLock::new(None);
+
+/// Register or clear the process-wide Cookie failure callback hook.
+pub fn set_global_cookie_failure_hook(hook: Option<CookieFailureHook>) {
+    *GLOBAL_COOKIE_FAILURE_HOOK.write() = hook;
+}
+
+/// Remove the process-wide Cookie failure callback hook.
+pub fn clear_global_cookie_failure_hook() {
+    *GLOBAL_COOKIE_FAILURE_HOOK.write() = None;
+}
+
+/// Returns true if `errno` is a deterministic 115 login/session invalidation code
+/// (99, 990001, 40101017, 40101030, 40101032, 40101035, 40101037, 40101038).
+pub fn is_deterministic_cookie_failure_code(errno: i64) -> bool {
+    matches!(
+        errno,
+        99 | 990001 | 40101017 | 40101030 | 40101032 | 40101035 | 40101037 | 40101038
+    )
+}
+
+/// Configurable 115 API endpoint URLs (defaults match official 115 endpoints; overridable for tests).
+#[derive(Debug, Clone)]
+pub struct ApiEndpoints {
+    pub login_check: String,
+    pub user_info: String,
+    pub status_check: String,
+    pub dir_add: String,
+    pub dir_name_2_cid: String,
+    pub file_delete: String,
+    pub file_move: String,
+    pub file_copy: String,
+    pub file_rename: String,
+    pub file_index_info: String,
+    pub file_list: String,
+    pub file_stat: String,
+    pub file_info: String,
+    pub file_search: String,
+    pub behavior_detail: String,
+    pub downfolders: String,
+    pub share_send: String,
+    pub share_receive: String,
+    pub share_snap: String,
+    pub download_get_url: String,
+    pub download_android_url: String,
+    pub offline_space: String,
+    pub offline_add_single: String,
+    pub offline_add_batch: String,
+    pub offline_list: String,
+    pub offline_del: String,
+    pub offline_clear: String,
+    pub upload_info: String,
+    pub upload_info_v2: String,
+    pub upload_endpoint: String,
+    pub upload_init: String,
+    pub upload_oss_token: String,
+    pub points_sign_in: String,
+    pub recycle_list: String,
+    pub recycle_clean: String,
+    pub recycle_revert: String,
+}
+
+impl Default for ApiEndpoints {
+    fn default() -> Self {
+        Self {
+            login_check: API_LOGIN_CHECK.to_owned(),
+            user_info: API_USER_INFO.to_owned(),
+            status_check: API_STATUS_CHECK.to_owned(),
+            dir_add: API_DIR_ADD.to_owned(),
+            dir_name_2_cid: API_DIR_NAME_2_CID.to_owned(),
+            file_delete: API_FILE_DELETE.to_owned(),
+            file_move: API_FILE_MOVE.to_owned(),
+            file_copy: API_FILE_COPY.to_owned(),
+            file_rename: API_FILE_RENAME.to_owned(),
+            file_index_info: API_FILE_INDEX_INFO.to_owned(),
+            file_list: API_FILE_LIST.to_owned(),
+            file_stat: API_FILE_STAT.to_owned(),
+            file_info: API_FILE_INFO.to_owned(),
+            file_search: API_FILE_SEARCH.to_owned(),
+            behavior_detail: API_BEHAVIOR_DETAIL.to_owned(),
+            downfolders: API_DOWNFOLDERS.to_owned(),
+            share_send: API_SHARE_SEND.to_owned(),
+            share_receive: API_SHARE_RECEIVE.to_owned(),
+            share_snap: API_SHARE_SNAP.to_owned(),
+            download_get_url: API_DOWNLOAD_GET_URL.to_owned(),
+            download_android_url: API_DOWNLOAD_ANDROID_URL.to_owned(),
+            offline_space: API_OFFLINE_SPACE.to_owned(),
+            offline_add_single: API_OFFLINE_ADD_SINGLE.to_owned(),
+            offline_add_batch: API_OFFLINE_ADD_BATCH.to_owned(),
+            offline_list: API_OFFLINE_LIST.to_owned(),
+            offline_del: API_OFFLINE_DEL.to_owned(),
+            offline_clear: API_OFFLINE_CLEAR.to_owned(),
+            upload_info: API_UPLOAD_INFO.to_owned(),
+            upload_info_v2: API_UPLOAD_INFO_V2.to_owned(),
+            upload_endpoint: API_UPLOAD_ENDPOINT.to_owned(),
+            upload_init: API_UPLOAD_INIT.to_owned(),
+            upload_oss_token: API_UPLOAD_OSS_TOKEN.to_owned(),
+            points_sign_in: API_POINTS_SIGN_IN.to_owned(),
+            recycle_list: API_RECYCLE_LIST.to_owned(),
+            recycle_clean: API_RECYCLE_CLEAN.to_owned(),
+            recycle_revert: API_RECYCLE_REVERT.to_owned(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Credential {
@@ -176,6 +289,17 @@ pub struct DirStat {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareSendOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive_code: Option<String>,
+    /// Share validity duration in days (e.g. 1, 3, 5, 7, 15, or -1 for permanent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_duration_days: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShareSendInfo {
     pub share_code: String,
     pub receive_code: String,
@@ -194,6 +318,25 @@ pub struct ShareSnapItem {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareSnapPage {
+    pub items: Vec<ShareSnapItem>,
+    pub count: usize,
+    pub share_title: String,
+    pub forbid_reason: String,
+    pub have_vio_file: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecycleBinItem {
+    pub file_id: String,
+    pub file_name: String,
+    pub file_size: i64,
+    pub parent_id: String,
+    pub parent_name: String,
+    pub delete_time: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OfflineTaskItem {
     pub info_hash: String,
     pub name: String,
@@ -204,6 +347,31 @@ pub struct OfflineTaskItem {
     pub file_id: String,
     pub dir_id: String,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OfflineTaskListResponse {
+    pub page: i64,
+    pub page_count: i64,
+    pub page_row: i64,
+    pub count: i64,
+    pub total: i64,
+    pub quota_total: i64,
+    pub quota_remain: i64,
+    pub tasks: Vec<OfflineTaskItem>,
+}
+
+#[derive(Debug, Default)]
+struct ClientDebugCounters {
+    total_requests: AtomicU64,
+    auth_failures: AtomicU64,
+    rate_limit_hits: AtomicU64,
+    waf_risk_hits: AtomicU64,
+    cookie_failure_hooks_fired: AtomicU64,
+    last_error: RwLock<Option<String>>,
+}
+
+/// Alias matching stage 3 server references (`P115Client`).
+pub type P115Client = Pan115Client;
 
 #[derive(Debug, Clone, Default)]
 struct UploadSessionMeta {
@@ -229,6 +397,11 @@ pub struct Pan115Client {
     upload_meta: Arc<RwLock<UploadSessionMeta>>,
     app_ver: Arc<RwLock<String>>,
     use_internal_oss: bool,
+    account_name: Arc<RwLock<String>>,
+    cookie_failure_hook: Arc<RwLock<Option<CookieFailureHook>>>,
+    oss_endpoint_cache: Arc<DynamicOssEndpointCache>,
+    endpoints: Arc<RwLock<ApiEndpoints>>,
+    counters: Arc<ClientDebugCounters>,
 }
 
 impl Pan115Client {
@@ -264,6 +437,11 @@ impl Pan115Client {
             upload_meta: Arc::new(RwLock::new(UploadSessionMeta::default())),
             app_ver: Arc::new(RwLock::new(DEFAULT_APP_VER.to_owned())),
             use_internal_oss: false,
+            account_name: Arc::new(RwLock::new(String::new())),
+            cookie_failure_hook: Arc::new(RwLock::new(None)),
+            oss_endpoint_cache: Arc::new(DynamicOssEndpointCache::default()),
+            endpoints: Arc::new(RwLock::new(ApiEndpoints::default())),
+            counters: Arc::new(ClientDebugCounters::default()),
         })
     }
 
@@ -285,6 +463,33 @@ impl Pan115Client {
         self.cred.read().clone()
     }
 
+    pub fn set_account_name(&self, name: impl Into<String>) {
+        *self.account_name.write() = name.into().trim().to_owned();
+    }
+
+    pub fn account_name(&self) -> String {
+        let name = self.account_name.read().clone();
+        if !name.is_empty() {
+            return name;
+        }
+        if let Some(uid) = self.cred.read().as_ref().and_then(Credential::numeric_user_id) {
+            return format!("uid:{uid}");
+        }
+        String::new()
+    }
+
+    pub fn set_cookie_failure_hook(&self, hook: Option<CookieFailureHook>) {
+        *self.cookie_failure_hook.write() = hook;
+    }
+
+    pub fn set_api_endpoints(&self, endpoints: ApiEndpoints) {
+        *self.endpoints.write() = endpoints;
+    }
+
+    pub fn api_endpoints(&self) -> ApiEndpoints {
+        self.endpoints.read().clone()
+    }
+
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http
     }
@@ -299,6 +504,7 @@ impl Pan115Client {
 
     pub fn with_internal_oss(mut self, enabled: bool) -> Self {
         self.use_internal_oss = enabled;
+        self.oss_endpoint_cache.clear();
         self
     }
 
@@ -308,6 +514,187 @@ impl Pan115Client {
         } else {
             "https://oss-cn-shenzhen.aliyuncs.com"
         }
+    }
+
+    /// Return the currently cached dynamic OSS host, falling back to the default regional host.
+    pub fn current_oss_endpoint(&self) -> String {
+        if let Some(ep) = self.oss_endpoint_cache.get() {
+            return ep.endpoint;
+        }
+        if self.use_internal_oss {
+            OSS_INTERNAL_DEFAULT_ENDPOINT.to_owned()
+        } else {
+            OSS_DEFAULT_ENDPOINT.to_owned()
+        }
+    }
+
+    pub fn invalidate_oss_endpoint_cache(&self) {
+        self.oss_endpoint_cache.clear();
+    }
+
+    pub fn has_cached_oss_endpoint(&self) -> bool {
+        self.oss_endpoint_cache.get().is_some()
+    }
+
+    /// Dynamically fetch and cache the real Aliyun OSS upload endpoint from 115
+    /// (`/app/2.0/u/uploadinfo`, falling back to `3.0/getuploadinfo.php` and default host).
+    pub async fn resolve_oss_endpoint(&self) -> Result<ResolvedOssEndpoint> {
+        if let Some(cached) = self.oss_endpoint_cache.get() {
+            return Ok(cached);
+        }
+
+        let (v2_url, fallback_url) = {
+            let eps = self.endpoints.read();
+            (eps.upload_info_v2.clone(), eps.upload_endpoint.clone())
+        };
+
+        for url in [v2_url, fallback_url] {
+            if url.trim().is_empty() {
+                continue;
+            }
+            let headers = self.auth_headers(None)?;
+            let resp = match self.http.get(&url).headers(headers).send().await {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let status = resp.status().as_u16();
+            let body = match resp.bytes().await {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            match self.parse_checked_json_for_client(status, &body) {
+                Ok(json) => {
+                    if let Some(resolved) =
+                        parse_upload_endpoint_json(&json, self.use_internal_oss)
+                    {
+                        self.oss_endpoint_cache.set(resolved.clone());
+                        return Ok(resolved);
+                    }
+                }
+                Err(err) if err.is_auth() || err.is_rate_limited_or_risk() => return Err(err),
+                Err(_) => continue,
+            }
+        }
+
+        let fallback = ResolvedOssEndpoint {
+            endpoint: if self.use_internal_oss {
+                OSS_INTERNAL_DEFAULT_ENDPOINT.to_owned()
+            } else {
+                OSS_DEFAULT_ENDPOINT.to_owned()
+            },
+            get_token_url: None,
+            dynamic: false,
+        };
+        self.oss_endpoint_cache.set(fallback.clone());
+        Ok(fallback)
+    }
+
+    pub(crate) fn notify_cookie_failure(&self, reason: &str) {
+        self.counters
+            .cookie_failure_hooks_fired
+            .fetch_add(1, Ordering::Relaxed);
+        let acct = self.account_name();
+        let instance_hook = self.cookie_failure_hook.read().clone();
+        if let Some(hook) = instance_hook {
+            hook(&acct, reason);
+        }
+        let global_hook = GLOBAL_COOKIE_FAILURE_HOOK.read().clone();
+        if let Some(hook) = global_hook {
+            hook(&acct, reason);
+        }
+    }
+
+    pub(crate) fn observe_client_error(&self, err: &HexError) {
+        *self.counters.last_error.write() = Some(err.to_string());
+        match err {
+            HexError::RateLimited(_) => {
+                self.counters.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            HexError::RiskBlocked(_) => {
+                self.counters.waf_risk_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            HexError::Auth(_) => {
+                self.counters.auth_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn check_raw_http_status_for_client(&self, status: u16, body: &[u8]) -> Result<()> {
+        self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+        match Self::check_raw_http_status(status, body) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.observe_client_error(&err);
+                if status == 401 || status == 403 {
+                    self.notify_cookie_failure(&format!("115 HTTP {status} auth failure"));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn parse_checked_json_for_client(&self, status: u16, body: &[u8]) -> Result<Value> {
+        self.check_raw_http_status_for_client(status, body)?;
+        let json: Value =
+            serde_json::from_slice(body).map_err(|e| HexError::Serialization(e.to_string()))?;
+        match Self::check_http_and_json_status(status, &json) {
+            Ok(()) => Ok(json),
+            Err(err) => {
+                self.observe_client_error(&err);
+                let errno = json_i64(&json, &["errno", "errNo", "errcode", "code"]).unwrap_or(0);
+                if is_deterministic_cookie_failure_code(errno) {
+                    self.notify_cookie_failure(&format!("115 login/cookie invalid (errno={errno})"));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn check_upload_init_status_for_client(&self, json: &Value) -> Result<()> {
+        match Self::check_upload_init_status(json) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.observe_client_error(&err);
+                let code = json_i64(json, &["statuscode", "errno", "errcode"]).unwrap_or(0);
+                if is_deterministic_cookie_failure_code(code) {
+                    self.notify_cookie_failure(&format!("115 initupload login/cookie invalid (errno={code})"));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Structured diagnostic snapshot for `/api/debug/115`.
+    pub fn debug_snapshot(&self) -> Value {
+        let cred = self.cred.read();
+        let uid = cred.as_ref().and_then(Credential::numeric_user_id);
+        let has_credential = cred.is_some();
+        drop(cred);
+
+        let cached_ep = self.oss_endpoint_cache.get();
+        let oss_endpoint = cached_ep
+            .as_ref()
+            .map(|e| e.endpoint.clone())
+            .unwrap_or_else(|| self.current_oss_endpoint());
+        let oss_endpoint_dynamic = cached_ep.as_ref().is_some_and(|e| e.dynamic);
+
+        serde_json::json!({
+            "account_name": self.account_name(),
+            "uid": uid,
+            "has_credential": has_credential,
+            "use_internal_oss": self.use_internal_oss,
+            "oss_endpoint": oss_endpoint,
+            "oss_endpoint_dynamic": oss_endpoint_dynamic,
+            "total_requests": self.counters.total_requests.load(Ordering::Relaxed),
+            "auth_failures": self.counters.auth_failures.load(Ordering::Relaxed),
+            "rate_limit_hits": self.counters.rate_limit_hits.load(Ordering::Relaxed),
+            "waf_risk_hits": self.counters.waf_risk_hits.load(Ordering::Relaxed),
+            "cookie_failure_hooks_fired": self.counters.cookie_failure_hooks_fired.load(Ordering::Relaxed),
+            "last_error": self.counters.last_error.read().clone(),
+            "has_instance_cookie_hook": self.cookie_failure_hook.read().is_some(),
+            "has_global_cookie_hook": GLOBAL_COOKIE_FAILURE_HOOK.read().is_some(),
+        })
     }
 
     fn auth_headers(&self, custom_ua: Option<&str>) -> Result<HeaderMap> {
@@ -431,10 +818,7 @@ impl Pan115Client {
         }
         if !state || (errno != 0 && errno != 200) {
             let msg = raw_msg.unwrap_or_else(|| "115 API error".to_owned());
-            if matches!(
-                errno,
-                99 | 990001 | 40101017 | 40101030 | 40101032 | 40101035 | 40101037 | 40101038
-            ) {
+            if is_deterministic_cookie_failure_code(errno) {
                 return Err(HexError::Auth(format!("115 auth error ({errno}): {msg}")));
             }
             if matches!(errno, 405 | 429 | 911) {
@@ -455,10 +839,11 @@ impl Pan115Client {
     // ---- Auth & QR Code ----
 
     pub async fn cookie_check(&self) -> Result<()> {
+        let url = self.endpoints.read().status_check.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_STATUS_CHECK)
+            .get(&url)
             .query(&[("_", now_millis().to_string())])
             .headers(headers)
             .send()
@@ -466,7 +851,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        Self::check_raw_http_status(status, &body)?;
+        self.check_raw_http_status_for_client(status, &body)?;
         let json: Value =
             serde_json::from_slice(&body).map_err(|e| HexError::Serialization(e.to_string()))?;
         let state_ok = json
@@ -479,17 +864,28 @@ impl Pan115Client {
             })
             .unwrap_or(false);
         if !state_ok {
-            Self::check_http_and_json_status(status, &json)?;
-            return Err(HexError::Auth("115 cookie invalid or expired".into()));
+            if let Err(err) = Self::check_http_and_json_status(status, &json) {
+                self.observe_client_error(&err);
+                let errno = json_i64(&json, &["errno", "errNo", "errcode", "code"]).unwrap_or(0);
+                if is_deterministic_cookie_failure_code(errno) || err.is_auth() {
+                    self.notify_cookie_failure(&format!("115 cookie_check failed (errno={errno})"));
+                }
+                return Err(err);
+            }
+            let err = HexError::Auth("115 cookie invalid or expired".into());
+            self.observe_client_error(&err);
+            self.notify_cookie_failure("115 cookie_check returned state=false");
+            return Err(err);
         }
         Ok(())
     }
 
     pub async fn get_user(&self) -> Result<UserInfo> {
+        let url = self.endpoints.read().user_info.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_USER_INFO)
+            .get(&url)
             .query(&[("_", now_secs().to_string())])
             .headers(headers)
             .send()
@@ -497,7 +893,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
         let data = json.get("data").unwrap_or(&json);
         let user_id = json_i64(data, &["user_id", "uid"]).unwrap_or(0);
         if user_id > 0 {
@@ -534,17 +930,18 @@ impl Pan115Client {
     }
 
     pub async fn space_info(&self) -> Result<SpaceInfo> {
+        let url = self.endpoints.read().file_index_info.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_FILE_INDEX_INFO)
+            .get(&url)
             .headers(headers)
             .send()
             .await
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
         let space = json
             .get("data")
             .and_then(|d| d.get("space_info"))
@@ -637,10 +1034,11 @@ impl Pan115Client {
         if clean.is_empty() {
             return Ok("0".to_owned());
         }
+        let url = self.endpoints.read().dir_name_2_cid.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_DIR_NAME_2_CID)
+            .get(&url)
             .query(&[("path", clean)])
             .headers(headers)
             .send()
@@ -648,7 +1046,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
         let id = json_str(&json, &["id"]).unwrap_or_default();
         if id.is_empty() || id == "0" {
             return Err(HexError::NotFound(format!("115 directory not found: {clean}")));
@@ -657,10 +1055,11 @@ impl Pan115Client {
     }
 
     pub async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+        let url = self.endpoints.read().dir_add.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .post(API_DIR_ADD)
+            .post(&url)
             .headers(headers)
             .form(&[("pid", parent_id), ("cname", name)])
             .send()
@@ -668,7 +1067,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
         json_str(&json, &["cid", "file_id"])
             .ok_or_else(|| HexError::Upstream {
                 code: 0,
@@ -706,10 +1105,11 @@ impl Pan115Client {
             query.push(("type", ft.to_string()));
         }
 
+        let url = self.endpoints.read().file_list.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_FILE_LIST)
+            .get(&url)
             .query(&query)
             .headers(headers)
             .send()
@@ -717,7 +1117,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let total = json_i64(&json, &["count"]).unwrap_or(0).max(0) as usize;
         // 115 silently falls back to root ("0") when the requested cid has been deleted or is invalid.
@@ -761,10 +1161,11 @@ impl Pan115Client {
         root_pick_code: &str,
         page: usize,
     ) -> Result<(Vec<DownFolderItem>, bool)> {
+        let url = self.endpoints.read().downfolders.clone();
         let headers = self.auth_headers(Some(UA_115_BROWSER))?;
         let resp = self
             .http
-            .get(API_DOWNFOLDERS)
+            .get(&url)
             .query(&[
                 ("pickcode", root_pick_code),
                 ("per_page", &DOWNFOLDERS_PER_PAGE.to_string()),
@@ -776,7 +1177,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let data = json.get("data").unwrap_or(&json);
         let list = data
@@ -821,10 +1222,11 @@ impl Pan115Client {
 
     /// Lightweight single-file/directory info lookup (`GET /files/get_info?file_id=<id>`).
     pub async fn get_file_info(&self, file_id: &str) -> Result<VfsFile> {
+        let url = self.endpoints.read().file_info.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_FILE_INFO)
+            .get(&url)
             .query(&[("file_id", file_id)])
             .headers(headers)
             .send()
@@ -832,7 +1234,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
         let item = json
             .get("data")
             .and_then(|d| {
@@ -868,10 +1270,11 @@ impl Pan115Client {
 
     /// Single-request directory stats & ancestor path chain (`GET /category/get`).
     pub async fn stat(&self, dir_id: &str) -> Result<DirStat> {
+        let url = self.endpoints.read().file_stat.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_FILE_STAT)
+            .get(&url)
             .query(&[("aid", "1"), ("cid", dir_id)])
             .headers(headers)
             .send()
@@ -879,7 +1282,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let mut parents = Vec::new();
         if let Some(arr) = json.get("paths").and_then(Value::as_array) {
@@ -902,10 +1305,11 @@ impl Pan115Client {
 
     /// Fetch full file metadata (name, size, sha1, pick_code, parent_id, path) for a file ID (`GET /category/get`).
     pub async fn get_file_stat(&self, file_id: &str) -> Result<VfsFile> {
+        let url = self.endpoints.read().file_stat.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_FILE_STAT)
+            .get(&url)
             .query(&[("aid", "1"), ("cid", file_id)])
             .headers(headers)
             .send()
@@ -913,7 +1317,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let name = json_str(&json, &["file_name", "name"]).unwrap_or_default();
         let mut parent_id = String::from("0");
@@ -955,10 +1359,11 @@ impl Pan115Client {
     /// Full-account incremental change stream (`GET /behavior/detail`, up to 500/page).
     pub async fn get_behavior_detail(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
         let eff_limit = limit.clamp(1, 500);
+        let url = self.endpoints.read().behavior_detail.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_BEHAVIOR_DETAIL)
+            .get(&url)
             .query(&[
                 ("type", "".to_owned()),
                 ("offset", offset.to_string()),
@@ -970,7 +1375,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let raw_list = json
             .get("data")
@@ -1023,10 +1428,11 @@ impl Pan115Client {
         if let Some(sfx) = suffix.filter(|s| !s.is_empty()) {
             query.push(("suffix", sfx.to_owned()));
         }
+        let url = self.endpoints.read().file_search.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_FILE_SEARCH)
+            .get(&url)
             .query(&query)
             .headers(headers)
             .send()
@@ -1034,7 +1440,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
         Ok(json
             .get("data")
             .and_then(Value::as_array)
@@ -1053,7 +1459,8 @@ impl Pan115Client {
             .enumerate()
             .map(|(i, fid)| (format!("fid[{i}]"), fid.clone()))
             .collect();
-        self.post_basic_form(API_FILE_DELETE, &form).await
+        let url = self.endpoints.read().file_delete.clone();
+        self.post_basic_form(&url, &form).await
     }
 
     pub async fn move_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
@@ -1064,7 +1471,8 @@ impl Pan115Client {
         for (i, fid) in file_ids.iter().enumerate() {
             form.push((format!("fid[{i}]"), fid.clone()));
         }
-        self.post_basic_form(API_FILE_MOVE, &form).await
+        let url = self.endpoints.read().file_move.clone();
+        self.post_basic_form(&url, &form).await
     }
 
     pub async fn copy_files(&self, dst_dir_id: &str, file_ids: &[String]) -> Result<()> {
@@ -1075,7 +1483,8 @@ impl Pan115Client {
         for (i, fid) in file_ids.iter().enumerate() {
             form.push((format!("fid[{i}]"), fid.clone()));
         }
-        self.post_basic_form(API_FILE_COPY, &form).await
+        let url = self.endpoints.read().file_copy.clone();
+        self.post_basic_form(&url, &form).await
     }
 
     pub async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
@@ -1098,7 +1507,8 @@ impl Pan115Client {
         if first {
             return Ok(());
         }
-        self.post_basic_form(API_FILE_RENAME, &form).await
+        let url = self.endpoints.read().file_rename.clone();
+        self.post_basic_form(&url, &form).await
     }
 
     async fn post_basic_form(&self, url: &str, form: &[(String, String)]) -> Result<()> {
@@ -1113,28 +1523,191 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let _ = Self::parse_checked_json(status, &body)?;
+        let _ = self.parse_checked_json_for_client(status, &body)?;
         Ok(())
+    }
+
+    // ---- Recycle Bin Operations ----
+
+    /// List items in the 115 recycle bin (`GET /rb`).
+    pub async fn rb_list(&self, offset: usize, limit: usize) -> Result<Vec<RecycleBinItem>> {
+        let url = self.endpoints.read().recycle_list.clone();
+        let eff_limit = limit.clamp(1, 1150);
+        let headers = self.auth_headers(None)?;
+        let resp = self
+            .http
+            .get(&url)
+            .headers(headers)
+            .query(&[
+                ("aid", "7".to_owned()),
+                ("cid", "0".to_owned()),
+                ("format", "json".to_owned()),
+                ("offset", offset.to_string()),
+                ("limit", eff_limit.to_string()),
+            ])
+            .send()
+            .await
+            .map_err(Self::map_reqwest_err)?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
+
+        let arr = json
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr
+            .iter()
+            .filter_map(|item| {
+                let file_id = json_str(item, &["id", "file_id"])?;
+                Some(RecycleBinItem {
+                    file_id,
+                    file_name: json_str(item, &["file_name", "name"]).unwrap_or_default(),
+                    file_size: json_i64(item, &["file_size", "size"]).unwrap_or(0),
+                    parent_id: json_str(item, &["cid", "parent_id"]).unwrap_or_else(|| "0".into()),
+                    parent_name: json_str(item, &["parent_name"]).unwrap_or_default(),
+                    delete_time: json_i64(item, &["dtime", "delete_time"]).unwrap_or(0),
+                })
+            })
+            .collect())
+    }
+
+    /// Permanently delete selected items from the recycle bin, or empty it completely when `rids` is empty (`POST /rb/clean`).
+    pub async fn rb_clean(&self, password: &str, rids: &[String]) -> Result<()> {
+        let mut form = vec![("password".to_owned(), password.to_owned())];
+        for (idx, rid) in rids.iter().filter(|s| !s.trim().is_empty()).enumerate() {
+            form.push((format!("rid[{idx}]"), rid.trim().to_owned()));
+        }
+        let url = self.endpoints.read().recycle_clean.clone();
+        self.post_basic_form(&url, &form).await
+    }
+
+    /// Restore items from the recycle bin (`POST /rb/revert`).
+    pub async fn rb_revert(&self, rids: &[String]) -> Result<()> {
+        let clean_ids: Vec<&str> = rids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_ids.is_empty() {
+            return Ok(());
+        }
+        let form: Vec<(String, String)> = clean_ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, rid)| (format!("rid[{idx}]"), rid.to_owned()))
+            .collect();
+        let url = self.endpoints.read().recycle_revert.clone();
+        self.post_basic_form(&url, &form).await
     }
 
     // ---- Share & Offline Operations ----
 
-    pub async fn share_snap(
+    /// Create a 115 share link (`POST /share/send`) with optional custom receive code & validity duration.
+    pub async fn share_send(
+        &self,
+        file_ids: &[String],
+        opts: Option<&ShareSendOptions>,
+    ) -> Result<ShareSendInfo> {
+        let clean_ids: Vec<&str> = file_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_ids.is_empty() {
+            return Err(HexError::InvalidInput("file_ids cannot be empty".into()));
+        }
+        let mut form = vec![
+            ("file_ids".to_owned(), clean_ids.join(",")),
+            ("is_asc".to_owned(), "1".to_owned()),
+            ("order".to_owned(), "file_name".to_owned()),
+            ("ignore_warn".to_owned(), "1".to_owned()),
+        ];
+
+        let user_id = opts
+            .and_then(|o| o.user_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.cred
+                    .read()
+                    .as_ref()
+                    .and_then(Credential::numeric_user_id)
+                    .map(|id| id.to_string())
+            });
+        if let Some(uid) = user_id {
+            form.push(("user_id".to_owned(), uid));
+        }
+        if let Some(o) = opts {
+            if let Some(ref rc) = o.receive_code {
+                let trimmed = rc.trim();
+                if !trimmed.is_empty() {
+                    form.push(("receive_code".to_owned(), trimmed.to_owned()));
+                }
+            }
+            if let Some(days) = o.share_duration_days {
+                form.push(("share_duration".to_owned(), days.to_string()));
+            }
+        }
+
+        let url = self.endpoints.read().share_send.clone();
+        let headers = self.auth_headers(None)?;
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&form)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_err)?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
+        let data = json.get("data").unwrap_or(&json);
+        let share_code = json_str(data, &["share_code"]).unwrap_or_default();
+        let receive_code = json_str(data, &["receive_code"]).unwrap_or_default();
+        let share_id = json_str(data, &["share_id"]).unwrap_or_default();
+        let mut share_url = json_str(data, &["share_url"]).unwrap_or_default();
+        if share_url.is_empty() && !share_code.is_empty() {
+            share_url = if receive_code.is_empty() {
+                format!("https://115cdn.com/s/{share_code}")
+            } else {
+                format!("https://115cdn.com/s/{share_code}?password={receive_code}")
+            };
+        }
+        if share_code.is_empty() && share_url.is_empty() {
+            return Err(HexError::Upstream {
+                code: 0,
+                message: "115 share/send returned empty share_code".into(),
+            });
+        }
+        Ok(ShareSendInfo {
+            share_code,
+            receive_code,
+            share_url,
+            share_id,
+        })
+    }
+
+    pub async fn share_snap_page(
         &self,
         share_code: &str,
         receive_code: &str,
         cid: &str,
         offset: usize,
         limit: usize,
-    ) -> Result<Vec<ShareSnapItem>> {
+    ) -> Result<ShareSnapPage> {
         let mut headers = self.auth_headers(None)?;
         let referer = format!("https://115cdn.com/s/{share_code}?password={receive_code}&");
         if let Ok(val) = HeaderValue::from_str(&referer) {
             headers.insert(REFERER, val);
         }
+        let url = self.endpoints.read().share_snap.clone();
         let resp = self
             .http
-            .get(API_SHARE_SNAP)
+            .get(&url)
             .headers(headers)
             .query(&[
                 ("share_code", share_code),
@@ -1150,29 +1723,148 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
-        let list = json
-            .get("data")
-            .and_then(|d| d.get("list"))
+        let json = self.parse_checked_json_for_client(status, &body)?;
+        let data = json.get("data").unwrap_or(&json);
+        let shareinfo = data.get("shareinfo");
+        let share_title = shareinfo
+            .and_then(|s| json_str(s, &["share_title"]))
+            .unwrap_or_default();
+        let forbid_reason = shareinfo
+            .and_then(|s| json_str(s, &["forbid_reason"]))
+            .unwrap_or_default();
+        let have_vio_file = shareinfo
+            .and_then(|s| json_i64(s, &["have_vio_file"]))
+            .unwrap_or(0);
+        let list = data
+            .get("list")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(list
+        let count = json_i64(data, &["count"]).unwrap_or(list.len() as i64).max(0) as usize;
+        let items = list
             .iter()
             .map(|item| {
-                let fid = json_str(item, &["fid"]).unwrap_or_default();
-                let cid = json_str(item, &["cid"]).unwrap_or_default();
-                let is_dir = fid.is_empty();
+                let fid = json_str(item, &["fid", "file_id", "id"]).unwrap_or_default();
+                let cid_val = json_str(item, &["cid"]).unwrap_or_default();
+                let fc = json_i64(item, &["fc"]);
+                let is_dir = (fid.is_empty() && !cid_val.is_empty())
+                    || (fc == Some(0) && !cid_val.is_empty() && json_str(item, &["fid"]).is_none());
                 ShareSnapItem {
-                    file_id: if is_dir { cid.clone() } else { fid },
-                    parent_id: cid,
+                    file_id: if is_dir { cid_val.clone() } else { fid },
+                    parent_id: json_str(item, &["pid"]).unwrap_or(cid_val),
                     name: json_str(item, &["n", "fn"]).unwrap_or_default(),
                     size: json_i64(item, &["s", "fs"]).unwrap_or(0),
                     is_dir,
                     sha1: json_str(item, &["sha"]).unwrap_or_default(),
                 }
             })
-            .collect())
+            .collect();
+        Ok(ShareSnapPage {
+            items,
+            count,
+            share_title,
+            forbid_reason,
+            have_vio_file,
+        })
+    }
+
+    pub async fn share_snap(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        cid: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<ShareSnapItem>> {
+        self.share_snap_page(share_code, receive_code, cid, offset, limit)
+            .await
+            .map(|p| p.items)
+    }
+
+    /// Recursively browse a 115 share link with depth, directory-count, and pagination guards
+    /// (matching Go `list115ShareFilesRecursive`: default depth 4, max depth 8, max 40 dirs, 10 pages/dir).
+    pub async fn list_share_files_recursive(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        max_depth: usize,
+    ) -> Result<Vec<VfsFile>> {
+        let eff_max_depth = if max_depth == 0 { 4 } else { max_depth.min(8) };
+        const PAGE_LIMIT: usize = 1000;
+        const MAX_PAGES_PER_DIR: usize = 10;
+        const MAX_DIRS_VISITED: usize = 40;
+
+        let fetch_all_pages = |cid: String| async move {
+            let mut items = Vec::new();
+            let mut active_cid = cid;
+            let mut meta_title = String::new();
+            for page_idx in 0..MAX_PAGES_PER_DIR {
+                let offset = page_idx * PAGE_LIMIT;
+                let mut page = self
+                    .share_snap_page(share_code, receive_code, &active_cid, offset, PAGE_LIMIT)
+                    .await?;
+                if page_idx == 0 {
+                    if !page.forbid_reason.is_empty() || page.have_vio_file > 0 {
+                        return Err(HexError::RiskBlocked(format!(
+                            "share content forbidden or violated: {}",
+                            page.forbid_reason
+                        )));
+                    }
+                    meta_title = page.share_title.clone();
+                    if page.items.is_empty() && active_cid == "0" {
+                        active_cid = String::new();
+                        page = self
+                            .share_snap_page(share_code, receive_code, "", 0, PAGE_LIMIT)
+                            .await?;
+                    }
+                }
+                let got = page.items.len();
+                let total = page.count;
+                items.extend(page.items);
+                if got < PAGE_LIMIT || items.len() >= total {
+                    break;
+                }
+            }
+            Ok::<(Vec<ShareSnapItem>, String), HexError>((items, meta_title))
+        };
+
+        let (root_items, _title) = fetch_all_pages("0".to_owned()).await?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+
+        append_share_snap_items(
+            root_items,
+            "",
+            0,
+            eff_max_depth,
+            &mut seen,
+            &mut queue,
+            &mut out,
+        );
+
+        let mut visited_dirs = 0usize;
+        while let Some((cid, prefix, depth)) = queue.pop_front() {
+            if visited_dirs >= MAX_DIRS_VISITED {
+                break;
+            }
+            visited_dirs += 1;
+            match fetch_all_pages(cid).await {
+                Ok((sub_items, _)) => append_share_snap_items(
+                    sub_items,
+                    &prefix,
+                    depth,
+                    eff_max_depth,
+                    &mut seen,
+                    &mut queue,
+                    &mut out,
+                ),
+                Err(e) if e.is_rate_limited_or_risk() || e.is_auth() => return Err(e),
+                Err(_) => continue,
+            }
+        }
+
+        Ok(out)
     }
 
     pub async fn share_receive(
@@ -1190,9 +1882,10 @@ impl Pan115Client {
         if let Ok(val) = HeaderValue::from_str(&referer) {
             headers.insert(REFERER, val);
         }
+        let url = self.endpoints.read().share_receive.clone();
         let resp = self
             .http
-            .post(API_SHARE_RECEIVE)
+            .post(&url)
             .headers(headers)
             .form(&[
                 ("share_code", share_code),
@@ -1206,15 +1899,17 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let _ = Self::parse_checked_json(status, &body)?;
+        let _ = self.parse_checked_json_for_client(status, &body)?;
         Ok(())
     }
 
-    pub async fn list_offline_tasks(&self, page: u64) -> Result<Vec<OfflineTaskItem>> {
+    /// List offline tasks with complete pagination & quota metadata (`POST lixian/?ct=lixian&ac=task_lists`).
+    pub async fn offline_list(&self, page: u64) -> Result<OfflineTaskListResponse> {
+        let url = self.endpoints.read().offline_list.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .post(API_OFFLINE_LIST)
+            .post(&url)
             .headers(headers)
             .query(&[("page", page.to_string())])
             .send()
@@ -1222,13 +1917,13 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
-        let tasks = json
+        let json = self.parse_checked_json_for_client(status, &body)?;
+        let raw_tasks = json
             .get("tasks")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(tasks
+        let tasks: Vec<OfflineTaskItem> = raw_tasks
             .iter()
             .map(|t| OfflineTaskItem {
                 info_hash: json_str(t, &["info_hash"]).unwrap_or_default(),
@@ -1240,16 +1935,75 @@ impl Pan115Client {
                 file_id: json_str(t, &["file_id"]).unwrap_or_default(),
                 dir_id: json_str(t, &["wp_path_id"]).unwrap_or_default(),
             })
-            .collect())
+            .collect();
+
+        let count = json_i64(&json, &["count"]).unwrap_or(tasks.len() as i64);
+        let page_num = json_i64(&json, &["page"]).unwrap_or(page as i64);
+        let page_row = json_i64(&json, &["page_row"]).unwrap_or(0);
+        let page_count = json_i64(&json, &["page_count"]).unwrap_or_else(|| {
+            if page_row > 0 && count > 0 {
+                (count + page_row - 1) / page_row
+            } else if count > 0 {
+                1
+            } else {
+                0
+            }
+        });
+        let total = json_i64(&json, &["total"]).unwrap_or(0);
+        let quota_total = json_i64(&json, &["quota_total", "total"]).unwrap_or(total);
+        let quota_remain = json_i64(&json, &["quota_remain", "quota", "left"]).unwrap_or(0);
+
+        Ok(OfflineTaskListResponse {
+            page: page_num,
+            page_count,
+            page_row,
+            count,
+            total,
+            quota_total,
+            quota_remain,
+            tasks,
+        })
+    }
+
+    pub async fn list_offline_tasks(&self, page: u64) -> Result<Vec<OfflineTaskItem>> {
+        self.offline_list(page).await.map(|r| r.tasks)
+    }
+
+    /// Delete one or more offline tasks by `info_hash` (`POST lixian/?ct=lixian&ac=task_del`).
+    pub async fn offline_delete(&self, hashes: &[String], delete_files: bool) -> Result<()> {
+        let clean: Vec<&str> = hashes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let mut form = Vec::with_capacity(clean.len() + 1);
+        for (i, h) in clean.into_iter().enumerate() {
+            form.push((format!("hash[{i}]"), h.to_owned()));
+        }
+        form.push(("flag".to_owned(), if delete_files { "1" } else { "0" }.to_owned()));
+        let url = self.endpoints.read().offline_del.clone();
+        self.post_basic_form(&url, &form).await
+    }
+
+    /// Clear offline tasks by status flag (`POST lixian/?ct=lixian&ac=task_clear`).
+    /// 115 flags: 0=completed, 1=all, 2=failed, 3=downloading, 4=completed+files, 5=all+files.
+    pub async fn offline_clear(&self, clear_flag: i64) -> Result<()> {
+        let form = vec![("flag".to_owned(), clear_flag.to_string())];
+        let url = self.endpoints.read().offline_clear.clone();
+        self.post_basic_form(&url, &form).await
     }
 
     /// Fetch offline `(sign, time)` token from `GET /?ct=offline&ac=space`.
     pub async fn fetch_offline_space(&self) -> Result<(String, String)> {
+        let url = self.endpoints.read().offline_space.clone();
         let mut space_headers = self.auth_headers(None)?;
         space_headers.insert(REFERER, HeaderValue::from_static("https://115.com/"));
         let space_resp = self
             .http
-            .get(API_OFFLINE_SPACE)
+            .get(&url)
             .headers(space_headers)
             .query(&[("_", now_millis().to_string())])
             .send()
@@ -1257,7 +2011,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let space_status = space_resp.status().as_u16();
         let space_body = space_resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let space_json = Self::parse_checked_json(space_status, &space_body)?;
+        let space_json = self.parse_checked_json_for_client(space_status, &space_body)?;
 
         let sign = json_str(&space_json, &["sign"]).unwrap_or_default();
         let time_val = json_str(&space_json, &["time"]).unwrap_or_default();
@@ -1296,19 +2050,19 @@ impl Pan115Client {
         ];
         let endpoint = if uris.len() == 1 {
             form.push(("url".to_owned(), uris[0].clone()));
-            API_OFFLINE_ADD_SINGLE
+            self.endpoints.read().offline_add_single.clone()
         } else {
             for (i, u) in uris.iter().enumerate() {
                 form.push((format!("url[{i}]"), u.clone()));
             }
-            API_OFFLINE_ADD_BATCH
+            self.endpoints.read().offline_add_batch.clone()
         };
 
         let mut headers = self.auth_headers(None)?;
         headers.insert(REFERER, HeaderValue::from_static("https://115.com/"));
         let resp = self
             .http
-            .post(endpoint)
+            .post(&endpoint)
             .headers(headers)
             .form(&form)
             .send()
@@ -1316,7 +2070,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let mut hashes = Vec::new();
         if let Some(h) = json_str(&json, &["info_hash"]) {
@@ -1376,10 +2130,11 @@ impl Pan115Client {
         } else {
             user_agent.trim()
         };
+        let url = self.endpoints.read().download_get_url.clone();
         let headers = self.auth_headers(Some(ua))?;
         let resp = self
             .http
-            .post(API_DOWNLOAD_GET_URL)
+            .post(&url)
             .query(&[("t", now_secs().to_string())])
             .headers(headers)
             .form(&[("data", encoded)])
@@ -1389,7 +2144,7 @@ impl Pan115Client {
         let status = resp.status().as_u16();
         let response_cookie = extract_set_cookie_header(resp.headers());
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let encoded_data = json
             .get("data")
@@ -1450,10 +2205,11 @@ impl Pan115Client {
         } else {
             user_agent.trim()
         };
+        let url = self.endpoints.read().download_android_url.clone();
         let headers = self.auth_headers(Some(ua))?;
         let resp = self
             .http
-            .post(API_DOWNLOAD_ANDROID_URL)
+            .post(&url)
             .query(&[("t", now_secs().to_string())])
             .headers(headers)
             .form(&[("data", encoded)])
@@ -1463,7 +2219,7 @@ impl Pan115Client {
         let status = resp.status().as_u16();
         let response_cookie = extract_set_cookie_header(resp.headers());
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
 
         let encoded_data = json
             .get("data")
@@ -1512,9 +2268,10 @@ impl Pan115Client {
         let mut headers = self.auth_headers(Some(UA_115_DISK))?;
         headers.insert(ORIGIN, HeaderValue::from_static("https://proapi.115.com"));
         headers.insert(REFERER, HeaderValue::from_static("https://proapi.115.com/"));
+        let url = self.endpoints.read().points_sign_in.clone();
         let resp = self
             .http
-            .post(API_POINTS_SIGN_IN)
+            .post(&url)
             .headers(headers)
             .form(&[("token", token.as_str()), ("token_time", ts_str.as_str())])
             .send()
@@ -1522,7 +2279,7 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        Self::parse_checked_json(status, &body)
+        self.parse_checked_json_for_client(status, &body)
     }
 
     // ---- Upload (Rapid SHA-1 + Range Challenge + Aliyun OSS PutObject / Multipart) ----
@@ -1534,17 +2291,22 @@ impl Pan115Client {
                 return Ok((meta.user_id, meta.user_key.clone(), meta.size_limit));
             }
         }
+        let url = self.endpoints.read().upload_info.clone();
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .post(API_UPLOAD_INFO)
+            .post(&url)
             .headers(headers)
             .send()
             .await
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
+
+        if let Some(ep) = parse_upload_endpoint_json(&json, self.use_internal_oss) {
+            self.oss_endpoint_cache.set(ep);
+        }
 
         let user_id = json_i64(&json, &["user_id"]).unwrap_or(0);
         let user_key = json_str(&json, &["userkey"]).unwrap_or_default();
@@ -1575,17 +2337,27 @@ impl Pan115Client {
     }
 
     pub async fn get_oss_token(&self) -> Result<OssCredentials> {
+        let configured_url = self.endpoints.read().upload_oss_token.clone();
+        let url = if configured_url == API_UPLOAD_OSS_TOKEN {
+            self.oss_endpoint_cache
+                .get()
+                .and_then(|ep| ep.get_token_url)
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(configured_url)
+        } else {
+            configured_url
+        };
         let headers = self.auth_headers(None)?;
         let resp = self
             .http
-            .get(API_UPLOAD_OSS_TOKEN)
+            .get(&url)
             .headers(headers)
             .send()
             .await
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
         let access_key_id = json_str(&json, &["AccessKeyId", "AccessKeyID"]).unwrap_or_default();
         let access_key_secret = json_str(&json, &["AccessKeySecret"]).unwrap_or_default();
         let security_token = json_str(&json, &["SecurityToken"]).unwrap_or_default();
@@ -1693,9 +2465,10 @@ impl Pan115Client {
             HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
 
+        let init_url = self.endpoints.read().upload_init.clone();
         let resp = self
             .http
-            .post(API_UPLOAD_INIT)
+            .post(&init_url)
             .query(&[("k_ec", k_ec)])
             .headers(headers)
             .body(encrypted_body)
@@ -1704,12 +2477,12 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let raw_bytes = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        Self::check_raw_http_status(status, &raw_bytes)?;
+        self.check_raw_http_status_for_client(status, &raw_bytes)?;
 
         let decrypted = cipher.decrypt(&raw_bytes)?;
         let json: Value = serde_json::from_slice(&decrypted)
             .map_err(|e| HexError::Serialization(e.to_string()))?;
-        Self::check_upload_init_status(&json)?;
+        self.check_upload_init_status_for_client(&json)?;
 
         let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
         let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
@@ -1916,28 +2689,64 @@ impl Pan115Client {
         })?;
 
         let creds = self.get_oss_token().await?;
-        let oss_host = self
-            .oss_endpoint()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        let uploader = OssUploader::new(self.oss_http.clone(), oss_host);
+        let resolved_ep = self.resolve_oss_endpoint().await?;
+        let uploader = OssUploader::new(self.oss_http.clone(), &resolved_ep.endpoint);
 
+        let verify_client = self.clone();
+        let verify_dir_id = dir_id.to_owned();
         let simple_put_limit = OSS_MULTIPART_THRESHOLD.min(128 * 1024 * 1024);
-        if dig.size <= simple_put_limit {
+        let oss_res = if dig.size <= simple_put_limit {
             let path_for_read = local_path.to_path_buf();
             let body = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
                 .await
                 .map_err(|e| HexError::Other(format!("file read task join error: {e}")))??;
-            let _ = uploader.put_object(&creds, &oss_params, body).await?;
+            uploader
+                .put_object_with_recovery(
+                    &creds,
+                    &oss_params,
+                    body,
+                    &dig.quick_id,
+                    remote_name,
+                    dig.size as i64,
+                    CALLBACK_203_RETRY_DELAYS,
+                    move || {
+                        let c = verify_client.clone();
+                        let did = verify_dir_id.clone();
+                        async move {
+                            c.list_page_raw(&did, 0, MAX_DIR_PAGE_LIMIT, true, None)
+                                .await
+                                .map(|(items, _, _)| items)
+                        }
+                    },
+                )
+                .await?
         } else {
             let client_ref = self.clone();
-            let _ = uploader
-                .upload_file_multipart(creds, &oss_params, &mut file, dig.size, move || {
-                    let c = client_ref.clone();
-                    async move { c.get_oss_token().await }
-                })
-                .await?;
-        }
+            uploader
+                .upload_file_multipart_with_recovery(
+                    creds,
+                    &oss_params,
+                    &mut file,
+                    dig.size,
+                    &dig.quick_id,
+                    remote_name,
+                    CALLBACK_203_RETRY_DELAYS,
+                    move || {
+                        let c = client_ref.clone();
+                        async move { c.get_oss_token().await }
+                    },
+                    move || {
+                        let c = verify_client.clone();
+                        let did = verify_dir_id.clone();
+                        async move {
+                            c.list_page_raw(&did, 0, MAX_DIR_PAGE_LIMIT, true, None)
+                                .await
+                                .map(|(items, _, _)| items)
+                        }
+                    },
+                )
+                .await?
+        };
 
         Ok(UploadOutcome {
             rapid: false,
@@ -1945,7 +2754,7 @@ impl Pan115Client {
             file_size: dig.size as i64,
             sha1: dig.quick_id,
             remote_dir_id: dir_id.to_owned(),
-            pick_code: None,
+            pick_code: (!oss_res.pick_code.is_empty()).then_some(oss_res.pick_code),
         })
     }
 
@@ -1978,6 +2787,46 @@ impl Pan115Client {
             )));
         }
         Ok(())
+    }
+}
+
+pub(crate) fn append_share_snap_items(
+    items: Vec<ShareSnapItem>,
+    prefix: &str,
+    depth: usize,
+    max_depth: usize,
+    seen: &mut HashSet<String>,
+    queue: &mut VecDeque<(String, String, usize)>,
+    out: &mut Vec<VfsFile>,
+) {
+    for item in items {
+        let name = item.name.trim();
+        let id = item.file_id.trim();
+        if name.is_empty() || id.is_empty() {
+            continue;
+        }
+        let full_path = if prefix.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let dedupe_key = format!("{id}:{full_path}");
+        if !seen.insert(dedupe_key) {
+            continue;
+        }
+        if item.is_dir && depth < max_depth {
+            queue.push_back((id.to_owned(), full_path.clone(), depth + 1));
+        }
+        out.push(VfsFile {
+            id: id.to_owned(),
+            parent_id: item.parent_id,
+            name: name.to_owned(),
+            path: full_path,
+            size: item.size,
+            is_dir: item.is_dir,
+            sha1: item.sha1,
+            ..Default::default()
+        });
     }
 }
 
@@ -2162,5 +3011,242 @@ mod tests {
             unescape_html_entities("Tom &amp; Jerry &#39;2025&#39;.mkv"),
             "Tom & Jerry '2025'.mkv"
         );
+    }
+
+    #[tokio::test]
+    async fn mock_http_recycle_offline_share_dynamic_oss_and_cookie_hook() {
+        use axum::Router;
+        use axum::extract::Query;
+        use axum::routing::{get, post};
+        use parking_lot::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let upload_info_hits = Arc::new(AtomicUsize::new(0));
+        let last_share_send_body = Arc::new(Mutex::new(String::new()));
+        let last_rb_clean_body = Arc::new(Mutex::new(String::new()));
+        let last_rb_revert_body = Arc::new(Mutex::new(String::new()));
+        let last_offline_del_body = Arc::new(Mutex::new(String::new()));
+        let last_offline_clear_body = Arc::new(Mutex::new(String::new()));
+
+        let ui_hits = upload_info_hits.clone();
+        let lss = last_share_send_body.clone();
+        let lrc = last_rb_clean_body.clone();
+        let lrr = last_rb_revert_body.clone();
+        let lod = last_offline_del_body.clone();
+        let loc = last_offline_clear_body.clone();
+
+        let app = Router::new()
+            .route(
+                "/rb",
+                get(|| async {
+                    r#"{"state":true,"data":[{"id":"r1","file_name":"old.mkv","file_size":"2048","cid":"100","parent_name":"Movies","dtime":"1700000100"}]}"#
+                }),
+            )
+            .route(
+                "/rb/clean",
+                post(move |body: String| {
+                    let lrc = lrc.clone();
+                    async move {
+                        *lrc.lock() = body;
+                        r#"{"state":true}"#
+                    }
+                }),
+            )
+            .route(
+                "/rb/revert",
+                post(move |body: String| {
+                    let lrr = lrr.clone();
+                    async move {
+                        *lrr.lock() = body;
+                        r#"{"state":true}"#
+                    }
+                }),
+            )
+            .route(
+                "/offline/list",
+                post(|| async {
+                    r#"{"state":true,"page":2,"page_count":5,"page_row":30,"count":132,"total":5000,"quota":4880,"tasks":[{"info_hash":"h1","name":"Ubuntu.iso","size":1024,"url":"magnet:?xt=1","status":2,"percentDone":100.0,"file_id":"f1","wp_path_id":"dir1"}]}"#
+                }),
+            )
+            .route(
+                "/offline/del",
+                post(move |body: String| {
+                    let lod = lod.clone();
+                    async move {
+                        *lod.lock() = body;
+                        r#"{"state":true}"#
+                    }
+                }),
+            )
+            .route(
+                "/offline/clear",
+                post(move |body: String| {
+                    let loc = loc.clone();
+                    async move {
+                        *loc.lock() = body;
+                        r#"{"state":true}"#
+                    }
+                }),
+            )
+            .route(
+                "/share/send",
+                post(move |body: String| {
+                    let lss = lss.clone();
+                    async move {
+                        *lss.lock() = body;
+                        r#"{"state":true,"data":{"share_code":"sw1234","receive_code":"ab12","share_url":"https://115cdn.com/s/sw1234?password=ab12","share_id":"sid99"}}"#
+                    }
+                }),
+            )
+            .route(
+                "/share/snap",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    match params.get("cid").map(String::as_str).unwrap_or("0") {
+                        "0" => {
+                            r#"{"state":true,"data":{"shareinfo":{"share_title":"Series"},"count":2,"list":[{"cid":"sub1","n":"Season 1","fc":0},{"fid":"froot","cid":"0","n":"Readme.txt","s":10,"sha":"AA"}]}}"#
+                        }
+                        "sub1" => {
+                            r#"{"state":true,"data":{"count":2,"list":[{"cid":"sub2","n":"Extras","fc":0},{"fid":"ep1","cid":"sub1","n":"E01.mkv","s":1000,"sha":"BB"}]}}"#
+                        }
+                        "sub2" => {
+                            r#"{"state":true,"data":{"count":1,"list":[{"fid":"ex1","cid":"sub2","n":"Trailer.mkv","s":500,"sha":"CC"}]}}"#
+                        }
+                        _ => r#"{"state":true,"data":{"count":0,"list":[]}}"#,
+                    }
+                }),
+            )
+            .route(
+                "/uploadinfo_v2",
+                get(move || {
+                    let ui_hits = ui_hits.clone();
+                    async move {
+                        ui_hits.fetch_add(1, Ordering::SeqCst);
+                        r#"{"state":true,"endpoint":"https://oss-cn-guangzhou.aliyuncs.com","gettokenurl":"https://uplb.115.com/3.0/gettoken.php"}"#
+                    }
+                }),
+            )
+            .route(
+                "/user_kickout",
+                get(|| async { r#"{"state":false,"errno":990001,"error":"请重新登录"}"# }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Pan115Client::from_cookie("UID=10086_A1_1; CID=c1; SEID=s1", None).unwrap();
+        client.set_account_name("main-test");
+        let eps = ApiEndpoints {
+            recycle_list: format!("{base}/rb"),
+            recycle_clean: format!("{base}/rb/clean"),
+            recycle_revert: format!("{base}/rb/revert"),
+            offline_list: format!("{base}/offline/list"),
+            offline_del: format!("{base}/offline/del"),
+            offline_clear: format!("{base}/offline/clear"),
+            share_send: format!("{base}/share/send"),
+            share_snap: format!("{base}/share/snap"),
+            upload_info_v2: format!("{base}/uploadinfo_v2"),
+            user_info: format!("{base}/user_kickout"),
+            ..Default::default()
+        };
+        client.set_api_endpoints(eps);
+
+        // 1. Recycle bin
+        let rb = client.rb_list(0, 50).await.unwrap();
+        assert_eq!(rb.len(), 1);
+        assert_eq!(rb[0].file_id, "r1");
+        assert_eq!(rb[0].file_size, 2048);
+        client.rb_revert(&["r1".into()]).await.unwrap();
+        assert!(last_rb_revert_body.lock().contains("rid%5B0%5D=r1"));
+        client.rb_clean("pass123", &["r1".into()]).await.unwrap();
+        assert!(last_rb_clean_body.lock().contains("password=pass123"));
+
+        // 2. Offline list / delete / clear
+        let off = client.offline_list(2).await.unwrap();
+        assert_eq!(off.page, 2);
+        assert_eq!(off.page_count, 5);
+        assert_eq!(off.count, 132);
+        assert_eq!(off.quota_total, 5000);
+        assert_eq!(off.quota_remain, 4880);
+        assert_eq!(off.tasks.len(), 1);
+        assert_eq!(off.tasks[0].info_hash, "h1");
+        client.offline_delete(&["h1".into()], true).await.unwrap();
+        assert!(last_offline_del_body.lock().contains("flag=1"));
+        client.offline_clear(4).await.unwrap();
+        assert_eq!(*last_offline_clear_body.lock(), "flag=4");
+
+        // 3. Share send + recursive share browse (respecting max_depth)
+        let send_info = client
+            .share_send(
+                &["f1".into(), "f2".into()],
+                Some(&ShareSendOptions {
+                    user_id: None,
+                    receive_code: Some("ab12".into()),
+                    share_duration_days: Some(7),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_info.share_code, "sw1234");
+        assert_eq!(send_info.receive_code, "ab12");
+        let send_body = last_share_send_body.lock().clone();
+        assert!(send_body.contains("receive_code=ab12"));
+        assert!(send_body.contains("share_duration=7"));
+        assert!(send_body.contains("user_id=10086"));
+
+        let depth1 = client
+            .list_share_files_recursive("sw1234", "ab12", 1)
+            .await
+            .unwrap();
+        let depth1_paths: Vec<&str> = depth1.iter().map(|f| f.path.as_str()).collect();
+        assert!(depth1_paths.contains(&"/Season 1/E01.mkv"));
+        assert!(!depth1_paths.contains(&"/Season 1/Extras/Trailer.mkv"));
+
+        let depth3 = client
+            .list_share_files_recursive("sw1234", "ab12", 3)
+            .await
+            .unwrap();
+        let depth3_paths: Vec<&str> = depth3.iter().map(|f| f.path.as_str()).collect();
+        assert!(depth3_paths.contains(&"/Season 1/Extras/Trailer.mkv"));
+
+        // 4. Dynamic OSS endpoint resolution + caching
+        let ep1 = client.resolve_oss_endpoint().await.unwrap();
+        let ep2 = client.resolve_oss_endpoint().await.unwrap();
+        assert_eq!(ep1.endpoint, "oss-cn-guangzhou.aliyuncs.com");
+        assert_eq!(ep2.endpoint, "oss-cn-guangzhou.aliyuncs.com");
+        assert_eq!(upload_info_hits.load(Ordering::SeqCst), 1);
+
+        // 5. Instance + Global CookieFailureHook on deterministic errno 990001
+        let inst_events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let glob_events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let ie = inst_events.clone();
+        let ge = glob_events.clone();
+        client.set_cookie_failure_hook(Some(Arc::new(move |acct, reason| {
+            ie.lock().push((acct.to_owned(), reason.to_owned()));
+        })));
+        set_global_cookie_failure_hook(Some(Arc::new(move |acct, reason| {
+            ge.lock().push((acct.to_owned(), reason.to_owned()));
+        })));
+
+        let err = client.get_user().await.unwrap_err();
+        clear_global_cookie_failure_hook();
+        assert!(err.is_auth());
+        assert_eq!(inst_events.lock().len(), 1);
+        assert_eq!(inst_events.lock()[0].0, "main-test");
+        assert!(inst_events.lock()[0].1.contains("990001"));
+        assert_eq!(glob_events.lock().len(), 1);
+
+        // 6. Debug snapshot
+        let snap = client.debug_snapshot();
+        assert_eq!(snap["account_name"], "main-test");
+        assert_eq!(snap["uid"], 10086);
+        assert_eq!(snap["oss_endpoint"], "oss-cn-guangzhou.aliyuncs.com");
+        assert_eq!(snap["oss_endpoint_dynamic"], true);
+        assert_eq!(snap["auth_failures"], 1);
+        assert_eq!(snap["cookie_failure_hooks_fired"], 1);
     }
 }

@@ -1,15 +1,93 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
+use async_trait::async_trait;
 use hexgate_core::{
-    normalize_cloud_path, EventBus, HexError, Result, StorageDriver, UploadTaskConfig,
+    normalize_cloud_path, normalize_dir_rule_list, normalize_ext_list,
+    normalize_rapid_cooldown_minutes, EventBus, HexError, Result, StorageDriver, UploadOutcome,
+    UploadTaskConfig, UPLOAD_RAPID_COOLDOWN_DEFERRED, UPLOAD_RAPID_COOLDOWN_IMMEDIATE,
+    UPLOAD_RAPID_COOLDOWN_RAPID_ONLY,
 };
 use hexgate_db::{Store, UploadRecordRow};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
+
+use crate::manifest::{
+    compute_file_hashes_streaming, compute_file_sha1_streaming, is_manifest_file,
+    metadata_mtime_unix_nanos, UploadManifestStore,
+};
+use crate::runtime::{TaskCancelToken, TaskHandle, TaskKind, TaskRuntimeRegistry};
+
+/// Default two-stage rapid-upload retry backoff (30 min + 90 min), matching Go `rapidUploadCooldowns`.
+pub const DEFAULT_RAPID_COOLDOWNS: [Duration; 2] = [
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(90 * 60),
+];
+/// Default task-level cooldown duration applied after fatal rate-limit/risk errors.
+pub const DEFAULT_TASK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
+/// Returns `true` for Go (`"uploaded"`) and Rust (`"completed"`) completed upload statuses.
+pub fn is_completed_upload_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "uploaded" | "completed"
+    )
+}
+
+/// Effective remote filename conflict resolution mode for an upload task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConflictMode {
+    Skip,
+    Overwrite,
+    Rename,
+}
+
+impl ConflictMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Overwrite => "overwrite",
+            Self::Rename => "rename",
+        }
+    }
+
+    pub fn from_task(task: &UploadTaskConfig) -> Self {
+        match task.conflict_mode.trim().to_ascii_lowercase().as_str() {
+            "overwrite" | "cover" => return Self::Overwrite,
+            "rename" => return Self::Rename,
+            _ => {}
+        }
+        if task_extra_bool(task, "overwrite") {
+            return Self::Overwrite;
+        }
+        Self::Skip
+    }
+}
+
+fn task_extra_bool(task: &UploadTaskConfig, key: &str) -> bool {
+    let Ok(val) = serde_json::to_value(&task.extra) else {
+        return false;
+    };
+    val.get(key)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn is_task_rapid_only(task: &UploadTaskConfig) -> bool {
+    task.effective_rapid_cooldown_mode() == UPLOAD_RAPID_COOLDOWN_RAPID_ONLY
+        || task_extra_bool(task, "rapid_only")
+}
+
+fn is_task_rapid_enabled(task: &UploadTaskConfig) -> bool {
+    task.rapid_upload || is_task_rapid_only(task)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadFilterRules {
@@ -25,8 +103,12 @@ impl Default for UploadFilterRules {
                 ".part".into(),
                 ".!qb".into(),
                 ".crdownload".into(),
+                ".aria2".into(),
                 ".tmp".into(),
                 ".downloading".into(),
+                ".bc!".into(),
+                ".utpart".into(),
+                ".filepart".into(),
             ],
             ignore_substrings: vec!["@eadir".into(), ".ds_store".into(), "thumbs.db".into()],
             allowed_extensions: vec![],
@@ -36,6 +118,9 @@ impl Default for UploadFilterRules {
 
 impl UploadFilterRules {
     pub fn should_ignore_file(&self, path: &Path) -> bool {
+        if is_manifest_file(path) {
+            return true;
+        }
         let lower_full = path.to_string_lossy().to_ascii_lowercase();
         let file_name = path
             .file_name()
@@ -70,6 +155,139 @@ impl UploadFilterRules {
     }
 }
 
+/// Combined per-task filter enforcing global [`UploadFilterRules`] alongside `UploadTaskConfig`'s
+/// `include_exts`, `exclude_exts`, and `exclude_dirs`.
+#[derive(Debug, Clone)]
+pub struct UploadTaskFilter {
+    global: UploadFilterRules,
+    include_exts: HashSet<String>,
+    exclude_exts: HashSet<String>,
+    exclude_dir_names: HashSet<String>,
+    exclude_dir_prefixes: Vec<String>,
+}
+
+impl UploadTaskFilter {
+    pub fn from_task(global: &UploadFilterRules, task: &UploadTaskConfig) -> Self {
+        let include_exts: HashSet<String> = normalize_ext_list(&task.include_exts)
+            .into_iter()
+            .collect();
+        let exclude_exts: HashSet<String> = normalize_ext_list(&task.exclude_exts)
+            .into_iter()
+            .collect();
+        let mut exclude_dir_names = HashSet::new();
+        let mut exclude_dir_prefixes = Vec::new();
+        for rule in normalize_dir_rule_list(&task.exclude_dirs) {
+            let lower = rule.to_ascii_lowercase();
+            if lower.contains('/') {
+                exclude_dir_prefixes.push(lower);
+            } else {
+                exclude_dir_names.insert(lower);
+            }
+        }
+        Self {
+            global: global.clone(),
+            include_exts,
+            exclude_exts,
+            exclude_dir_names,
+            exclude_dir_prefixes,
+        }
+    }
+
+    pub fn should_skip_dir(&self, rel_dir: &str) -> bool {
+        let cleaned = rel_dir
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase();
+        if cleaned.is_empty() || cleaned == "." {
+            return false;
+        }
+        for seg in cleaned.split('/') {
+            if self.exclude_dir_names.contains(seg) {
+                return true;
+            }
+        }
+        for prefix in &self.exclude_dir_prefixes {
+            if cleaned == *prefix || cleaned.starts_with(&format!("{prefix}/")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn should_skip_file(&self, abs_path: &Path, rel_path: &str) -> bool {
+        if self.global.should_ignore_file(abs_path) {
+            return true;
+        }
+        let rel_slash = rel_path.replace('\\', "/");
+        if let Some((parent, _)) = rel_slash.rsplit_once('/')
+            && self.should_skip_dir(parent)
+        {
+            return true;
+        }
+        let ext = abs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if self.exclude_exts.contains(&ext) {
+            return true;
+        }
+        if !self.include_exts.is_empty() && !self.include_exts.contains(&ext) {
+            return true;
+        }
+        false
+    }
+}
+
+/// Optional rapid-upload-only probe interface allowing `UploadQueue` to test rapid upload without
+/// immediately falling back to OSS upload on a rapid miss (supporting `rapid_only` and two-stage
+/// `deferred` retry queues).
+#[async_trait]
+pub trait RapidUploadProber: Send + Sync {
+    async fn try_rapid_upload(
+        &self,
+        local_path: &Path,
+        remote_dir_id: &str,
+        remote_name: &str,
+        sha1: &str,
+        ed2k: &str,
+    ) -> Result<Option<UploadOutcome>>;
+}
+
+/// Payload passed to [`PostUploadHook`] after an upload run completes with one or more uploaded files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostUploadEvent {
+    pub task_name: String,
+    pub driver_name: String,
+    pub remote_dir: String,
+    pub uploaded_files: Vec<UploadJobResult>,
+    pub generate_strm: bool,
+    pub strm_task_index: usize,
+}
+
+/// Async post-upload linkage callback (e.g. STRM incremental refresh / Organizer / Notification).
+#[async_trait]
+pub trait PostUploadHook: Send + Sync {
+    async fn on_upload_completed(&self, event: PostUploadEvent);
+}
+
+/// Entry tracked inside the deferred rapid-upload retry queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeferredRapidItem {
+    pub local_path: PathBuf,
+    pub rel_path: String,
+    pub remote_dir_id: String,
+    pub remote_dir_path: String,
+    pub remote_name: String,
+    pub file_size: u64,
+    pub mtime_unix_nanos: i64,
+    pub sha1: String,
+    pub ed2k: String,
+    pub next_round: usize,
+    pub retry_at_unix_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadJobResult {
     pub local_path: String,
@@ -79,6 +297,8 @@ pub struct UploadJobResult {
     pub skipped_existing: bool,
     pub deleted_local: bool,
     pub sha1: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ed2k: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -90,17 +310,82 @@ pub struct UploadTaskSummary {
     pub skipped_existing: usize,
     pub skipped_too_small: usize,
     pub skipped_ignored: usize,
+    #[serde(default)]
+    pub skipped_rapid_only: usize,
+    #[serde(default)]
+    pub deferred_retried: usize,
+    #[serde(default)]
+    pub cancelled: bool,
     pub failed: usize,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub uploaded_files: Vec<UploadJobResult>,
+}
+
+/// Optional per-run overrides and runtime integration controls for [`UploadQueue`].
+#[derive(Clone, Default)]
+pub struct UploadRunOptions {
+    /// Pre-registered [`TaskHandle`] from [`TaskRuntimeRegistry`] for live progress & cancellation.
+    pub task_handle: Option<TaskHandle>,
+    /// Standalone cancellation token when not using a `TaskHandle`.
+    pub cancel_token: Option<TaskCancelToken>,
+    /// Override two-stage rapid-upload retry cooldown schedule (useful for tests or custom policies).
+    pub rapid_cooldowns_override: Option<Vec<Duration>>,
+    /// Bypass task-level cooldown check (e.g. manual force retry).
+    pub ignore_task_cooldown: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteFileEntry {
+    id: String,
+    size: i64,
+    sha1: String,
+    pick_code: String,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedUploadJob {
+    local_file: PathBuf,
+    rel_path: String,
+    file_name: String,
+    file_size: u64,
+    mtime: Option<SystemTime>,
+    mtime_unix_nanos: i64,
+    remote_dir_path: String,
+    remote_dir_id: String,
+}
+
+enum WorkerOutcome {
+    Uploaded(UploadJobResult),
+    SkippedExisting,
+    SkippedRapidOnly,
+    Deferred(DeferredRapidItem),
+    Cancelled,
+    Failed { message: String, fatal: bool },
 }
 
 /// Concurrent rapid-upload-first uploader backed by any `StorageDriver`.
+///
+/// Features:
+/// - True bounded concurrency via `tokio::sync::Semaphore` + `tokio::task::JoinSet`
+/// - Cooperative cancellation (`TaskRuntimeRegistry` / `TaskCancelToken`)
+/// - Single-pass streaming SHA-1 + eD2k hashing with `.hexgate-upload-cache.json` local manifest
+/// - Go-aligned rule filters (`include_exts`, `exclude_exts`, `exclude_dirs`), conflict resolution
+///   (`skip` / `overwrite` / `rename`), `rapid_only` + two-stage `deferred` retry queue (`30m + 90m`),
+///   task-level cooldown, safe local cleanup with empty parent dir pruning, and async `PostUploadHook`s.
 #[derive(Clone)]
 pub struct UploadQueue {
     store: Store,
     events: EventBus,
     semaphore: Arc<Semaphore>,
     filters: UploadFilterRules,
+    rapid_prober: Option<Arc<dyn RapidUploadProber>>,
+    post_hooks: Arc<Vec<Arc<dyn PostUploadHook>>>,
+    runtime: Option<TaskRuntimeRegistry>,
+    rapid_cooldowns_override: Option<Vec<Duration>>,
+    task_cooldown_duration: Duration,
+    task_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    deferred_by_task: Arc<Mutex<HashMap<String, Vec<DeferredRapidItem>>>>,
 }
 
 impl UploadQueue {
@@ -110,12 +395,92 @@ impl UploadQueue {
             events,
             semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
             filters: UploadFilterRules::default(),
+            rapid_prober: None,
+            post_hooks: Arc::new(Vec::new()),
+            runtime: None,
+            rapid_cooldowns_override: None,
+            task_cooldown_duration: DEFAULT_TASK_COOLDOWN,
+            task_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            deferred_by_task: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn with_filter_rules(mut self, filters: UploadFilterRules) -> Self {
         self.filters = filters;
         self
+    }
+
+    pub fn with_rapid_prober(mut self, prober: Arc<dyn RapidUploadProber>) -> Self {
+        self.rapid_prober = Some(prober);
+        self
+    }
+
+    pub fn with_post_upload_hook(mut self, hook: Arc<dyn PostUploadHook>) -> Self {
+        let mut hooks = (*self.post_hooks).clone();
+        hooks.push(hook);
+        self.post_hooks = Arc::new(hooks);
+        self
+    }
+
+    pub fn with_runtime_registry(mut self, registry: TaskRuntimeRegistry) -> Self {
+        self.runtime = Some(registry);
+        self
+    }
+
+    pub fn with_rapid_cooldowns(mut self, cooldowns: Vec<Duration>) -> Self {
+        self.rapid_cooldowns_override = Some(cooldowns);
+        self
+    }
+
+    pub fn with_task_cooldown(mut self, duration: Duration) -> Self {
+        self.task_cooldown_duration = duration;
+        self
+    }
+
+    /// Inspect remaining task-level cooldown duration, if active.
+    pub fn task_cooldown_remaining(&self, task_name: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let mut guard = self.task_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&until) = guard.get(task_name) {
+            if until > now {
+                return Some(until.duration_since(now));
+            }
+            guard.remove(task_name);
+        }
+        None
+    }
+
+    pub fn set_task_cooldown(&self, task_name: &str, duration: Duration) {
+        if duration.is_zero() || task_name.trim().is_empty() {
+            return;
+        }
+        let mut guard = self.task_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(task_name.to_owned(), Instant::now() + duration);
+    }
+
+    pub fn clear_task_cooldown(&self, task_name: &str) {
+        let mut guard = self.task_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(task_name);
+    }
+
+    /// Snapshot of currently pending deferred rapid-upload items for `task_name`.
+    pub fn deferred_snapshot(&self, task_name: &str) -> Vec<DeferredRapidItem> {
+        let guard = self
+            .deferred_by_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(task_name).cloned().unwrap_or_default()
+    }
+
+    async fn resolve_binding_generation(&self, requested: i64) -> i64 {
+        if requested > 0 {
+            return requested;
+        }
+        self.store
+            .get_binding_generation_high_water()
+            .await
+            .unwrap_or(1)
+            .max(1)
     }
 
     /// Scan `task.local_dir` recursively and upload all eligible files to `task.remote_dir`.
@@ -125,6 +490,23 @@ impl UploadQueue {
         task: &UploadTaskConfig,
         binding_generation: i64,
     ) -> Result<UploadTaskSummary> {
+        self.run_task_with_options(
+            driver,
+            task,
+            binding_generation,
+            UploadRunOptions::default(),
+        )
+        .await
+    }
+
+    /// Scan `task.local_dir` and upload concurrently with explicit runtime/cancellation options.
+    pub async fn run_task_with_options(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        task: &UploadTaskConfig,
+        binding_generation: i64,
+        opts: UploadRunOptions,
+    ) -> Result<UploadTaskSummary> {
         let local_root = PathBuf::from(&task.local_dir);
         if !local_root.exists() {
             return Err(HexError::NotFound(format!(
@@ -132,20 +514,38 @@ impl UploadQueue {
                 local_root.display()
             )));
         }
-
-        let files = collect_local_files(&local_root).await?;
-        self.run_task_for_file_list(driver, task, &local_root, files, binding_generation)
+        let filter = UploadTaskFilter::from_task(&self.filters, task);
+        let files = collect_local_files_filtered(&local_root, &filter).await?;
+        self.run_task_for_file_list(driver, task, &local_root, files, binding_generation, opts)
             .await
     }
 
-    /// Upload ONLY a targeted batch of stabilized local paths (used by `DirectoryWatcher`
-    /// so single-file drops never re-walk the entire watch folder or re-query unrelated dirs).
+    /// Upload ONLY a targeted batch of stabilized local paths (used by `DirectoryWatcher` /
+    /// `UploadWatcherController` so single-file drops never re-walk the entire watch folder).
     pub async fn run_task_for_paths(
         &self,
         driver: Arc<dyn StorageDriver>,
         task: &UploadTaskConfig,
         paths: &[PathBuf],
         binding_generation: i64,
+    ) -> Result<UploadTaskSummary> {
+        self.run_task_for_paths_with_options(
+            driver,
+            task,
+            paths,
+            binding_generation,
+            UploadRunOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn run_task_for_paths_with_options(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        task: &UploadTaskConfig,
+        paths: &[PathBuf],
+        binding_generation: i64,
+        opts: UploadRunOptions,
     ) -> Result<UploadTaskSummary> {
         let local_root = PathBuf::from(&task.local_dir);
         if !local_root.exists() {
@@ -161,8 +561,8 @@ impl UploadQueue {
             if !p.starts_with(&local_root) || !seen.insert(p.clone()) {
                 continue;
             }
-            if let Ok(meta) = fs::metadata(p).await
-                && meta.is_file()
+            if let Ok(meta) = fs::symlink_metadata(p).await
+                && meta.file_type().is_file()
             {
                 files.push(p.clone());
             }
@@ -174,7 +574,7 @@ impl UploadQueue {
                 ..Default::default()
             });
         }
-        self.run_task_for_file_list(driver, task, &local_root, files, binding_generation)
+        self.run_task_for_file_list(driver, task, &local_root, files, binding_generation, opts)
             .await
     }
 
@@ -185,7 +585,37 @@ impl UploadQueue {
         local_root: &Path,
         files: Vec<PathBuf>,
         binding_generation: i64,
+        opts: UploadRunOptions,
     ) -> Result<UploadTaskSummary> {
+        if !opts.ignore_task_cooldown
+            && let Some(rem) = self.task_cooldown_remaining(&task.name)
+        {
+            return Err(HexError::RateLimitCooldown {
+                account: task.name.clone(),
+                until: format!("{}s remaining", rem.as_secs().max(1)),
+            });
+        }
+
+        let effective_gen = self.resolve_binding_generation(binding_generation).await;
+        let conflict_mode = ConflictMode::from_task(task);
+        let filter = UploadTaskFilter::from_task(&self.filters, task);
+
+        // Attach runtime handle (explicit > auto-registered when registry is attached)
+        let owned_handle = if opts.task_handle.is_some() {
+            None
+        } else if let Some(ref reg) = self.runtime {
+            let tid = format!("upload:{}", task.name);
+            reg.start(tid, TaskKind::Upload, task.name.clone(), None).ok()
+        } else {
+            None
+        };
+        let task_handle: Option<TaskHandle> = opts.task_handle.clone().or(owned_handle);
+        let cancel_token = opts
+            .cancel_token
+            .clone()
+            .or_else(|| task_handle.as_ref().map(TaskHandle::cancel_token))
+            .unwrap_or_else(|| TaskCancelToken::pair().1);
+
         let mut summary = UploadTaskSummary {
             task_name: task.name.clone(),
             scanned: files.len(),
@@ -194,19 +624,36 @@ impl UploadQueue {
 
         let min_bytes = task.min_size_mb * 1024 * 1024;
         let remote_base = normalize_cloud_path(&task.remote_dir);
+        let driver_key = effective_driver_key(task, driver.as_ref());
+        let manifest = Arc::new(UploadManifestStore::load(local_root));
 
-        // Cache remote directory IDs + existing (size, sha1) per dir to avoid redundant API calls
         let mut dir_id_cache: HashMap<String, String> = HashMap::new();
-        let mut remote_files_cache: HashMap<String, HashMap<String, (i64, String)>> =
+        let mut remote_files_init: HashMap<String, HashMap<String, RemoteFileEntry>> =
             HashMap::new();
+        let mut prepared_jobs: Vec<PreparedUploadJob> = Vec::new();
+        let mut fatal_aborted = false;
 
+        // Phase 1: Filter, manifest/DB pre-flight dedup, and deduplicated remote directory resolution
         for local_file in files {
-            if self.filters.should_ignore_file(&local_file) {
+            if cancel_token.is_cancelled() {
+                summary.cancelled = true;
+                break;
+            }
+            let rel = match local_file.strip_prefix(local_root) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            if filter.should_skip_file(&local_file, &rel_slash) {
                 summary.skipped_ignored += 1;
                 continue;
             }
-            let meta = match fs::metadata(&local_file).await {
-                Ok(m) => m,
+            let meta = match fs::symlink_metadata(&local_file).await {
+                Ok(m) if m.file_type().is_file() => m,
+                Ok(_) => {
+                    summary.skipped_ignored += 1;
+                    continue;
+                }
                 Err(e) => {
                     summary.failed += 1;
                     summary.errors.push(format!("{}: {e}", local_file.display()));
@@ -217,13 +664,12 @@ impl UploadQueue {
                 summary.skipped_too_small += 1;
                 continue;
             }
-            let rel = match local_file.strip_prefix(local_root) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
             let file_name = match local_file.file_name().and_then(|n| n.to_str()) {
                 Some(n) if !n.starts_with('.') => n.to_owned(),
-                _ => continue,
+                _ => {
+                    summary.skipped_ignored += 1;
+                    continue;
+                }
             };
             let rel_parent = rel
                 .parent()
@@ -235,33 +681,137 @@ impl UploadQueue {
                 normalize_cloud_path(&format!("{remote_base}/{rel_parent}"))
             };
             let remote_full_path = normalize_cloud_path(&format!("{remote_dir_path}/{file_name}"));
+            let file_size = meta.len();
+            let mtime = meta.modified().ok();
+            let mtime_nanos = metadata_mtime_unix_nanos(&meta);
 
-            // Local DB pre-flight dedup: 0 remote API calls if already uploaded with matching size.
-            if let Ok(Some(recorded_sha1)) = self
-                .store
-                .find_completed_upload_sha1(
-                    driver.account_name(),
-                    &remote_full_path,
-                    meta.len() as i64,
-                )
-                .await
-            {
+            // 1a. Local manifest cache pre-flight (0 remote API calls, 0 re-hashing across restarts!)
+            if let Some(entry) = manifest.find_reusable_exact(
+                &driver_key,
+                &remote_base,
+                &rel_slash,
+                file_size as i64,
+                mtime_nanos,
+                conflict_mode.as_str(),
+            ) {
                 summary.skipped_existing += 1;
-                if task.delete_after_upload && !recorded_sha1.trim().is_empty() {
-                    if let Ok(local_sha1) = compute_local_file_sha1(&local_file).await
-                        && local_sha1.eq_ignore_ascii_case(recorded_sha1.trim())
-                    {
-                        let _ = safe_delete_unchanged(&local_file, meta.len(), meta.modified().ok()).await;
-                    } else {
-                        warn!(
-                            path = %local_file.display(),
-                            "skipping delete_after_upload on DB dedup hit: SHA-1 mismatch"
-                        );
-                    }
+                if task.delete_after_upload && is_completed_upload_status(&entry.status) {
+                    let _ = safe_delete_unchanged_and_prune(
+                        &local_file,
+                        local_root,
+                        file_size,
+                        mtime,
+                    )
+                    .await;
                 }
                 continue;
             }
 
+            // 1b. Manifest size-only fallback when only mtime drifted (re-verify SHA-1)
+            if let Some(entry) = manifest.find_reusable_size_match(
+                &driver_key,
+                &remote_base,
+                &rel_slash,
+                file_size as i64,
+                conflict_mode.as_str(),
+            ) && let Ok(local_sha1) = compute_file_sha1_streaming(&local_file).await
+                && local_sha1.eq_ignore_ascii_case(&entry.sha1)
+            {
+                let status = if entry.status.trim().is_empty() {
+                    "uploaded"
+                } else {
+                    entry.status.as_str()
+                };
+                manifest.remember_entry(
+                    &task.name,
+                    &driver_key,
+                    &remote_base,
+                    &rel_slash,
+                    file_size as i64,
+                    mtime_nanos,
+                    &local_sha1,
+                    &entry.ed2k,
+                    &entry.pick_code,
+                    status,
+                );
+                summary.skipped_existing += 1;
+                if task.delete_after_upload && is_completed_upload_status(status) {
+                    let _ = safe_delete_unchanged_and_prune(
+                        &local_file,
+                        local_root,
+                        file_size,
+                        mtime,
+                    )
+                    .await;
+                }
+                continue;
+            }
+
+            // 1c. SQLite DB pre-flight dedup (0 remote API calls when skip mode and size matches!)
+            if conflict_mode == ConflictMode::Skip {
+                let db_hit_sha1 = if let Ok(Some(reusable)) = self
+                    .store
+                    .find_reusable_upload(
+                        &task.name,
+                        driver.account_name(),
+                        &local_file.to_string_lossy(),
+                        &remote_full_path,
+                        file_size as i64,
+                    )
+                    .await
+                {
+                    Some((reusable.sha1, reusable.ed2k))
+                } else if let Ok(Some(recorded_sha1)) = self
+                    .store
+                    .find_completed_upload_sha1(
+                        driver.account_name(),
+                        &remote_full_path,
+                        file_size as i64,
+                    )
+                    .await
+                {
+                    Some((recorded_sha1, String::new()))
+                } else {
+                    None
+                };
+
+                if let Some((recorded_sha1, recorded_ed2k)) = db_hit_sha1 {
+                    summary.skipped_existing += 1;
+                    manifest.remember_entry(
+                        &task.name,
+                        &driver_key,
+                        &remote_base,
+                        &rel_slash,
+                        file_size as i64,
+                        mtime_nanos,
+                        &recorded_sha1,
+                        &recorded_ed2k,
+                        "",
+                        "uploaded",
+                    );
+                    if task.delete_after_upload && !recorded_sha1.trim().is_empty() {
+                        if let Ok(local_sha1) = compute_file_sha1_streaming(&local_file).await
+                            && local_sha1.eq_ignore_ascii_case(recorded_sha1.trim())
+                        {
+                            let _ = safe_delete_unchanged_and_prune(
+                                &local_file,
+                                local_root,
+                                file_size,
+                                mtime,
+                            )
+                            .await;
+                        } else {
+                            warn!(
+                                path = %local_file.display(),
+                                "skipping delete_after_upload on DB dedup hit: SHA-1 mismatch"
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 1d. Ensure remote directory exists and list once per pre-existing remote directory
             let (remote_dir_id, dir_created_now) =
                 match ensure_remote_dir(&driver, &mut dir_id_cache, &remote_dir_path).await {
                     Ok(res) => res,
@@ -272,6 +822,8 @@ impl UploadQueue {
                             .errors
                             .push(format!("ensure dir {remote_dir_path}: {e}"));
                         if fatal {
+                            fatal_aborted = true;
+                            self.set_task_cooldown(&task.name, self.task_cooldown_duration);
                             warn!(task = %task.name, error = %e, "aborting upload task on fatal cloud error");
                             break;
                         }
@@ -279,144 +831,260 @@ impl UploadQueue {
                     }
                 };
 
-            // A freshly created directory is guaranteed empty -> 0 remote list_dir calls needed.
             if dir_created_now {
-                remote_files_cache.entry(remote_dir_id.clone()).or_default();
-            }
-
-            // Remote dedup check (at most 1 list_dir per pre-existing directory, cached for the whole task)
-            if !remote_files_cache.contains_key(&remote_dir_id) {
+                remote_files_init.entry(remote_dir_id.clone()).or_default();
+            } else if !remote_files_init.contains_key(&remote_dir_id) {
                 match driver.list_dir(&remote_dir_id).await {
                     Ok(entries) => {
                         let mut existing = HashMap::new();
                         for e in entries {
                             if !e.is_dir {
-                                existing.insert(e.name, (e.size, e.sha1));
+                                existing.insert(
+                                    e.name,
+                                    RemoteFileEntry {
+                                        id: e.id,
+                                        size: e.size,
+                                        sha1: e.sha1,
+                                        pick_code: e.pick_code,
+                                    },
+                                );
                             }
                         }
-                        remote_files_cache.insert(remote_dir_id.clone(), existing);
+                        remote_files_init.insert(remote_dir_id.clone(), existing);
                     }
                     Err(e) if is_fatal_cloud_err(&e) => {
                         summary.failed += 1;
                         summary
                             .errors
                             .push(format!("list dir {remote_dir_path}: {e}"));
+                        fatal_aborted = true;
+                        self.set_task_cooldown(&task.name, self.task_cooldown_duration);
                         warn!(task = %task.name, error = %e, "aborting upload task on fatal list_dir error");
                         break;
                     }
                     Err(_) => {
-                        remote_files_cache.insert(remote_dir_id.clone(), HashMap::new());
+                        remote_files_init.insert(remote_dir_id.clone(), HashMap::new());
                     }
                 }
             }
-            if let Some(existing) = remote_files_cache.get(&remote_dir_id)
-                && let Some((remote_size, remote_sha1)) = existing.get(&file_name)
-                && *remote_size == meta.len() as i64
-            {
-                summary.skipped_existing += 1;
-                // Only delete local file when remote SHA-1 is present and matches local SHA-1.
-                if task.delete_after_upload && !remote_sha1.trim().is_empty() {
-                    if let Ok(local_sha1) = compute_local_file_sha1(&local_file).await
-                        && local_sha1.eq_ignore_ascii_case(remote_sha1.trim())
-                    {
-                        let _ = safe_delete_unchanged(&local_file, meta.len(), meta.modified().ok()).await;
-                    } else {
-                        warn!(
-                            path = %local_file.display(),
-                            "skipping delete_after_upload on remote dedup hit: SHA-1 mismatch"
-                        );
-                    }
+
+            prepared_jobs.push(PreparedUploadJob {
+                local_file,
+                rel_path: rel_slash,
+                file_name,
+                file_size,
+                mtime,
+                mtime_unix_nanos: mtime_nanos,
+                remote_dir_path,
+                remote_dir_id,
+            });
+        }
+
+        let total_bytes: u64 = prepared_jobs.iter().map(|j| j.file_size).sum();
+        if let Some(ref handle) = task_handle {
+            handle.set_total(prepared_jobs.len(), total_bytes);
+        }
+
+        // Phase 2: True concurrent upload worker pool (`Semaphore` + `JoinSet`) with immediate cancellation
+        let remote_cache = Arc::new(Mutex::new(remote_files_init));
+        let fatal_flag = Arc::new(AtomicBool::new(fatal_aborted));
+        let mut deferred_queue: Vec<DeferredRapidItem> = Vec::new();
+        let cooldowns = self.resolve_cooldowns(task, &opts);
+        let rapid_mode = task.effective_rapid_cooldown_mode();
+        let rapid_only = is_task_rapid_only(task);
+        let rapid_enabled = is_task_rapid_enabled(task) && self.rapid_prober.is_some();
+
+        if !fatal_aborted && !summary.cancelled && !prepared_jobs.is_empty() {
+            let mut join_set: JoinSet<(String, u64, WorkerOutcome)> = JoinSet::new();
+            let mut cancel_wait = cancel_token.clone();
+
+            for job in prepared_jobs {
+                if cancel_token.is_cancelled() {
+                    summary.cancelled = true;
+                    break;
                 }
-                continue;
-            }
-
-            let initial_len = meta.len();
-            let initial_mtime = meta.modified().ok();
-
-            let _permit = self
-                .semaphore
-                .acquire()
-                .await
-                .map_err(|_| HexError::Other("upload semaphore closed".into()))?;
-
-            match driver
-                .upload_file(&local_file, &remote_dir_id, &file_name)
-                .await
-            {
-                Ok(outcome) => {
-                    if outcome.rapid {
-                        summary.uploaded_rapid += 1;
-                    } else {
-                        summary.uploaded_oss += 1;
-                    }
-                    let upload_type = if outcome.rapid { "rapid" } else { "oss" };
-                    let _ = self
-                        .store
-                        .insert_upload_record(&UploadRecordRow {
-                            id: 0,
-                            task_name: task.name.clone(),
-                            driver_name: driver.account_name().to_owned(),
-                            binding_generation,
-                            file_name: file_name.clone(),
-                            file_path: local_file.to_string_lossy().into_owned(),
-                            remote_path: remote_full_path.clone(),
-                            file_size: outcome.file_size,
-                            sha1: outcome.sha1.clone(),
-                            ed2k: String::new(),
-                            status: "completed".into(),
-                            upload_type: upload_type.into(),
-                            message: String::new(),
-                            created_at: String::new(),
-                            updated_at: String::new(),
-                        })
-                        .await;
-
-                    self.events.publish(
-                        "upload.completed",
-                        serde_json::json!({
-                            "file_name": file_name,
-                            "rapid": outcome.rapid,
-                            "size_bytes": outcome.file_size as u64,
-                        }),
-                    );
-
-                    if task.delete_after_upload
-                        && let Err(e) = safe_delete_unchanged(&local_file, initial_len, initial_mtime).await {
-                            warn!(path = %local_file.display(), error = %e, "delete after upload skipped/failed");
-                        }
-                    if let Some(map) = remote_files_cache.get_mut(&remote_dir_id) {
-                        map.insert(file_name, (outcome.file_size, outcome.sha1));
-                    }
+                if fatal_flag.load(Ordering::Acquire) {
+                    break;
                 }
-                Err(e) => {
-                    let fatal = is_fatal_cloud_err(&e);
-                    summary.failed += 1;
-                    summary.errors.push(format!("{file_name}: {e}"));
-                    let _ = self
-                        .store
-                        .insert_upload_record(&UploadRecordRow {
-                            id: 0,
-                            task_name: task.name.clone(),
-                            driver_name: driver.account_name().to_owned(),
-                            binding_generation,
-                            file_name,
-                            file_path: local_file.to_string_lossy().into_owned(),
-                            remote_path: remote_full_path,
-                            file_size: meta.len() as i64,
-                            sha1: String::new(),
-                            ed2k: String::new(),
-                            status: "failed".into(),
-                            upload_type: String::new(),
-                            message: e.to_string(),
-                            created_at: String::new(),
-                            updated_at: String::new(),
-                        })
-                        .await;
-                    if fatal {
-                        warn!(task = %task.name, error = %e, "aborting remaining uploads on fatal cloud error");
+
+                // Acquire concurrency permit while remaining responsive to cancellation!
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel_wait.cancelled() => {
+                        summary.cancelled = true;
                         break;
                     }
+                    res = self.semaphore.clone().acquire_owned() => {
+                        match res {
+                            Ok(p) => p,
+                            Err(_) => return Err(HexError::Other("upload semaphore closed".into())),
+                        }
+                    }
+                };
+
+                if fatal_flag.load(Ordering::Acquire) || cancel_token.is_cancelled() {
+                    drop(permit);
+                    if cancel_token.is_cancelled() {
+                        summary.cancelled = true;
+                    }
+                    break;
                 }
+
+                let driver_c = driver.clone();
+                let store_c = self.store.clone();
+                let events_c = self.events.clone();
+                let prober_c = self.rapid_prober.clone();
+                let manifest_c = manifest.clone();
+                let remote_cache_c = remote_cache.clone();
+                let fatal_c = fatal_flag.clone();
+                let cancel_c = cancel_token.clone();
+                let task_c = task.clone();
+                let local_root_c = local_root.to_path_buf();
+                let remote_base_c = remote_base.clone();
+                let driver_key_c = driver_key.clone();
+                let cooldowns_c = cooldowns.clone();
+                let handle_c = task_handle.clone();
+
+                join_set.spawn(async move {
+                    let _permit = permit;
+                    let item_label = job.rel_path.clone();
+                    let item_size = job.file_size;
+                    if let Some(ref h) = handle_c {
+                        h.set_current_item(&item_label, "uploading");
+                    }
+                    let outcome = execute_single_upload_job(
+                        driver_c,
+                        store_c,
+                        events_c,
+                        prober_c,
+                        manifest_c,
+                        remote_cache_c,
+                        fatal_c,
+                        cancel_c,
+                        &task_c,
+                        &local_root_c,
+                        &remote_base_c,
+                        &driver_key_c,
+                        effective_gen,
+                        conflict_mode,
+                        rapid_enabled,
+                        rapid_only,
+                        rapid_mode,
+                        &cooldowns_c,
+                        job,
+                    )
+                    .await;
+                    (item_label, item_size, outcome)
+                });
+            }
+
+            // Drain active concurrent workers; abort in-flight work immediately if cancelled
+            let mut cancel_drain = cancel_token.clone();
+            loop {
+                if join_set.is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_drain.cancelled(), if !summary.cancelled => {
+                        summary.cancelled = true;
+                        join_set.abort_all();
+                        break;
+                    }
+                    maybe_res = join_set.join_next() => {
+                        let Some(res) = maybe_res else { break; };
+                        match res {
+                            Ok((item_label, item_size, outcome)) => {
+                                if let Some(ref h) = task_handle {
+                                    h.advance(1, item_size, item_label);
+                                }
+                                apply_worker_outcome(
+                                    outcome,
+                                    &mut summary,
+                                    &mut deferred_queue,
+                                    &fatal_flag,
+                                    self,
+                                    &task.name,
+                                );
+                            }
+                            Err(e) if e.is_cancelled() => {
+                                summary.cancelled = true;
+                            }
+                            Err(e) => {
+                                summary.failed += 1;
+                                summary.errors.push(format!("upload worker panic: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Process deferred rapid-upload retry queue (two-stage 30m + 90m backoff)
+        if !deferred_queue.is_empty()
+            && !summary.cancelled
+            && !fatal_flag.load(Ordering::Acquire)
+            && let Some(ref prober) = self.rapid_prober
+        {
+            manifest.save_atomic();
+            self.process_deferred_rapid_queue(
+                &driver,
+                prober,
+                task,
+                local_root,
+                &remote_base,
+                &driver_key,
+                effective_gen,
+                rapid_only,
+                &cooldowns,
+                &manifest,
+                &cancel_token,
+                &fatal_flag,
+                &task_handle,
+                &mut deferred_queue,
+                &mut summary,
+            )
+            .await;
+        }
+
+        // Flush manifest atomically on completion/cancellation so no computed hashes are lost
+        manifest.save_atomic();
+
+        if let Some(ref handle) = task_handle {
+            if summary.cancelled {
+                handle.mark_cancelled("upload task cancelled");
+            } else if summary.failed > 0 && summary.uploaded_rapid == 0 && summary.uploaded_oss == 0
+            {
+                handle.fail(
+                    summary
+                        .errors
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "upload failed".into()),
+                );
+            } else {
+                handle.complete(format!(
+                    "rapid={} oss={} skipped={} failed={}",
+                    summary.uploaded_rapid,
+                    summary.uploaded_oss,
+                    summary.skipped_existing + summary.skipped_rapid_only,
+                    summary.failed
+                ));
+            }
+        }
+
+        // Phase 4: Async post-upload hooks (STRM refresh / Organizer / Notification)
+        if !summary.uploaded_files.is_empty() && !self.post_hooks.is_empty() {
+            let event = PostUploadEvent {
+                task_name: task.name.clone(),
+                driver_name: driver.account_name().to_owned(),
+                remote_dir: remote_base,
+                uploaded_files: summary.uploaded_files.clone(),
+                generate_strm: task.generate_strm,
+                strm_task_index: task.strm_task_index,
+            };
+            for hook in self.post_hooks.iter() {
+                hook.on_upload_completed(event.clone()).await;
             }
         }
 
@@ -425,11 +1093,300 @@ impl UploadQueue {
             rapid = summary.uploaded_rapid,
             oss = summary.uploaded_oss,
             skipped = summary.skipped_existing,
+            skipped_rapid_only = summary.skipped_rapid_only,
             ignored = summary.skipped_ignored,
             failed = summary.failed,
+            cancelled = summary.cancelled,
             "upload task completed"
         );
         Ok(summary)
+    }
+
+    fn resolve_cooldowns(&self, task: &UploadTaskConfig, opts: &UploadRunOptions) -> Vec<Duration> {
+        if let Some(ref ov) = opts.rapid_cooldowns_override {
+            return ov.clone();
+        }
+        if let Some(ref ov) = self.rapid_cooldowns_override {
+            return ov.clone();
+        }
+        let mins = normalize_rapid_cooldown_minutes(&task.rapid_cooldown_minutes);
+        if !mins.is_empty() {
+            return mins
+                .into_iter()
+                .map(|m| Duration::from_secs(u64::from(m) * 60))
+                .collect();
+        }
+        DEFAULT_RAPID_COOLDOWNS.to_vec()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_deferred_rapid_queue(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        prober: &Arc<dyn RapidUploadProber>,
+        task: &UploadTaskConfig,
+        local_root: &Path,
+        remote_base: &str,
+        driver_key: &str,
+        effective_gen: i64,
+        rapid_only: bool,
+        cooldowns: &[Duration],
+        manifest: &Arc<UploadManifestStore>,
+        cancel_token: &TaskCancelToken,
+        fatal_flag: &Arc<AtomicBool>,
+        task_handle: &Option<TaskHandle>,
+        queue: &mut Vec<DeferredRapidItem>,
+        summary: &mut UploadTaskSummary,
+    ) {
+        let mut cancel_wait = cancel_token.clone();
+
+        while !queue.is_empty() {
+            if cancel_token.is_cancelled() {
+                summary.cancelled = true;
+                break;
+            }
+            if fatal_flag.load(Ordering::Acquire) {
+                break;
+            }
+
+            {
+                let mut guard = self
+                    .deferred_by_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(task.name.clone(), queue.clone());
+            }
+
+            // Pick earliest due item (FIFO when ties)
+            let mut best_idx = 0usize;
+            for i in 1..queue.len() {
+                if queue[i].retry_at_unix_ms < queue[best_idx].retry_at_unix_ms {
+                    best_idx = i;
+                }
+            }
+            let mut item = queue.remove(best_idx);
+
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if item.retry_at_unix_ms > now_ms {
+                let wait = Duration::from_millis((item.retry_at_unix_ms - now_ms) as u64);
+                if let Some(h) = task_handle {
+                    h.set_current_item(
+                        &item.rel_path,
+                        format!("deferred rapid retry waiting ({}s)", wait.as_secs()),
+                    );
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_wait.cancelled() => {
+                        summary.cancelled = true;
+                        break;
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+
+            // Re-verify local file still exists & has not changed
+            let meta = match fs::metadata(&item.local_path).await {
+                Ok(m) if m.is_file() => m,
+                _ => {
+                    summary.skipped_existing += 1;
+                    continue;
+                }
+            };
+            let cur_mtime_nanos = metadata_mtime_unix_nanos(&meta);
+            if meta.len() != item.file_size || cur_mtime_nanos != item.mtime_unix_nanos {
+                summary.skipped_existing += 1;
+                continue;
+            }
+
+            let remote_full_path =
+                normalize_cloud_path(&format!("{}/{}", item.remote_dir_path, item.remote_name));
+
+            if item.next_round < cooldowns.len() {
+                summary.deferred_retried += 1;
+                let probe_res = tokio::select! {
+                    biased;
+                    _ = cancel_wait.cancelled() => {
+                        summary.cancelled = true;
+                        break;
+                    }
+                    r = prober.try_rapid_upload(
+                        &item.local_path,
+                        &item.remote_dir_id,
+                        &item.remote_name,
+                        &item.sha1,
+                        &item.ed2k,
+                    ) => r
+                };
+                match probe_res {
+                    Ok(Some(outcome)) => {
+                        let res = finalize_upload_success(
+                            driver.account_name(),
+                            &self.store,
+                            &self.events,
+                            manifest,
+                            task,
+                            local_root,
+                            remote_base,
+                            driver_key,
+                            effective_gen,
+                            &item.local_path,
+                            &item.rel_path,
+                            &item.remote_name,
+                            &remote_full_path,
+                            item.file_size,
+                            meta.modified().ok(),
+                            item.mtime_unix_nanos,
+                            &item.sha1,
+                            &item.ed2k,
+                            outcome,
+                        )
+                        .await;
+                        if res.rapid {
+                            summary.uploaded_rapid += 1;
+                        } else {
+                            summary.uploaded_oss += 1;
+                        }
+                        summary.uploaded_files.push(res);
+                        continue;
+                    }
+                    Ok(None) => {
+                        item.next_round += 1;
+                        if item.next_round < cooldowns.len() {
+                            let next_wait = cooldowns[item.next_round];
+                            item.retry_at_unix_ms =
+                                chrono::Utc::now().timestamp_millis() + next_wait.as_millis() as i64;
+                            queue.push(item);
+                            continue;
+                        }
+                        // Cooldown tiers exhausted: fall through below!
+                    }
+                    Err(e) => {
+                        let fatal = is_fatal_cloud_err(&e);
+                        summary.failed += 1;
+                        summary.errors.push(format!("{}: {e}", item.remote_name));
+                        record_failed_upload(
+                            &self.store,
+                            task,
+                            driver.account_name(),
+                            effective_gen,
+                            &item.remote_name,
+                            &item.local_path,
+                            &remote_full_path,
+                            item.file_size as i64,
+                            &item.sha1,
+                            &item.ed2k,
+                            &e.to_string(),
+                        )
+                        .await;
+                        if fatal {
+                            fatal_flag.store(true, Ordering::Release);
+                            self.set_task_cooldown(&task.name, self.task_cooldown_duration);
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // All rapid cooldown rounds exhausted
+            if rapid_only {
+                summary.skipped_rapid_only += 1;
+                let _ = self
+                    .store
+                    .insert_upload_record(&UploadRecordRow {
+                        id: 0,
+                        task_name: task.name.clone(),
+                        driver_name: driver.account_name().to_owned(),
+                        binding_generation: effective_gen,
+                        file_name: item.remote_name.clone(),
+                        file_path: item.local_path.to_string_lossy().into_owned(),
+                        remote_path: remote_full_path,
+                        file_size: item.file_size as i64,
+                        sha1: item.sha1.clone(),
+                        ed2k: item.ed2k.clone(),
+                        status: "skipped".into(),
+                        upload_type: "rapid".into(),
+                        message: "rapid_only: rapid upload missed after cooldown retries".into(),
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    })
+                    .await;
+                continue;
+            }
+
+            // Non-rapid-only deferred mode: fall back to normal OSS upload
+            let upload_res = tokio::select! {
+                biased;
+                _ = cancel_wait.cancelled() => {
+                    summary.cancelled = true;
+                    break;
+                }
+                r = driver.upload_file(&item.local_path, &item.remote_dir_id, &item.remote_name) => r
+            };
+            match upload_res {
+                Ok(outcome) => {
+                    let res = finalize_upload_success(
+                        driver.account_name(),
+                        &self.store,
+                        &self.events,
+                        manifest,
+                        task,
+                        local_root,
+                        remote_base,
+                        driver_key,
+                        effective_gen,
+                        &item.local_path,
+                        &item.rel_path,
+                        &item.remote_name,
+                        &remote_full_path,
+                        item.file_size,
+                        meta.modified().ok(),
+                        item.mtime_unix_nanos,
+                        &item.sha1,
+                        &item.ed2k,
+                        outcome,
+                    )
+                    .await;
+                    if res.rapid {
+                        summary.uploaded_rapid += 1;
+                    } else {
+                        summary.uploaded_oss += 1;
+                    }
+                    summary.uploaded_files.push(res);
+                }
+                Err(e) => {
+                    let fatal = is_fatal_cloud_err(&e);
+                    summary.failed += 1;
+                    summary.errors.push(format!("{}: {e}", item.remote_name));
+                    record_failed_upload(
+                        &self.store,
+                        task,
+                        driver.account_name(),
+                        effective_gen,
+                        &item.remote_name,
+                        &item.local_path,
+                        &remote_full_path,
+                        item.file_size as i64,
+                        &item.sha1,
+                        &item.ed2k,
+                        &e.to_string(),
+                    )
+                    .await;
+                    if fatal {
+                        fatal_flag.store(true, Ordering::Release);
+                        self.set_task_cooldown(&task.name, self.task_cooldown_duration);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut guard = self
+            .deferred_by_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&task.name);
     }
 
     /// Stream a single newly-settled file from `DirectoryWatcher` directly into remote storage.
@@ -440,7 +1397,19 @@ impl UploadQueue {
         local_file: &Path,
         binding_generation: i64,
     ) -> Result<UploadJobResult> {
-        if self.filters.should_ignore_file(local_file) {
+        let local_root = PathBuf::from(&task.local_dir);
+        let rel_path = local_file
+            .strip_prefix(&local_root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| {
+                local_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+        let filter = UploadTaskFilter::from_task(&self.filters, task);
+        if filter.should_skip_file(local_file, &rel_path) {
             return Err(HexError::InvalidInput(format!(
                 "file ignored by upload filter rules: {}",
                 local_file.display()
@@ -455,7 +1424,9 @@ impl UploadQueue {
                 min_bytes
             )));
         }
-        let local_root = PathBuf::from(&task.local_dir);
+
+        let effective_gen = self.resolve_binding_generation(binding_generation).await;
+        let conflict_mode = ConflictMode::from_task(task);
         let file_name = local_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -469,27 +1440,37 @@ impl UploadQueue {
             .unwrap_or_default();
         let remote_base = normalize_cloud_path(&task.remote_dir);
         let remote_dir_path = if rel_parent.is_empty() {
-            remote_base
+            remote_base.clone()
         } else {
             normalize_cloud_path(&format!("{remote_base}/{rel_parent}"))
         };
-        let remote_full_path = normalize_cloud_path(&format!("{remote_dir_path}/{file_name}"));
-        if let Ok(Some(recorded_sha1)) = self
-            .store
-            .find_completed_upload_sha1(
-                driver.account_name(),
-                &remote_full_path,
-                meta.len() as i64,
-            )
-            .await
+        let mut remote_full_path = normalize_cloud_path(&format!("{remote_dir_path}/{file_name}"));
+        let driver_key = effective_driver_key(task, driver.as_ref());
+        let manifest = UploadManifestStore::load(&local_root);
+        let mtime_nanos = metadata_mtime_unix_nanos(&meta);
+
+        if conflict_mode == ConflictMode::Skip
+            && let Ok(Some(recorded_sha1)) = self
+                .store
+                .find_completed_upload_sha1(
+                    driver.account_name(),
+                    &remote_full_path,
+                    meta.len() as i64,
+                )
+                .await
         {
             let deleted_local = if task.delete_after_upload && !recorded_sha1.trim().is_empty() {
-                if let Ok(local_sha1) = compute_local_file_sha1(local_file).await
+                if let Ok(local_sha1) = compute_file_sha1_streaming(local_file).await
                     && local_sha1.eq_ignore_ascii_case(recorded_sha1.trim())
                 {
-                    safe_delete_unchanged(local_file, meta.len(), meta.modified().ok())
-                        .await
-                        .is_ok()
+                    safe_delete_unchanged_and_prune(
+                        local_file,
+                        &local_root,
+                        meta.len(),
+                        meta.modified().ok(),
+                    )
+                    .await
+                    .is_ok()
                 } else {
                     false
                 }
@@ -504,41 +1485,81 @@ impl UploadQueue {
                 skipped_existing: true,
                 deleted_local,
                 sha1: recorded_sha1,
+                ed2k: String::new(),
             });
         }
+
+        let (local_sha1, local_ed2k) = manifest
+            .get_or_compute_hashes(
+                &task.name,
+                &driver_key,
+                &remote_base,
+                &rel_path,
+                local_file,
+                meta.len() as i64,
+                mtime_nanos,
+            )
+            .await?;
 
         let mut dir_cache = HashMap::new();
         let (remote_dir_id, dir_created_now) =
             ensure_remote_dir(&driver, &mut dir_cache, &remote_dir_path).await?;
+        let mut effective_name = file_name.clone();
 
         if !dir_created_now
             && let Ok(entries) = driver.list_dir(&remote_dir_id).await
-            && let Some(matched) = entries
-                .iter()
-                .find(|e| !e.is_dir && e.name == file_name && e.size == meta.len() as i64)
         {
-            let deleted_local = if task.delete_after_upload && !matched.sha1.trim().is_empty() {
-                if let Ok(local_sha1) = compute_local_file_sha1(local_file).await
-                    && local_sha1.eq_ignore_ascii_case(matched.sha1.trim())
-                {
-                    safe_delete_unchanged(local_file, meta.len(), meta.modified().ok())
+            let existing_names: HashSet<String> =
+                entries.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect();
+            if let Some(matched) = entries.iter().find(|e| !e.is_dir && e.name == file_name) {
+                let same_content = (!matched.sha1.trim().is_empty()
+                    && matched.sha1.eq_ignore_ascii_case(&local_sha1))
+                    || (conflict_mode == ConflictMode::Skip && matched.size == meta.len() as i64);
+                if same_content || conflict_mode == ConflictMode::Skip {
+                    let deleted_local = if same_content
+                        && task.delete_after_upload
+                        && !matched.sha1.trim().is_empty()
+                    {
+                        safe_delete_unchanged_and_prune(
+                            local_file,
+                            &local_root,
+                            meta.len(),
+                            meta.modified().ok(),
+                        )
                         .await
                         .is_ok()
-                } else {
-                    false
+                    } else {
+                        false
+                    };
+                    manifest.save_atomic();
+                    return Ok(UploadJobResult {
+                        local_path: local_file.to_string_lossy().into_owned(),
+                        remote_path: remote_full_path,
+                        file_size: meta.len() as i64,
+                        rapid: true,
+                        skipped_existing: true,
+                        deleted_local,
+                        sha1: if matched.sha1.is_empty() {
+                            local_sha1
+                        } else {
+                            matched.sha1.clone()
+                        },
+                        ed2k: local_ed2k,
+                    });
+                } else if conflict_mode == ConflictMode::Overwrite {
+                    if !matched.id.is_empty() {
+                        driver
+                            .delete_files(std::slice::from_ref(&matched.id))
+                            .await?;
+                    }
+                } else if conflict_mode == ConflictMode::Rename {
+                    effective_name = pick_renamed_filename(&file_name, |cand| {
+                        existing_names.contains(cand)
+                    });
+                    remote_full_path =
+                        normalize_cloud_path(&format!("{remote_dir_path}/{effective_name}"));
                 }
-            } else {
-                false
-            };
-            return Ok(UploadJobResult {
-                local_path: local_file.to_string_lossy().into_owned(),
-                remote_path: remote_full_path,
-                file_size: meta.len() as i64,
-                rapid: true,
-                skipped_existing: true,
-                deleted_local,
-                sha1: matched.sha1.clone(),
-            });
+            }
         }
 
         let _permit = self
@@ -547,45 +1568,45 @@ impl UploadQueue {
             .await
             .map_err(|_| HexError::Other("upload semaphore closed".into()))?;
         let outcome = driver
-            .upload_file(local_file, &remote_dir_id, &file_name)
+            .upload_file(local_file, &remote_dir_id, &effective_name)
             .await?;
-        let upload_type = if outcome.rapid { "rapid" } else { "oss" };
-        let _ = self
-            .store
-            .insert_upload_record(&UploadRecordRow {
-                id: 0,
+        let result = finalize_upload_success(
+            driver.account_name(),
+            &self.store,
+            &self.events,
+            &Arc::new(manifest),
+            task,
+            &local_root,
+            &remote_base,
+            &driver_key,
+            effective_gen,
+            local_file,
+            &rel_path,
+            &effective_name,
+            &remote_full_path,
+            meta.len(),
+            meta.modified().ok(),
+            mtime_nanos,
+            &local_sha1,
+            &local_ed2k,
+            outcome,
+        )
+        .await;
+
+        if !self.post_hooks.is_empty() {
+            let event = PostUploadEvent {
                 task_name: task.name.clone(),
                 driver_name: driver.account_name().to_owned(),
-                binding_generation,
-                file_name: file_name.clone(),
-                file_path: local_file.to_string_lossy().into_owned(),
-                remote_path: remote_full_path.clone(),
-                file_size: outcome.file_size,
-                sha1: outcome.sha1.clone(),
-                ed2k: String::new(),
-                status: "completed".into(),
-                upload_type: upload_type.into(),
-                message: String::new(),
-                created_at: String::new(),
-                updated_at: String::new(),
-            })
-            .await;
-        let deleted_local = if task.delete_after_upload {
-            safe_delete_unchanged(local_file, meta.len(), meta.modified().ok())
-                .await
-                .is_ok()
-        } else {
-            false
-        };
-        Ok(UploadJobResult {
-            local_path: local_file.to_string_lossy().into_owned(),
-            remote_path: remote_full_path,
-            file_size: outcome.file_size,
-            rapid: outcome.rapid,
-            skipped_existing: false,
-            deleted_local,
-            sha1: outcome.sha1,
-        })
+                remote_dir: remote_base,
+                uploaded_files: vec![result.clone()],
+                generate_strm: task.generate_strm,
+                strm_task_index: task.strm_task_index,
+            };
+            for hook in self.post_hooks.iter() {
+                hook.on_upload_completed(event.clone()).await;
+            }
+        }
+        Ok(result)
     }
 
     /// Retry a previously failed `upload_records` entry by ID.
@@ -609,6 +1630,7 @@ impl UploadQueue {
             return Err(HexError::NotFound(msg));
         }
 
+        let hashes = compute_file_hashes_streaming(&local_path).await?;
         let remote_norm = normalize_cloud_path(&rec.remote_path);
         let remote_dir_path = Path::new(&remote_norm)
             .parent()
@@ -638,13 +1660,18 @@ impl UploadQueue {
             .await
         {
             Ok(outcome) => {
-                let upload_type = if outcome.rapid { "rapid" } else { "oss" };
+                let upload_type = if outcome.rapid { "rapid" } else { "normal" };
+                let final_sha1 = if outcome.sha1.trim().is_empty() {
+                    hashes.sha1.clone()
+                } else {
+                    outcome.sha1.clone()
+                };
                 self.store
                     .update_upload_record_status(
                         record_id,
-                        "completed",
+                        "uploaded",
                         upload_type,
-                        &outcome.sha1,
+                        &final_sha1,
                         "retried ok",
                     )
                     .await?;
@@ -655,7 +1682,8 @@ impl UploadQueue {
                     rapid: outcome.rapid,
                     skipped_existing: false,
                     deleted_local: false,
-                    sha1: outcome.sha1,
+                    sha1: final_sha1,
+                    ed2k: hashes.ed2k_link,
                 })
             }
             Err(e) => {
@@ -667,6 +1695,650 @@ impl UploadQueue {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_upload_job(
+    driver: Arc<dyn StorageDriver>,
+    store: Store,
+    events: EventBus,
+    rapid_prober: Option<Arc<dyn RapidUploadProber>>,
+    manifest: Arc<UploadManifestStore>,
+    remote_cache: Arc<Mutex<HashMap<String, HashMap<String, RemoteFileEntry>>>>,
+    fatal_flag: Arc<AtomicBool>,
+    cancel_token: TaskCancelToken,
+    task: &UploadTaskConfig,
+    local_root: &Path,
+    remote_base: &str,
+    driver_key: &str,
+    effective_gen: i64,
+    conflict_mode: ConflictMode,
+    rapid_enabled: bool,
+    rapid_only: bool,
+    rapid_mode: &str,
+    cooldowns: &[Duration],
+    job: PreparedUploadJob,
+) -> WorkerOutcome {
+    if cancel_token.is_cancelled() {
+        return WorkerOutcome::Cancelled;
+    }
+    if fatal_flag.load(Ordering::Acquire) {
+        return WorkerOutcome::Cancelled;
+    }
+
+    // 1. Single-pass streaming SHA-1 + eD2k hash (cached in .hexgate-upload-cache.json!)
+    let (local_sha1, local_ed2k) = match manifest
+        .get_or_compute_hashes(
+            &task.name,
+            driver_key,
+            remote_base,
+            &job.rel_path,
+            &job.local_file,
+            job.file_size as i64,
+            job.mtime_unix_nanos,
+        )
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            return WorkerOutcome::Failed {
+                message: format!("hash {}: {e}", job.rel_path),
+                fatal: false,
+            };
+        }
+    };
+
+    if cancel_token.is_cancelled() {
+        return WorkerOutcome::Cancelled;
+    }
+
+    // 2. Verify file was not modified during hashing
+    match fs::metadata(&job.local_file).await {
+        Ok(cur) if cur.is_file() && cur.len() == job.file_size => {
+            if let (Some(exp), Ok(cur_mt)) = (job.mtime, cur.modified())
+                && cur_mt != exp
+            {
+                return WorkerOutcome::SkippedExisting;
+            }
+        }
+        _ => return WorkerOutcome::SkippedExisting,
+    }
+
+    // 3. Conflict resolution against remote directory listing (lock released before any `.await`)
+    enum ConflictDecision {
+        Proceed {
+            effective_name: String,
+            overwrite_delete_id: Option<String>,
+        },
+        SkipSameContent {
+            pick_code: String,
+            same_sha1: bool,
+        },
+        SkipNameConflict,
+    }
+
+    let decision = {
+        let mut cache_guard = remote_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_entries = cache_guard.entry(job.remote_dir_id.clone()).or_default();
+        if let Some(existing) = dir_entries.get(&job.file_name).cloned() {
+            let same_sha1 = !existing.sha1.trim().is_empty()
+                && existing.sha1.eq_ignore_ascii_case(&local_sha1);
+            let same_size_skip =
+                conflict_mode == ConflictMode::Skip && existing.size == job.file_size as i64;
+            if same_sha1 || same_size_skip {
+                ConflictDecision::SkipSameContent {
+                    pick_code: existing.pick_code,
+                    same_sha1,
+                }
+            } else {
+                match conflict_mode {
+                    ConflictMode::Skip => ConflictDecision::SkipNameConflict,
+                    ConflictMode::Overwrite => {
+                        let del_id = (!existing.id.is_empty()).then_some(existing.id);
+                        dir_entries.remove(&job.file_name);
+                        ConflictDecision::Proceed {
+                            effective_name: job.file_name.clone(),
+                            overwrite_delete_id: del_id,
+                        }
+                    }
+                    ConflictMode::Rename => {
+                        let renamed = pick_renamed_filename(&job.file_name, |cand| {
+                            dir_entries.contains_key(cand)
+                        });
+                        // Reserve the renamed slot immediately so sibling workers don't collide
+                        dir_entries.insert(
+                            renamed.clone(),
+                            RemoteFileEntry {
+                                id: String::new(),
+                                size: job.file_size as i64,
+                                sha1: local_sha1.clone(),
+                                pick_code: String::new(),
+                            },
+                        );
+                        ConflictDecision::Proceed {
+                            effective_name: renamed,
+                            overwrite_delete_id: None,
+                        }
+                    }
+                }
+            }
+        } else {
+            ConflictDecision::Proceed {
+                effective_name: job.file_name.clone(),
+                overwrite_delete_id: None,
+            }
+        }
+    };
+
+    let (effective_name, overwrite_delete_id) = match decision {
+        ConflictDecision::Proceed {
+            effective_name,
+            overwrite_delete_id,
+        } => (effective_name, overwrite_delete_id),
+        ConflictDecision::SkipSameContent {
+            pick_code,
+            same_sha1,
+        } => {
+            let remote_full = normalize_cloud_path(&format!(
+                "{}/{}",
+                job.remote_dir_path, job.file_name
+            ));
+            manifest.remember_entry(
+                &task.name,
+                driver_key,
+                remote_base,
+                &job.rel_path,
+                job.file_size as i64,
+                job.mtime_unix_nanos,
+                &local_sha1,
+                &local_ed2k,
+                &pick_code,
+                "uploaded",
+            );
+            manifest.maybe_flush();
+            let _ = store
+                .insert_upload_record(&UploadRecordRow {
+                    id: 0,
+                    task_name: task.name.clone(),
+                    driver_name: driver.account_name().to_owned(),
+                    binding_generation: effective_gen,
+                    file_name: job.file_name.clone(),
+                    file_path: job.local_file.to_string_lossy().into_owned(),
+                    remote_path: remote_full,
+                    file_size: job.file_size as i64,
+                    sha1: local_sha1,
+                    ed2k: local_ed2k,
+                    status: "skipped".into(),
+                    upload_type: String::new(),
+                    message: "remote file already exists".into(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await;
+            if task.delete_after_upload && same_sha1 {
+                let _ = safe_delete_unchanged_and_prune(
+                    &job.local_file,
+                    local_root,
+                    job.file_size,
+                    job.mtime,
+                )
+                .await;
+            }
+            return WorkerOutcome::SkippedExisting;
+        }
+        ConflictDecision::SkipNameConflict => {
+            let remote_full = normalize_cloud_path(&format!(
+                "{}/{}",
+                job.remote_dir_path, job.file_name
+            ));
+            manifest.remember_entry(
+                &task.name,
+                driver_key,
+                remote_base,
+                &job.rel_path,
+                job.file_size as i64,
+                job.mtime_unix_nanos,
+                &local_sha1,
+                &local_ed2k,
+                "",
+                "skipped",
+            );
+            manifest.maybe_flush();
+            let _ = store
+                .insert_upload_record(&UploadRecordRow {
+                    id: 0,
+                    task_name: task.name.clone(),
+                    driver_name: driver.account_name().to_owned(),
+                    binding_generation: effective_gen,
+                    file_name: job.file_name.clone(),
+                    file_path: job.local_file.to_string_lossy().into_owned(),
+                    remote_path: remote_full,
+                    file_size: job.file_size as i64,
+                    sha1: local_sha1,
+                    ed2k: local_ed2k,
+                    status: "skipped".into(),
+                    upload_type: String::new(),
+                    message: "remote name conflict (skip)".into(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await;
+            return WorkerOutcome::SkippedExisting;
+        }
+    };
+
+    let remote_full_path =
+        normalize_cloud_path(&format!("{}/{}", job.remote_dir_path, effective_name));
+
+    if let Some(old_id) = overwrite_delete_id
+        && let Err(e) = driver.delete_files(&[old_id]).await
+    {
+        let fatal = is_fatal_cloud_err(&e);
+        record_failed_upload(
+            &store,
+            task,
+            driver.account_name(),
+            effective_gen,
+            &effective_name,
+            &job.local_file,
+            &remote_full_path,
+            job.file_size as i64,
+            &local_sha1,
+            &local_ed2k,
+            &format!("delete remote for overwrite failed: {e}"),
+        )
+        .await;
+        return WorkerOutcome::Failed {
+            message: format!("overwrite delete {effective_name}: {e}"),
+            fatal,
+        };
+    }
+
+    let mut cancel_wait = cancel_token.clone();
+
+    // 4. Rapid-upload probe path (when enabled & prober attached)
+    if rapid_enabled && let Some(ref prober) = rapid_prober {
+        let probe_res = tokio::select! {
+            biased;
+            _ = cancel_wait.cancelled() => return WorkerOutcome::Cancelled,
+            r = prober.try_rapid_upload(
+                &job.local_file,
+                &job.remote_dir_id,
+                &effective_name,
+                &local_sha1,
+                &local_ed2k,
+            ) => r
+        };
+        match probe_res {
+            Ok(Some(outcome)) => {
+                update_remote_cache(&remote_cache, &job.remote_dir_id, &effective_name, &outcome);
+                let res = finalize_upload_success(
+                    driver.account_name(),
+                    &store,
+                    &events,
+                    &manifest,
+                    task,
+                    local_root,
+                    remote_base,
+                    driver_key,
+                    effective_gen,
+                    &job.local_file,
+                    &job.rel_path,
+                    &effective_name,
+                    &remote_full_path,
+                    job.file_size,
+                    job.mtime,
+                    job.mtime_unix_nanos,
+                    &local_sha1,
+                    &local_ed2k,
+                    outcome,
+                )
+                .await;
+                return WorkerOutcome::Uploaded(res);
+            }
+            Ok(None) => {
+                // Rapid miss!
+                if rapid_mode == UPLOAD_RAPID_COOLDOWN_IMMEDIATE && !rapid_only {
+                    // Fall through to immediate normal upload below
+                } else if rapid_mode == UPLOAD_RAPID_COOLDOWN_IMMEDIATE && cooldowns.is_empty() {
+                    let _ = store
+                        .insert_upload_record(&UploadRecordRow {
+                            id: 0,
+                            task_name: task.name.clone(),
+                            driver_name: driver.account_name().to_owned(),
+                            binding_generation: effective_gen,
+                            file_name: effective_name,
+                            file_path: job.local_file.to_string_lossy().into_owned(),
+                            remote_path: remote_full_path,
+                            file_size: job.file_size as i64,
+                            sha1: local_sha1,
+                            ed2k: local_ed2k,
+                            status: "skipped".into(),
+                            upload_type: "rapid".into(),
+                            message: "rapid_only: rapid upload missed".into(),
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                        })
+                        .await;
+                    return WorkerOutcome::SkippedRapidOnly;
+                } else {
+                    let first_wait = cooldowns
+                        .first()
+                        .copied()
+                        .unwrap_or(Duration::ZERO);
+                    let retry_at = chrono::Utc::now().timestamp_millis()
+                        + first_wait.as_millis() as i64;
+                    if rapid_mode == UPLOAD_RAPID_COOLDOWN_DEFERRED
+                        || rapid_only
+                        || !cooldowns.is_empty()
+                    {
+                        return WorkerOutcome::Deferred(DeferredRapidItem {
+                            local_path: job.local_file,
+                            rel_path: job.rel_path,
+                            remote_dir_id: job.remote_dir_id,
+                            remote_dir_path: job.remote_dir_path,
+                            remote_name: effective_name,
+                            file_size: job.file_size,
+                            mtime_unix_nanos: job.mtime_unix_nanos,
+                            sha1: local_sha1,
+                            ed2k: local_ed2k,
+                            next_round: 0,
+                            retry_at_unix_ms: retry_at,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let fatal = is_fatal_cloud_err(&e);
+                record_failed_upload(
+                    &store,
+                    task,
+                    driver.account_name(),
+                    effective_gen,
+                    &effective_name,
+                    &job.local_file,
+                    &remote_full_path,
+                    job.file_size as i64,
+                    &local_sha1,
+                    &local_ed2k,
+                    &format!("rapid upload failed: {e}"),
+                )
+                .await;
+                return WorkerOutcome::Failed {
+                    message: format!("{effective_name}: {e}"),
+                    fatal,
+                };
+            }
+        }
+    }
+
+    // 5. Standard driver upload (rapid-first inside driver -> OSS fallback)
+    let upload_res = tokio::select! {
+        biased;
+        _ = cancel_wait.cancelled() => return WorkerOutcome::Cancelled,
+        r = driver.upload_file(&job.local_file, &job.remote_dir_id, &effective_name) => r
+    };
+
+    match upload_res {
+        Ok(outcome) => {
+            update_remote_cache(&remote_cache, &job.remote_dir_id, &effective_name, &outcome);
+            let res = finalize_upload_success(
+                driver.account_name(),
+                &store,
+                &events,
+                &manifest,
+                task,
+                local_root,
+                remote_base,
+                driver_key,
+                effective_gen,
+                &job.local_file,
+                &job.rel_path,
+                &effective_name,
+                &remote_full_path,
+                job.file_size,
+                job.mtime,
+                job.mtime_unix_nanos,
+                &local_sha1,
+                &local_ed2k,
+                outcome,
+            )
+            .await;
+            WorkerOutcome::Uploaded(res)
+        }
+        Err(e) => {
+            let fatal = is_fatal_cloud_err(&e);
+            record_failed_upload(
+                &store,
+                task,
+                driver.account_name(),
+                effective_gen,
+                &effective_name,
+                &job.local_file,
+                &remote_full_path,
+                job.file_size as i64,
+                &local_sha1,
+                &local_ed2k,
+                &e.to_string(),
+            )
+            .await;
+            WorkerOutcome::Failed {
+                message: format!("{effective_name}: {e}"),
+                fatal,
+            }
+        }
+    }
+}
+
+fn update_remote_cache(
+    remote_cache: &Arc<Mutex<HashMap<String, HashMap<String, RemoteFileEntry>>>>,
+    dir_id: &str,
+    name: &str,
+    outcome: &UploadOutcome,
+) {
+    let mut guard = remote_cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(dir_id.to_owned()).or_default().insert(
+        name.to_owned(),
+        RemoteFileEntry {
+            id: String::new(),
+            size: outcome.file_size,
+            sha1: outcome.sha1.clone(),
+            pick_code: outcome.pick_code.clone().unwrap_or_default(),
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_upload_success(
+    driver_account: &str,
+    store: &Store,
+    events: &EventBus,
+    manifest: &Arc<UploadManifestStore>,
+    task: &UploadTaskConfig,
+    local_root: &Path,
+    remote_base: &str,
+    driver_key: &str,
+    effective_gen: i64,
+    local_file: &Path,
+    rel_path: &str,
+    remote_name: &str,
+    remote_full_path: &str,
+    initial_len: u64,
+    initial_mtime: Option<SystemTime>,
+    mtime_unix_nanos: i64,
+    local_sha1: &str,
+    local_ed2k: &str,
+    outcome: UploadOutcome,
+) -> UploadJobResult {
+    let upload_type = if outcome.rapid { "rapid" } else { "normal" };
+    let final_sha1 = if outcome.sha1.trim().is_empty() {
+        local_sha1.to_owned()
+    } else {
+        outcome.sha1.clone()
+    };
+    let pick_code = outcome.pick_code.clone().unwrap_or_default();
+
+    let _ = store
+        .insert_upload_record(&UploadRecordRow {
+            id: 0,
+            task_name: task.name.clone(),
+            driver_name: driver_account.to_owned(),
+            binding_generation: effective_gen,
+            file_name: remote_name.to_owned(),
+            file_path: local_file.to_string_lossy().into_owned(),
+            remote_path: remote_full_path.to_owned(),
+            file_size: outcome.file_size,
+            sha1: final_sha1.clone(),
+            ed2k: local_ed2k.to_owned(),
+            status: "uploaded".into(),
+            upload_type: upload_type.into(),
+            message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await;
+
+    manifest.remember_entry(
+        &task.name,
+        driver_key,
+        remote_base,
+        rel_path,
+        outcome.file_size,
+        mtime_unix_nanos,
+        &final_sha1,
+        local_ed2k,
+        &pick_code,
+        "uploaded",
+    );
+    manifest.maybe_flush();
+
+    events.publish(
+        "upload.completed",
+        serde_json::json!({
+            "task_name": task.name,
+            "file_name": remote_name,
+            "remote_path": remote_full_path,
+            "rapid": outcome.rapid,
+            "size_bytes": outcome.file_size as u64,
+        }),
+    );
+
+    let deleted_local = if task.delete_after_upload {
+        match safe_delete_unchanged_and_prune(local_file, local_root, initial_len, initial_mtime)
+            .await
+        {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(path = %local_file.display(), error = %e, "delete after upload skipped/failed");
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    UploadJobResult {
+        local_path: local_file.to_string_lossy().into_owned(),
+        remote_path: remote_full_path.to_owned(),
+        file_size: outcome.file_size,
+        rapid: outcome.rapid,
+        skipped_existing: false,
+        deleted_local,
+        sha1: final_sha1,
+        ed2k: local_ed2k.to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_failed_upload(
+    store: &Store,
+    task: &UploadTaskConfig,
+    driver_account: &str,
+    effective_gen: i64,
+    file_name: &str,
+    local_file: &Path,
+    remote_full_path: &str,
+    file_size: i64,
+    sha1: &str,
+    ed2k: &str,
+    message: &str,
+) {
+    let _ = store
+        .insert_upload_record(&UploadRecordRow {
+            id: 0,
+            task_name: task.name.clone(),
+            driver_name: driver_account.to_owned(),
+            binding_generation: effective_gen,
+            file_name: file_name.to_owned(),
+            file_path: local_file.to_string_lossy().into_owned(),
+            remote_path: remote_full_path.to_owned(),
+            file_size,
+            sha1: sha1.to_owned(),
+            ed2k: ed2k.to_owned(),
+            status: "failed".into(),
+            upload_type: String::new(),
+            message: message.to_owned(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await;
+}
+
+fn apply_worker_outcome(
+    outcome: WorkerOutcome,
+    summary: &mut UploadTaskSummary,
+    deferred_queue: &mut Vec<DeferredRapidItem>,
+    fatal_flag: &Arc<AtomicBool>,
+    queue: &UploadQueue,
+    task_name: &str,
+) {
+    match outcome {
+        WorkerOutcome::Uploaded(res) => {
+            if res.rapid {
+                summary.uploaded_rapid += 1;
+            } else {
+                summary.uploaded_oss += 1;
+            }
+            summary.uploaded_files.push(res);
+        }
+        WorkerOutcome::SkippedExisting => summary.skipped_existing += 1,
+        WorkerOutcome::SkippedRapidOnly => summary.skipped_rapid_only += 1,
+        WorkerOutcome::Deferred(item) => deferred_queue.push(item),
+        WorkerOutcome::Cancelled => summary.cancelled = true,
+        WorkerOutcome::Failed { message, fatal } => {
+            summary.failed += 1;
+            summary.errors.push(message);
+            if fatal {
+                fatal_flag.store(true, Ordering::Release);
+                queue.set_task_cooldown(task_name, queue.task_cooldown_duration);
+            }
+        }
+    }
+}
+
+fn effective_driver_key(task: &UploadTaskConfig, driver: &dyn StorageDriver) -> String {
+    if !task.account_name.trim().is_empty() {
+        task.account_name.trim().to_owned()
+    } else {
+        driver.account_name().trim().to_owned()
+    }
+}
+
+fn pick_renamed_filename<F>(original: &str, mut exists: F) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    let (stem, ext) = match original.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (original, String::new()),
+    };
+    for idx in 1..=10_000 {
+        let candidate = format!("{stem} ({idx}){ext}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{stem} ({}){ext}", chrono::Utc::now().timestamp_millis())
 }
 
 fn is_fatal_cloud_err(e: &HexError) -> bool {
@@ -705,7 +2377,11 @@ async fn ensure_remote_dir(
     let mut cur_id = "0".to_owned();
     let mut built = String::new();
     let mut created_any = false;
-    for seg in norm.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+    for seg in norm
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+    {
         built.push('/');
         built.push_str(seg);
         if let Some(cached) = cache.get(&built) {
@@ -731,7 +2407,10 @@ async fn ensure_remote_dir(
     Ok((cur_id, created_any))
 }
 
-async fn collect_local_files(root: &Path) -> Result<Vec<PathBuf>> {
+async fn collect_local_files_filtered(
+    root: &Path,
+    filter: &UploadTaskFilter,
+) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -739,9 +2418,18 @@ async fn collect_local_files(root: &Path) -> Result<Vec<PathBuf>> {
         while let Ok(Some(entry)) = rd.next_entry().await {
             let p = entry.path();
             if let Ok(ft) = entry.file_type().await {
+                if ft.is_symlink() {
+                    continue;
+                }
                 if ft.is_dir() {
+                    if let Ok(rel) = p.strip_prefix(root) {
+                        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                        if filter.should_skip_dir(&rel_slash) {
+                            continue;
+                        }
+                    }
                     stack.push(p);
-                } else if ft.is_file() {
+                } else if ft.is_file() && !is_manifest_file(&p) {
                     out.push(p);
                 }
             }
@@ -751,31 +2439,11 @@ async fn collect_local_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-async fn compute_local_file_sha1(path: &Path) -> Result<String> {
-    let path_owned = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<String> {
-        use sha1::{Digest as _, Sha1};
-        use std::io::Read as _;
-        let mut f = std::fs::File::open(&path_owned)?;
-        let mut hasher = Sha1::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(hex::encode_upper(hasher.finalize()))
-    })
-    .await
-    .map_err(|e| HexError::Other(format!("sha1 blocking task failed: {e}")))?
-}
-
-async fn safe_delete_unchanged(
+async fn safe_delete_unchanged_and_prune(
     path: &Path,
+    local_root: &Path,
     expected_len: u64,
-    expected_mtime: Option<std::time::SystemTime>,
+    expected_mtime: Option<SystemTime>,
 ) -> Result<()> {
     let cur = fs::metadata(path).await?;
     if cur.len() != expected_len {
@@ -795,6 +2463,26 @@ async fn safe_delete_unchanged(
         )));
     }
     fs::remove_file(path).await?;
+
+    // Prune empty parent directories strictly inside `local_root` (matching Go cleanupLocalFileAfterUpload)
+    let canon_root = std::fs::canonicalize(local_root).unwrap_or_else(|_| local_root.to_path_buf());
+    let mut cur_dir = path.parent().map(Path::to_path_buf);
+    while let Some(dir) = cur_dir {
+        let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
+            break;
+        }
+        let Ok(mut rd) = fs::read_dir(&dir).await else {
+            break;
+        };
+        if rd.next_entry().await.ok().flatten().is_some() {
+            break;
+        }
+        if fs::remove_dir(&dir).await.is_err() {
+            break;
+        }
+        cur_dir = dir.parent().map(Path::to_path_buf);
+    }
     Ok(())
 }
 
@@ -808,6 +2496,28 @@ mod tests {
 
     struct MockUploadDriver {
         uploads: AtomicUsize,
+        active_uploads: AtomicUsize,
+        max_concurrent_uploads: AtomicUsize,
+        upload_delay: Duration,
+        remote_entries: Mutex<Vec<VfsFile>>,
+        deleted_ids: Mutex<Vec<String>>,
+        uploaded_names: Mutex<Vec<String>>,
+        rapid_result: bool,
+    }
+
+    impl MockUploadDriver {
+        fn new() -> Self {
+            Self {
+                uploads: AtomicUsize::new(0),
+                active_uploads: AtomicUsize::new(0),
+                max_concurrent_uploads: AtomicUsize::new(0),
+                upload_delay: Duration::ZERO,
+                remote_entries: Mutex::new(Vec::new()),
+                deleted_ids: Mutex::new(Vec::new()),
+                uploaded_names: Mutex::new(Vec::new()),
+                rapid_result: true,
+            }
+        }
     }
 
     #[async_trait]
@@ -828,9 +2538,14 @@ mod tests {
             })
         }
         async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
-            Ok(vec![])
+            Ok(self.remote_entries.lock().unwrap().clone())
         }
-        async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+        async fn list_flat_tree(
+            &self,
+            _d: &str,
+            _r: &str,
+            _t: Option<u8>,
+        ) -> Result<Vec<VfsFile>> {
             Ok(vec![])
         }
         async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
@@ -845,7 +2560,8 @@ mod tests {
         async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
             Ok(())
         }
-        async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+        async fn delete_files(&self, ids: &[String]) -> Result<()> {
+            self.deleted_ids.lock().unwrap().extend(ids.iter().cloned());
             Ok(())
         }
         async fn upload_file(
@@ -854,13 +2570,24 @@ mod tests {
             remote_dir_id: &str,
             remote_name: &str,
         ) -> Result<UploadOutcome> {
+            let cur = self.active_uploads.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent_uploads
+                .fetch_max(cur, Ordering::SeqCst);
+            if !self.upload_delay.is_zero() {
+                tokio::time::sleep(self.upload_delay).await;
+            }
+            self.active_uploads.fetch_sub(1, Ordering::SeqCst);
             self.uploads.fetch_add(1, Ordering::SeqCst);
+            self.uploaded_names
+                .lock()
+                .unwrap()
+                .push(remote_name.to_owned());
             let len = tokio::fs::metadata(local_path).await?.len() as i64;
             Ok(UploadOutcome {
-                rapid: true,
+                rapid: self.rapid_result,
                 file_name: remote_name.to_owned(),
                 file_size: len,
-                sha1: "DEADBEEF".into(),
+                sha1: String::new(),
                 remote_dir_id: remote_dir_id.to_owned(),
                 pick_code: Some("pc_up".into()),
             })
@@ -874,16 +2601,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uploads_files_records_history_and_deletes_local() {
+    async fn uploads_files_records_history_ed2k_manifest_and_deletes_local() {
         let db = Database::open_in_memory().await.unwrap();
         let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2);
         let tmp = tempfile::tempdir().unwrap();
-        let sample = tmp.path().join("demo.mkv");
-        tokio::fs::write(&sample, b"hello video stream").await.unwrap();
+        let nested = tmp.path().join("Sub");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        let sample = nested.join("demo.mkv");
+        tokio::fs::write(&sample, b"hello video stream")
+            .await
+            .unwrap();
 
-        let driver = Arc::new(MockUploadDriver {
-            uploads: AtomicUsize::new(0),
-        });
+        let driver = Arc::new(MockUploadDriver::new());
         let task = UploadTaskConfig {
             name: "inbox".into(),
             local_dir: tmp.path().to_string_lossy().into_owned(),
@@ -893,16 +2622,298 @@ mod tests {
             watch: false,
             delete_after_upload: true,
             min_size_mb: 0,
+            ..Default::default()
         };
 
         let summary = queue.run_task(driver.clone(), &task, 1).await.unwrap();
         assert_eq!(summary.uploaded_rapid, 1);
         assert_eq!(driver.uploads.load(Ordering::SeqCst), 1);
         assert!(!sample.exists());
+        assert!(!nested.exists(), "empty parent dir should be pruned");
 
         let recs = db.store().list_upload_records(10).await.unwrap();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].upload_type, "rapid");
+        assert!(is_completed_upload_status(&recs[0].status));
+        assert_eq!(recs[0].status, "uploaded");
+        assert!(!recs[0].sha1.is_empty());
+        assert!(recs[0].ed2k.starts_with("ed2k://|file|demo.mkv|"));
+        assert!(tmp.path().join(".hexgate-upload-cache.json").exists());
+    }
+
+    #[tokio::test]
+    async fn executes_uploads_truly_concurrently_up_to_concurrency_limit_and_cancels() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry = TaskRuntimeRegistry::new();
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(32), 3)
+            .with_runtime_registry(registry.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..6 {
+            tokio::fs::write(
+                tmp.path().join(format!("video_{i}.mkv")),
+                format!("payload-{i}").as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let driver = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(120),
+            ..MockUploadDriver::new()
+        });
+        let task = UploadTaskConfig {
+            name: "concurrent-batch".into(),
+            local_dir: tmp.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            account_name: "mock115".into(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        let start = Instant::now();
+        let summary = queue.run_task(driver.clone(), &task, 1).await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(summary.uploaded_rapid, 6);
+        assert!(
+            driver.max_concurrent_uploads.load(Ordering::SeqCst) >= 2,
+            "uploads MUST run concurrently, observed max_concurrent={}",
+            driver.max_concurrent_uploads.load(Ordering::SeqCst)
+        );
+        // 6 * 120ms = 720ms serially; with concurrency=3 should finish in ~240ms (+ overhead < 600ms)
+        assert!(elapsed < Duration::from_millis(600), "elapsed={elapsed:?}");
+
+        let snap = registry.get("upload:concurrent-batch").unwrap();
+        assert_eq!(snap.status, crate::runtime::TaskStatus::Completed);
+        assert_eq!(snap.processed, 6);
+        assert_eq!(snap.total, 6);
+
+        // Now verify cooperative cancellation mid-batch
+        let tmp2 = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            tokio::fs::write(tmp2.path().join(format!("c_{i}.mkv")), b"slow-data")
+                .await
+                .unwrap();
+        }
+        let slow_drv = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(500),
+            ..MockUploadDriver::new()
+        });
+        let task2 = UploadTaskConfig {
+            name: "cancel-batch".into(),
+            local_dir: tmp2.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            account_name: "mock115".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let handle = registry
+            .start("upload:cancel-batch", TaskKind::Upload, "cancel-batch", Some(1))
+            .unwrap();
+        let reg_clone = registry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            reg_clone.cancel("upload:cancel-batch");
+        });
+        let cancel_summary = queue
+            .run_task_with_options(
+                slow_drv,
+                &task2,
+                1,
+                UploadRunOptions {
+                    task_handle: Some(handle),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cancel_summary.cancelled);
+        assert_eq!(
+            registry.get("upload:cancel-batch").unwrap().status,
+            crate::runtime::TaskStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_filters_conflict_modes_overwrite_rename_and_post_upload_hook() {
+        struct RecordingHook(Arc<Mutex<Vec<PostUploadEvent>>>);
+        #[async_trait]
+        impl PostUploadHook for RecordingHook {
+            async fn on_upload_completed(&self, event: PostUploadEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let hook_events = Arc::new(Mutex::new(Vec::new()));
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2)
+            .with_post_upload_hook(Arc::new(RecordingHook(hook_events.clone())));
+
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(tmp.path().join("skip_me"))
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("skip_me/hidden.mkv"), b"excluded-dir")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("notes.txt"), b"excluded-ext")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("conflict.mkv"), b"new-content")
+            .await
+            .unwrap();
+
+        // 1. Overwrite conflict mode deletes old remote ID and uploads new content
+        let drv_ow = Arc::new(MockUploadDriver {
+            remote_entries: Mutex::new(vec![VfsFile {
+                id: "old_fid_99".into(),
+                name: "conflict.mkv".into(),
+                size: 5,
+                sha1: "0000000000000000000000000000000000000000".into(),
+                ..Default::default()
+            }]),
+            ..MockUploadDriver::new()
+        });
+        let task_ow = UploadTaskConfig {
+            name: "ow-task".into(),
+            local_dir: tmp.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            conflict_mode: "overwrite".into(),
+            include_exts: vec![".mkv".into()],
+            exclude_dirs: vec!["skip_me".into()],
+            generate_strm: true,
+            strm_task_index: 2,
+            ..Default::default()
+        };
+        let s_ow = queue.run_task(drv_ow.clone(), &task_ow, 1).await.unwrap();
+        assert_eq!(s_ow.uploaded_rapid, 1);
+        assert_eq!(*drv_ow.deleted_ids.lock().unwrap(), vec!["old_fid_99"]);
+        assert_eq!(hook_events.lock().unwrap().len(), 1);
+        assert_eq!(hook_events.lock().unwrap()[0].strm_task_index, 2);
+
+        // 2. Rename conflict mode uploads as "conflict (1).mkv"
+        let tmp_rn = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp_rn.path().join("conflict.mkv"), b"new-content-2")
+            .await
+            .unwrap();
+        let drv_rn = Arc::new(MockUploadDriver {
+            remote_entries: Mutex::new(vec![VfsFile {
+                id: "existing_1".into(),
+                name: "conflict.mkv".into(),
+                size: 5,
+                sha1: "1111111111111111111111111111111111111111".into(),
+                ..Default::default()
+            }]),
+            ..MockUploadDriver::new()
+        });
+        let task_rn = UploadTaskConfig {
+            name: "rn-task".into(),
+            local_dir: tmp_rn.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            conflict_mode: "rename".into(),
+            ..Default::default()
+        };
+        let s_rn = queue.run_task(drv_rn.clone(), &task_rn, 1).await.unwrap();
+        assert_eq!(s_rn.uploaded_rapid, 1);
+        assert_eq!(
+            *drv_rn.uploaded_names.lock().unwrap(),
+            vec!["conflict (1).mkv"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rapid_only_and_deferred_two_stage_backoff_retry_queue() {
+        struct ScriptedProber {
+            attempts: AtomicUsize,
+            succeed_on_attempt: usize,
+        }
+        #[async_trait]
+        impl RapidUploadProber for ScriptedProber {
+            async fn try_rapid_upload(
+                &self,
+                local_path: &Path,
+                remote_dir_id: &str,
+                remote_name: &str,
+                sha1: &str,
+                _ed2k: &str,
+            ) -> Result<Option<UploadOutcome>> {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.succeed_on_attempt > 0 && n >= self.succeed_on_attempt {
+                    let len = tokio::fs::metadata(local_path).await?.len() as i64;
+                    return Ok(Some(UploadOutcome {
+                        rapid: true,
+                        file_name: remote_name.to_owned(),
+                        file_size: len,
+                        sha1: sha1.to_owned(),
+                        remote_dir_id: remote_dir_id.to_owned(),
+                        pick_code: Some("pc_deferred_hit".into()),
+                    }));
+                }
+                Ok(None)
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+
+        // Case 1: rapid_only with 2 cooldown tiers, always misses -> retries 2x (total 3 probes), skips OSS!
+        let prober_miss = Arc::new(ScriptedProber {
+            attempts: AtomicUsize::new(0),
+            succeed_on_attempt: 0,
+        });
+        let queue_miss = UploadQueue::new(db.store().clone(), EventBus::new(16), 2)
+            .with_rapid_prober(prober_miss.clone())
+            .with_rapid_cooldowns(vec![Duration::from_millis(15), Duration::from_millis(15)]);
+        let tmp1 = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp1.path().join("rare.mkv"), b"unseen-file")
+            .await
+            .unwrap();
+        let drv1 = Arc::new(MockUploadDriver {
+            rapid_result: false,
+            ..MockUploadDriver::new()
+        });
+        let task_ro = UploadTaskConfig {
+            name: "rapid-only-task".into(),
+            local_dir: tmp1.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            rapid_upload: true,
+            rapid_cooldown_mode: "rapid_only".into(),
+            ..Default::default()
+        };
+        let s1 = queue_miss.run_task(drv1.clone(), &task_ro, 1).await.unwrap();
+        assert_eq!(prober_miss.attempts.load(Ordering::SeqCst), 3); // 1 initial + 2 deferred rounds
+        assert_eq!(s1.deferred_retried, 2);
+        assert_eq!(s1.skipped_rapid_only, 1);
+        assert_eq!(drv1.uploads.load(Ordering::SeqCst), 0, "rapid_only must never fall back to OSS");
+
+        // Case 2: deferred mode hits rapid on round 2 (3rd probe total) -> succeeds as rapid!
+        let prober_hit = Arc::new(ScriptedProber {
+            attempts: AtomicUsize::new(0),
+            succeed_on_attempt: 3,
+        });
+        let queue_hit = UploadQueue::new(db.store().clone(), EventBus::new(16), 2)
+            .with_rapid_prober(prober_hit.clone())
+            .with_rapid_cooldowns(vec![Duration::from_millis(15), Duration::from_millis(15)]);
+        let tmp2 = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp2.path().join("soon_cached.mkv"), b"later-cached")
+            .await
+            .unwrap();
+        let drv2 = Arc::new(MockUploadDriver {
+            rapid_result: false,
+            ..MockUploadDriver::new()
+        });
+        let task_def = UploadTaskConfig {
+            name: "deferred-hit-task".into(),
+            local_dir: tmp2.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            rapid_upload: true,
+            rapid_cooldown_mode: "deferred".into(),
+            ..Default::default()
+        };
+        let s2 = queue_hit.run_task(drv2.clone(), &task_def, 1).await.unwrap();
+        assert_eq!(prober_hit.attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(s2.deferred_retried, 2);
+        assert_eq!(s2.uploaded_rapid, 1);
+        assert_eq!(drv2.uploads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -910,6 +2921,8 @@ mod tests {
         let rules = UploadFilterRules::default();
         assert!(rules.should_ignore_file(Path::new("/downloads/movie.mkv.!qb")));
         assert!(rules.should_ignore_file(Path::new("/downloads/temp.part")));
+        assert!(rules.should_ignore_file(Path::new("/downloads/file.aria2")));
+        assert!(rules.should_ignore_file(Path::new("/downloads/.hexgate-upload-cache.json")));
         assert!(rules.should_ignore_file(Path::new("/downloads/@eaDir/thumb.jpg")));
         assert!(!rules.should_ignore_file(Path::new("/downloads/movie.mkv")));
 
@@ -941,15 +2954,14 @@ mod tests {
             .await
             .unwrap();
 
-        let driver = Arc::new(MockUploadDriver {
-            uploads: AtomicUsize::new(0),
-        });
+        let driver = Arc::new(MockUploadDriver::new());
         let res = queue.retry_record(driver.clone(), rec_id).await.unwrap();
         assert!(res.rapid);
         assert_eq!(driver.uploads.load(Ordering::SeqCst), 1);
 
         let updated = db.store().get_upload_record(rec_id).await.unwrap().unwrap();
-        assert_eq!(updated.status, "completed");
+        assert!(is_completed_upload_status(&updated.status));
+        assert_eq!(updated.status, "uploaded");
         assert_eq!(updated.upload_type, "rapid");
     }
 
@@ -978,7 +2990,12 @@ mod tests {
                 self.list_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(vec![])
             }
-            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
             async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
@@ -1047,6 +3064,7 @@ mod tests {
             watch: true,
             delete_after_upload: false,
             min_size_mb: 0,
+            ..Default::default()
         };
 
         // 1) Targeted run uploads ONLY ep1 (ignoring sibling ep2), creates nested dirs without
@@ -1063,7 +3081,7 @@ mod tests {
         assert_eq!(driver.dir_probes.load(Ordering::SeqCst), 2);
         assert_eq!(driver.mkdir_calls.load(Ordering::SeqCst), 3);
 
-        // 2) Re-running on ep1 hits DB pre-flight dedup with 0 remote API calls.
+        // 2) Re-running on ep1 hits local manifest / DB pre-flight dedup with 0 remote API calls.
         let probes_before = driver.dir_probes.load(Ordering::SeqCst);
         let s2 = queue
             .run_task_for_paths(driver.clone(), &task, std::slice::from_ref(&ep1), 1)
@@ -1073,5 +3091,64 @@ mod tests {
         assert_eq!(driver.uploads.load(Ordering::SeqCst), 1);
         assert_eq!(driver.dir_probes.load(Ordering::SeqCst), probes_before);
         assert_eq!(driver.list_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn enforces_task_level_cooldown_exclude_exts_and_go_db_status_queries() {
+        let db = Database::open_in_memory().await.unwrap();
+        let queue = UploadQueue::new(db.store().clone(), EventBus::new(16), 2)
+            .with_task_cooldown(Duration::from_secs(60));
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("keep.mkv"), b"movie-bytes")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("drop.nfo"), b"nfo-bytes")
+            .await
+            .unwrap();
+
+        let task = UploadTaskConfig {
+            name: "cooldown-task".into(),
+            local_dir: tmp.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            exclude_exts: vec![".nfo".into()],
+            ..Default::default()
+        };
+        let driver = Arc::new(MockUploadDriver::new());
+
+        // Set task cooldown -> run_task must reject until cleared or ignored
+        queue.set_task_cooldown(&task.name, Duration::from_secs(60));
+        assert!(queue.task_cooldown_remaining(&task.name).is_some());
+        let blocked = queue.run_task(driver.clone(), &task, 0).await;
+        assert!(matches!(blocked, Err(HexError::RateLimitCooldown { .. })));
+
+        // Clearing cooldown allows run; exclude_exts filters out .nfo while uploading .mkv
+        queue.clear_task_cooldown(&task.name);
+        let summary = queue.run_task(driver.clone(), &task, 0).await.unwrap();
+        assert_eq!(summary.uploaded_rapid, 1);
+        assert_eq!(summary.skipped_ignored, 1);
+
+        // Both "uploaded" and "completed" filters match the persisted record in hexgate-db
+        let (rows_uploaded, total_u) = db
+            .store()
+            .query_upload_records(&hexgate_db::UploadRecordQuery {
+                task_name: Some("cooldown-task".into()),
+                status: Some("uploaded".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (rows_completed, total_c) = db
+            .store()
+            .query_upload_records(&hexgate_db::UploadRecordQuery {
+                task_name: Some("cooldown-task".into()),
+                status: Some("completed".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(total_u, 1);
+        assert_eq!(total_c, 1);
+        assert_eq!(rows_uploaded[0].id, rows_completed[0].id);
+        assert_eq!(rows_uploaded[0].binding_generation, 1);
     }
 }

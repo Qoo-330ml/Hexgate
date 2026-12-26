@@ -1,20 +1,47 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use hexgate_core::{
-    normalize_cloud_path, EventBus, HexError, OrganizerConfig, Result, StorageDriver, VfsFile,
-    VfsKind,
+    normalize_cloud_path, CategoryPolicyConfig, EventBus, HexError, OrganizerConfig,
+    OrganizerTaskConfig, Result, StorageDriver, VfsFile, VfsKind,
 };
-use hexgate_db::{DownloadEpisodePlanRow, MediaPipelineJobRow, OrganizerRecordRow, Store};
+use hexgate_db::{
+    normalize_organizer_correction_title, DownloadEpisodePlanRow, MediaPipelineJobRow,
+    OrganizerRecordRow, Store,
+};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::parser::{parse_media_filename, MediaKind, ParsedMedia};
-use crate::template::render_target_path;
-use crate::tmdb::{TmdbClient, TmdbMatch};
+use crate::confidence::{
+    assess_match_confidence, CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED,
+};
+use crate::douban::DoubanClient;
+use crate::episode_plan::{
+    build_download_episode_plan, EpisodePlanBuildInput, EpisodePlanFileInput, EpisodePlanIndex,
+};
+use crate::media_context::MediaHint;
+use crate::naming::{
+    category_dest_path, format_episode_filename_with_fields, format_extra_filename_with_fields,
+    format_movie_filename_with_fields, movie_base_name, normalize_default_tv_template,
+    render_target_path, resolve_task_target_path, season_dir_name,
+};
+use crate::parser::{
+    contains_cjk, has_explicit_season_marker, is_extra_or_sample_video, is_generic_container_dir,
+    is_hard_sample_or_trailer, is_video_file, parse_media_filename, parse_media_with_context,
+    should_archive_to_extras, should_skip_episode, MediaKind, ParsedMedia,
+};
+use crate::remote_record_resolver::{
+    is_path_based_file_id, organizer_record_paths, resolve_remote_organizer_record_file,
+};
+use crate::tmdb::{normalized_tmdb_title, TmdbClient, TmdbMatch};
+use crate::variety::normalize_episode_sequence_for_match;
 
 const BATCH_RENAME_CHUNK: usize = 100;
+const DEFAULT_INBOX_SCAN_TTL: Duration = Duration::from_secs(90);
+const DEFAULT_115_MOVE_THROTTLE: Duration = Duration::from_secs(2);
 
 fn is_fatal_cloud_err(err: &HexError) -> bool {
     err.is_rate_limited_or_risk()
@@ -33,6 +60,26 @@ pub struct OrganizePlanItem {
     pub target_path: String,
     pub target_dir: String,
     pub target_name: String,
+    #[serde(default)]
+    pub record_id: i64,
+    #[serde(default)]
+    pub episode_plan_id: i64,
+    #[serde(default)]
+    pub confidence: String,
+    #[serde(default)]
+    pub needs_review: bool,
+    #[serde(default)]
+    pub review_reason: String,
+    #[serde(default)]
+    pub ambiguous_count: i64,
+    #[serde(default)]
+    pub archive_to_extras: bool,
+    #[serde(default)]
+    pub move_root: bool,
+    #[serde(default)]
+    pub move_root_source_dir: String,
+    #[serde(default)]
+    pub move_root_dest_category: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,26 +92,221 @@ pub struct OrganizeRunReport {
     pub dry_run: bool,
     pub items: Vec<OrganizePlanItem>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub needs_review: usize,
+    #[serde(default)]
+    pub deduped: usize,
+    #[serde(default)]
+    pub moved_roots: usize,
+    #[serde(default)]
+    pub strm_paths: Vec<String>,
+}
+
+/// Complete closed-loop outcome of [`OrganizerEngine::reorganize_record`], carrying old & new
+/// paths so Stage 3 routes can refresh STRM files and Emby libraries without rescanning.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReorganizeResult {
+    pub record_id: i64,
+    pub old_path: String,
+    pub new_path: String,
+    pub old_name: String,
+    pub new_name: String,
+    pub media_type: String,
+    pub tmdb_id: i64,
+    pub tmdb_title: String,
+    pub tmdb_year: i64,
+    pub season: i64,
+    pub episode: i64,
+    pub pick_code: String,
+    pub remote_file_id: String,
+    pub status: String,
+}
+
+impl std::fmt::Display for ReorganizeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.new_path)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrganizeRunOptions {
+    pub task_index: i64,
+    pub task_config: Option<OrganizerTaskConfig>,
+    pub movie_policy: Option<CategoryPolicyConfig>,
+    pub tv_policy: Option<CategoryPolicyConfig>,
+    pub hint: Option<MediaHint>,
+    pub plan_key: Option<String>,
+    pub overwrite_existing: bool,
+    pub enable_move_root: bool,
+    pub min_video_size_mb: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManualReorganizeRequest {
+    pub media_type: String,
+    pub tmdb_id: i64,
+    pub corrected_title: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub task_config: Option<OrganizerTaskConfig>,
+    pub movie_policy: Option<CategoryPolicyConfig>,
+    pub tv_policy: Option<CategoryPolicyConfig>,
+}
+
+// =============================================================================
+// 90s Inbox Scan Cache (aligned with Go `service_inbox_cache.go`)
+// =============================================================================
+
+#[derive(Clone)]
+struct InboxScanSnapshot {
+    source_id: String,
+    files: Vec<VfsFile>,
+    fetched_at: Instant,
+}
+
+pub struct InboxScanCache {
+    ttl: Duration,
+    entries: DashMap<String, InboxScanSnapshot>,
+}
+
+impl InboxScanCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: DashMap::new(),
+        }
+    }
+
+    fn key(driver_name: &str, source_path: &str) -> String {
+        format!(
+            "{}|{}",
+            driver_name.trim(),
+            normalize_cloud_path(source_path)
+        )
+    }
+
+    pub fn get(&self, driver_name: &str, source_path: &str, source_id: &str) -> Option<Vec<VfsFile>> {
+        let key = Self::key(driver_name, source_path);
+        self.entries
+            .get(&key)
+            .filter(|snap| snap.source_id == source_id && snap.fetched_at.elapsed() < self.ttl)
+            .map(|snap| snap.files.clone())
+    }
+
+    pub fn store(&self, driver_name: &str, source_path: &str, source_id: &str, files: Vec<VfsFile>) {
+        let key = Self::key(driver_name, source_path);
+        self.entries.insert(
+            key,
+            InboxScanSnapshot {
+                source_id: source_id.to_owned(),
+                files,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn evict_paths(&self, driver_name: &str, source_path: &str, mutated_paths: &[String]) {
+        if mutated_paths.is_empty() {
+            return;
+        }
+        let key = Self::key(driver_name, source_path);
+        let norm_targets: Vec<String> = mutated_paths
+            .iter()
+            .map(|p| normalize_cloud_path(p))
+            .collect();
+        if let Some(mut snap) = self.entries.get_mut(&key) {
+            snap.files.retain(|f| {
+                let fp = normalize_cloud_path(&f.path);
+                !norm_targets
+                    .iter()
+                    .any(|t| fp == *t || fp.starts_with(&format!("{t}/")))
+            });
+        }
+    }
+
+    pub fn invalidate(&self, driver_name: &str, source_path: &str) {
+        self.entries.remove(&Self::key(driver_name, source_path));
+    }
 }
 
 pub struct OrganizerEngine {
     store: Store,
     events: EventBus,
     tmdb: Arc<TmdbClient>,
+    douban: Arc<DoubanClient>,
     cfg: OrganizerConfig,
+    movie_policy: CategoryPolicyConfig,
+    tv_policy: CategoryPolicyConfig,
+    inbox_cache: Arc<InboxScanCache>,
+    move_throttle: Duration,
 }
 
 impl OrganizerEngine {
     pub fn new(store: Store, events: EventBus, cfg: OrganizerConfig) -> Self {
-        let tmdb = Arc::new(TmdbClient::new(&cfg.tmdb_api_key, &cfg.tmdb_language));
+        let tmdb = Arc::new(TmdbClient::with_options(
+            &cfg.tmdb_api_key,
+            &cfg.tmdb_language,
+            &cfg.region,
+            None,
+        ));
         Self {
             store,
             events,
             tmdb,
+            douban: Arc::new(DoubanClient::new()),
             cfg,
+            movie_policy: CategoryPolicyConfig::default(),
+            tv_policy: CategoryPolicyConfig::default(),
+            inbox_cache: Arc::new(InboxScanCache::new(DEFAULT_INBOX_SCAN_TTL)),
+            move_throttle: DEFAULT_115_MOVE_THROTTLE,
         }
     }
 
+    pub fn with_policies(
+        mut self,
+        movie_policy: CategoryPolicyConfig,
+        tv_policy: CategoryPolicyConfig,
+    ) -> Self {
+        self.movie_policy = movie_policy;
+        self.tv_policy = tv_policy;
+        self
+    }
+
+    pub fn with_tmdb_client(mut self, tmdb: Arc<TmdbClient>) -> Self {
+        self.tmdb = tmdb;
+        self
+    }
+
+    pub fn with_douban_client(mut self, douban: Arc<DoubanClient>) -> Self {
+        self.douban = douban;
+        self
+    }
+
+    pub fn with_move_throttle(mut self, throttle: Duration) -> Self {
+        self.move_throttle = throttle;
+        self
+    }
+
+    pub fn with_inbox_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.inbox_cache = Arc::new(InboxScanCache::new(ttl));
+        self
+    }
+
+    pub fn tmdb_client(&self) -> Arc<TmdbClient> {
+        self.tmdb.clone()
+    }
+
+    pub fn douban_client(&self) -> Arc<DoubanClient> {
+        self.douban.clone()
+    }
+
+    pub fn invalidate_inbox_cache(&self, account_name: &str, source_dir: &str) {
+        self.inbox_cache.invalidate(account_name, source_dir);
+    }
+
+    /// Organize a cloud/VFS directory (backward-compatible entrypoint).
     pub async fn organize_directory(
         &self,
         driver: Arc<dyn StorageDriver>,
@@ -72,112 +314,324 @@ impl OrganizerEngine {
         source_dir: &str,
         dry_run: bool,
     ) -> Result<OrganizeRunReport> {
+        self.organize_with_options(
+            driver,
+            task_name,
+            source_dir,
+            dry_run,
+            OrganizeRunOptions::default(),
+        )
+        .await
+    }
+
+    /// Organize a cloud/VFS directory with full Go-parity options (task config, category policies,
+    /// locked `MediaHint`, 3-coord `EpisodePlan`, SHA1/size dedupe, `overwrite_existing`,
+    /// 90s inbox cache, 2s 115 move throttle, and single-work whole-dir `MoveRoot` / merge).
+    pub async fn organize_with_options(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        task_name: &str,
+        source_dir: &str,
+        dry_run: bool,
+        options: OrganizeRunOptions,
+    ) -> Result<OrganizeRunReport> {
         let mut report = OrganizeRunReport {
             task_name: task_name.to_owned(),
             dry_run,
             ..Default::default()
         };
 
+        let hint = options.hint.as_ref();
+        if let Some(h) = hint {
+            h.effective_context().validate()?;
+        }
+        let overwrite_existing =
+            options.overwrite_existing || hint.is_some_and(|h| h.overwrite_existing);
+        let pipeline_job_id = hint.map(|h| h.pipeline_job_id).unwrap_or(0);
+        let movie_policy = options.movie_policy.as_ref().unwrap_or(&self.movie_policy);
+        let tv_policy = options.tv_policy.as_ref().unwrap_or(&self.tv_policy);
+        let min_bytes = (options.min_video_size_mb * 1024 * 1024) as i64;
+
         let src_norm = normalize_cloud_path(source_dir);
         let root_dir = driver.get_dir_by_path(&src_norm).await?;
-        let files = driver
-            .list_flat_tree(&root_dir.id, &src_norm, Some(4))
+
+        // 1. Scan source directory using 90s inbox cache (with targeted snapshot fast-path)
+        let files = self
+            .scan_source_tree_cached(&driver, &root_dir, &src_norm, options.task_index, hint)
             .await?;
         report.scanned = files.len();
 
+        // Filter protected locked-pipeline top-level entries for unhinted runs
+        let protected_tops = if hint.is_none() {
+            self.load_protected_top_levels(&src_norm, options.task_index)
+                .await
+        } else {
+            HashSet::new()
+        };
+
+        // Load 3-coordinate EpisodePlanIndex if plan_key or pipeline_job_id is active
+        let ep_plan_index = self
+            .load_episode_plan_index(options.plan_key.as_deref(), pipeline_job_id)
+            .await;
+
+        // Collect valid video files (excluding non-videos, samples/trailers, too-small files, protected tops)
+        let mut candidate_files: Vec<VfsFile> = Vec::new();
         for file in files {
             if file.is_dir {
                 continue;
             }
-            let parsed = parse_media_filename(&file.name);
-            let media_type = match parsed.kind.unwrap_or(MediaKind::Movie) {
-                MediaKind::Movie => "movie",
-                MediaKind::Tv | MediaKind::Anime => "tv",
-                MediaKind::Unknown => "movie",
-            };
-
-            // 1. Check human correction memory before querying TMDB (exact year first, then year=0 fallback)
-            let mut tmdb_match = None;
-            let title_lc = parsed.title.to_ascii_lowercase();
-            let parsed_year = parsed.year.unwrap_or(0) as i64;
-            let corr_hit = match self
-                .store
-                .find_organizer_correction(&title_lc, parsed_year, media_type)
-                .await
+            if !protected_tops.is_empty()
+                && let Some(top) = top_level_segment_under(&src_norm, &file.path)
+                && protected_tops.contains(top)
             {
-                Ok(Some(c)) => Some(c),
-                _ if parsed_year != 0 => self
-                    .store
-                    .find_organizer_correction(&title_lc, 0, media_type)
-                    .await
-                    .ok()
-                    .flatten(),
-                _ => None,
-            };
-            if let Some(corr) = corr_hit {
-                tmdb_match = Some(TmdbMatch {
-                    tmdb_id: corr.corrected_tmdb_id,
-                    title: corr.corrected_title,
-                    original_title: parsed.title.clone(),
-                    year: parsed.year,
-                    media_type: media_type.to_owned(),
-                    poster_path: String::new(),
-                    backdrop_path: String::new(),
-                });
+                report.skipped += 1;
+                continue;
+            }
+            if !is_video_file(&file.name) {
+                report.skipped += 1;
+                continue;
+            }
+            if min_bytes > 0 && file.size > 0 && file.size < min_bytes {
+                report.skipped += 1;
+                continue;
+            }
+            if is_hard_sample_or_trailer(&file.name) {
+                report.skipped += 1;
+                continue;
+            }
+            candidate_files.push(file);
+        }
+
+        // Validate locked media context against discovered video paths
+        if let Some(h) = hint {
+            let paths: Vec<String> = candidate_files.iter().map(|f| f.path.clone()).collect();
+            h.effective_context().validate_files(&paths)?;
+        }
+
+        // Count videos per immediate parent dir to detect single-work movie MoveRoot opportunities
+        let mut dir_video_counts: HashMap<String, usize> = HashMap::new();
+        for f in &candidate_files {
+            let parent = Path::new(&f.path)
+                .parent()
+                .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+                .unwrap_or_else(|| "/".to_owned());
+            *dir_video_counts.entry(parent).or_insert(0) += 1;
+        }
+
+        // Parse + apply LockedMediaContext + 3-coordinate EpisodePlan overrides
+        struct StagedFile {
+            file: VfsFile,
+            parsed: ParsedMedia,
+            media_type: String,
+            episode_plan_id: i64,
+            forced_lib_season: Option<i32>,
+            forced_lib_episode: Option<i32>,
+        }
+
+        let mut staged: Vec<StagedFile> = Vec::with_capacity(candidate_files.len());
+        for file in candidate_files {
+            let mut parsed = parse_media_with_context(&file.path);
+            if let Some(h) = hint {
+                parsed = h
+                    .effective_context()
+                    .apply_season_fallback(&file.path, parsed);
             }
 
-            // 2. Fallback to TMDB search if configured
-            if tmdb_match.is_none() && self.tmdb.is_configured()
-                && let Ok(found) = self.tmdb.search(media_type, &parsed.title, parsed.year).await {
-                    tmdb_match = found;
+            let mut episode_plan_id = 0i64;
+            let mut forced_lib_season = None;
+            let mut forced_lib_episode = None;
+            if let Some(plan_row) = ep_plan_index.match_file(&file.path, &file.name) {
+                if !plan_row.selected {
+                    report.skipped += 1;
+                    continue;
                 }
+                episode_plan_id = plan_row.id;
+                if plan_row.library_season > 0 {
+                    parsed.season = Some(plan_row.library_season as i32);
+                    parsed.season_explicit = true;
+                    forced_lib_season = Some(plan_row.library_season as i32);
+                }
+                if plan_row.library_episode > 0 {
+                    parsed.episode = Some(plan_row.library_episode as i32);
+                    forced_lib_episode = Some(plan_row.library_episode as i32);
+                }
+            }
 
-            let (base_dir, template) = match parsed.kind.unwrap_or(MediaKind::Movie) {
-                MediaKind::Movie | MediaKind::Unknown => (
-                    if self.cfg.movie_target_dir.is_empty() {
-                        "/Media/Movies"
-                    } else {
-                        self.cfg.movie_target_dir.as_str()
-                    },
-                    self.cfg.movie_template.as_str(),
-                ),
-                MediaKind::Anime => (
-                    if !self.cfg.anime_target_dir.is_empty() {
-                        self.cfg.anime_target_dir.as_str()
-                    } else if !self.cfg.tv_target_dir.is_empty() {
-                        self.cfg.tv_target_dir.as_str()
-                    } else {
-                        "/Media/Anime"
-                    },
-                    self.cfg.tv_template.as_str(),
-                ),
-                MediaKind::Tv => (
-                    if self.cfg.tv_target_dir.is_empty() {
-                        "/Media/TV"
-                    } else {
-                        self.cfg.tv_target_dir.as_str()
-                    },
-                    self.cfg.tv_template.as_str(),
-                ),
+            let archive_extra = should_archive_to_extras(&parsed, &file.name);
+            if !archive_extra
+                && (should_skip_episode(&parsed)
+                    || (hint.is_some_and(|h| h.effective_context().is_locked())
+                        && is_extra_or_sample_video(&file.name)))
+            {
+                report.skipped += 1;
+                continue;
+            }
+
+            let media_type = if let Some(h) = hint
+                && h.effective_context().is_locked()
+            {
+                h.effective_context().media_type.clone()
+            } else {
+                match parsed.kind.unwrap_or(MediaKind::Movie) {
+                    MediaKind::Tv | MediaKind::Anime => "tv".to_owned(),
+                    MediaKind::Movie | MediaKind::Unknown => "movie".to_owned(),
+                }
             };
 
-            let target_path = render_target_path(base_dir, template, &parsed, tmdb_match.as_ref());
-            let target_dir = Path::new(&target_path)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "/".into());
-            let target_name = Path::new(&target_path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| file.name.clone());
-
-            report.items.push(OrganizePlanItem {
+            staged.push(StagedFile {
                 file,
                 parsed,
+                media_type,
+                episode_plan_id,
+                forced_lib_season,
+                forced_lib_episode,
+            });
+        }
+
+        // Resolve TMDB/Correction/Douban match per unique `(media_type, norm_title, year)`
+        let mut match_cache: HashMap<(String, String, i32), Option<TmdbMatch>> = HashMap::new();
+        for sf in &staged {
+            let key = (
+                sf.media_type.clone(),
+                normalized_tmdb_title(&sf.parsed.title),
+                sf.parsed.year.unwrap_or(0),
+            );
+            if let std::collections::hash_map::Entry::Vacant(e) = match_cache.entry(key) {
+                let resolved = self
+                    .resolve_media_match(&sf.media_type, &sf.parsed, hint)
+                    .await;
+                e.insert(resolved);
+            }
+        }
+
+        // Run 4-tier variety alignment per TV show batch
+        let mut tv_batches: HashMap<(String, i32), Vec<usize>> = HashMap::new();
+        for (idx, sf) in staged.iter().enumerate() {
+            if sf.media_type == "tv" {
+                tv_batches
+                    .entry((
+                        normalized_tmdb_title(&sf.parsed.title),
+                        sf.parsed.year.unwrap_or(0),
+                    ))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        for ((norm_t, yr), idxs) in tv_batches {
+            let key = ("tv".to_owned(), norm_t, yr);
+            let batch_parsed: Vec<ParsedMedia> =
+                idxs.iter().map(|&i| staged[i].parsed.clone()).collect();
+            if let Some(Some(m)) = match_cache.get_mut(&key) {
+                self.tmdb.enrich_variety_seasons(m, &batch_parsed).await;
+            }
+            let tmdb_ref = match_cache.get(&key).and_then(|opt| opt.as_ref());
+            let aligned = normalize_episode_sequence_for_match(&batch_parsed, tmdb_ref);
+            for (&idx, mut aligned_ep) in idxs.iter().zip(aligned) {
+                // Preserve explicit 3-coordinate library overrides if present
+                if let Some(ls) = staged[idx].forced_lib_season {
+                    aligned_ep.season = Some(ls);
+                    aligned_ep.season_explicit = true;
+                }
+                if let Some(le) = staged[idx].forced_lib_episode {
+                    aligned_ep.episode = Some(le);
+                }
+                staged[idx].parsed = aligned_ep;
+            }
+        }
+
+        // Build OrganizePlanItems
+        for sf in staged {
+            let key = (
+                sf.media_type.clone(),
+                normalized_tmdb_title(&sf.parsed.title),
+                sf.parsed.year.unwrap_or(0),
+            );
+            let tmdb_match = match_cache.get(&key).and_then(|o| o.clone());
+            let assessment = assess_match_confidence(
+                tmdb_match.as_ref(),
+                &sf.parsed,
+                &sf.media_type,
+                sf.file.size,
+            );
+            let archive_extra = should_archive_to_extras(&sf.parsed, &sf.file.name);
+
+            let (target_path, target_dir, target_name) =
+                if let Some(ref task_cfg) = options.task_config {
+                    match resolve_task_target_path(
+                        task_cfg,
+                        movie_policy,
+                        tv_policy,
+                        &sf.media_type,
+                        &sf.parsed,
+                        tmdb_match.as_ref(),
+                        &sf.file.name,
+                    ) {
+                        Ok(plan) => (plan.target_path, plan.target_dir, plan.target_name),
+                        Err(e) => {
+                            report.errors.push(e.to_string());
+                            report.failed += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    self.compute_default_target_path(
+                        &sf.media_type,
+                        &sf.parsed,
+                        tmdb_match.as_ref(),
+                        &sf.file.name,
+                        movie_policy,
+                        tv_policy,
+                        archive_extra,
+                    )
+                };
+
+            // Determine single-work whole-directory MoveRoot eligibility for movies
+            let src_parent = Path::new(&sf.file.path)
+                .parent()
+                .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+                .unwrap_or_else(|| "/".to_owned());
+            let src_parent_name = Path::new(&src_parent)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let can_move_root = options.enable_move_root
+                && !assessment.needs_review
+                && sf.media_type == "movie"
+                && src_parent != src_norm
+                && src_parent != "/"
+                && !is_generic_container_dir(src_parent_name)
+                && dir_video_counts.get(&src_parent).copied().unwrap_or(0) == 1;
+
+            let move_root_dest_category = if can_move_root {
+                Path::new(&target_dir)
+                    .parent()
+                    .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+                    .unwrap_or_else(|| "/".to_owned())
+            } else {
+                String::new()
+            };
+
+            report.items.push(OrganizePlanItem {
+                file: sf.file,
+                parsed: sf.parsed,
                 tmdb: tmdb_match,
                 target_path,
                 target_dir,
                 target_name,
+                record_id: 0,
+                episode_plan_id: sf.episode_plan_id,
+                confidence: assessment.confidence,
+                needs_review: assessment.needs_review,
+                review_reason: assessment.review_reason,
+                ambiguous_count: assessment.ambiguous_count,
+                archive_to_extras: archive_extra,
+                move_root: can_move_root,
+                move_root_source_dir: if can_move_root {
+                    src_parent
+                } else {
+                    String::new()
+                },
+                move_root_dest_category,
             });
         }
         report.planned = report.items.len();
@@ -186,40 +640,82 @@ impl OrganizerEngine {
             return Ok(report);
         }
 
-        // Execute safely:
-        // 1. Detect duplicate target paths inside the batch so we never overwrite another item.
-        // 2. Check existing remote target directory entries (cached per dir, 0 list_dir calls for
-        //    newly created dirs) to prevent silent overwrites of pre-existing remote files.
-        // 3. Rename BEFORE moving (chunked <= 100/call) to avoid target-directory collisions.
-        // 4. For path-keyed drivers (Local/WebDAV), update the file ID after rename so the
-        //    subsequent move references the renamed path instead of failing with NotFound.
+        // Execute safely with:
+        // - `needs_review` items held back and persisted with meta
+        // - Single-work movie `MoveRoot` / directory merge optimization
+        // - SHA1/size duplicate cleanup & `overwrite_existing` replacement
+        // - 2s 115 move throttle between multi-directory moves
+        // - Path-keyed ID tracking (Local/WebDAV)
         let path_keyed_driver = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
         let mut dir_cache: HashMap<String, String> = HashMap::new();
-        let mut target_entries_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut target_entries_cache: HashMap<String, HashMap<String, VfsFile>> = HashMap::new();
         let mut failed_reasons: HashMap<String, String> = HashMap::new();
+        let mut skipped_reasons: HashMap<String, String> = HashMap::new();
         let mut claimed_targets: HashSet<String> = HashSet::new();
-        let mut prepared: Vec<(&OrganizePlanItem, String)> = Vec::new();
+        let mut mutated_paths: Vec<String> = Vec::new();
+        let mut prepared: Vec<(usize, String)> = Vec::new();
+        let mut move_calls_made = 0usize;
 
-        for item in &report.items {
-            let norm_target = normalize_cloud_path(&item.target_path);
+        for idx in 0..report.items.len() {
+            if report.items[idx].needs_review {
+                report.needs_review += 1;
+                continue;
+            }
+
+            let norm_target = normalize_cloud_path(&report.items[idx].target_path);
             if !claimed_targets.insert(norm_target.clone()) {
                 let msg = format!("target collision skipped: {norm_target}");
                 report.errors.push(msg.clone());
-                failed_reasons.insert(item.file.id.clone(), msg);
+                failed_reasons.insert(report.items[idx].file.id.clone(), msg);
                 continue;
             }
+
+            // Fast-path: Single-work whole-directory MoveRoot / Merge
+            if report.items[idx].move_root {
+                match self
+                    .execute_move_root_or_merge(
+                        &driver,
+                        &mut dir_cache,
+                        &report.items[idx],
+                        overwrite_existing,
+                        path_keyed_driver,
+                        &mut move_calls_made,
+                    )
+                    .await
+                {
+                    Ok(MoveRootOutcome::Moved) => {
+                        report.moved_roots += 1;
+                        mutated_paths.push(report.items[idx].move_root_source_dir.clone());
+                        report.strm_paths.push(norm_target);
+                    }
+                    Ok(MoveRootOutcome::Deduped) => {
+                        report.deduped += 1;
+                        report.skipped += 1;
+                        mutated_paths.push(report.items[idx].file.path.clone());
+                        skipped_reasons
+                            .insert(report.items[idx].file.id.clone(), "目标电影已存在".into());
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        report.errors.push(msg.clone());
+                        failed_reasons.insert(report.items[idx].file.id.clone(), msg);
+                    }
+                }
+                continue;
+            }
+
             let (dst_dir_id, newly_created) =
-                match ensure_cloud_dir(&driver, &mut dir_cache, &item.target_dir).await {
+                match ensure_cloud_dir(&driver, &mut dir_cache, &report.items[idx].target_dir).await
+                {
                     Ok(res) => res,
                     Err(e) => {
-                        let msg = format!("mkdir {}: {e}", item.target_dir);
+                        let msg = format!("mkdir {}: {e}", report.items[idx].target_dir);
                         report.errors.push(msg.clone());
-                        failed_reasons.insert(item.file.id.clone(), msg);
+                        failed_reasons.insert(report.items[idx].file.id.clone(), msg);
                         continue;
                     }
                 };
 
-            // Remote target conflict check (skip list_dir completely for brand-new folders).
             if newly_created {
                 target_entries_cache.entry(dst_dir_id.clone()).or_default();
             } else if !target_entries_cache.contains_key(&dst_dir_id) {
@@ -228,14 +724,14 @@ impl OrganizerEngine {
                     Ok(entries) => {
                         for e in entries {
                             if !e.is_dir {
-                                map.insert(e.name.to_ascii_lowercase(), e.id);
+                                map.insert(e.name.to_ascii_lowercase(), e);
                             }
                         }
                     }
                     Err(e) if is_fatal_cloud_err(&e) => {
-                        let msg = format!("list target dir {}: {e}", item.target_dir);
+                        let msg = format!("list target dir {}: {e}", report.items[idx].target_dir);
                         report.errors.push(msg.clone());
-                        failed_reasons.insert(item.file.id.clone(), msg);
+                        failed_reasons.insert(report.items[idx].file.id.clone(), msg);
                         continue;
                     }
                     Err(_) => {}
@@ -243,31 +739,83 @@ impl OrganizerEngine {
                 target_entries_cache.insert(dst_dir_id.clone(), map);
             }
 
-            let target_lc = item.target_name.to_ascii_lowercase();
-            if let Some(existing_id) = target_entries_cache
+            let target_lc = report.items[idx].target_name.to_ascii_lowercase();
+            let existing_opt = target_entries_cache
                 .get(&dst_dir_id)
                 .and_then(|m| m.get(&target_lc))
-            {
-                if existing_id != &item.file.id {
-                    let msg = format!("remote target already exists: {norm_target}");
-                    report.errors.push(msg.clone());
-                    failed_reasons.insert(item.file.id.clone(), msg);
-                    continue;
+                .cloned();
+
+            if let Some(existing) = existing_opt {
+                if existing.id == report.items[idx].file.id {
+                    if report.items[idx].file.name == report.items[idx].target_name {
+                        skipped_reasons
+                            .insert(report.items[idx].file.id.clone(), "目标文件已在位".into());
+                        report.skipped += 1;
+                        continue;
+                    }
+                } else {
+                    let same_sha1 = !existing.sha1.trim().is_empty()
+                        && !report.items[idx].file.sha1.trim().is_empty()
+                        && existing
+                            .sha1
+                            .trim()
+                            .eq_ignore_ascii_case(report.items[idx].file.sha1.trim())
+                        && (existing.size <= 0
+                            || report.items[idx].file.size <= 0
+                            || existing.size == report.items[idx].file.size);
+
+                    if same_sha1 {
+                        // Duplicate source with identical SHA1 -> delete duplicate source file
+                        match driver
+                            .delete_files(std::slice::from_ref(&report.items[idx].file.id))
+                            .await
+                        {
+                            Ok(()) => {
+                                report.deduped += 1;
+                                report.skipped += 1;
+                                mutated_paths.push(report.items[idx].file.path.clone());
+                                skipped_reasons.insert(
+                                    report.items[idx].file.id.clone(),
+                                    "目标已存在 SHA1 一致文件，已清理重复源".into(),
+                                );
+                            }
+                            Err(e) => {
+                                let msg = format!("删除重复源文件失败: {e}");
+                                report.errors.push(msg.clone());
+                                failed_reasons.insert(report.items[idx].file.id.clone(), msg);
+                            }
+                        }
+                        continue;
+                    } else if overwrite_existing {
+                        // Upgrade overwrite (洗版覆盖): delete existing remote file before moving
+                        if let Err(e) = driver.delete_files(std::slice::from_ref(&existing.id)).await
+                        {
+                            let msg = format!("洗版覆盖删除旧文件失败: {e}");
+                            report.errors.push(msg.clone());
+                            failed_reasons.insert(report.items[idx].file.id.clone(), msg);
+                            continue;
+                        }
+                        if let Some(entries) = target_entries_cache.get_mut(&dst_dir_id) {
+                            entries.remove(&target_lc);
+                        }
+                    } else {
+                        let msg = format!("remote target already exists: {norm_target}");
+                        report.errors.push(msg.clone());
+                        failed_reasons.insert(report.items[idx].file.id.clone(), msg);
+                        continue;
+                    }
                 }
-                if item.file.name == item.target_name {
-                    // Already at target directory with exact target name -> no remote write needed.
-                    continue;
-                }
-            }
-            if let Some(entries) = target_entries_cache.get_mut(&dst_dir_id) {
-                entries.insert(target_lc, item.file.id.clone());
             }
 
-            prepared.push((item, dst_dir_id));
+            if let Some(entries) = target_entries_cache.get_mut(&dst_dir_id) {
+                entries.insert(target_lc, report.items[idx].file.clone());
+            }
+            prepared.push((idx, dst_dir_id));
         }
 
         if path_keyed_driver {
-            for (item, dst_dir_id) in prepared {
+            for (idx, dst_dir_id) in prepared {
+                let item = &report.items[idx];
                 let mut current_id = item.file.id.clone();
                 if item.file.name != item.target_name {
                     let mut single = HashMap::new();
@@ -294,20 +842,32 @@ impl OrganizerEngine {
                     let msg = format!("move to {dst_dir_id}: {e}");
                     report.errors.push(msg.clone());
                     failed_reasons.insert(item.file.id.clone(), msg);
+                    continue;
                 }
+                mutated_paths.push(item.file.path.clone());
+                report.strm_paths.push(normalize_cloud_path(&item.target_path));
             }
         } else {
             let mut renames: Vec<(String, String)> = Vec::new();
-            let mut moves_by_dir: HashMap<String, Vec<String>> = HashMap::new();
-            for (item, dst_dir_id) in prepared {
+            let mut moves_by_dir: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+            let mut move_dir_order: Vec<String> = Vec::new();
+            for (idx, dst_dir_id) in prepared {
+                let item = &report.items[idx];
                 if item.file.name != item.target_name {
                     renames.push((item.file.id.clone(), item.target_name.clone()));
                 }
                 if item.file.parent_id != dst_dir_id {
-                    moves_by_dir
-                        .entry(dst_dir_id)
-                        .or_default()
-                        .push(item.file.id.clone());
+                    if !moves_by_dir.contains_key(&dst_dir_id) {
+                        move_dir_order.push(dst_dir_id.clone());
+                    }
+                    moves_by_dir.entry(dst_dir_id).or_default().push((
+                        item.file.id.clone(),
+                        item.file.path.clone(),
+                        normalize_cloud_path(&item.target_path),
+                    ));
+                } else {
+                    mutated_paths.push(item.file.path.clone());
+                    report.strm_paths.push(normalize_cloud_path(&item.target_path));
                 }
             }
             for chunk in renames.chunks(BATCH_RENAME_CHUNK) {
@@ -323,16 +883,25 @@ impl OrganizerEngine {
                     }
                 }
             }
-            for (dst_id, file_ids) in &moves_by_dir {
-                let pending_ids: Vec<String> = file_ids
+            for dst_id in move_dir_order {
+                let entries = &moves_by_dir[&dst_id];
+                let pending: Vec<&(String, String, String)> = entries
                     .iter()
-                    .filter(|fid| !failed_reasons.contains_key(*fid))
-                    .cloned()
+                    .filter(|(fid, _, _)| !failed_reasons.contains_key(fid))
                     .collect();
-                if pending_ids.is_empty() {
+                if pending.is_empty() {
                     continue;
                 }
-                if let Err(e) = driver.move_files(dst_id, &pending_ids).await {
+                // 2s 115 move throttle between move RPCs
+                if move_calls_made > 0
+                    && driver.kind() == VfsKind::P115
+                    && !self.move_throttle.is_zero()
+                {
+                    tokio::time::sleep(self.move_throttle).await;
+                }
+                let pending_ids: Vec<String> =
+                    pending.iter().map(|(fid, _, _)| fid.clone()).collect();
+                if let Err(e) = driver.move_files(&dst_id, &pending_ids).await {
                     let msg = format!("move to {dst_id}: {e}");
                     report.errors.push(msg.clone());
                     for fid in pending_ids {
@@ -341,35 +910,61 @@ impl OrganizerEngine {
                     if is_fatal_cloud_err(&e) {
                         break;
                     }
+                } else {
+                    move_calls_made += 1;
+                    for (_, orig_path, target_path) in pending {
+                        mutated_paths.push(orig_path.clone());
+                        report.strm_paths.push(target_path.clone());
+                    }
                 }
             }
         }
 
-        report.failed = failed_reasons.len();
-        for item in &report.items {
-            let (status, current_path, message) = match failed_reasons.get(&item.file.id) {
-                Some(err_msg) => ("failed".to_owned(), item.file.path.clone(), err_msg.clone()),
-                None => {
-                    report.succeeded += 1;
-                    ("succeeded".to_owned(), item.target_path.clone(), String::new())
-                }
+        if !mutated_paths.is_empty() {
+            self.inbox_cache
+                .evict_paths(driver.account_name(), &src_norm, &mutated_paths);
+        }
+
+        report.failed += failed_reasons.len();
+        for item in &mut report.items {
+            let (status, current_path, message) = if item.needs_review {
+                (
+                    "needs_review".to_owned(),
+                    item.file.path.clone(),
+                    item.review_reason.clone(),
+                )
+            } else if let Some(err_msg) = failed_reasons.get(&item.file.id) {
+                ("failed".to_owned(), item.file.path.clone(), err_msg.clone())
+            } else if let Some(skip_msg) = skipped_reasons.get(&item.file.id) {
+                (
+                    "skipped".to_owned(),
+                    item.target_path.clone(),
+                    skip_msg.clone(),
+                )
+            } else {
+                report.succeeded += 1;
+                ("success".to_owned(), item.target_path.clone(), String::new())
             };
-            let _ = self
+
+            let rec_id = self
                 .store
                 .insert_organizer_record(&OrganizerRecordRow {
                     id: 0,
-                    pipeline_job_id: 0,
-                    task_index: 0,
+                    pipeline_job_id,
+                    task_index: options.task_index,
                     task_name: task_name.to_owned(),
                     media_type: item
                         .tmdb
                         .as_ref()
                         .map(|t| t.media_type.clone())
-                        .unwrap_or_else(|| "movie".into()),
-                    status,
+                        .unwrap_or_else(|| match item.parsed.kind.unwrap_or(MediaKind::Movie) {
+                            MediaKind::Tv | MediaKind::Anime => "tv".into(),
+                            _ => "movie".into(),
+                        }),
+                    status: status.clone(),
                     original_name: item.file.name.clone(),
                     original_path: item.file.path.clone(),
-                    current_path,
+                    current_path: current_path.clone(),
                     remote_file_id: item.file.id.clone(),
                     pick_code: item.file.pick_code.clone(),
                     sha1: item.file.sha1.clone(),
@@ -398,7 +993,21 @@ impl OrganizerEngine {
                     created_at: String::new(),
                     updated_at: String::new(),
                 })
-                .await;
+                .await
+                .unwrap_or(0);
+
+            item.record_id = rec_id;
+            if rec_id > 0 {
+                let _ = self
+                    .store
+                    .upsert_organizer_record_meta(
+                        rec_id,
+                        &item.confidence,
+                        &item.review_reason,
+                        item.ambiguous_count,
+                    )
+                    .await;
+            }
         }
 
         self.events.publish(
@@ -406,6 +1015,8 @@ impl OrganizerEngine {
             serde_json::json!({
                 "task_name": task_name,
                 "succeeded": report.succeeded,
+                "skipped": report.skipped,
+                "needs_review": report.needs_review,
                 "failed": report.failed,
             }),
         );
@@ -413,10 +1024,427 @@ impl OrganizerEngine {
         info!(
             task = task_name,
             succeeded = report.succeeded,
+            skipped = report.skipped,
+            needs_review = report.needs_review,
             failed = report.failed,
             "organizer run completed"
         );
         Ok(report)
+    }
+
+    async fn execute_move_root_or_merge(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        dir_cache: &mut HashMap<String, String>,
+        item: &OrganizePlanItem,
+        overwrite_existing: bool,
+        path_keyed_driver: bool,
+        move_calls_made: &mut usize,
+    ) -> Result<MoveRootOutcome> {
+        let src_dir_path = normalize_cloud_path(&item.move_root_source_dir);
+        let src_dir = driver.get_dir_by_path(&src_dir_path).await?;
+        let target_dir_norm = normalize_cloud_path(&item.target_dir);
+        let target_dir_name = Path::new(&target_dir_norm)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+
+        // 1. Rename primary video inside source dir first if needed
+        let mut video_id = item.file.id.clone();
+        if item.file.name != item.target_name {
+            let mut rename_map = HashMap::new();
+            rename_map.insert(video_id.clone(), item.target_name.clone());
+            driver.batch_rename(&rename_map).await?;
+            if path_keyed_driver {
+                video_id = normalize_cloud_path(&format!("{src_dir_path}/{}", item.target_name));
+            }
+        }
+
+        // 2. Ensure parent category directory exists
+        let (cat_dir_id, _) =
+            ensure_cloud_dir(driver, dir_cache, &item.move_root_dest_category).await?;
+
+        // 3. Check whether target movie folder already exists -> merge or move whole root!
+        if let Ok(existing_dir) = driver.get_dir_by_path(&target_dir_norm).await
+            && existing_dir.is_dir
+            && existing_dir.id != src_dir.id
+        {
+            // Target directory already exists -> check conflict on primary video and merge children!
+            let existing_entries = driver.list_dir(&existing_dir.id).await.unwrap_or_default();
+            if let Some(existing_video) = existing_entries
+                .iter()
+                .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&item.target_name))
+            {
+                let same_id = existing_video.id == video_id;
+                let same_sha1 = !existing_video.sha1.trim().is_empty()
+                    && !item.file.sha1.trim().is_empty()
+                    && existing_video
+                        .sha1
+                        .trim()
+                        .eq_ignore_ascii_case(item.file.sha1.trim());
+                if same_id || same_sha1 {
+                    if !same_id {
+                        let _ = driver.delete_files(std::slice::from_ref(&video_id)).await;
+                    }
+                    return Ok(MoveRootOutcome::Deduped);
+                }
+                if overwrite_existing {
+                    driver
+                        .delete_files(std::slice::from_ref(&existing_video.id))
+                        .await?;
+                } else {
+                    return Err(HexError::InvalidInput(format!(
+                        "目标路径已存在不同文件: {}",
+                        item.target_path
+                    )));
+                }
+            }
+            let children = driver.list_dir(&src_dir.id).await?;
+            let child_ids: Vec<String> = children.into_iter().map(|c| c.id).collect();
+            if !child_ids.is_empty() {
+                if *move_calls_made > 0
+                    && driver.kind() == VfsKind::P115
+                    && !self.move_throttle.is_zero()
+                {
+                    tokio::time::sleep(self.move_throttle).await;
+                }
+                driver.move_files(&existing_dir.id, &child_ids).await?;
+                *move_calls_made += 1;
+            }
+            return Ok(MoveRootOutcome::Moved);
+        }
+
+        // Target directory does NOT exist -> rename source dir to `Title (Year)` and move whole dir!
+        let mut dir_id = src_dir.id.clone();
+        if src_dir.name != target_dir_name && !target_dir_name.is_empty() {
+            let mut rename_dir = HashMap::new();
+            rename_dir.insert(dir_id.clone(), target_dir_name.clone());
+            driver.batch_rename(&rename_dir).await?;
+            if path_keyed_driver {
+                let parent = Path::new(&dir_id)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "/".into());
+                dir_id = normalize_cloud_path(&format!("{parent}/{target_dir_name}"));
+            }
+        }
+        if *move_calls_made > 0 && driver.kind() == VfsKind::P115 && !self.move_throttle.is_zero() {
+            tokio::time::sleep(self.move_throttle).await;
+        }
+        driver.move_files(&cat_dir_id, &[dir_id]).await?;
+        *move_calls_made += 1;
+        Ok(MoveRootOutcome::Moved)
+    }
+
+    async fn scan_source_tree_cached(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        root_dir: &VfsFile,
+        src_norm: &str,
+        task_index: i64,
+        hint: Option<&MediaHint>,
+    ) -> Result<Vec<VfsFile>> {
+        let acct = driver.account_name();
+
+        // Targeted Snapshot fast-path (90s inbox cache hit or targeted subtree scan)
+        if let Some(h) = hint
+            && h.snapshot_id > 0
+            && let Ok(Some(snap)) = self
+                .store
+                .find_pending_share_transfer_snapshot(h.snapshot_id, src_norm, task_index)
+                .await
+            && let Ok(top_names) = serde_json::from_str::<Vec<String>>(&snap.top_level_json)
+            && !top_names.is_empty()
+            && let Some(cached) = self.inbox_cache.get(acct, src_norm, &root_dir.id)
+        {
+            let top_set: HashSet<String> = top_names
+                .iter()
+                .map(|s| s.trim_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let filtered: Vec<VfsFile> = cached
+                .into_iter()
+                .filter(|f| {
+                    top_level_segment_under(src_norm, &f.path)
+                        .is_some_and(|seg| top_set.contains(seg))
+                })
+                .collect();
+            if !filtered.is_empty() {
+                return Ok(filtered);
+            }
+        }
+
+        if let Some(cached) = self.inbox_cache.get(acct, src_norm, &root_dir.id) {
+            return Ok(cached);
+        }
+
+        let files = driver
+            .list_flat_tree(&root_dir.id, src_norm, Some(4))
+            .await?;
+        self.inbox_cache
+            .store(acct, src_norm, &root_dir.id, files.clone());
+        Ok(files)
+    }
+
+    async fn load_protected_top_levels(&self, save_path: &str, task_index: i64) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        let _ = self
+            .store
+            .expire_stale_share_transfer_snapshots(24 * 3600)
+            .await;
+        let Ok(snaps) = self
+            .store
+            .list_protected_pipeline_snapshots(save_path, task_index)
+            .await
+        else {
+            return protected;
+        };
+        for snap in snaps {
+            if snap.pipeline_job_id > 0
+                && let Ok(Some(job)) = self.store.get_media_pipeline_job(snap.pipeline_job_id).await
+                && matches!(
+                    job.status.as_str(),
+                    "succeeded" | "done" | "failed" | "cancelled"
+                )
+            {
+                let _ = self.store.fail_share_transfer_snapshot(snap.id).await;
+                continue;
+            }
+            if let Ok(names) = serde_json::from_str::<Vec<String>>(&snap.top_level_json) {
+                for n in names {
+                    let trimmed = n.trim_matches('/');
+                    if !trimmed.is_empty() {
+                        protected.insert(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        protected
+    }
+
+    async fn load_episode_plan_index(
+        &self,
+        plan_key: Option<&str>,
+        pipeline_job_id: i64,
+    ) -> EpisodePlanIndex {
+        let has_key = plan_key.is_some_and(|k| !k.trim().is_empty());
+        if !has_key && pipeline_job_id <= 0 {
+            return EpisodePlanIndex::default();
+        }
+        let Ok(rows) = self.store.list_episode_plans(500).await else {
+            return EpisodePlanIndex::default();
+        };
+        let filtered: Vec<DownloadEpisodePlanRow> = rows
+            .into_iter()
+            .filter(|r| {
+                (has_key && r.plan_key == plan_key.unwrap_or(""))
+                    || (pipeline_job_id > 0 && r.pipeline_job_id == Some(pipeline_job_id))
+            })
+            .collect();
+        EpisodePlanIndex::from_rows(filtered)
+    }
+
+    async fn resolve_media_match(
+        &self,
+        media_type: &str,
+        parsed: &ParsedMedia,
+        hint: Option<&MediaHint>,
+    ) -> Option<TmdbMatch> {
+        // 1. LockedMediaContext (highest authority — never drift)
+        if let Some(h) = hint {
+            let ctx = h.effective_context();
+            if ctx.is_locked() {
+                if self.tmdb.is_configured()
+                    && let Ok(Some(mut m)) = self.tmdb.get_by_id(&ctx.media_type, ctx.tmdb_id).await
+                {
+                    if !ctx.canonical_title.trim().is_empty() {
+                        m.title = ctx.canonical_title.trim().to_owned();
+                    }
+                    if ctx.year.is_some() {
+                        m.year = ctx.year;
+                    }
+                    m.confidence = CONFIDENCE_LOCKED.to_owned();
+                    return Some(m);
+                }
+                return Some(TmdbMatch {
+                    tmdb_id: ctx.tmdb_id,
+                    title: ctx.canonical_title.clone(),
+                    original_title: ctx.original_title.clone(),
+                    year: ctx.year,
+                    media_type: ctx.media_type.clone(),
+                    confidence: CONFIDENCE_LOCKED.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // 2. Human correction memory (normalized via Stage 1B `normalize_organizer_correction_title`)
+        let norm_title = normalize_organizer_correction_title(&parsed.title);
+        let parsed_year = parsed.year.unwrap_or(0) as i64;
+        if !norm_title.is_empty() {
+            let corr_hit = match self
+                .store
+                .find_organizer_correction(&norm_title, parsed_year, media_type)
+                .await
+            {
+                Ok(Some(c)) => Some(c),
+                _ if parsed_year != 0 => self
+                    .store
+                    .find_organizer_correction(&norm_title, 0, media_type)
+                    .await
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            if let Some(corr) = corr_hit {
+                if self.tmdb.is_configured()
+                    && corr.corrected_tmdb_id > 0
+                    && let Ok(Some(mut m)) = self
+                        .tmdb
+                        .get_by_id(media_type, corr.corrected_tmdb_id)
+                        .await
+                {
+                    m.confidence = CONFIDENCE_CORRECTION.to_owned();
+                    return Some(m);
+                }
+                return Some(TmdbMatch {
+                    tmdb_id: corr.corrected_tmdb_id,
+                    title: corr.corrected_title,
+                    original_title: parsed.title.clone(),
+                    year: parsed.year,
+                    media_type: media_type.to_owned(),
+                    confidence: CONFIDENCE_CORRECTION.to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // 3. Explicit `{tmdb-123}` / `[tmdbid=123]` tag in filename or parent path
+        if let Some(tid) = parsed.tmdb_id_hint
+            && self.tmdb.is_configured()
+            && let Ok(Some(mut m)) = self.tmdb.get_by_id(media_type, tid).await
+        {
+            m.confidence = CONFIDENCE_LOCKED.to_owned();
+            return Some(m);
+        }
+
+        // 4. TMDB search (multi-candidate scoring + 3-language fallback)
+        if !self.tmdb.is_configured() {
+            return None;
+        }
+        let found = if media_type == "tv" {
+            self.tmdb
+                .search_tv(&parsed.title, parsed.year)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            self.tmdb
+                .search_parsed_movie(parsed)
+                .await
+                .ok()
+                .flatten()
+        };
+        if found.is_some() {
+            return found;
+        }
+
+        // 5. Douban fallback when TMDB misses a CJK title
+        if contains_cjk(&parsed.title)
+            && let Ok(Some(subj)) = self.douban.search_subject(&parsed.title, media_type).await
+        {
+            let search_year = parsed.year.or(subj.year);
+            for cand in [subj.original_title.as_str(), subj.title.as_str()] {
+                let c = cand.trim();
+                if c.is_empty() || normalized_tmdb_title(c) == normalized_tmdb_title(&parsed.title) {
+                    continue;
+                }
+                if let Ok(Some(mut m)) = self.tmdb.search(media_type, c, search_year).await {
+                    m.confidence = CONFIDENCE_DOUBAN_FALLBACK.to_owned();
+                    return Some(m);
+                }
+            }
+        }
+
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_default_target_path(
+        &self,
+        media_type: &str,
+        parsed: &ParsedMedia,
+        tmdb: Option<&TmdbMatch>,
+        file_name: &str,
+        movie_policy: &CategoryPolicyConfig,
+        tv_policy: &CategoryPolicyConfig,
+        archive_extra: bool,
+    ) -> (String, String, String) {
+        let is_tv = media_type == "tv";
+        let (base_dir, template, policy) = if is_tv {
+            let dir = if parsed.kind == Some(MediaKind::Anime)
+                && !self.cfg.anime_target_dir.is_empty()
+            {
+                self.cfg.anime_target_dir.as_str()
+            } else if !self.cfg.tv_target_dir.is_empty() {
+                self.cfg.tv_target_dir.as_str()
+            } else if parsed.kind == Some(MediaKind::Anime) {
+                "/Media/Anime"
+            } else {
+                "/Media/TV"
+            };
+            (
+                dir,
+                normalize_default_tv_template(&self.cfg.tv_template),
+                tv_policy,
+            )
+        } else {
+            let dir = if self.cfg.movie_target_dir.is_empty() {
+                "/Media/Movies"
+            } else {
+                self.cfg.movie_target_dir.as_str()
+            };
+            (dir, self.cfg.movie_template.as_str(), movie_policy)
+        };
+
+        let effective_base = if !policy.is_empty() {
+            category_dest_path(base_dir, tmdb, policy)
+        } else {
+            base_dir.to_owned()
+        };
+
+        let target_path = if is_tv && archive_extra {
+            let title = tmdb
+                .map(|t| t.title.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&parsed.title);
+            let year = tmdb.and_then(|t| t.year).or(parsed.year);
+            let show_folder = movie_base_name(title, year);
+            let ext = Path::new(file_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| format!(".{s}"))
+                .unwrap_or_else(|| parsed.ext.clone());
+            let extra_name = format_extra_filename_with_fields(title, parsed, &ext, &[]);
+            normalize_cloud_path(&format!(
+                "{}/{show_folder}/extras/{extra_name}",
+                effective_base.trim_end_matches('/')
+            ))
+        } else {
+            render_target_path(&effective_base, template, parsed, tmdb)
+        };
+
+        let target_dir = Path::new(&target_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".into());
+        let target_name = Path::new(&target_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_name.to_owned());
+
+        (target_path, target_dir, target_name)
     }
 
     /// Persist a manual TMDB match correction so future runs remember the human override.
@@ -429,9 +1457,10 @@ impl OrganizerEngine {
         corrected_tmdb_id: i64,
         corrected_title: &str,
     ) -> Result<i64> {
+        let norm = normalize_organizer_correction_title(raw_title);
         self.store
             .upsert_organizer_correction(
-                raw_title,
+                &norm,
                 year,
                 media_type,
                 bad_tmdb_id,
@@ -441,7 +1470,7 @@ impl OrganizerEngine {
             .await
     }
 
-    /// Generate and persist a download episode plan preview for a set of files.
+    /// Generate and persist a 3-coordinate download episode plan preview for a set of files.
     pub async fn preview_episode_plan(
         &self,
         plan_key: &str,
@@ -450,7 +1479,38 @@ impl OrganizerEngine {
         media_type: &str,
         files: &[(String, i64)],
     ) -> Result<Vec<DownloadEpisodePlanRow>> {
-        let mut plans = Vec::with_capacity(files.len());
+        let mut season_episodes = HashMap::new();
+        if media_type.eq_ignore_ascii_case("tv")
+            && tmdb_id > 0
+            && self.tmdb.is_configured()
+            && let Ok(Some(m)) = self.tmdb.get_by_id("tv", tmdb_id).await
+        {
+            for s in m.seasons {
+                if s.number > 0 && s.episode_count > 0 {
+                    season_episodes.insert(s.number, s.episode_count);
+                }
+            }
+        }
+
+        let input = EpisodePlanBuildInput {
+            plan_key: plan_key.to_owned(),
+            tmdb_id,
+            media_type: media_type.to_owned(),
+            media_title: media_title.to_owned(),
+            season_episodes,
+            files: files
+                .iter()
+                .enumerate()
+                .map(|(idx, (path, size))| EpisodePlanFileInput {
+                    index: idx as i64,
+                    path: path.clone(),
+                    size: *size,
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let built = build_download_episode_plan(&input)?;
         let base_dir = if media_type.eq_ignore_ascii_case("tv") {
             if self.cfg.tv_target_dir.is_empty() {
                 "/Media/TV"
@@ -463,66 +1523,39 @@ impl OrganizerEngine {
             self.cfg.movie_target_dir.as_str()
         };
         let template = if media_type.eq_ignore_ascii_case("tv") {
-            self.cfg.tv_template.as_str()
+            normalize_default_tv_template(&self.cfg.tv_template)
         } else {
             self.cfg.movie_template.as_str()
         };
 
-        for (idx, (file_path, file_size)) in files.iter().enumerate() {
-            let fname = Path::new(file_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(file_path.as_str());
-            let parsed = parse_media_filename(fname);
+        let mut plans = Vec::with_capacity(built.items.len());
+        for mut row in built.items {
+            let mut parsed = parse_media_with_context(&row.file_path);
+            if row.library_season > 0 {
+                parsed.season = Some(row.library_season as i32);
+            }
+            if row.library_episode > 0 {
+                parsed.episode = Some(row.library_episode as i32);
+            }
             let tmdb_hint = TmdbMatch {
                 tmdb_id,
                 title: media_title.to_owned(),
                 original_title: media_title.to_owned(),
                 year: parsed.year,
                 media_type: media_type.to_owned(),
-                poster_path: String::new(),
-                backdrop_path: String::new(),
+                ..Default::default()
             };
-            let target_path = render_target_path(base_dir, template, &parsed, Some(&tmdb_hint));
-            let s = parsed.season.unwrap_or(1) as i64;
-            let e = parsed.episode.unwrap_or((idx + 1) as i32) as i64;
-            let row = DownloadEpisodePlanRow {
-                id: 0,
-                plan_key: plan_key.to_owned(),
-                subscription_id: None,
-                attempt_id: None,
-                pipeline_job_id: None,
-                organizer_record_id: None,
-                tmdb_id,
-                media_type: media_type.to_owned(),
-                media_title: media_title.to_owned(),
-                file_index: idx as i64,
-                file_path: file_path.clone(),
-                file_size: *file_size,
-                source_season: s,
-                source_episode: e,
-                library_season: s,
-                library_episode: e,
-                canonical_season: s,
-                canonical_episode: e,
-                selected: true,
-                organize_status: "planned".into(),
-                target_path,
-                split_package_detected: false,
-                split_package_reason: String::new(),
-                note: String::new(),
-                created_at: String::new(),
-                updated_at: String::new(),
-            };
+            row.target_path = render_target_path(base_dir, template, &parsed, Some(&tmdb_hint));
             let id = self.store.upsert_episode_plan(&row).await?;
-            let mut saved = row;
-            saved.id = id;
-            plans.push(saved);
+            row.id = id;
+            plans.push(row);
         }
         Ok(plans)
     }
 
-    /// Manually reorganize an existing `organizer_records` entry with a corrected TMDB identity & episode.
+    /// Manually reorganize an existing `organizer_records` entry with complete closed-loop verification:
+    /// remote locate & SHA1/size verify -> move & rename -> DB record + meta + pickcode update
+    /// -> correction memory write -> return [`ReorganizeResult`] (old/new paths for Stage 3 STRM/Emby).
     #[allow(clippy::too_many_arguments)]
     pub async fn reorganize_record(
         &self,
@@ -532,76 +1565,165 @@ impl OrganizerEngine {
         corrected_title: &str,
         season: Option<i32>,
         episode: Option<i32>,
-    ) -> Result<String> {
+    ) -> Result<ReorganizeResult> {
+        let req = ManualReorganizeRequest {
+            media_type: String::new(),
+            tmdb_id: corrected_tmdb_id,
+            corrected_title: corrected_title.to_owned(),
+            season,
+            episode,
+            task_config: None,
+            movie_policy: None,
+            tv_policy: None,
+        };
+        self.reorganize_record_with_request(driver, record_id, &req)
+            .await
+    }
+
+    pub async fn reorganize_record_with_request(
+        &self,
+        driver: Arc<dyn StorageDriver>,
+        record_id: i64,
+        req: &ManualReorganizeRequest,
+    ) -> Result<ReorganizeResult> {
         let rec = self
             .store
             .get_organizer_record(record_id)
             .await?
             .ok_or_else(|| HexError::NotFound(format!("organizer record {record_id} not found")))?;
 
+        let old_path = organizer_record_paths(&rec)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| rec.current_path.clone());
+        let old_name = if !rec.target_name.trim().is_empty() {
+            rec.target_name.clone()
+        } else {
+            rec.original_name.clone()
+        };
+
         let mut parsed = parse_media_filename(&rec.original_name);
-        if let Some(s) = season {
+        if let Some(s) = req.season {
             parsed.season = Some(s);
+            parsed.season_explicit = true;
             parsed.kind = Some(MediaKind::Tv);
         }
-        if let Some(e) = episode {
+        if let Some(e) = req.episode {
             parsed.episode = Some(e);
             parsed.kind = Some(MediaKind::Tv);
+            if parsed.season.is_none() && !has_explicit_season_marker(&rec.original_name) {
+                parsed.season = Some(1);
+            }
         }
-        let media_type = if parsed.kind == Some(MediaKind::Tv) || rec.media_type == "tv" {
-            "tv"
+
+        let media_type = if !req.media_type.trim().is_empty() {
+            req.media_type.trim().to_ascii_lowercase()
+        } else if parsed.kind == Some(MediaKind::Tv) || rec.media_type.eq_ignore_ascii_case("tv") {
+            "tv".to_owned()
         } else {
-            "movie"
+            "movie".to_owned()
         };
-        let tmdb_match = TmdbMatch {
-            tmdb_id: corrected_tmdb_id,
-            title: corrected_title.to_owned(),
-            original_title: corrected_title.to_owned(),
-            year: if rec.tmdb_year > 0 {
-                Some(rec.tmdb_year as i32)
-            } else {
-                parsed.year
-            },
-            media_type: media_type.to_owned(),
-            poster_path: String::new(),
-            backdrop_path: String::new(),
-        };
-        let (base_dir, template) = if media_type == "tv" {
-            (
-                if self.cfg.tv_target_dir.is_empty() {
-                    "/Media/TV"
-                } else {
-                    self.cfg.tv_target_dir.as_str()
+
+        let tmdb_match = if self.tmdb.is_configured() && req.tmdb_id > 0 {
+            match self.tmdb.get_by_id(&media_type, req.tmdb_id).await {
+                Ok(Some(mut m)) => {
+                    if !req.corrected_title.trim().is_empty() {
+                        m.title = req.corrected_title.trim().to_owned();
+                    }
+                    m
+                }
+                _ => TmdbMatch {
+                    tmdb_id: req.tmdb_id,
+                    title: req.corrected_title.clone(),
+                    original_title: req.corrected_title.clone(),
+                    year: if rec.tmdb_year > 0 {
+                        Some(rec.tmdb_year as i32)
+                    } else {
+                        parsed.year
+                    },
+                    media_type: media_type.clone(),
+                    ..Default::default()
                 },
-                self.cfg.tv_template.as_str(),
-            )
+            }
         } else {
-            (
-                if self.cfg.movie_target_dir.is_empty() {
-                    "/Media/Movies"
+            TmdbMatch {
+                tmdb_id: req.tmdb_id,
+                title: req.corrected_title.clone(),
+                original_title: req.corrected_title.clone(),
+                year: if rec.tmdb_year > 0 {
+                    Some(rec.tmdb_year as i32)
                 } else {
-                    self.cfg.movie_target_dir.as_str()
+                    parsed.year
                 },
-                self.cfg.movie_template.as_str(),
+                media_type: media_type.clone(),
+                ..Default::default()
+            }
+        };
+
+        let movie_policy = req.movie_policy.as_ref().unwrap_or(&self.movie_policy);
+        let tv_policy = req.tv_policy.as_ref().unwrap_or(&self.tv_policy);
+
+        let (new_target, new_dir, new_name) = if let Some(ref task_cfg) = req.task_config {
+            let plan = resolve_task_target_path(
+                task_cfg,
+                movie_policy,
+                tv_policy,
+                &media_type,
+                &parsed,
+                Some(&tmdb_match),
+                &rec.original_name,
+            )?;
+            (plan.target_path, plan.target_dir, plan.target_name)
+        } else {
+            self.compute_default_target_path(
+                &media_type,
+                &parsed,
+                Some(&tmdb_match),
+                &rec.original_name,
+                movie_policy,
+                tv_policy,
+                false,
             )
         };
 
-        let new_target = render_target_path(base_dir, template, &parsed, Some(&tmdb_match));
-        let new_dir = Path::new(&new_target)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".into());
-        let new_name = Path::new(&new_target)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| rec.target_name.clone());
+        // 1. Remote file resolution & SHA1/size/ID verification
+        let resolved_file = match resolve_remote_organizer_record_file(&driver, &rec).await {
+            Ok(f) => Some(f),
+            Err(HexError::InvalidInput(msg)) => {
+                // Hard identity mismatch (SHA1/size/file_id conflict) -> abort immediately!
+                return Err(HexError::InvalidInput(msg));
+            }
+            Err(_)
+                if !rec.remote_file_id.trim().is_empty()
+                    && !is_path_based_file_id(&rec.remote_file_id) =>
+            {
+                // Opaque 115 file_id fallback when path changed externally (or minimal mock driver)
+                None
+            }
+            Err(e) if rec.remote_file_id.trim().is_empty() => return Err(e),
+            Err(e) => return Err(e),
+        };
 
-        if !rec.remote_file_id.is_empty() {
+        let mut file_id = resolved_file
+            .as_ref()
+            .map(|f| f.id.clone())
+            .unwrap_or_else(|| rec.remote_file_id.clone());
+        let current_remote_name = resolved_file
+            .as_ref()
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| old_name.clone());
+        let pick_code = resolved_file
+            .as_ref()
+            .map(|f| f.pick_code.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rec.pick_code.clone());
+
+        // 2. Remote directory ensure -> rename -> move
+        if !file_id.trim().is_empty() {
             let path_keyed = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
             let mut dir_cache = HashMap::new();
             let (dst_dir_id, _) = ensure_cloud_dir(&driver, &mut dir_cache, &new_dir).await?;
-            let mut file_id = rec.remote_file_id.clone();
-            if new_name != rec.target_name {
+            if new_name != current_remote_name {
                 let mut rename_map = HashMap::new();
                 rename_map.insert(file_id.clone(), new_name.clone());
                 driver.batch_rename(&rename_map).await?;
@@ -613,8 +1735,23 @@ impl OrganizerEngine {
                     file_id = normalize_cloud_path(&format!("{parent}/{new_name}"));
                 }
             }
-            driver.move_files(&dst_dir_id, &[file_id]).await?;
+            let src_parent_id = resolved_file
+                .as_ref()
+                .map(|f| f.parent_id.clone())
+                .unwrap_or_default();
+            if src_parent_id.is_empty() || src_parent_id != dst_dir_id {
+                driver.move_files(&dst_dir_id, &[file_id.clone()]).await?;
+            }
+            if path_keyed {
+                file_id = new_target.clone();
+            }
         }
+
+        // 3. DB update (`status = "success"`, aligned with Go) + `organizer_record_metas`
+        let season_i64 = parsed.season.unwrap_or(0) as i64;
+        let episode_i64 = parsed.episode.unwrap_or(0) as i64;
+        let final_title = tmdb_match.title.clone();
+        let final_year = tmdb_match.year.map(|y| y as i64).unwrap_or(rec.tmdb_year);
 
         self.store
             .update_organizer_record_reorganized(
@@ -622,27 +1759,65 @@ impl OrganizerEngine {
                 &new_target,
                 &new_name,
                 &new_target,
-                corrected_tmdb_id,
-                corrected_title,
-                parsed.season.unwrap_or(0) as i64,
-                parsed.episode.unwrap_or(0) as i64,
-                "succeeded",
-                "reorganized manually",
+                req.tmdb_id,
+                &final_title,
+                season_i64,
+                episode_i64,
+                "success",
+                "手动重新整理完成",
             )
             .await?;
 
         let _ = self
+            .store
+            .upsert_organizer_record_meta(record_id, CONFIDENCE_LOCKED, "", 0)
+            .await;
+
+        // 4. Write manual correction memory for future runs
+        let corr_title = if !parsed.title.trim().is_empty() {
+            parsed.title.as_str()
+        } else {
+            rec.original_name.as_str()
+        };
+        let _ = self
             .save_manual_correction(
-                &parsed.title,
+                corr_title,
                 rec.tmdb_year,
-                media_type,
+                &media_type,
                 rec.tmdb_id,
-                corrected_tmdb_id,
-                corrected_title,
+                req.tmdb_id,
+                &final_title,
             )
             .await;
 
-        Ok(new_target)
+        // 5. Publish event for STRM / Emby subscribers
+        self.events.publish(
+            "organize.reorganized",
+            serde_json::json!({
+                "record_id": record_id,
+                "old_path": old_path,
+                "new_path": new_target,
+                "tmdb_id": req.tmdb_id,
+                "media_type": media_type,
+            }),
+        );
+
+        Ok(ReorganizeResult {
+            record_id,
+            old_path,
+            new_path: new_target,
+            old_name,
+            new_name,
+            media_type,
+            tmdb_id: req.tmdb_id,
+            tmdb_title: final_title,
+            tmdb_year: final_year,
+            season: season_i64,
+            episode: episode_i64,
+            pick_code,
+            remote_file_id: file_id,
+            status: "success".to_owned(),
+        })
     }
 
     pub async fn create_pipeline_job(&self, job: &MediaPipelineJobRow) -> Result<i64> {
@@ -657,14 +1832,78 @@ impl OrganizerEngine {
 
     pub async fn release_pipeline_job(&self, job_id: i64) -> Result<()> {
         self.store
-            .update_media_pipeline_job_state(job_id, "released", "completed", "released by user", false)
+            .update_media_pipeline_job_state(
+                job_id,
+                "released",
+                "completed",
+                "released by user",
+                false,
+            )
             .await
     }
 }
 
+enum MoveRootOutcome {
+    Moved,
+    Deduped,
+}
+
+fn top_level_segment_under<'a>(root_norm: &str, full_path: &'a str) -> Option<&'a str> {
+    let trimmed_root = root_norm.trim_matches('/');
+    let trimmed_full = full_path.trim().trim_start_matches('/');
+    let rest = if trimmed_root.is_empty() {
+        trimmed_full
+    } else {
+        trimmed_full
+            .strip_prefix(trimmed_root)
+            .and_then(|r| r.strip_prefix('/'))?
+    };
+    rest.split('/').next().filter(|s| !s.is_empty())
+}
+
+/// Format an explicit Go-style path helper for callers that want direct access without templates.
+pub fn format_go_media_target(
+    base_dir: &str,
+    policy: &CategoryPolicyConfig,
+    media_type: &str,
+    parsed: &ParsedMedia,
+    tmdb: Option<&TmdbMatch>,
+    naming_fields: &[String],
+    file_name: &str,
+) -> String {
+    let title = tmdb
+        .map(|t| t.title.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&parsed.title);
+    let year = tmdb.and_then(|t| t.year).or(parsed.year);
+    let cat_root = category_dest_path(base_dir, tmdb, policy);
+    let base_name = movie_base_name(title, year);
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_else(|| parsed.ext.clone());
+
+    if media_type.eq_ignore_ascii_case("tv") {
+        let show_dir = format!("{}/{base_name}", cat_root.trim_end_matches('/'));
+        if should_archive_to_extras(parsed, file_name) {
+            let name = format_extra_filename_with_fields(title, parsed, &ext, naming_fields);
+            normalize_cloud_path(&format!("{show_dir}/extras/{name}"))
+        } else {
+            let s_dir = season_dir_name(parsed.season.unwrap_or(1));
+            let name = format_episode_filename_with_fields(title, parsed, &ext, naming_fields);
+            normalize_cloud_path(&format!("{show_dir}/{s_dir}/{name}"))
+        }
+    } else {
+        let name = format_movie_filename_with_fields(title, year, parsed, &ext, naming_fields);
+        normalize_cloud_path(&format!(
+            "{}/{base_name}/{name}",
+            cat_root.trim_end_matches('/')
+        ))
+    }
+}
+
 /// Ensure a cloud directory path exists, returning `(dir_id, was_newly_created)`.
-/// - Stops issuing guaranteed-miss `get_dir_by_path` probes once any ancestor segment is created
-/// - Propagates rate-limit, risk, auth, and budget errors instead of falling through to `mkdir`
 async fn ensure_cloud_dir(
     driver: &Arc<dyn StorageDriver>,
     cache: &mut HashMap<String, String>,
@@ -724,6 +1963,7 @@ mod tests {
     use async_trait::async_trait;
     use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsKind};
     use hexgate_db::Database;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     struct MockOrgDriver {
@@ -789,7 +2029,8 @@ mod tests {
             db.store().clone(),
             EventBus::new(16),
             OrganizerConfig::default(),
-        );
+        )
+        .with_move_throttle(Duration::ZERO);
 
         let plans = engine
             .preview_episode_plan(
@@ -806,6 +2047,7 @@ mod tests {
             .unwrap();
         assert_eq!(plans.len(), 2);
         assert_eq!(plans[0].library_episode, 1);
+        assert!(plans[0].target_path.contains("/Season 2/"));
 
         let patched = db
             .store()
@@ -829,7 +2071,7 @@ mod tests {
                 task_index: 0,
                 task_name: "default".into(),
                 media_type: "movie".into(),
-                status: "succeeded".into(),
+                status: "success".into(),
                 original_name: "Wrong.Name.2020.1080p.mkv".into(),
                 original_path: "/Inbox/Wrong.Name.2020.1080p.mkv".into(),
                 current_path: "/Media/Movies/Wrong Name (2020)/Wrong Name (2020).mkv".into(),
@@ -859,13 +2101,23 @@ mod tests {
             moves: Mutex::new(vec![]),
             renames: Mutex::new(HashMap::new()),
         });
-        let new_path = engine
+        let res = engine
             .reorganize_record(driver.clone(), rec_id, 27205, "Inception", None, None)
             .await
             .unwrap();
-        assert!(new_path.contains("Inception"));
+        assert_eq!(res.status, "success");
+        assert!(res.old_path.contains("Wrong Name"));
+        assert!(res.new_path.contains("Inception"));
         assert_eq!(driver.moves.lock().unwrap().len(), 1);
         assert!(driver.renames.lock().unwrap().contains_key("fid-99"));
+
+        let meta = db
+            .store()
+            .get_organizer_record_meta(rec_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.identity_confidence, CONFIDENCE_LOCKED);
 
         let corr = db
             .store()
@@ -985,7 +2237,8 @@ mod tests {
             db.store().clone(),
             EventBus::new(16),
             OrganizerConfig::default(),
-        );
+        )
+        .with_move_throttle(Duration::ZERO);
         let driver = Arc::new(FailingMoveDriver {
             files: vec![VfsFile {
                 id: "fid-fail-1".into(),
@@ -1007,10 +2260,7 @@ mod tests {
         assert_eq!(report.succeeded, 0);
         assert_eq!(report.failed, 1);
         assert!(report.errors.iter().any(|e| e.contains("move denied by 115")));
-        assert!(
-            driver.renames.lock().unwrap().contains_key("fid-fail-1"),
-            "rename runs before move so target-dir filename collisions are avoided"
-        );
+        assert!(driver.renames.lock().unwrap().contains_key("fid-fail-1"));
 
         let records = db.store().list_organizer_records(10).await.unwrap();
         assert_eq!(records.len(), 1);
@@ -1138,6 +2388,9 @@ mod tests {
         let driver = Arc::new(PathKeyedMockDriver {
             files: Mutex::new(HashSet::from([
                 "/Inbox/Inception.2010.2160p.mkv".to_owned(),
+                // Non-video & sample must be ignored on non-115 drivers!
+                "/Inbox/Inception.2010.srt".to_owned(),
+                "/Inbox/Inception.2010.Sample.mkv".to_owned(),
             ])),
             dirs: Mutex::new(HashSet::from(["/Inbox".to_owned()])),
         });
@@ -1147,26 +2400,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.succeeded, 1);
+        assert_eq!(report.skipped, 2);
         assert_eq!(report.failed, 0);
-        assert!(
-            driver
-                .files
-                .lock()
-                .unwrap()
-                .contains("/Media/Movies/Inception (2010)/Inception (2010).mkv")
-        );
+        let records = db.store().list_organizer_records(10).await.unwrap();
+        assert_eq!(records[0].status, "success");
+        assert!(driver
+            .files
+            .lock()
+            .unwrap()
+            .contains("/Media/Movies/Inception (2010)/Inception (2010).mkv"));
+        // Subtitle and sample left untouched!
+        assert!(driver.files.lock().unwrap().contains("/Inbox/Inception.2010.srt"));
     }
 
     #[tokio::test]
-    async fn organize_directory_skips_remote_conflict_and_avoids_redundant_dir_probes() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    async fn organize_directory_handles_sha1_dedupe_overwrite_and_avoids_redundant_probes() {
         struct ConflictAndProbeDriver {
             dir_probes: AtomicUsize,
             mkdir_calls: AtomicUsize,
             list_calls: AtomicUsize,
             renames: Mutex<HashMap<String, String>>,
             moves: Mutex<Vec<(String, Vec<String>)>>,
+            deletes: Mutex<Vec<String>>,
             existing_target_dir: String,
             existing_target_files: Vec<VfsFile>,
             source_files: Vec<VfsFile>,
@@ -1229,6 +2484,473 @@ mod tests {
                 self.renames.lock().unwrap().extend(r.clone());
                 Ok(())
             }
+            async fn delete_files(&self, ids: &[String]) -> Result<()> {
+                self.deletes.lock().unwrap().extend(ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+        let driver = Arc::new(ConflictAndProbeDriver {
+            dir_probes: AtomicUsize::new(0),
+            mkdir_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+            renames: Mutex::new(HashMap::new()),
+            moves: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
+            existing_target_dir: "/Media/Movies/Inception (2010)".into(),
+            existing_target_files: vec![VfsFile {
+                id: "fid-existing".into(),
+                parent_id: "dir:/Media/Movies/Inception (2010)".into(),
+                name: "Inception (2010).mkv".into(),
+                path: "/Media/Movies/Inception (2010)/Inception (2010).mkv".into(),
+                size: 4_000_000_000,
+                sha1: "AAA111".into(),
+                ..Default::default()
+            }],
+            source_files: vec![
+                // Different SHA1 -> blocked without overwrite_existing
+                VfsFile {
+                    id: "fid-dup".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "Inception.2010.2160p.mkv".into(),
+                    path: "/Inbox/Inception.2010.2160p.mkv".into(),
+                    size: 5_000_000_000,
+                    sha1: "BBB222".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "fid-fresh".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "Dune.2021.2160p.mkv".into(),
+                    path: "/Inbox/Dune.2021.2160p.mkv".into(),
+                    size: 6_000_000_000,
+                    sha1: "CCC333".into(),
+                    ..Default::default()
+                },
+            ],
+        });
+
+        let report = engine
+            .organize_directory(driver.clone(), "wave5-check", "/Inbox", false)
+            .await
+            .unwrap();
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.failed, 1);
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.contains("remote target already exists")));
+        assert!(!driver.renames.lock().unwrap().contains_key("fid-dup"));
+        assert!(driver.renames.lock().unwrap().contains_key("fid-fresh"));
+        assert_eq!(driver.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.mkdir_calls.load(Ordering::SeqCst), 3);
+
+        // Now test SHA1 dedupe: identical SHA1 deletes duplicate source!
+        engine.invalidate_inbox_cache("probe115", "/Inbox");
+        let dedupe_driver = Arc::new(ConflictAndProbeDriver {
+            dir_probes: AtomicUsize::new(0),
+            mkdir_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+            renames: Mutex::new(HashMap::new()),
+            moves: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
+            existing_target_dir: "/Media/Movies/Inception (2010)".into(),
+            existing_target_files: vec![VfsFile {
+                id: "fid-existing".into(),
+                name: "Inception (2010).mkv".into(),
+                size: 4_000_000_000,
+                sha1: "SAMEHASH".into(),
+                ..Default::default()
+            }],
+            source_files: vec![VfsFile {
+                id: "fid-same-src".into(),
+                parent_id: "dir:/Inbox".into(),
+                name: "Inception.2010.2160p.mkv".into(),
+                path: "/Inbox/Inception.2010.2160p.mkv".into(),
+                size: 4_000_000_000,
+                sha1: "samehash".into(),
+                ..Default::default()
+            }],
+        });
+        let dedupe_rep = engine
+            .organize_with_options(
+                dedupe_driver.clone(),
+                "sha1-dedupe",
+                "/Inbox",
+                false,
+                OrganizeRunOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dedupe_rep.deduped, 1);
+        assert_eq!(dedupe_rep.skipped, 1);
+        assert_eq!(
+            dedupe_driver.deletes.lock().unwrap().as_slice(),
+            &["fid-same-src"]
+        );
+
+        // Now test overwrite_existing (洗版覆盖): deletes old target and moves new file in!
+        engine.invalidate_inbox_cache("probe115", "/Inbox");
+        let overwrite_driver = Arc::new(ConflictAndProbeDriver {
+            dir_probes: AtomicUsize::new(0),
+            mkdir_calls: AtomicUsize::new(0),
+            list_calls: AtomicUsize::new(0),
+            renames: Mutex::new(HashMap::new()),
+            moves: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
+            existing_target_dir: "/Media/Movies/Inception (2010)".into(),
+            existing_target_files: vec![VfsFile {
+                id: "fid-old-1080p".into(),
+                name: "Inception (2010).mkv".into(),
+                size: 4_000_000_000,
+                sha1: "OLDHASH".into(),
+                ..Default::default()
+            }],
+            source_files: vec![VfsFile {
+                id: "fid-new-4k".into(),
+                parent_id: "dir:/Inbox".into(),
+                name: "Inception.2010.2160p.REMUX.mkv".into(),
+                path: "/Inbox/Inception.2010.2160p.REMUX.mkv".into(),
+                size: 50_000_000_000,
+                sha1: "NEWHASH".into(),
+                ..Default::default()
+            }],
+        });
+        let overwrite_rep = engine
+            .organize_with_options(
+                overwrite_driver.clone(),
+                "overwrite-upgrade",
+                "/Inbox",
+                false,
+                OrganizeRunOptions {
+                    overwrite_existing: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(overwrite_rep.succeeded, 1);
+        assert_eq!(overwrite_rep.failed, 0);
+        assert_eq!(
+            overwrite_driver.deletes.lock().unwrap().as_slice(),
+            &["fid-old-1080p"]
+        );
+        assert_eq!(overwrite_driver.moves.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn organize_with_options_supports_move_root_needs_review_and_douban_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Spawn combined mock TMDB + Douban HTTP server
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+
+                    let body = if path.starts_with("/douban/search") {
+                        serde_json::json!({
+                            "subjects": {
+                                "items": [{
+                                    "target_type": "movie",
+                                    "target": {
+                                        "id": "999001",
+                                        "title": "盗梦秘境",
+                                        "original_title": "Inception",
+                                        "year": "2010"
+                                    }
+                                }]
+                            }
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/search/movie") && path.contains("Inception") {
+                        serde_json::json!({
+                            "results": [{
+                                "id": 27205,
+                                "title": "盗梦空间",
+                                "original_title": "Inception",
+                                "release_date": "2010-07-16",
+                                "popularity": 80.0,
+                                "vote_average": 8.4
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/search/movie") && path.contains("ShortSample") {
+                        serde_json::json!({
+                            "results": [{
+                                "id": 30001,
+                                "title": "ShortSample",
+                                "original_title": "ShortSample",
+                                "release_date": "2023-01-01",
+                                "popularity": 50.0,
+                                "vote_average": 7.0
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/movie/27205") {
+                        serde_json::json!({
+                            "id": 27205,
+                            "title": "盗梦空间",
+                            "original_title": "Inception",
+                            "release_date": "2010-07-16",
+                            "runtime": 148,
+                            "original_language": "en",
+                            "genres": [{"id": 878}]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/3/movie/30001") {
+                        serde_json::json!({
+                            "id": 30001,
+                            "title": "ShortSample",
+                            "original_title": "ShortSample",
+                            "release_date": "2023-01-01",
+                            "runtime": 130,
+                            "original_language": "en"
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"results":[]}"#.to_owned()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        struct MoveRootDriver {
+            files: Vec<VfsFile>,
+            renames: Mutex<HashMap<String, String>>,
+            moves: Mutex<Vec<(String, Vec<String>)>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for MoveRootDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "moveroot115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                if norm == "/Inbox" || norm == "/Inbox/盗梦秘境.2010" || norm == "/Media/Movies" {
+                    Ok(VfsFile {
+                        id: format!("dir:{norm}"),
+                        name: Path::new(&norm)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "/".into()),
+                        path: norm,
+                        is_dir: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Err(HexError::NotFound(norm))
+                }
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:new:{n}"))
+            }
+            async fn move_files(&self, dst: &str, ids: &[String]) -> Result<()> {
+                self.moves.lock().unwrap().push((dst.to_owned(), ids.to_vec()));
+                Ok(())
+            }
+            async fn batch_rename(&self, r: &HashMap<String, String>) -> Result<()> {
+                self.renames.lock().unwrap().extend(r.clone());
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let tmdb = Arc::new(
+            TmdbClient::new("test-key", "zh-CN").with_base_urls(vec![format!("http://{addr}/3")]),
+        );
+        let douban = Arc::new(DoubanClient::new().with_base_url(format!("http://{addr}/douban")));
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_tmdb_client(tmdb)
+        .with_douban_client(douban)
+        .with_move_throttle(Duration::ZERO);
+
+        let drv = Arc::new(MoveRootDriver {
+            files: vec![
+                // Douban fallback -> matches Inception (27205), single-work folder MoveRoot!
+                VfsFile {
+                    id: "fid-db-1".into(),
+                    parent_id: "dir:/Inbox/盗梦秘境.2010".into(),
+                    name: "盗梦秘境.2010.2160p.mkv".into(),
+                    path: "/Inbox/盗梦秘境.2010/盗梦秘境.2010.2160p.mkv".into(),
+                    size: 12_000_000_000,
+                    ..Default::default()
+                },
+                // 130-min movie with only 50MB file -> triggers needs_review!
+                VfsFile {
+                    id: "fid-tiny".into(),
+                    parent_id: "dir:/Inbox".into(),
+                    name: "ShortSample.2023.1080p.mkv".into(),
+                    path: "/Inbox/ShortSample.2023.1080p.mkv".into(),
+                    size: 50 * 1024 * 1024,
+                    ..Default::default()
+                },
+            ],
+            renames: Mutex::new(HashMap::new()),
+            moves: Mutex::new(Vec::new()),
+        });
+
+        let rep = engine
+            .organize_with_options(
+                drv.clone(),
+                "douban-moveroot-review",
+                "/Inbox",
+                false,
+                OrganizeRunOptions {
+                    enable_move_root: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rep.succeeded, 1);
+        assert_eq!(rep.moved_roots, 1);
+        assert_eq!(rep.needs_review, 1);
+        assert_eq!(rep.failed, 0);
+
+        // Verify whole directory was moved to /Media/Movies
+        {
+            let moves = drv.moves.lock().unwrap();
+            assert_eq!(moves.len(), 1);
+            assert_eq!(moves[0].0, "dir:/Media/Movies");
+            assert_eq!(moves[0].1, vec!["dir:/Inbox/盗梦秘境.2010"]);
+        }
+
+        // Verify DB statuses & metas
+        let recs = db.store().list_organizer_records(10).await.unwrap();
+        assert_eq!(recs.len(), 2);
+        let review_rec = recs.iter().find(|r| r.remote_file_id == "fid-tiny").unwrap();
+        assert_eq!(review_rec.status, "needs_review");
+        let review_meta = db
+            .store()
+            .get_organizer_record_meta(review_rec.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(review_meta.review_reason.contains("130 分钟"));
+
+        let ok_rec = recs.iter().find(|r| r.remote_file_id == "fid-db-1").unwrap();
+        assert_eq!(ok_rec.status, "success");
+        assert_eq!(ok_rec.tmdb_id, 27205);
+        let ok_meta = db
+            .store()
+            .get_organizer_record_meta(ok_rec.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_meta.identity_confidence, CONFIDENCE_DOUBAN_FALLBACK);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn organize_with_options_applies_3coord_episode_plan_and_inbox_cache() {
+        struct CountingDriver {
+            tree_scans: AtomicUsize,
+            files: Vec<VfsFile>,
+            renames: Mutex<HashMap<String, String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for CountingDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "cache115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: format!("dir:{path}"),
+                    name: "dir".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                self.tree_scans.fetch_add(1, Ordering::SeqCst);
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:{n}"))
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, r: &HashMap<String, String>) -> Result<()> {
+                self.renames.lock().unwrap().extend(r.clone());
+                Ok(())
+            }
             async fn delete_files(&self, _ids: &[String]) -> Result<()> {
                 Ok(())
             }
@@ -1248,61 +2970,77 @@ mod tests {
             db.store().clone(),
             EventBus::new(16),
             OrganizerConfig::default(),
-        );
-        let driver = Arc::new(ConflictAndProbeDriver {
-            dir_probes: AtomicUsize::new(0),
-            mkdir_calls: AtomicUsize::new(0),
-            list_calls: AtomicUsize::new(0),
-            renames: Mutex::new(HashMap::new()),
-            moves: Mutex::new(Vec::new()),
-            existing_target_dir: "/Media/Movies/Inception (2010)".into(),
-            existing_target_files: vec![VfsFile {
-                id: "fid-existing".into(),
-                parent_id: "dir:/Media/Movies/Inception (2010)".into(),
-                name: "Inception (2010).mkv".into(),
-                path: "/Media/Movies/Inception (2010)/Inception (2010).mkv".into(),
-                size: 4_000_000_000,
-                ..Default::default()
-            }],
-            source_files: vec![
-                // Collides with pre-existing remote file -> must NOT be renamed or moved!
+        )
+        .with_move_throttle(Duration::ZERO);
+
+        // Persist a 3-coord episode plan remapping S01E01 -> S02E05 and deselecting S01E02
+        let _ = engine
+            .preview_episode_plan(
+                "plan-remap",
+                "Severance",
+                95396,
+                "tv",
+                &[
+                    ("/Inbox/Severance.S01E01.mkv".into(), 2_000_000_000),
+                    ("/Inbox/Severance.S01E02.mkv".into(), 2_000_000_000),
+                ],
+            )
+            .await
+            .unwrap();
+        db.store()
+            .patch_episode_plan("plan-remap", "/Inbox/Severance.S01E01.mkv", true, 2, 5, "remap")
+            .await
+            .unwrap();
+        db.store()
+            .patch_episode_plan("plan-remap", "/Inbox/Severance.S01E02.mkv", false, 1, 2, "skip")
+            .await
+            .unwrap();
+
+        let drv = Arc::new(CountingDriver {
+            tree_scans: AtomicUsize::new(0),
+            files: vec![
                 VfsFile {
-                    id: "fid-dup".into(),
+                    id: "f1".into(),
                     parent_id: "dir:/Inbox".into(),
-                    name: "Inception.2010.2160p.mkv".into(),
-                    path: "/Inbox/Inception.2010.2160p.mkv".into(),
-                    size: 5_000_000_000,
+                    name: "Severance.S01E01.mkv".into(),
+                    path: "/Inbox/Severance.S01E01.mkv".into(),
+                    size: 2_000_000_000,
                     ..Default::default()
                 },
-                // Targets brand-new nested dir -> skips guaranteed-miss probes & skips list_dir!
                 VfsFile {
-                    id: "fid-fresh".into(),
+                    id: "f2".into(),
                     parent_id: "dir:/Inbox".into(),
-                    name: "Dune.2021.2160p.mkv".into(),
-                    path: "/Inbox/Dune.2021.2160p.mkv".into(),
-                    size: 6_000_000_000,
+                    name: "Severance.S01E02.mkv".into(),
+                    path: "/Inbox/Severance.S01E02.mkv".into(),
+                    size: 2_000_000_000,
                     ..Default::default()
                 },
             ],
+            renames: Mutex::new(HashMap::new()),
         });
 
-        let report = engine
-            .organize_directory(driver.clone(), "wave5-check", "/Inbox", false)
+        let opts = OrganizeRunOptions {
+            plan_key: Some("plan-remap".into()),
+            ..Default::default()
+        };
+        // First dry-run scans inbox and populates 90s cache
+        let dry = engine
+            .organize_with_options(drv.clone(), "plan-run", "/Inbox", true, opts.clone())
             .await
             .unwrap();
-        assert_eq!(report.succeeded, 1);
-        assert_eq!(report.failed, 1);
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| e.contains("remote target already exists"))
-        );
-        assert!(!driver.renames.lock().unwrap().contains_key("fid-dup"));
-        assert!(driver.renames.lock().unwrap().contains_key("fid-fresh"));
-        // Only 1 list_dir call (for pre-existing Inception dir); brand-new Dune dir makes 0 list_dir calls!
-        assert_eq!(driver.list_calls.load(Ordering::SeqCst), 1);
-        // mkdir created /Media, Movies, Dune (2021) without probing child segments after /Media missed.
-        assert_eq!(driver.mkdir_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(dry.planned, 1);
+        assert_eq!(dry.skipped, 1);
+        assert_eq!(dry.items[0].parsed.season, Some(2));
+        assert_eq!(dry.items[0].parsed.episode, Some(5));
+        assert!(dry.items[0].target_path.contains("/Season 2/Severance S02E05.mkv"));
+        assert_eq!(drv.tree_scans.load(Ordering::SeqCst), 1);
+
+        // Second run within 90s hits inbox cache (0 extra tree scans!)
+        let exec = engine
+            .organize_with_options(drv.clone(), "plan-run", "/Inbox", false, opts)
+            .await
+            .unwrap();
+        assert_eq!(exec.succeeded, 1);
+        assert_eq!(drv.tree_scans.load(Ordering::SeqCst), 1);
     }
 }

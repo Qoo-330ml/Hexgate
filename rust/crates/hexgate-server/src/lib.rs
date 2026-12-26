@@ -1,21 +1,48 @@
 //! Hexgate Rust Server library — runnable standalone (`hexgate-rs`) or embedded in-process inside Lux.
 
 pub mod auth;
+pub mod emby_proxy;
 pub mod redirect302;
 pub mod routes;
 pub mod scheduler;
 pub mod state;
 
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use hexgate_db::Database;
 use tokio::net::TcpListener;
-use tracing::info;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
-pub use routes::{build_router, build_router_with_spa_dir};
+pub use routes::{
+    build_playback_router, build_playback_router_for_server, build_router,
+    build_router_with_spa_dir,
+};
 pub use scheduler::spawn_background_scheduler;
 pub use state::AppState;
+
+/// Normalize Go-style bind addresses (`:2083`, `2084`, `0.0.0.0:2084`) into a `SocketAddr`-bindable string.
+pub fn normalize_bind_addr(raw: &str, default_host: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(port) = trimmed.strip_prefix(':') {
+        return format!("{default_host}:{port}");
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{default_host}:{trimmed}");
+    }
+    trimmed.to_owned()
+}
+
+fn extract_port_from_addr(addr: &str) -> Option<u16> {
+    addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+}
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -41,66 +68,191 @@ async fn shutdown_signal() {
     info!("hexgate-rs shutdown signal received; draining connections and flushing logs");
 }
 
-/// Boot a standalone Hexgate Rust HTTP server (302 engine + full REST API + scheduler).
+async fn wait_for_shutdown_watch(mut rx: tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+/// Boot a standalone Hexgate Rust HTTP server (isolated `:2083` 302/Emby gateway + `:2084` REST API/SPA + scheduler).
 pub async fn run_server(config_path: PathBuf, db_path: PathBuf) -> Result<()> {
-    let db = Database::open(&db_path).await?;
+    let db = Database::connect(&db_path).await?;
     let state = AppState::initialize(config_path, db).await?;
-    let (listen_addr, cfg_playback_addr) = {
+    run_server_with_shutdown(state, shutdown_signal()).await
+}
+
+/// Boot Hexgate with an explicit shutdown future (enables deterministic graceful-shutdown testing).
+///
+/// Enforces P0-03 strict port isolation:
+/// - Management port (`SERVER_PORT` / `server.listen_addr`, default `:2084`): REST API + SPA
+/// - Playback port (`HEXGATE_PLAYBACK_ADDR` / `server.playback_listen_addr`, default `:2083`):
+///   isolated `build_playback_router` (302 engine + Emby proxy + `/healthz` ONLY, zero management APIs)
+/// - Additional Emby server ports (`emby.additional_servers`): isolated `build_playback_router_for_server`
+pub async fn run_server_with_shutdown<F>(state: AppState, shutdown_fut: F) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (cfg_listen_addr, cfg_playback_addr, additional_servers) = {
         let cfg = state.config.read();
         (
             cfg.server.listen_addr.clone(),
             cfg.server.playback_listen_addr.clone(),
+            cfg.emby.additional_servers.clone(),
         )
     };
-    let playback_addr = std::env::var("HEXGATE_PLAYBACK_ADDR")
+
+    let listen_addr = std::env::var("SERVER_PORT")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let trimmed = cfg_playback_addr.trim();
-            (!trimmed.is_empty() && trimmed != listen_addr).then(|| trimmed.to_owned())
+        .map(|s| normalize_bind_addr(&s, "0.0.0.0"))
+        .unwrap_or_else(|| {
+            let norm = normalize_bind_addr(&cfg_listen_addr, "0.0.0.0");
+            if norm.is_empty() {
+                "0.0.0.0:2084".to_owned()
+            } else {
+                norm
+            }
         });
 
-    let scheduler_handle = spawn_background_scheduler(state.clone());
-    let app = build_router(state.clone());
-    let listener = TcpListener::bind(&listen_addr).await?;
-    info!(%listen_addr, "hexgate-rs listening (native Axum 302 engine + REST API)");
+    let playback_addr: Option<String> = match std::env::var("HEXGATE_PLAYBACK_ADDR") {
+        Ok(env_val) => {
+            let trimmed = env_val.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "off" | "none" | "disabled" | "false"
+                )
+            {
+                None
+            } else {
+                let norm = normalize_bind_addr(trimmed, "0.0.0.0");
+                (norm != listen_addr).then_some(norm)
+            }
+        }
+        Err(_) => {
+            let trimmed = cfg_playback_addr.trim();
+            if trimmed.is_empty() {
+                let default_pb = "0.0.0.0:2083".to_owned();
+                (extract_port_from_addr(&listen_addr) != Some(2083)).then_some(default_pb)
+            } else if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "off" | "none" | "disabled" | "false"
+            ) {
+                None
+            } else {
+                let norm = normalize_bind_addr(trimmed, "0.0.0.0");
+                (norm != listen_addr).then_some(norm)
+            }
+        }
+    };
 
-    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
-    let playback_task = if let Some(addr) = playback_addr {
-        let playback_listener = TcpListener::bind(&addr).await?;
-        info!(playback_addr = %addr, "hexgate-rs secondary 302 playback listener started");
-        let mut rx = shutdown_tx.subscribe();
-        let playback_app = app.clone();
-        Some(tokio::spawn(async move {
+    let scheduler_handle = spawn_background_scheduler(state.clone());
+    let management_app = build_router(state.clone());
+    let listener = TcpListener::bind(&listen_addr).await?;
+    let actual_mgmt_addr = listener.local_addr()?;
+    info!(listen_addr = %actual_mgmt_addr, "hexgate-rs management API + SPA listening");
+
+    let mut bound_ports = HashSet::new();
+    bound_ports.insert(actual_mgmt_addr.port());
+
+    let mut aux_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+    // Primary playback & Emby reverse-proxy listener (strict P0-03 isolation)
+    if let Some(pb_addr) = playback_addr {
+        let playback_listener = TcpListener::bind(&pb_addr).await?;
+        let actual_pb = playback_listener.local_addr()?;
+        bound_ports.insert(actual_pb.port());
+        info!(playback_addr = %actual_pb, "hexgate-rs isolated 302 playback + Emby proxy listener started");
+        let playback_app = build_playback_router(state.clone());
+        let shutdown_rx = state.shutdown_rx();
+        aux_tasks.push(tokio::spawn(async move {
             let _ = axum::serve(
                 playback_listener,
                 playback_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
-            .with_graceful_shutdown(async move {
-                let _ = rx.recv().await;
-            })
+            .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
             .await;
-        }))
-    } else {
-        None
-    };
+        }));
+    }
 
-    let tx_clone = shutdown_tx.clone();
+    // Additional Emby server listeners (`emby.additional_servers`)
+    for (idx, srv) in additional_servers.iter().enumerate() {
+        if !srv.enabled || srv.port == 0 || srv.url.trim().is_empty() {
+            continue;
+        }
+        if !bound_ports.insert(srv.port) {
+            warn!(
+                server = %srv.name,
+                port = srv.port,
+                "skipping additional Emby server listener: port already bound"
+            );
+            continue;
+        }
+        let bind_addr = format!("0.0.0.0:{}", srv.port);
+        match TcpListener::bind(&bind_addr).await {
+            Ok(extra_listener) => {
+                info!(
+                    server = %srv.name,
+                    bind_addr = %bind_addr,
+                    upstream = %srv.url,
+                    "hexgate-rs additional Emby playback listener started"
+                );
+                let extra_app = build_playback_router_for_server(state.clone(), Some(idx));
+                let shutdown_rx = state.shutdown_rx();
+                aux_tasks.push(tokio::spawn(async move {
+                    let _ = axum::serve(
+                        extra_listener,
+                        extra_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
+                    .await;
+                }));
+            }
+            Err(e) => {
+                warn!(
+                    server = %srv.name,
+                    bind_addr = %bind_addr,
+                    error = %e,
+                    "failed to bind additional Emby server listener"
+                );
+            }
+        }
+    }
+
+    // Trigger watch shutdown broadcast when `shutdown_fut` resolves (P0-08: closes SSE & WS cleanly)
+    let shutdown_tx = state.shutdown_tx.clone();
+    let shutdown_trigger = tokio::spawn(async move {
+        shutdown_fut.await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let mgmt_shutdown_rx = state.shutdown_rx();
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        management_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = tx_clone.send(());
-    })
+    .with_graceful_shutdown(wait_for_shutdown_watch(mgmt_shutdown_rx))
     .await?;
 
-    if let Some(task) = playback_task {
-        let _ = task.await;
-    }
+    // Ensure shutdown broadcast is sent even if `serve` exited early
+    let _ = state.shutdown_tx.send(true);
+    shutdown_trigger.abort();
+    state.services.playbackstate.cancel_all_detail_preheats();
     scheduler_handle.abort();
+
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        for task in aux_tasks {
+            let _ = task.await;
+        }
+    })
+    .await;
+
     state.logs.flush().await;
     state.db.pool().close().await;
     Ok(())
@@ -613,7 +765,7 @@ mod tests {
             "POST",
             &format!("/api/subscriptions/{sub_id}/episode-floor"),
             Some(&admin_tok),
-            Some(serde_json::json!({"season": 2, "min_episode": 3})),
+            Some(serde_json::json!({"season": 2, "min_episode": 5})),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -630,12 +782,23 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let inv_code = inv["code"].as_str().unwrap().to_owned();
-        let (st, reg_user) = send_json(
+        // P0-02: invite registration without password must be rejected (400)
+        let (st, _) = send_json(
             &app,
             "POST",
             &format!("/api/public/emby-invites/{inv_code}/register"),
             None,
             Some(serde_json::json!({"username": "morpheus"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, reg_user) = send_json(
+            &app,
+            "POST",
+            &format!("/api/public/emby-invites/{inv_code}/register"),
+            None,
+            Some(serde_json::json!({"username": "morpheus", "password": "MorpheusPass123!"})),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -671,7 +834,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(segs.as_array().unwrap()[0]["start_ms"], 10000);
+        assert_eq!(segs["items"].as_array().unwrap()[0]["start_ms"], 10000);
 
         // 6. Economy & Payment full HTTP roundtrip
         let (st, _) = send_json(
@@ -694,7 +857,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let (st, shop_items) = send_json(&app, "GET", "/api/my/shop", Some(&user_tok), None).await;
         assert_eq!(st, StatusCode::OK);
-        let shop_id = shop_items.as_array().unwrap()[0]["id"]
+        let shop_id = shop_items["data"].as_array().unwrap()[0]["id"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -720,7 +883,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let (st, pay_prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
         assert_eq!(st, StatusCode::OK);
-        let prod_id = pay_prods.as_array().unwrap()[0]["id"]
+        let prod_id = pay_prods["data"].as_array().unwrap()[0]["id"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -807,9 +970,29 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
+        // P0-12: EPay callback without money must be rejected even with valid signature
+        let mut no_money_params = std::collections::BTreeMap::new();
+        no_money_params.insert("out_trade_no".into(), order_id.clone());
+        no_money_params.insert("trade_no".into(), "trd-1001".into());
+        let no_money_sign = hexgate_services::sign_epay_params(&no_money_params, "test-pay-secret");
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/notify/epay",
+            None,
+            Some(serde_json::json!({
+                "out_trade_no": order_id,
+                "trade_no": "trd-1001",
+                "sign": no_money_sign
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
         let mut epay_params = std::collections::BTreeMap::new();
         epay_params.insert("out_trade_no".into(), order_id.clone());
         epay_params.insert("trade_no".into(), "trd-1001".into());
+        epay_params.insert("money".into(), "15.00".into());
         let valid_sign = hexgate_services::sign_epay_params(&epay_params, "test-pay-secret");
         let (st, notify_resp) = send_json(
             &app,
@@ -819,6 +1002,7 @@ mod tests {
             Some(serde_json::json!({
                 "out_trade_no": order_id,
                 "trade_no": "trd-1001",
+                "money": "15.00",
                 "sign": valid_sign
             })),
         )
@@ -1682,5 +1866,1049 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(job.status, "done");
+    }
+
+    // =========================================================================
+    // Stage 3A Integration Tests: Port Isolation, 302 Auth & Expiry, Emby Proxy,
+    // MediaSegments/Chapters Injection, StreamModeProxy + 403 pmt Self-Heal,
+    // Go JWT Compatibility, and Graceful SSE Shutdown
+    // =========================================================================
+
+    #[tokio::test]
+    async fn stage3a_playback_port_isolates_management_api_and_enforces_302_auth_and_expiry() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+
+        struct MockCloudDriver;
+
+        #[async_trait]
+        impl StorageDriver for MockCloudDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "mock-alist"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f-1".into(),
+                    name: "Dune.mkv".into(),
+                    path: "/Movies/Dune.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "dir-movies".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn.example.com/direct/Dune.mkv".into(),
+                    file_name: "Dune.mkv".into(),
+                    file_size: 1024,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _prefix: &str,
+                _max_depth: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(
+                &self,
+                _target_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &std::path::Path,
+                _remote_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.config.write().emby.api_key = "emby-secret-key".into();
+        state
+            .drivers
+            .register("alist", Arc::new(MockCloudDriver));
+
+        // Seed an active user, an expired user, and a banned user
+        state
+            .services
+            .economy
+            .ensure_user_account("u-ok", "ActiveUser")
+            .await
+            .unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-exp", "ExpiredUser")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .set_user_expiry("u-exp", Some("2020-01-01T00:00:00Z"), false)
+            .await
+            .unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-ban", "BannedUser")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message) \
+             VALUES ('u-ban', 'BannedUser', 'abuse', 1, 'banned for abuse')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let playback_app = build_playback_router(state.clone());
+
+        // 1. P0-03: Playback router (:2083) MUST NEVER expose management /api/* routes
+        for mgmt_path in ["/api/config", "/api/login", "/api/dashboard/overview", "/api/users/emby"] {
+            let (st, _) = send_json(&playback_app, "GET", mgmt_path, None, None).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "playback port leaked {mgmt_path}");
+        }
+
+        // /healthz works on playback port
+        let (st, health) = send_json(&playback_app, "GET", "/healthz", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["role"], "playback");
+
+        // 2. Unauthenticated 302 / resolve / HLS requests must be rejected with 401
+        for uri in [
+            "/d/alist/Movies/Dune.mkv",
+            "/strm/api/302?storage=alist&path=%2FMovies%2FDune.mkv",
+            "/api/v1/resolve?storage=alist&path=%2FMovies%2FDune.mkv",
+            "/api/v1/hls/pc123",
+        ] {
+            let resp = playback_app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for unauthenticated {uri}"
+            );
+        }
+
+        // 3. Invalid HMAC signature rejected with 403
+        let bad_sig = playback_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/strm/api/302?storage=alist&path=%2FMovies%2FDune.mkv&exp=4102444800&sig=forged")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sig.status(), StatusCode::FORBIDDEN);
+
+        // 4. Valid HMAC signature for active user succeeds with 302 + Vary: User-Agent
+        let signed_ok = crate::auth::sign_playback_url(
+            &state.strm_sign_secret_bytes(),
+            "/strm/api/302?storage=alist&path=%2FMovies%2FDune.mkv",
+            "u-ok",
+            3600,
+        );
+        let ok_resp = playback_app
+            .clone()
+            .oneshot(Request::builder().uri(&signed_ok).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            ok_resp.headers().get(header::LOCATION).unwrap(),
+            "https://cdn.example.com/direct/Dune.mkv"
+        );
+        assert_eq!(ok_resp.headers().get(header::VARY).unwrap(), "User-Agent");
+
+        // 5. Valid HMAC signature for EXPIRED user is blocked with 403
+        let signed_exp = crate::auth::sign_playback_url(
+            &state.strm_sign_secret_bytes(),
+            "/strm/api/302?storage=alist&path=%2FMovies%2FDune.mkv",
+            "u-exp",
+            3600,
+        );
+        let exp_resp = playback_app
+            .clone()
+            .oneshot(Request::builder().uri(&signed_exp).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::FORBIDDEN);
+
+        // 6. Valid Emby api_key for BANNED user is blocked with 403; active user succeeds with 200 on /api/v1/resolve
+        let ban_resp = playback_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/resolve?storage=alist&path=%2FMovies%2FDune.mkv&api_key=emby-secret-key&uid=u-ban")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ban_resp.status(), StatusCode::FORBIDDEN);
+
+        let (st, res_json) = send_json(
+            &playback_app,
+            "GET",
+            "/api/v1/resolve?storage=alist&path=%2FMovies%2FDune.mkv&api_key=emby-secret-key&uid=u-ok",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res_json["url"], "https://cdn.example.com/direct/Dune.mkv");
+    }
+
+    #[tokio::test]
+    async fn stage3a_emby_proxy_blocks_forgot_password_injects_segments_chapters_and_ws() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::routing::get;
+        use axum::Json;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/MediaSegments/{id}",
+                get(|| async { Json(serde_json::json!({ "Items": [], "TotalRecordCount": 0 })) }),
+            )
+            .route(
+                "/emby/Items",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "Items": [{
+                            "Id": "ep-101",
+                            "Type": "Episode",
+                            "Name": "Pilot",
+                            "SeriesId": "ser-10",
+                            "SeriesName": "Severance",
+                            "ParentIndexNumber": 2,
+                            "IndexNumber": 3,
+                            "RunTimeTicks": 30_000_000_000_i64,
+                            "ProviderIds": { "Tmdb": "95396" }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/emby/Users/{uid}/Items/{id}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "Id": "ep-101",
+                        "Type": "Episode",
+                        "Name": "Pilot",
+                        "SeriesId": "ser-10",
+                        "SeriesName": "Severance",
+                        "ParentIndexNumber": 2,
+                        "IndexNumber": 3,
+                        "RunTimeTicks": 30_000_000_000_i64,
+                        "ProviderIds": { "Tmdb": "95396" },
+                        "Chapters": []
+                    }))
+                }),
+            )
+            .route(
+                "/embywebsocket",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(msg)) = socket.next().await {
+                            if let axum::extract::ws::Message::Text(txt) = msg {
+                                let reply = format!("echo:{txt}");
+                                let _ = socket
+                                    .send(axum::extract::ws::Message::Text(reply.into()))
+                                    .await;
+                                break;
+                            }
+                        }
+                    })
+                }),
+            );
+
+        let emby_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let emby_addr = emby_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(emby_listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{emby_addr}");
+            cfg.emby.api_key = "emby-key".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.merge_chapters = true;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // Seed a manual season intro mark for Severance S02
+        state
+            .services
+            .segments
+            .upsert_season_intro_mark(&hexgate_services::SeasonIntroMarkRow {
+                id: 0,
+                series_key: "tmdb:95396".into(),
+                series_name: "Severance".into(),
+                tmdb_id: 95396,
+                season_number: 2,
+                from_episode: 1,
+                intro_start_ms: 15_000,
+                intro_end_ms: 95_000,
+                note: "S02".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let playback_app = build_playback_router(state.clone());
+
+        // 1. ForgotPassword MUST return 403 Forbidden (both with & without /emby prefix)
+        for fp_path in [
+            "/Users/ForgotPassword",
+            "/emby/Users/ForgotPassword",
+            "/emby/Users/ForgotPassword/Pin",
+        ] {
+            let (st, _) = send_json(&playback_app, "POST", fp_path, None, None).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {fp_path}");
+        }
+
+        // 2. /emby/MediaSegments/{id} injects local/manual intro segment ticks
+        let (st, segs) =
+            send_json(&playback_app, "GET", "/emby/MediaSegments/ep-101", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let items = segs["Items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["Type"], "Intro");
+        assert_eq!(items[0]["StartTicks"], 15_000 * 10_000);
+        assert_eq!(items[0]["EndTicks"], 95_000 * 10_000);
+
+        // 3. Item detail injects synthetic skip Chapters from MediaSegments
+        let (st, detail) = send_json(
+            &playback_app,
+            "GET",
+            "/emby/Users/u1/Items/ep-101",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let chapters = detail["Chapters"].as_array().unwrap();
+        assert!(!chapters.is_empty(), "expected injected Chapters");
+
+        // 4. Bidirectional WebSocket proxy over real TCP listener
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let ws_server = tokio::spawn(async move {
+            let _ = axum::serve(
+                proxy_listener,
+                playback_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{proxy_addr}/embywebsocket?api_key=emby-key"
+        ))
+        .await
+        .unwrap();
+        ws.send(TungMsg::Text("ping-emby".into())).await.unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        assert_eq!(reply.into_text().unwrap().as_str(), "echo:ping-emby");
+        ws_server.abort();
+    }
+
+    #[tokio::test]
+    async fn stage3a_stream_mode_proxy_forwards_headers_and_self_heals_403_pmt() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use async_trait::async_trait;
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = upstream_hits.clone();
+        let mock_cdn = axum::Router::new().route(
+            "/stream/movie.mkv",
+            get(move |headers: HeaderMap| {
+                let hits = hits_clone.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let range = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Basic dGVzdDpzZWNyZXQ=" {
+                        return (StatusCode::UNAUTHORIZED, "missing basic auth").into_response();
+                    }
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // First hit returns 115-style 403 pmt -> CdnOutboundGuard must self-heal retry once!
+                        return (
+                            StatusCode::FORBIDDEN,
+                            r#"{"message":"115 pmt 4-2","status":403}"#,
+                        )
+                            .into_response();
+                    }
+                    let body = format!("ok-stream-range:{range}");
+                    (StatusCode::PARTIAL_CONTENT, body).into_response()
+                }
+            }),
+        );
+
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(cdn_listener, mock_cdn).await;
+        });
+
+        struct MockWebDavAuthDriver {
+            cdn_url: String,
+        }
+
+        #[async_trait]
+        impl StorageDriver for MockWebDavAuthDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::WebDav
+            }
+            fn account_name(&self) -> &str {
+                "dav1"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "/movie.mkv".into(),
+                    name: "movie.mkv".into(),
+                    path: "/movie.mkv".into(),
+                    size: 100,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/" {
+                    return Ok(VfsFile {
+                        id: "/".into(),
+                        name: "/".into(),
+                        path: "/".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                let mut headers = HashMap::new();
+                headers.insert("Authorization".into(), "Basic dGVzdDpzZWNyZXQ=".into());
+                Ok(DownloadInfo {
+                    url: self.cdn_url.clone(),
+                    file_name: "中文电影.mkv".into(),
+                    file_size: 100,
+                    pick_code: String::new(),
+                    headers,
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _prefix: &str,
+                _max_depth: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(
+                &self,
+                _target_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &std::path::Path,
+                _remote_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.config.write().emby.api_key = "dav-test-key".into();
+        state.drivers.register(
+            "dav1",
+            Arc::new(MockWebDavAuthDriver {
+                cdn_url: format!("http://{cdn_addr}/stream/movie.mkv"),
+            }),
+        );
+
+        let app = build_playback_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/d/dav1/movie.mkv?api_key=dav-test-key")
+                    .header(header::RANGE, "bytes=0-15")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get("x-hexgate-stream-mode").unwrap(),
+            "proxy"
+        );
+        assert_eq!(resp.headers().get(header::VARY).unwrap(), "User-Agent");
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("filename*=UTF-8''"));
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"ok-stream-range:bytes=0-15");
+        // Verify 1 initial 403 pmt + 1 self-heal retry = 2 hits
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stage3a_go_jwt_compat_spa_cache_headers_and_sse_graceful_shutdown() {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+
+        let dir = tempfile::tempdir().unwrap();
+        let spa_dir = dir.path().join("dist");
+        std::fs::create_dir_all(spa_dir.join("assets")).unwrap();
+        std::fs::write(spa_dir.join("index.html"), "<html>spa</html>").unwrap();
+        std::fs::write(spa_dir.join("assets/main.js"), "console.log(1);").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. Go JWT missing `sub` and `iat` passes AdminAuth on /api/session
+        let exp = (chrono::Utc::now() + chrono::Duration::hours(24)).timestamp() as usize;
+        let go_admin_tok = encode(
+            &Header::default(),
+            &serde_json::json!({ "user": "admin", "role": "admin", "exp": exp }),
+            &EncodingKey::from_secret(state.jwt_secret().as_bytes()),
+        )
+        .unwrap();
+
+        let app = build_router_with_spa_dir(state.clone(), Some(spa_dir));
+        let (st, sess) = send_json(&app, "GET", "/api/session", Some(&go_admin_tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(sess["user"], "admin");
+        assert_eq!(sess["role"], "admin");
+
+        // 2. SPA Cache-Control headers: index.html -> no-cache, /assets/* -> immutable
+        let idx_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(idx_resp.status(), StatusCode::OK);
+        assert_eq!(idx_resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+
+        let asset_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/main.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        // 3. AppState new exports: persist_config optimistic lock + emit_system_log SSE
+        let mut rx = state.events.subscribe();
+        state.emit_system_log("info", "strm", "test log line", Some(serde_json::json!({"k":1})));
+        let ev = rx.recv().await.unwrap();
+        assert_eq!(ev.topic, "logs");
+
+        let rev0 = state.config_revision();
+        assert!(state.persist_config(Some("wrong-rev"), state.config_snapshot()).is_err());
+        let rev1 = state
+            .persist_config(Some(&rev0), state.config_snapshot())
+            .unwrap();
+        assert!(!rev1.is_empty());
+
+        // 4. P0-08: Graceful shutdown with an active TCP SSE connection MUST NOT deadlock!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown_rx = state.shutdown_rx();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
+            .await
+            .unwrap();
+        });
+
+        // Open a real streaming SSE connection (requesting gzip to also verify gzip skips text/event-stream)
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let sse_resp = client
+            .get(format!("http://{addr}/api/events?token={go_admin_tok}"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert!(
+            sse_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_none(),
+            "gzip must skip text/event-stream"
+        );
+
+        // Broadcast shutdown -> SSE stream reaches EOF immediately and server_task finishes well under 2s!
+        let _ = state.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sse_resp.bytes())
+            .await
+            .expect("SSE response body did not close on shutdown");
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("graceful shutdown deadlocked on active SSE connection!")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage3a_emby_video_stream_interception_and_all_plugin_constructors() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use async_trait::async_trait;
+        use axum::routing::get;
+        use axum::Json;
+        use hexgate_core::config::PluginInstanceConfig;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+
+        struct MockStrmDriver;
+
+        #[async_trait]
+        impl StorageDriver for MockStrmDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "alist1"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f-s".into(),
+                    name: "CloudFilm.mkv".into(),
+                    path: "/Movies/CloudFilm.mkv".into(),
+                    size: 4096,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "d-m".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn.cloud.test/CloudFilm.mkv".into(),
+                    file_name: "CloudFilm.mkv".into(),
+                    file_size: 4096,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _prefix: &str,
+                _max_depth: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(
+                &self,
+                _target_dir_id: &str,
+                _file_ids: &[String],
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _renames: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _file_ids: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &std::path::Path,
+                _remote_dir_id: &str,
+                _file_name: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _limit: usize,
+                _offset: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/Items",
+                get(|axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                    let ids = q.get("Ids").cloned().unwrap_or_default();
+                    if ids == "item-cloud" {
+                        Json(serde_json::json!({
+                            "Items": [{
+                                "Id": "item-cloud",
+                                "Path": "http://127.0.0.1:2083/strm/api/302?storage=alist1&path=%2FMovies%2FCloudFilm.mkv"
+                            }]
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "Items": [{
+                                "Id": "item-local",
+                                "Path": "/mnt/local/LocalFilm.mkv"
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/emby/Videos/item-local/stream.mkv",
+                get(|| async { "local-emby-video-bytes" }),
+            );
+
+        let emby_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let emby_addr = emby_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(emby_listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{emby_addr}");
+            cfg.emby.api_key = "emby-key".into();
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "gy1".into(),
+                    plugin_type: "guangyapan".into(),
+                    name: "Guangya1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "gy2".into(),
+                    plugin_type: "guangya".into(),
+                    name: "Guangya2".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "wd1".into(),
+                    plugin_type: "webdav".into(),
+                    name: "WebDav1".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:9999/dav".into(),
+                    stream_mode: "proxy".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ol1".into(),
+                    plugin_type: "openlist".into(),
+                    name: "OpenList1".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:5244".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ali1".into(),
+                    plugin_type: "alipan".into(),
+                    name: "Alipan1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "p123".into(),
+                    plugin_type: "123pan".into(),
+                    name: "Pan123".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "c189".into(),
+                    plugin_type: "cloud189".into(),
+                    name: "Cloud189".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ps1".into(),
+                    plugin_type: "pansou".into(),
+                    name: "PanSou1".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:8888".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "an1".into(),
+                    plugin_type: "anime".into(),
+                    name: "Mikan".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "d115".into(),
+                    plugin_type: "dian115".into(),
+                    name: "Dian115".into(),
+                    enabled: true,
+                    token: "test-dian115-token".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "tg1".into(),
+                    plugin_type: "tg".into(),
+                    name: "TG1".into(),
+                    enabled: true,
+                    extra: [(
+                        "channel_preset".into(),
+                        serde_yaml_ng::Value::String("115_focus".into()),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "pt1".into(),
+                    plugin_type: "pt".into(),
+                    name: "PT1".into(),
+                    enabled: true,
+                    base_url: "http://127.0.0.1:9117".into(),
+                    token: "apikey-1".into(),
+                    extra: [(
+                        "driver".into(),
+                        serde_yaml_ng::Value::String("torznab".into()),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+        for drv in ["gy1", "gy2", "wd1", "ol1", "ali1", "p123", "c189"] {
+            assert!(state.drivers.get(drv).is_some(), "missing driver {drv}");
+        }
+        assert_eq!(state.storage_stream_mode("wd1").as_deref(), Some("proxy"));
+        for src in ["ps1", "an1", "d115", "tg1", "pt1"] {
+            assert!(state.sources.contains_key(src), "missing source {src}");
+        }
+
+        state.drivers.register("alist1", Arc::new(MockStrmDriver));
+        state
+            .services
+            .economy
+            .ensure_user_account("u-live", "LiveUser")
+            .await
+            .unwrap();
+        state
+            .services
+            .economy
+            .ensure_user_account("u-old", "OldUser")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .set_user_expiry("u-old", Some("2020-01-01T00:00:00Z"), false)
+            .await
+            .unwrap();
+
+        let app = build_playback_router(state);
+
+        // 1. Expired user requesting Emby /Videos/item-cloud/stream.mkv -> 403 Forbidden
+        let resp_exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Videos/item-cloud/stream.mkv?api_key=emby-key&UserId=u-old")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_exp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Active user requesting cloud STRM item -> 302 redirect to direct CDN URL
+        let resp_cloud = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Videos/item-cloud/stream.mkv?api_key=emby-key&UserId=u-live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cloud.status(), StatusCode::FOUND);
+        assert_eq!(
+            resp_cloud.headers().get(header::LOCATION).unwrap(),
+            "https://cdn.cloud.test/CloudFilm.mkv"
+        );
+
+        // 3. Active user requesting non-cloud local item -> transparent pass-through to Emby!
+        let resp_local = app
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Videos/item-local/stream.mkv?api_key=emby-key&UserId=u-live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_local.status(), StatusCode::OK);
+        let local_bytes = axum::body::to_bytes(resp_local.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(local_bytes.as_ref(), b"local-emby-video-bytes");
     }
 }

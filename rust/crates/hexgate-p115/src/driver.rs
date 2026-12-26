@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -18,8 +19,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::crypto::digest;
-use crate::oss::{OSS_MULTIPART_THRESHOLD, OssUploader};
-use crate::sdk::{DownFolderItem, MAX_DIR_PAGE_LIMIT, Pan115Client, UploadInitResult, UserInfo};
+use crate::oss::{CALLBACK_203_RETRY_DELAYS, OSS_MULTIPART_THRESHOLD, OssUploader};
+use crate::sdk::{
+    CookieFailureHook, DownFolderItem, MAX_DIR_PAGE_LIMIT, OfflineTaskListResponse, Pan115Client,
+    RecycleBinItem, ShareSendInfo, ShareSendOptions, UploadInitResult, UserInfo,
+};
 
 const ANDROID_FALLBACK_FAILURE_THRESHOLD: u32 = 3;
 const ANDROID_FALLBACK_COOLDOWN: Duration = Duration::from_secs(60);
@@ -220,6 +224,14 @@ type ShareSnapCache = Arc<DashMap<String, ShareSnapCacheEntry>>;
 /// - UID-shared priority-aware QPS pacer + daily budget & 405/429 risk cooldown enforcement
 /// - Minimal-request flat tree scanner (`downfolders` + `show_dir=0&limit=1150`)
 /// - Android-primary -> Chrome-fallback download resolution with 60s circuit breaker & risk guard
+#[derive(Debug, Default)]
+struct DriverCacheCounters {
+    dir_cache_hits: AtomicU64,
+    dir_cache_misses: AtomicU64,
+    dir_pickcode_hits: AtomicU64,
+    dir_pickcode_misses: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct Driver115 {
     account_name: String,
@@ -234,6 +246,7 @@ pub struct Driver115 {
     user_info_cache: Arc<Mutex<Option<(UserInfo, Instant)>>>,
     cookie_check_cache: Arc<Mutex<Option<Instant>>>,
     android_health: Arc<AndroidApiHealth>,
+    cache_counters: Arc<DriverCacheCounters>,
 }
 
 impl Driver115 {
@@ -271,6 +284,7 @@ impl Driver115 {
     ) -> Result<Self> {
         let account_name = account_name.into();
         let client = Pan115Client::from_cookie(cookie, proxy)?;
+        client.set_account_name(account_name.clone());
         let quota_key = client
             .credential()
             .and_then(|c| c.numeric_user_id())
@@ -314,6 +328,47 @@ impl Driver115 {
             user_info_cache: Arc::new(Mutex::new(None)),
             cookie_check_cache: Arc::new(Mutex::new(None)),
             android_health: Arc::new(AndroidApiHealth::default()),
+            cache_counters: Arc::new(DriverCacheCounters::default()),
+        })
+    }
+
+    pub fn set_cookie_failure_hook(&self, hook: Option<CookieFailureHook>) {
+        self.client.set_cookie_failure_hook(hook);
+    }
+
+    /// Structured per-account diagnostic snapshot (budget, WAF cooldown, pacer, cache hit stats, SDK client).
+    pub fn debug_snapshot(&self) -> Value {
+        let budget = self.budgets.snapshot(&self.quota_key);
+        let dir_hits = self.cache_counters.dir_cache_hits.load(Ordering::Relaxed);
+        let dir_misses = self.cache_counters.dir_cache_misses.load(Ordering::Relaxed);
+        let dir_total = dir_hits + dir_misses;
+        let dir_hit_rate = if dir_total == 0 {
+            0.0
+        } else {
+            dir_hits as f64 / dir_total as f64
+        };
+        serde_json::json!({
+            "account_name": self.account_name,
+            "quota_key": self.quota_key,
+            "android_circuit_open": self.android_health.is_circuit_open(Instant::now()),
+            "pacer": {
+                "qps": self.pacer.qps(),
+                "high_waiters": self.pacer.high_waiters(),
+            },
+            "budget": budget,
+            "dir_cache": {
+                "entries": self.dir_cache.len(),
+                "hits": dir_hits,
+                "misses": dir_misses,
+                "hit_rate": dir_hit_rate,
+            },
+            "dir_pickcode_cache": {
+                "entries": self.dir_pickcode_cache.len(),
+                "hits": self.cache_counters.dir_pickcode_hits.load(Ordering::Relaxed),
+                "misses": self.cache_counters.dir_pickcode_misses.load(Ordering::Relaxed),
+            },
+            "share_snap_cache_entries": self.share_snap_cache.len(),
+            "client": self.client.debug_snapshot(),
         })
     }
 
@@ -483,16 +538,25 @@ impl Driver115 {
 
     fn get_cached_dir_id(&self, norm_path: &str) -> Option<String> {
         if norm_path == "/" {
+            self.cache_counters
+                .dir_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
             return Some("0".to_owned());
         }
         let now = Instant::now();
         if let Some(entry) = self.dir_cache.get(norm_path) {
             if now < entry.value().1 {
+                self.cache_counters
+                    .dir_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Some(entry.value().0.clone());
             }
             drop(entry);
             self.dir_cache.remove(norm_path);
         }
+        self.cache_counters
+            .dir_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -556,13 +620,203 @@ impl Driver115 {
         Ok(())
     }
 
+    pub(crate) async fn pace_and_charge_background(&self) -> Result<()> {
+        self.pace_and_charge(RequestPriority::Background).await
+    }
+
     fn handle_upstream_error<T>(&self, res: Result<T>) -> Result<T> {
-        if let Err(ref e) = res
-            && e.is_rate_limited_or_risk()
-        {
-            self.budgets.record_rate_limit(&self.quota_key);
+        if let Err(ref e) = res {
+            if e.is_rate_limited_or_risk() {
+                self.budgets.record_rate_limit(&self.quota_key);
+                *self.cookie_check_cache.lock() = None;
+            } else if e.is_auth() {
+                *self.cookie_check_cache.lock() = None;
+                *self.user_info_cache.lock() = None;
+            }
         }
         res
+    }
+
+    pub(crate) fn handle_upstream_error_pub<T>(&self, res: Result<T>) -> Result<T> {
+        self.handle_upstream_error(res)
+    }
+
+    // ---- Recycle Bin, Offline Management & Share Extensions (Paced + WAF-protected) ----
+
+    pub async fn rb_list(&self, offset: usize, limit: usize) -> Result<Vec<RecycleBinItem>> {
+        self.pace_and_charge(RequestPriority::Background).await?;
+        self.handle_upstream_error(self.client.rb_list(offset, limit).await)
+    }
+
+    pub async fn rb_clean(&self, password: &str, rids: &[String]) -> Result<()> {
+        self.pace_and_charge(RequestPriority::Background).await?;
+        self.handle_upstream_error(self.client.rb_clean(password, rids).await)
+    }
+
+    pub async fn rb_revert(&self, rids: &[String]) -> Result<()> {
+        self.pace_and_charge(RequestPriority::Background).await?;
+        self.handle_upstream_error(self.client.rb_revert(rids).await)
+    }
+
+    pub async fn offline_list(&self, page: u64) -> Result<OfflineTaskListResponse> {
+        self.pace_and_charge(RequestPriority::Background).await?;
+        self.handle_upstream_error(self.client.offline_list(page).await)
+    }
+
+    pub async fn offline_delete(&self, hashes: &[String], delete_files: bool) -> Result<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        self.pace_and_charge(RequestPriority::Background).await?;
+        self.handle_upstream_error(self.client.offline_delete(hashes, delete_files).await)
+    }
+
+    pub async fn offline_clear(&self, clear_flag: i64) -> Result<()> {
+        self.pace_and_charge(RequestPriority::Background).await?;
+        self.handle_upstream_error(self.client.offline_clear(clear_flag).await)
+    }
+
+    pub async fn share_send(
+        &self,
+        file_ids: &[String],
+        opts: Option<&ShareSendOptions>,
+    ) -> Result<ShareSendInfo> {
+        self.pace_and_charge(RequestPriority::Background).await?;
+        self.handle_upstream_error(self.client.share_send(file_ids, opts).await)
+    }
+
+    /// Recursively browse a 115 share link with depth, directory-visit, and page-count guards,
+    /// pacing and budgeting every page through the Wave 5 per-UID limiter.
+    pub async fn list_share_files_recursive(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        max_depth: usize,
+    ) -> Result<Vec<VfsFile>> {
+        let eff_max_depth = if max_depth == 0 { 4 } else { max_depth.min(8) };
+        const MAX_DIRS_VISITED: usize = 40;
+
+        let fetch_dir = |cid: String| async move {
+            let mut all = Vec::new();
+            let mut active_cid = cid;
+            for page_idx in 0..SHARE_SNAP_MAX_PAGES {
+                let offset = page_idx * SHARE_SNAP_PAGE_LIMIT;
+                self.pace_and_charge(RequestPriority::Background).await?;
+                let mut page = self.handle_upstream_error(
+                    self.client
+                        .share_snap_page(
+                            share_code,
+                            receive_code,
+                            &active_cid,
+                            offset,
+                            SHARE_SNAP_PAGE_LIMIT,
+                        )
+                        .await,
+                )?;
+                if page_idx == 0 {
+                    if !page.forbid_reason.is_empty() || page.have_vio_file > 0 {
+                        return Err(HexError::RiskBlocked(format!(
+                            "share content forbidden or violated: {}",
+                            page.forbid_reason
+                        )));
+                    }
+                    if page.items.is_empty() && active_cid == "0" {
+                        active_cid = String::new();
+                        self.pace_and_charge(RequestPriority::Background).await?;
+                        page = self.handle_upstream_error(
+                            self.client
+                                .share_snap_page(
+                                    share_code,
+                                    receive_code,
+                                    "",
+                                    0,
+                                    SHARE_SNAP_PAGE_LIMIT,
+                                )
+                                .await,
+                        )?;
+                    }
+                }
+                let got = page.items.len();
+                let total = page.count;
+                all.extend(page.items);
+                if got < SHARE_SNAP_PAGE_LIMIT || all.len() >= total {
+                    break;
+                }
+            }
+            Ok::<Vec<crate::sdk::ShareSnapItem>, HexError>(all)
+        };
+
+        let root_items = fetch_dir("0".to_owned()).await?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+
+        crate::sdk::append_share_snap_items(
+            root_items,
+            "",
+            0,
+            eff_max_depth,
+            &mut seen,
+            &mut queue,
+            &mut out,
+        );
+
+        let mut visited_dirs = 0usize;
+        while let Some((cid, prefix, depth)) = queue.pop_front() {
+            if visited_dirs >= MAX_DIRS_VISITED {
+                break;
+            }
+            visited_dirs += 1;
+            match fetch_dir(cid).await {
+                Ok(items) => crate::sdk::append_share_snap_items(
+                    items,
+                    &prefix,
+                    depth,
+                    eff_max_depth,
+                    &mut seen,
+                    &mut queue,
+                    &mut out,
+                ),
+                Err(e)
+                    if e.is_rate_limited_or_risk()
+                        || e.is_auth()
+                        || matches!(
+                            e,
+                            HexError::RateLimitCooldown { .. }
+                                | HexError::DailyBudgetExceeded { .. }
+                        ) =>
+                {
+                    return Err(e);
+                }
+                Err(_) => continue,
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Minimal-request flat descendant file listing (`show_dir=0&limit=1150`) without `downfolders`.
+    /// Used by `GuestCleanupService` where only file IDs, sizes, and timestamps are needed.
+    pub async fn list_flat_files_in_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            self.pace_and_charge(RequestPriority::Background).await?;
+            let (page, total, raw_len) = self.handle_upstream_error(
+                self.client
+                    .list_page_raw(dir_id, offset, MAX_DIR_PAGE_LIMIT, false, None)
+                    .await,
+            )?;
+            all.extend(page.into_iter().filter(|f| !f.is_dir));
+            if raw_len == 0 {
+                break;
+            }
+            offset += raw_len;
+            if offset >= total {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// Paced & budget-accounted `get_user` with a 5-minute positive cache (for admin routes/dashboard).
@@ -797,11 +1051,17 @@ impl Driver115 {
         let now = Instant::now();
         if let Some(entry) = self.dir_pickcode_cache.get(dir_id) {
             if now < entry.value().1 {
+                self.cache_counters
+                    .dir_pickcode_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok((entry.value().0.clone(), true));
             }
             drop(entry);
             self.dir_pickcode_cache.remove(dir_id);
         }
+        self.cache_counters
+            .dir_pickcode_misses
+            .fetch_add(1, Ordering::Relaxed);
         self.pace_and_charge(RequestPriority::Background).await?;
         let pc = match self.handle_upstream_error(self.client.get_file_info(dir_id).await) {
             Ok(info) if !info.pick_code.is_empty() => info.pick_code,
@@ -1310,32 +1570,78 @@ impl StorageDriver for Driver115 {
 
         self.pace_and_charge(RequestPriority::Background).await?;
         let creds = self.handle_upstream_error(self.client.get_oss_token().await)?;
-        let oss_host = self
-            .client
-            .oss_endpoint()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        let uploader = OssUploader::new(self.client.oss_http_client().clone(), oss_host);
+        if !self.client.has_cached_oss_endpoint() {
+            self.pace_and_charge(RequestPriority::Background).await?;
+        }
+        let resolved_ep = self.handle_upstream_error(self.client.resolve_oss_endpoint().await)?;
+        let uploader = OssUploader::new(self.client.oss_http_client().clone(), &resolved_ep.endpoint);
 
+        let verify_driver = self.clone();
+        let verify_dir_id = remote_dir_id.to_owned();
         let simple_put_limit = OSS_MULTIPART_THRESHOLD.min(128 * 1024 * 1024);
-        if dig.size <= simple_put_limit {
+        let oss_res = if dig.size <= simple_put_limit {
             let path_for_read = local_path.to_path_buf();
             let body = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
                 .await
                 .map_err(|e| HexError::Other(format!("file read task join error: {e}")))??;
-            let _ = uploader.put_object(&creds, &oss_params, body).await?;
+            uploader
+                .put_object_with_recovery(
+                    &creds,
+                    &oss_params,
+                    body,
+                    &dig.quick_id,
+                    remote_name,
+                    dig.size as i64,
+                    CALLBACK_203_RETRY_DELAYS,
+                    move || {
+                        let d = verify_driver.clone();
+                        let did = verify_dir_id.clone();
+                        async move {
+                            d.pace_and_charge(RequestPriority::Background).await?;
+                            d.handle_upstream_error(
+                                d.client
+                                    .list_page_raw(&did, 0, MAX_DIR_PAGE_LIMIT, true, None)
+                                    .await,
+                            )
+                            .map(|(items, _, _)| items)
+                        }
+                    },
+                )
+                .await?
         } else {
             let driver_ref = self.clone();
-            let _ = uploader
-                .upload_file_multipart(creds, &oss_params, &mut file, dig.size, move || {
-                    let d = driver_ref.clone();
-                    async move {
-                        d.pace_and_charge(RequestPriority::Background).await?;
-                        d.handle_upstream_error(d.client.get_oss_token().await)
-                    }
-                })
-                .await?;
-        }
+            uploader
+                .upload_file_multipart_with_recovery(
+                    creds,
+                    &oss_params,
+                    &mut file,
+                    dig.size,
+                    &dig.quick_id,
+                    remote_name,
+                    CALLBACK_203_RETRY_DELAYS,
+                    move || {
+                        let d = driver_ref.clone();
+                        async move {
+                            d.pace_and_charge(RequestPriority::Background).await?;
+                            d.handle_upstream_error(d.client.get_oss_token().await)
+                        }
+                    },
+                    move || {
+                        let d = verify_driver.clone();
+                        let did = verify_dir_id.clone();
+                        async move {
+                            d.pace_and_charge(RequestPriority::Background).await?;
+                            d.handle_upstream_error(
+                                d.client
+                                    .list_page_raw(&did, 0, MAX_DIR_PAGE_LIMIT, true, None)
+                                    .await,
+                            )
+                            .map(|(items, _, _)| items)
+                        }
+                    },
+                )
+                .await?
+        };
 
         Ok(UploadOutcome {
             rapid: false,
@@ -1343,7 +1649,7 @@ impl StorageDriver for Driver115 {
             file_size: dig.size as i64,
             sha1: dig.quick_id,
             remote_dir_id: remote_dir_id.to_owned(),
-            pick_code: None,
+            pick_code: (!oss_res.pick_code.is_empty()).then_some(oss_res.pick_code),
         })
     }
 
@@ -1535,5 +1841,77 @@ mod tests {
         .unwrap();
         assert_eq!(ok.url, "https://cdn.example/android-back.mkv");
         assert!(!health.is_circuit_open(t_probe));
+    }
+
+    #[tokio::test]
+    async fn driver_paced_share_recursive_recycle_offline_and_debug_snapshot() {
+        use crate::sdk::ApiEndpoints;
+        use axum::Router;
+        use axum::routing::{get, post};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/getid",
+                get(|| async { r#"{"state":true,"id":"555"}"# }),
+            )
+            .route(
+                "/rb",
+                get(|| async { r#"{"state":true,"data":[{"id":"rb1","file_name":"trash.mkv","file_size":123,"cid":"0","dtime":1700000000}]}"# }),
+            )
+            .route(
+                "/offline/list",
+                post(|| async { r#"{"state":true,"page":1,"page_count":1,"count":1,"total":100,"quota":99,"tasks":[]}"# }),
+            )
+            .route(
+                "/share/snap",
+                get(|| async { r#"{"state":true,"data":{"count":1,"list":[{"fid":"sf1","cid":"0","n":"ep1.mkv","s":500,"sha":"AA"}]}}"# }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let budgets = AccountBudgetRegistry::new();
+        let drv = Driver115::new(
+            "drv-debug",
+            "UID=7777_A1_1; CID=c1; SEID=s1",
+            None,
+            budgets,
+            100.0,
+            100.0,
+            500,
+        )
+        .unwrap();
+        drv.client().set_api_endpoints(ApiEndpoints {
+            dir_name_2_cid: format!("{base}/getid"),
+            recycle_list: format!("{base}/rb"),
+            offline_list: format!("{base}/offline/list"),
+            share_snap: format!("{base}/share/snap"),
+            ..Default::default()
+        });
+
+        // 1st dir lookup misses cache, 2nd hits cache
+        assert_eq!(drv.get_dir_by_path("/Movies").await.unwrap().id, "555");
+        assert_eq!(drv.get_dir_by_path("/Movies").await.unwrap().id, "555");
+
+        let rb = drv.rb_list(0, 10).await.unwrap();
+        assert_eq!(rb.len(), 1);
+        let off = drv.offline_list(1).await.unwrap();
+        assert_eq!(off.quota_total, 100);
+        assert_eq!(off.quota_remain, 99);
+        let share_files = drv.list_share_files_recursive("sc1", "pw1", 2).await.unwrap();
+        assert_eq!(share_files.len(), 1);
+        assert_eq!(share_files[0].path, "/ep1.mkv");
+
+        let snap = drv.debug_snapshot();
+        assert_eq!(snap["account_name"], "drv-debug");
+        assert_eq!(snap["quota_key"], "uid:7777");
+        assert_eq!(snap["dir_cache"]["hits"], 1);
+        assert_eq!(snap["dir_cache"]["misses"], 1);
+        assert_eq!(snap["budget"]["used"], 4);
     }
 }

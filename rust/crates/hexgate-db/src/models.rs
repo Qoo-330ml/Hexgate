@@ -445,3 +445,702 @@ pub struct CustomPtAdapterRow {
     pub created_at: String,
     pub updated_at: String,
 }
+
+// =============================================================================
+// Extended Models & Query/Page Types (Go Full Parity)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SchemaMigrationRow {
+    pub id: i64,
+    pub version: i64,
+    pub name: String,
+    pub batch: i64,
+    pub applied_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct FileRow {
+    pub fid: String,
+    pub cid: String,
+    pub name: String,
+    pub path: String,
+    pub size: i64,
+    pub pick_code: String,
+    pub sha1: String,
+    pub is_dir: i64,
+    #[sqlx(rename = "type")]
+    pub file_type: i64,
+    pub mod_time: i64,
+    pub create_time: i64,
+    pub thumb_url: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct RemoteFileDirCacheRow {
+    pub id: i64,
+    pub driver_name: String,
+    pub path: String,
+    pub folder_id: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct TransferLogRow {
+    pub id: i64,
+    pub path: String,
+    pub src: String,
+    pub dst: String,
+    pub status: String,
+    pub size: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TransferLogQuery {
+    pub path: Option<String>,
+    pub status: Option<String>,
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UploadRecordQuery {
+    pub task_name: Option<String>,
+    pub driver_name: Option<String>,
+    pub status: Option<String>,
+    pub exclude_status: Option<String>,
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct ShareTransferSnapshotRow {
+    pub id: i64,
+    pub pipeline_job_id: i64,
+    pub share_code: String,
+    pub receive_code: String,
+    pub save_path: String,
+    pub task_index: i64,
+    pub top_level_json: String,
+    pub files_json: String,
+    pub status: String,
+    pub skipped_count: i64,
+    pub pending_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct ShareTransferOriginalNameRow {
+    pub id: i64,
+    pub original_name: String,
+    pub normalized_name: String,
+    pub original_path: String,
+    pub share_code: String,
+    pub save_path: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct OrganizerRecordMetaRow {
+    pub record_id: i64,
+    pub identity_confidence: String,
+    pub review_reason: String,
+    pub ambiguous_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrganizerRecordQuery {
+    pub status: Option<String>,
+    pub exclude_statuses: Vec<String>,
+    pub task_index: Option<i64>,
+    pub media_type: Option<String>,
+    pub tmdb_id: Option<i64>,
+    pub search: Option<String>,
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrganizerRecordWithMeta {
+    #[serde(flatten)]
+    pub record: OrganizerRecordRow,
+    pub identity_confidence: String,
+    pub review_reason: String,
+    pub ambiguous_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct EmbyPathCacheRow {
+    pub id: i64,
+    pub item_id: String,
+    pub path_115: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct EmbyShadowEpisodeRow {
+    pub id: i64,
+    pub item_id: String,
+    pub series_id: String,
+    pub series_name: String,
+    pub tmdb_id: i64,
+    pub season_number: i64,
+    pub episode_number: i64,
+    pub path: String,
+    pub emby_date_created: Option<String>,
+    pub emby_date_last_saved: Option<String>,
+    pub seen_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct EmbyShadowSyncStateRow {
+    pub id: i64,
+    pub name: String,
+    pub last_synced: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct EmbyRiskEventRow {
+    pub id: i64,
+    pub rule_type: String,
+    pub action: String,
+    pub result: String,
+    pub emby_user_id: String,
+    pub emby_user_name: String,
+    pub session_id: String,
+    pub item_id: String,
+    pub media: String,
+    pub source: String,
+    pub driver: String,
+    pub ip: String,
+    pub network: String,
+    pub location: String,
+    pub client: String,
+    pub device: String,
+    pub active_count: i64,
+    pub threshold: i64,
+    pub message: String,
+    pub details: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbyRiskEventQuery {
+    pub user: Option<String>,
+    pub rule_type: Option<String>,
+    pub result: Option<String>,
+    pub action: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct EmbyPlaybackSessionRow {
+    pub id: i64,
+    pub session_id: String,
+    pub emby_user_id: String,
+    pub emby_user_name: String,
+    pub item_id: String,
+    pub media: String,
+    pub source: String,
+    pub driver: String,
+    pub ip: String,
+    pub network: String,
+    pub location: String,
+    pub client: String,
+    pub device: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub duration_seconds: i64,
+    pub last_progress_percent: f64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbyPlaybackSessionQuery {
+    pub user: Option<String>,
+    pub media: Option<String>,
+    pub client: Option<String>,
+    pub ip: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub active_only: bool,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct PlaybackDailyStatRow {
+    pub date: String,
+    pub count: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlaybackStatEvent {
+    /// RFC3339 timestamp of playback start; defaults to now (UTC) when None/empty.
+    pub at: Option<String>,
+    pub source: String,
+    pub session_id: String,
+    pub user_id: String,
+    pub item_id: String,
+    pub media_key: String,
+    pub client_ip: String,
+    /// Optional dedupe TTL in seconds; defaults to 900 (15 minutes).
+    pub ttl_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct MediaSeasonIntroMarkRow {
+    pub id: i64,
+    pub series_key: String,
+    pub series_name: String,
+    pub tmdb_id: i64,
+    pub season_number: i64,
+    pub from_episode: i64,
+    pub intro_start_ms: i64,
+    pub intro_end_ms: i64,
+    pub note: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SegmentSourceCircuitStateRow {
+    pub source: String,
+    pub category: String,
+    pub consecutive_failures: i64,
+    pub open_until: Option<String>,
+    pub last_error: String,
+    pub last_status_code: i64,
+    pub last_failure_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SegmentBackfillQueueRow {
+    pub item_id: String,
+    pub series_id: String,
+    pub series_key: String,
+    pub series_name: String,
+    pub episode_name: String,
+    pub imdb_id: String,
+    pub tmdb_id: i64,
+    pub season_number: i64,
+    pub episode_number: i64,
+    pub reason: String,
+    pub priority: i64,
+    pub status: String,
+    pub attempts: i64,
+    pub next_retry_at: String,
+    pub last_error: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MediaSegmentQuery {
+    pub status: Option<String>,
+    pub query: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MediaSegmentStats {
+    pub total_segments: i64,
+    pub ok_count: i64,
+    pub missing_count: i64,
+    pub anomaly_count: i64,
+    pub manual_marks: i64,
+    pub pending_queue: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct MediaSeasonRow {
+    pub id: i64,
+    pub media_item_id: i64,
+    pub season_number: i64,
+    pub name: String,
+    pub air_date: String,
+    pub episode_count: i64,
+    pub episodes_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct ResourceCandidateRow {
+    pub id: i64,
+    pub fingerprint: String,
+    pub source_instance_id: String,
+    pub source_kind: String,
+    pub provider: String,
+    pub category: String,
+    pub external_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub compact_search_text: String,
+    pub detail_url: String,
+    pub download_url: String,
+    pub receive_code: String,
+    pub sha1: String,
+    pub ed2k: String,
+    pub info_hash: String,
+    pub imdb_id: String,
+    pub douban_id: String,
+    pub tmdb_id: i64,
+    pub size_bytes: i64,
+    pub seeders: Option<i64>,
+    pub leechers: Option<i64>,
+    pub download_factor: Option<f64>,
+    pub hit_and_run: Option<bool>,
+    pub requires_unlock: bool,
+    pub unlock_cost: i64,
+    pub published_at: Option<String>,
+    pub observed_at: String,
+    pub parsed_json: String,
+    pub parse_version: i64,
+    pub last_seen_at: String,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MediaCandidateFilter {
+    pub tmdb_id: i64,
+    pub imdb_id: String,
+    pub douban_id: String,
+    pub titles: Vec<String>,
+    pub now_iso: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SubscriptionAttemptRow {
+    pub id: i64,
+    pub subscription_id: i64,
+    pub candidate_id: Option<i64>,
+    pub candidate_fingerprint: String,
+    pub units_json: String,
+    pub delivery_method: String,
+    pub owned_by_hexgate: bool,
+    pub target_storage_id: String,
+    pub downloader_id: String,
+    pub info_hash: String,
+    pub offline_task_id: String,
+    pub save_path: String,
+    pub selected_files_json: String,
+    pub stage_local_path: String,
+    pub remote_path: String,
+    pub pipeline_job_id: Option<i64>,
+    pub status: String,
+    pub replaced_attempt_id: Option<i64>,
+    pub last_downloaded_bytes: i64,
+    pub stalled_since: Option<String>,
+    pub upload_retry_count: i64,
+    pub next_upload_retry: Option<String>,
+    pub quality_json: String,
+    pub failure_reason: String,
+    pub blacklisted: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SubscriptionActivityRow {
+    pub id: i64,
+    pub subscription_id: i64,
+    pub wanted_item_id: Option<i64>,
+    pub event_type: String,
+    pub dedupe_key: String,
+    pub repeat_count: i64,
+    pub summary: String,
+    pub details_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SubscriptionNoticeRow {
+    pub id: i64,
+    pub dedupe_key: String,
+    pub scope: String,
+    pub severity: String,
+    pub status: String,
+    pub target_id: String,
+    pub payload_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SubscriptionShareListCacheRow {
+    pub share_code: String,
+    pub provider: String,
+    pub status: String,
+    pub share_title: String,
+    pub entries_gzip: Option<Vec<u8>>,
+    pub expires_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SubscriptionShareSkipRow {
+    pub id: i64,
+    pub subscription_id: i64,
+    pub share_code: String,
+    pub checked_units_json: String,
+    pub hit_count: i64,
+    pub expires_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct SubscriptionScheduleObligationRow {
+    pub id: i64,
+    pub subscription_id: i64,
+    pub media_item_id: i64,
+    pub season_number: i64,
+    pub episode_number: i64,
+    pub episode_name: String,
+    pub air_date: String,
+    pub air_at: Option<String>,
+    pub previous_air_date: String,
+    pub previous_air_at: Option<String>,
+    pub platform: String,
+    pub confidence: String,
+    pub status: String,
+    pub rescheduled_count: i64,
+    pub reschedule_history_json: String,
+    pub last_rescheduled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScheduleRescheduleEvent {
+    pub old_air_date: String,
+    pub new_air_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_air_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_air_at: Option<String>,
+    pub detected_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct MovieSearchScheduleRow {
+    pub id: i64,
+    pub subscription_id: i64,
+    pub media_item_id: i64,
+    pub release_date: String,
+    pub previous_release_date: String,
+    pub phase: String,
+    pub grace_days: i64,
+    pub next_search_at: Option<String>,
+    pub last_searched_at: Option<String>,
+    pub search_count: i64,
+    pub rescheduled_count: i64,
+    pub last_rescheduled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownloadEpisodeClaimInput {
+    pub scope_key: String,
+    pub episode: i64,
+    pub subscription_id: i64,
+    pub wanted_item_id: Option<i64>,
+    pub attempt_id: Option<i64>,
+    pub task_id: String,
+    pub source_type: String,
+    pub owner: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodeClaimConflict {
+    pub scope_key: String,
+    pub episode: i64,
+    pub holder: Option<DownloadEpisodeClaimRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct HexPoolTransferLogRow {
+    pub id: i64,
+    pub direction: String,
+    pub sha1: String,
+    pub file_name: String,
+    pub peer_node_id: String,
+    pub status: String,
+    pub fallback_used: String,
+    pub latency_ms: i64,
+    pub error_message: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HexPoolPublishedStats {
+    pub enabled_count: i64,
+    pub user_disabled_count: i64,
+    pub total_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct PaymentEventRow {
+    pub id: i64,
+    pub order_id: String,
+    pub event_type: String,
+    pub actor: String,
+    pub message: String,
+    pub payload_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct ApiRequestLogRow {
+    pub id: i64,
+    pub event_type: String,
+    pub category: String,
+    pub method: String,
+    pub url: String,
+    pub status_code: i64,
+    pub driver_type: String,
+    pub account_name: String,
+    pub duration: i64,
+    pub is_success: bool,
+    pub error_msg: String,
+    pub request_size: i64,
+    pub response_size: i64,
+    pub client_ip: String,
+    pub extra: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiRequestLogQuery {
+    pub event_type: Option<String>,
+    pub category: Option<String>,
+    pub driver_type: Option<String>,
+    pub account_name: Option<String>,
+    pub is_success: Option<bool>,
+    pub search: Option<String>,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub limit: Option<i64>,
+    pub page: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiRequestLogStats {
+    pub event_type: String,
+    pub category: String,
+    pub total_count: i64,
+    pub success_count: i64,
+    pub fail_count: i64,
+    pub success_rate: f64,
+    pub avg_duration: i64,
+    pub max_duration: i64,
+    pub min_duration: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct ApiRequestLogHourlyCount {
+    pub hour: String,
+    pub count: i64,
+    pub event_type: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct LogAnomalyThrottleRow {
+    pub id: i64,
+    pub fingerprint: String,
+    pub category: String,
+    pub sample_title: String,
+    pub suppressed_count: i64,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub last_notified_at: String,
+    pub cooldown_until: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnomalyThrottleDecision {
+    pub allow: bool,
+    pub suppressed_before: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemLogQuery {
+    pub level: Option<String>,
+    pub category: Option<String>,
+    pub search: Option<String>,
+    pub days: Option<i64>,
+    pub after_id: Option<i64>,
+    pub limit: Option<i64>,
+    pub page: Option<i64>,
+    pub include_total: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemLogItem {
+    pub id: i64,
+    pub time: String,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub metadata: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemLogPage {
+    pub entries: Vec<SystemLogItem>,
+    pub total: i64,
+    pub page: i64,
+    pub total_pages: i64,
+    pub latest_id: i64,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level_counts: Option<std::collections::HashMap<String, i64>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CleanupReport {
+    pub system_logs: u64,
+    pub api_request_logs: u64,
+    pub transfer_logs: u64,
+    pub upload_records: u64,
+    pub strm_task_records: u64,
+    pub strm_life_event_processed: u64,
+    pub ip_location_cache: u64,
+    pub path_pickcode: u64,
+    pub emby_path_cache: u64,
+    pub resource_candidates: u64,
+    pub subscription_activities: u64,
+    pub hexpool_transfer_logs: u64,
+    pub emby_playback_sessions: u64,
+    pub emby_risk_events: u64,
+    pub total_deleted: u64,
+}

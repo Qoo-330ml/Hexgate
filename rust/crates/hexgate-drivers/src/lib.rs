@@ -10,12 +10,22 @@ pub mod pan123;
 pub mod registry;
 pub mod webdav;
 
-pub use alipan::AlipanDriver;
-pub use cloud189::Cloud189Driver;
-pub use dual115::DualDriver115;
-pub use guangyapan::GuangyaDriver;
+pub(crate) mod util;
+
+pub use alipan::{AlipanConfig, AlipanDriver, AlipanQrPoll, AlipanQrSession};
+pub use cloud189::{
+    Cloud189Config, Cloud189DriveType, Cloud189Driver, Cloud189QrPoll, Cloud189QrSession,
+};
+pub use dual115::{
+    Dual115Config, Dual115RoutingPolicy, DualDriver115, should_abort_fallback,
+    sort_rename_keys_deepest_first,
+};
+pub use guangyapan::{
+    GuangyaAccountInfo, GuangyaConfig, GuangyaDeviceAuthPoll, GuangyaDeviceCode, GuangyaDriver,
+    GuangyaOfflineTask,
+};
 pub use local::LocalFsDriver;
-pub use openlist::OpenListDriver;
-pub use pan123::Pan123Driver;
+pub use openlist::{OpenListConfig, OpenListDriver};
+pub use pan123::{Pan123AccountInfo, Pan123Config, Pan123Driver, Pan123OfflineStatus};
 pub use registry::DriverRegistry;
-pub use webdav::WebDavDriver;
+pub use webdav::{WebDavConfig, WebDavDriver};

@@ -1,6 +1,6 @@
-//! Full Axum 0.8 REST API router, native 302 playback engine, OpenAPI/MCP, and static SPA hosting.
+//! Full Axum 0.8 REST API router, isolated 302 playback + Emby proxy router, OpenAPI/MCP, and static SPA hosting.
 //!
-//! Modularized cleanly across 7 cohesive domain routers matching Go `internal/server/router.go`:
+//! Modularized cleanly across cohesive domain routers matching Go `internal/server/router.go`:
 //! - `auth_sys`: Auth, session, SSE events, user preferences, dashboard, config, logs, system & shortcuts
 //! - `p115_strm`: 302 engine, 115 Cookie/OpenAPI, accounts, direct cache, tasks, STRM & upload queue
 //! - `organizer_sub`: Organizer, episode plans, media pipelines, link inspect, subscriptions, sources & downloaders
@@ -8,6 +8,7 @@
 //! - `emby_segments`: Emby/Lux monitor, risk events, users/expiry/groups, invites & media segments
 //! - `economy_pay`: User portal economy (`/api/my/*`), admin points, public & admin payment
 //! - `hexpool_pt_mcp`: HexPool collaborative assist, PT custom adapters & extension sync, OpenAPI & MCP
+//! - `plugins`: Multi-cloud storage, source & downloader plugin instance registry
 
 mod auth_sys;
 mod economy_pay;
@@ -20,15 +21,31 @@ mod plugins;
 
 use std::path::PathBuf;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get};
 use axum::{Json, Router};
-use serde_json::json;
+use futures_util::StreamExt;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+use crate::emby_proxy;
+use crate::redirect302;
 use crate::state::AppState;
+
+/// Standard JSON 200 OK helper for domain route handlers.
+pub(crate) fn api_ok(data: impl Serialize) -> Response {
+    (StatusCode::OK, Json(data)).into_response()
+}
 
 pub(crate) fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
@@ -86,8 +103,8 @@ pub(crate) async fn load_stored_token(
 ) -> Result<Option<String>, Response> {
     match state.store.get_user_preference(scope, key).await {
         Ok(Some(row)) => {
-            let parsed: serde_json::Value =
-                serde_json::from_str(&row.value_json).unwrap_or(serde_json::Value::Null);
+            let parsed: Value =
+                serde_json::from_str(&row.value_json).unwrap_or(Value::Null);
             let tok = parsed
                 .get("token")
                 .and_then(|v| v.as_str())
@@ -103,6 +120,102 @@ pub(crate) async fn load_stored_token(
 
 async fn api_not_found() -> Response {
     api_err(StatusCode::NOT_FOUND, "api route not found")
+}
+
+async fn playback_api_blocked() -> Response {
+    api_err(
+        StatusCode::NOT_FOUND,
+        "management api is not exposed on playback port",
+    )
+}
+
+async fn playback_healthz(State(state): State<AppState>) -> Response {
+    api_ok(json!({
+        "status": "ok",
+        "engine": "hexgate-rs",
+        "role": "playback",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pool": state.pool115.stats(),
+    }))
+}
+
+/// Middleware that enforces Go-compatible `Cache-Control` headers for SPA static assets:
+/// - `/assets/*` -> `public, max-age=31536000, immutable`
+/// - HTML / `index.html` SPA fallback -> `no-cache`
+/// - Other static assets -> `public, max-age=86400`
+async fn spa_cache_control_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let mut resp = next.run(req).await;
+
+    if path.starts_with("/api/")
+        || path.starts_with("/d/")
+        || path.starts_with("/strm/")
+        || path == "/healthz"
+    {
+        return resp;
+    }
+
+    if resp.headers().contains_key(CACHE_CONTROL) {
+        return resp;
+    }
+
+    let is_html = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+
+    let cc = if path.starts_with("/assets/") {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else if is_html || path == "/" || path.ends_with("/index.html") {
+        HeaderValue::from_static("no-cache")
+    } else {
+        HeaderValue::from_static("public, max-age=86400")
+    };
+    resp.headers_mut().insert(CACHE_CONTROL, cc);
+    resp
+}
+
+/// P0-08: Wrap `text/event-stream` responses so they terminate immediately when `state.shutdown_tx`
+/// broadcasts `true`, preventing `axum::serve(...).with_graceful_shutdown(...)` from deadlocking on
+/// open SSE connections.
+async fn shutdown_aware_sse_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let resp = next.run(req).await;
+    let is_sse = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    if !is_sse {
+        return resp;
+    }
+
+    let shutdown_rx = state.shutdown_rx();
+    let (parts, body) = resp.into_parts();
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream(), shutdown_rx),
+        |(mut inner, mut rx)| async move {
+            if *rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        None
+                    } else {
+                        inner.next().await.map(|item| (item, (inner, rx)))
+                    }
+                }
+                item = inner.next() => item.map(|chunk| (chunk, (inner, rx))),
+            }
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 
 /// Detect the pre-built frontend SPA directory (env `HEXGATE_WEB_DIST` or standard relative paths).
@@ -149,15 +262,75 @@ fn ensure_avatars_dir(state: &AppState) -> PathBuf {
     dir
 }
 
-/// Build the full Hexgate Axum router with automatic frontend SPA discovery.
+/// Build the strictly isolated `:2083` Playback + Emby Reverse Proxy router (P0-03).
+///
+/// Mounts ONLY:
+/// - `/healthz`
+/// - `/hexgate/expired-notice.mp4`
+/// - 302 playback & resolution routes (`/d/*`, `/strm/api/302`, `/api/v1/resolve`, `/api/v1/hls/*`)
+/// - Native Axum Emby/Jellyfin HTTP + WebSocket reverse proxy
+///
+/// NEVER mounts `/api/*` management endpoints or the admin SPA.
+pub fn build_playback_router(state: AppState) -> Router {
+    build_playback_router_for_server(state, None)
+}
+
+/// Build an isolated Playback + Emby Reverse Proxy router targeting either the primary Emby server
+/// (`None`) or an `EmbyConfig.additional_servers[index]` entry (`Some(index)`).
+pub fn build_playback_router_for_server(
+    state: AppState,
+    target_server_index: Option<usize>,
+) -> Router {
+    Router::new()
+        .route("/healthz", get(playback_healthz))
+        .route(
+            "/hexgate/expired-notice.mp4",
+            get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),
+        )
+        .route(
+            "/d/pickcode/{pick_code}",
+            get(redirect302::redirect_by_pickcode).head(redirect302::redirect_by_pickcode),
+        )
+        .route(
+            "/d/pickcode/{pick_code}/{*name}",
+            get(redirect302::redirect_by_pickcode_with_name)
+                .head(redirect302::redirect_by_pickcode_with_name),
+        )
+        .route(
+            "/d/{storage}/{*path}",
+            get(redirect302::redirect_by_storage_path).head(redirect302::redirect_by_storage_path),
+        )
+        .route(
+            "/strm/api/302",
+            get(redirect302::redirect_legacy_strm_302).head(redirect302::redirect_legacy_strm_302),
+        )
+        .route(
+            "/api/v1/resolve",
+            get(redirect302::resolve_json_get).post(redirect302::resolve_json_post),
+        )
+        .route("/api/v1/hls/{pick_code}", get(redirect302::resolve_cloud_hls))
+        // Strictly block all management /api/* routes from leaking on the playback port
+        .route("/api/{*rest}", any(playback_api_blocked))
+        .fallback_service(emby_proxy::emby_proxy_router(target_server_index).with_state(state.clone()))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Build the full Hexgate Axum management router (`:2084`) with automatic frontend SPA discovery.
 pub fn build_router(state: AppState) -> Router {
     build_router_with_spa_dir(state, detect_web_dist_dir())
 }
 
-/// Build the full Hexgate Axum router with an explicit optional frontend SPA static directory.
+/// Build the full Hexgate Axum management router (`:2084`) with an explicit optional frontend SPA static directory.
 ///
-/// When `spa_dir` contains `index.html`, non-API routes serve static assets and fall back to
-/// `index.html` for client-side React Router navigation.
+/// Includes Gzip compression (skipping `text/event-stream`), SPA `Cache-Control` headers,
+/// and graceful-shutdown-aware SSE termination.
 pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> Router {
     let mut router = Router::new()
         .merge(auth_sys::routes())
@@ -167,7 +340,11 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
         .merge(emby_segments::routes())
         .merge(economy_pay::routes())
         .merge(hexpool_pt_mcp::routes())
-        .merge(plugins::routes());
+        .merge(plugins::routes())
+        .route(
+            "/hexgate/expired-notice.mp4",
+            get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),
+        );
 
     let avatars_dir = ensure_avatars_dir(&state);
     router = router.nest_service("/uploads/avatars", ServeDir::new(avatars_dir));
@@ -177,12 +354,27 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
         if index_html.is_file() {
             // Never let unmatched /api/* endpoints silently fall back to SPA 200 index.html
             router = router
-                .route("/api/{*rest}", axum::routing::any(api_not_found))
+                .route("/api/{*rest}", any(api_not_found))
                 .fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(index_html)));
         }
     }
 
+    let compression_predicate = DefaultPredicate::new()
+        .and(NotForContentType::new("text/event-stream"))
+        .and(NotForContentType::new("video/"))
+        .and(NotForContentType::new("audio/"));
+
     router
+        .layer(middleware::from_fn(spa_cache_control_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            shutdown_aware_sse_middleware,
+        ))
+        .layer(
+            CompressionLayer::new()
+                .gzip(true)
+                .compress_when(compression_predicate),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(
             CorsLayer::new()

@@ -6,9 +6,21 @@ pub mod incremental;
 pub mod notifier;
 
 pub use baseline::{
-    diff_baselines, load_baseline_snapshot, save_baseline_snapshot, BaselineDiff, BaselineSnapshot,
-    ObservedFile,
+    decode_baseline_snapshot_bytes, diff_baselines, encode_baseline_snapshot_gzip,
+    load_baseline_snapshot, load_baseline_snapshot_with_meta, save_baseline_snapshot,
+    BaselineDiff, BaselineFileEntry, BaselineSnapshot, LoadedBaseline, ObservedFile,
 };
-pub use generator::{StrmGenerator, StrmRunReport};
-pub use incremental::{IncrementalReport, IncrementalSyncer};
-pub use notifier::MediaServerNotifier;
+pub use generator::{
+    collect_excluded_nested_roots, effective_redirect_host, render_strm_content,
+    resolve_sidecar_output_path, resolve_strm_output_path, write_bytes_atomic, StrmGenerator,
+    StrmRunOptions, StrmRunReport,
+};
+pub use incremental::{
+    is_strm_relevant_event_type, resolve_account_key, scoped_baseline_task_key, AccountSyncTarget,
+    IncrementalReport, IncrementalSyncer,
+};
+pub use notifier::{
+    map_and_group_emby_paths, map_emby_path_to_hexgate, map_hexgate_path_to_emby, map_strm_path,
+    EmbyStrmChangeBatch, EmbyStrmWatcher, EmbyStrmWatcherConfig, EmbyUpdateType,
+    MediaServerNotifier,
+};

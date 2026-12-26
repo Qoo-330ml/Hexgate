@@ -1,37 +1,3462 @@
+//! Real Dian115 / MADREEL (`https://m.dian115.com`) protocol client, multi-account pool,
+//! entitlements sync, Turnstile external solver adapter, points budget guardrails, two-phase
+//! lazy unlock with persistent cache, big packages, public collections, and 11 standard actions
+//! (aligned with Go `sources/dian115/`).
+//!
+//! Preserves backwards-compatible `Dian115Source::new(id, base_url, app_id, api_key)` signature
+//! (automatically falling back to legacy Nullbr mode only when `app_id` is explicitly provided
+//! alongside a Nullbr endpoint).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
+use base64::Engine as _;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone as _, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_subscription::CandidateInput;
-use serde_json::Value;
+use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
+use rand::rngs::OsRng;
+use rand::RngCore as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
 
-use crate::{make_fingerprint, ResourceSource, SearchQuery};
+use crate::bencode::extract_magnet_info_hash;
+use crate::{
+    configure_http_client, make_fingerprint, DiagnoseCheck, ResourceSource, SearchQuery,
+    SourceActionResponse, SourceDiagnoseResult, SourceItem, SourceItemsResponse, SourcePayload,
+};
 
-/// Dian115 / Nullbr 115 share index source (supports TMDB-ID lookup & keyword search).
-pub struct Dian115Source {
-    id: String,
-    base_url: String,
-    app_id: String,
+pub const DEFAULT_DIAN115_BASE_URL: &str = "https://m.dian115.com";
+const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const RESOURCE_KEY_MASK: [u8; 4] = [55, 161, 92, 233];
+const DEFAULT_MAX_UNLOCKS_PER_MIN: usize = 4;
+const HARD_MAX_UNLOCKS_PER_MIN: usize = 6;
+const DEFAULT_RISK_COOLDOWN_SECS: u64 = 60;
+const DEFAULT_DETAIL_CACHE_TTL_SECS: u64 = 30;
+const DEFAULT_ENTITLEMENTS_TTL_SECS: u64 = 60;
+const DEFAULT_TURNSTILE_TIMEOUT_SECS: u64 = 60;
+
+// ============================================================================
+// 1. Crypto: XOR Resource Key + Ephemeral ECDSA P-256 + IEEE P1363 Signature
+// ============================================================================
+
+/// Obfuscate `"1|<source>|<mediaType>|<id>|<season>"` using XOR mask `[55, 161, 92, 233]`
+/// followed by unpadded URL-safe Base64, matching `m.dian115.com`'s `/r/<key>` & `/s/<key>` protocol.
+pub fn encode_resource_key(source: &str, media_type: &str, id: i64, season: i32) -> String {
+    let raw = format!("1|{source}|{media_type}|{id}|{season}");
+    let out: Vec<u8> = raw
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ RESOURCE_KEY_MASK[i % RESOURCE_KEY_MASK.len()])
+        .collect();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out)
+}
+
+/// Decode an XOR-obfuscated resource key back into `"1|<source>|<mediaType>|<id>|<season>"`.
+pub fn decode_resource_key(encoded: &str) -> Result<String> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.trim())
+        .map_err(|e| HexError::Crypto(format!("invalid base64url resource key: {e}")))?;
+    let plain: Vec<u8> = bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ RESOURCE_KEY_MASK[i % RESOURCE_KEY_MASK.len()])
+        .collect();
+    String::from_utf8(plain).map_err(|e| HexError::Crypto(format!("non-utf8 resource key: {e}")))
+}
+
+pub fn normalize_media_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tv" | "show" | "series" | "anime" => "tv",
+        _ => "movie",
+    }
+}
+
+pub fn resource_page_path(media_type: &str, tmdb_id: i64, season: i32) -> String {
+    let mt = normalize_media_type(media_type);
+    let s = if mt != "tv" {
+        0
+    } else if season <= 0 {
+        1
+    } else {
+        season
+    };
+    format!("/r/{}", encode_resource_key("tmdb", mt, tmdb_id, s))
+}
+
+pub fn share_page_path(share_id: i64) -> String {
+    format!("/s/{}", encode_resource_key("share", "other", share_id, 0))
+}
+
+pub fn resource_by_id_key(resource_id: i64) -> String {
+    encode_resource_key("resource", "other", resource_id, 0)
+}
+
+pub fn resource_by_id_page_path(resource_id: i64) -> String {
+    format!("/r/{}", resource_by_id_key(resource_id))
+}
+
+/// Public ECDSA P-256 JWK sent to `/api/portal/auth/browser-session`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcPublicJwk {
+    pub kty: String,
+    pub crv: String,
+    pub x: String,
+    pub y: String,
+}
+
+/// Generate an ephemeral ECDSA P-256 keypair and its public JWK (`x`/`y` 32-byte base64url).
+pub fn generate_browser_keypair() -> (SigningKey, EcPublicJwk) {
+    let sk = SigningKey::random(&mut OsRng);
+    let vk = sk.verifying_key();
+    let pt = vk.to_encoded_point(false);
+    let x = pt.x().map(|v| v.as_slice()).unwrap_or(&[]);
+    let y = pt.y().map(|v| v.as_slice()).unwrap_or(&[]);
+    let jwk = EcPublicJwk {
+        kty: "EC".into(),
+        crv: "P-256".into(),
+        x: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x),
+        y: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y),
+    };
+    (sk, jwk)
+}
+
+pub fn random_nonce_b64url(len: usize) -> String {
+    let n = if len == 0 { 24 } else { len };
+    let mut buf = vec![0u8; n];
+    OsRng.fill_bytes(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf)
+}
+
+/// Compute the IEEE P1363 64-byte (`r || s`) ECDSA-P256-SHA256 signature encoded as unpadded
+/// base64url for `X-Portal-Browser-Sig`.
+pub fn sign_portal_request(
+    sk: &SigningKey,
+    method: &str,
+    api_path: &str,
+    ts_ms: i64,
+    nonce: &str,
+    include_query: bool,
+) -> String {
+    let path_part = if !include_query {
+        api_path.split('?').next().unwrap_or(api_path)
+    } else {
+        api_path
+    };
+    let payload = format!(
+        "portal-browser-request/v1\n{}\n{}\n{}\n{}",
+        method.trim().to_ascii_uppercase(),
+        path_part,
+        ts_ms,
+        nonce
+    );
+    // `p256::ecdsa::SigningKey::sign` hashes payload with SHA-256 internally and returns
+    // a fixed-size 64-byte IEEE P1363 signature (`r || s`, big-endian 32+32 bytes)!
+    let sig: Signature = sk.sign(payload.as_bytes());
+    let bytes = sig.to_bytes(); // 64 bytes r||s
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+// ============================================================================
+// 2. Flexible JSON Deserializers (aligned with Go `flexjson.go`)
+// ============================================================================
+
+fn de_flex_i64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    let val = Value::deserialize(d)?;
+    Ok(match val {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .or_else(|_| s.trim().parse::<f64>().map(|f| f as i64))
+            .unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn de_flex_i32<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    Ok(de_flex_i64(d)? as i32)
+}
+
+fn de_flex_bool<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let val = Value::deserialize(d)?;
+    Ok(match val {
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    })
+}
+
+fn de_flex_string<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let val = Value::deserialize(d)?;
+    Ok(match val {
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        Value::Bool(true) => "true".into(),
+        _ => String::new(),
+    })
+}
+
+fn de_flex_i32_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<i32>, D::Error> {
+    let val = Value::deserialize(d)?;
+    Ok(parse_flex_int_vec(&val))
+}
+
+fn parse_flex_int_vec(val: &Value) -> Vec<i32> {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::Number(n) => n.as_i64().map(|x| x as i32),
+                Value::String(s) => s.trim().parse::<i32>().ok(),
+                _ => None,
+            })
+            .collect(),
+        Value::Number(n) => n.as_i64().map(|x| vec![x as i32]).unwrap_or_default(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[')
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                return parse_flex_int_vec(&parsed);
+            }
+            trimmed
+                .split([',', ';', ' ', '/'])
+                .filter_map(|p| p.trim().parse::<i32>().ok())
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn de_flex_file_list<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    let val = Value::deserialize(d)?;
+    Ok(parse_flex_file_list(&val))
+}
+
+fn parse_flex_file_list(val: &Value) -> Vec<String> {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|elem| match elem {
+                Value::String(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                }
+                Value::Object(obj) => {
+                    for k in ["name", "file_name", "filename", "path", "title"] {
+                        if let Some(Value::String(s)) = obj.get(k) {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                return Some(t.to_owned());
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            })
+            .collect(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            if trimmed.starts_with('[')
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                return parse_flex_file_list(&parsed);
+            }
+            trimmed
+                .lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PortalTagDecoded {
+    pub resolution: String,
+    pub source: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub hdr: String,
+    pub frame_rate: String,
+    pub chn_sub: String,
+}
+
+impl<'de> Deserialize<'de> for PortalTagDecoded {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let val = Value::deserialize(d)?;
+        Ok(parse_portal_tag_decoded(&val))
+    }
+}
+
+fn parse_portal_tag_decoded(val: &Value) -> PortalTagDecoded {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{')
+                && let Ok(inner) = serde_json::from_str::<Value>(t)
+            {
+                return parse_portal_tag_decoded(&inner);
+            }
+            PortalTagDecoded::default()
+        }
+        Value::Object(map) => {
+            let get_s = |k: &str| -> String {
+                match map.get(k) {
+                    Some(Value::String(s)) => s.trim().to_owned(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::Bool(true)) => "true".into(),
+                    _ => String::new(),
+                }
+            };
+            PortalTagDecoded {
+                resolution: get_s("resolution"),
+                source: get_s("source"),
+                video_codec: get_s("video_codec"),
+                audio_codec: get_s("audio_codec"),
+                hdr: get_s("hdr"),
+                frame_rate: get_s("frame_rate"),
+                chn_sub: get_s("chn_sub"),
+            }
+        }
+        _ => PortalTagDecoded::default(),
+    }
+}
+
+// ============================================================================
+// 3. Portal API Models
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalPolicy {
+    #[serde(default)]
+    pub turnstile_enabled: bool,
+    #[serde(default)]
+    pub turnstile_site_key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalUser {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub points: i32,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub vip: bool,
+    #[serde(default)]
+    pub vip_until: String,
+    #[serde(default)]
+    pub consecutive_signin: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalMeResponse {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub msg: String,
+    #[serde(default)]
+    pub user: PortalUser,
+    #[serde(default)]
+    pub unlock_count: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalEntitlementsGrowth {
+    #[serde(default)]
+    pub signin_days: i32,
+    #[serde(default)]
+    pub contribution_xp: i32,
+    #[serde(default)]
+    pub share_count: i32,
+    #[serde(default)]
+    pub bounty_count: i32,
+    #[serde(default)]
+    pub contribution_days: i32,
+    #[serde(default)]
+    pub age_days: i32,
+    #[serde(default)]
+    pub xp: i32,
+    #[serde(default)]
+    pub elder: bool,
+    #[serde(default)]
+    pub level: i32,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalEntitlementsQuota {
+    #[serde(default)]
+    pub api_daily: i32,
+    #[serde(default)]
+    pub api_minute: i32,
+    #[serde(default)]
+    pub unlock_daily: i32,
+    #[serde(default)]
+    pub big_package_daily: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalEntitlementsUsage {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub api_calls: i32,
+    #[serde(default)]
+    pub unlocks: i32,
+    #[serde(default)]
+    pub big_package_unlocks: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalEntitlements {
+    #[serde(default)]
+    pub growth: PortalEntitlementsGrowth,
+    #[serde(default)]
+    pub membership: String,
+    #[serde(default)]
+    pub benefits: PortalEntitlementsQuota,
+    #[serde(default)]
+    pub usage: PortalEntitlementsUsage,
+    #[serde(default)]
+    pub remaining: PortalEntitlementsQuota,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub resets_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalShare {
+    #[serde(default, deserialize_with = "de_flex_i64")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_flex_i64")]
+    pub resource_id: i64,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub source: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub share_kind: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub offline_type: String,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub unlock_cost: i32,
+    #[serde(default, deserialize_with = "de_flex_bool")]
+    pub is_unlocked: bool,
+    #[serde(default, deserialize_with = "de_flex_i64")]
+    pub total_size_bytes: i64,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub total_size_human: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub title_override: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub offline_title: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub file_name: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub resource_title: String,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub season: i32,
+    #[serde(default, deserialize_with = "de_flex_i32_vec")]
+    pub seasons: Vec<i32>,
+    #[serde(default, deserialize_with = "de_flex_i32_vec")]
+    pub episodes: Vec<i32>,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub episode_count: i32,
+    #[serde(default, deserialize_with = "de_flex_file_list")]
+    pub file_list: Vec<String>,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub file_extension: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub subtitle_label: String,
+    #[serde(default, deserialize_with = "de_flex_bool")]
+    pub has_chinese_subtitle: bool,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub created_at: String,
+    #[serde(default)]
+    pub tag_decoded: PortalTagDecoded,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub url_115: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub url: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub share_code: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub receive_code: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalResource {
+    #[serde(default, deserialize_with = "de_flex_i64")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub season: i32,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub original_title: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub media_type: String,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub tmdb_id: i32,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub imdb_id: String,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub year: i32,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub poster_url: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub backdrop_url: String,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub default_unlock_cost: i32,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub unlock_cost: i32,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub unlock_count: i32,
+    #[serde(default, deserialize_with = "de_flex_i32")]
+    pub view_count: i32,
+    #[serde(default, deserialize_with = "de_flex_bool")]
+    pub is_unlocked: bool,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalResourceDetailData {
+    #[serde(default)]
+    pub resource: PortalResource,
+    #[serde(default)]
+    pub shares: Vec<PortalShare>,
+    #[serde(default, deserialize_with = "de_flex_i32_vec")]
+    pub available_seasons: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalResourceDetailResponse {
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub code: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
+    pub msg: String,
+    #[serde(default)]
+    pub resource: PortalResource,
+    #[serde(default)]
+    pub shares: Vec<PortalShare>,
+    #[serde(default, deserialize_with = "de_flex_i32_vec")]
+    pub available_seasons: Vec<i32>,
+    #[serde(default)]
+    pub data: Option<PortalResourceDetailData>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalUnlockResult {
+    pub url: String,
+    pub receive_code: String,
+    pub share_kind: String,
+    pub offline_type: String,
+    pub cost_points: i32,
+    pub already: bool,
+    pub owner: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortalSigninResult {
+    pub already_signed: bool,
+    pub points_delta: i32,
+    pub points_balance: i32,
+    pub consecutive_signin: i32,
+    pub message: String,
+}
+
+// ============================================================================
+// 4. Turnstile External Solver Gateway Client
+// ============================================================================
+
+/// External Turnstile solver gateway client supporting both sync `POST /solve` (`X-API-Key`)
+/// and task-based `POST /createTask` + polling `POST /getTaskResult` (YesCaptcha / CapSolver).
+#[derive(Clone)]
+pub struct TurnstileSolverClient {
+    endpoint: String,
     api_key: String,
+    poll_interval: Duration,
     http: reqwest::Client,
 }
 
+impl TurnstileSolverClient {
+    pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into().trim().trim_end_matches('/').to_owned(),
+            api_key: api_key.into().trim().to_owned(),
+            poll_interval: Duration::from_secs(3),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.endpoint.is_empty()
+    }
+
+    /// Delegate to user's configured external Turnstile gateway (`/solve` then `/createTask` + `/getTaskResult`).
+    pub async fn solve(
+        &self,
+        page_url: &str,
+        site_key: &str,
+        action: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        if !self.is_configured() {
+            return Err(HexError::Auth("未配置 Turnstile 求解服务".into()));
+        }
+        let budget = timeout.clamp(Duration::from_secs(15), Duration::from_secs(120));
+        let deadline = Instant::now() + budget;
+
+        let sync_err = match self.solve_sync(page_url, site_key, action, budget).await {
+            Ok(tok) if !tok.is_empty() => return Ok(tok),
+            Ok(_) => Some("sync /solve returned empty token".to_owned()),
+            Err(e) => Some(e.to_string()),
+        };
+
+        match self.solve_task(page_url, site_key, action, deadline).await {
+            Ok(tok) if !tok.is_empty() => Ok(tok),
+            Ok(_) => Err(HexError::Auth("求解服务未返回 Turnstile token".into())),
+            Err(task_err) => Err(HexError::Auth(format!(
+                "/solve: {}; /createTask: {task_err}",
+                sync_err.unwrap_or_default()
+            ))),
+        }
+    }
+
+    async fn solve_sync(
+        &self,
+        page_url: &str,
+        site_key: &str,
+        action: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        let mut payload = json!({
+            "url": page_url,
+            "sitekey": site_key,
+            "timeout": timeout.as_secs(),
+        });
+        if !action.trim().is_empty() {
+            payload["action"] = json!(action.trim());
+        }
+        let obj = self.post_json("/solve", &payload, true).await?;
+        if let Some(tok) = extract_turnstile_token(&obj) {
+            return Ok(tok);
+        }
+        Err(HexError::upstream("/solve 未返回 token"))
+    }
+
+    async fn solve_task(
+        &self,
+        page_url: &str,
+        site_key: &str,
+        action: &str,
+        deadline: Instant,
+    ) -> Result<String> {
+        let mut task = json!({
+            "type": "TurnstileTaskProxyless",
+            "websiteURL": page_url,
+            "websiteKey": site_key,
+        });
+        if !action.trim().is_empty() {
+            task["action"] = json!(action.trim());
+        }
+        let created = self
+            .post_json(
+                "/createTask",
+                &json!({ "clientKey": self.api_key, "task": task }),
+                false,
+            )
+            .await?;
+        let task_id = created
+            .get("taskId")
+            .or_else(|| created.get("task_id"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .unwrap_or_default();
+        if task_id.is_empty() {
+            return Err(HexError::upstream("/createTask 未返回 taskId"));
+        }
+
+        while Instant::now() < deadline {
+            tokio::time::sleep(self.poll_interval).await;
+            let Ok(res) = self
+                .post_json(
+                    "/getTaskResult",
+                    &json!({ "clientKey": self.api_key, "taskId": task_id }),
+                    false,
+                )
+                .await
+            else {
+                continue;
+            };
+            let status = res
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if status == "ready" {
+                return extract_turnstile_token(&res)
+                    .ok_or_else(|| HexError::upstream("求解任务完成但未返回 token"));
+            }
+            let err_id = res.get("errorId").and_then(Value::as_i64).unwrap_or(0);
+            if err_id != 0 || status == "error" || status == "failed" {
+                let msg = res
+                    .get("errorDescription")
+                    .or_else(|| res.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                return Err(HexError::upstream(format!("Turnstile 求解任务失败: {msg}")));
+            }
+        }
+        Err(HexError::upstream("等待 Turnstile 求解超时"))
+    }
+
+    async fn post_json(&self, path: &str, payload: &Value, api_key_header: bool) -> Result<Value> {
+        let mut req = self
+            .http
+            .post(format!("{}{path}", self.endpoint))
+            .header("Accept", "application/json")
+            .json(payload);
+        if api_key_header && !self.api_key.is_empty() {
+            req = req.header("X-API-Key", &self.api_key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?;
+        let status = resp.status();
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("turnstile solver json: {e}")))?;
+        if !status.is_success() {
+            let msg = val
+                .get("message")
+                .or_else(|| val.get("errorDescription"))
+                .and_then(Value::as_str)
+                .unwrap_or("solver HTTP error");
+            return Err(HexError::upstream(format!("HTTP {status}: {msg}")));
+        }
+        Ok(val)
+    }
+}
+
+fn extract_turnstile_token(obj: &Value) -> Option<String> {
+    if let Some(sol) = obj.get("solution") {
+        if let Some(s) = sol.as_str()
+            && !s.trim().is_empty()
+        {
+            return Some(s.trim().to_owned());
+        }
+        if let Some(tok) = sol
+            .get("token")
+            .or_else(|| sol.get("gRecaptchaResponse"))
+            .and_then(Value::as_str)
+            && !tok.trim().is_empty()
+        {
+            return Some(tok.trim().to_owned());
+        }
+    }
+    if let Some(tok) = obj
+        .get("token")
+        .or_else(|| obj.get("gRecaptchaResponse"))
+        .and_then(Value::as_str)
+        && !tok.trim().is_empty()
+    {
+        return Some(tok.trim().to_owned());
+    }
+    obj.get("data").and_then(extract_turnstile_token)
+}
+
+// ============================================================================
+// 5. Persistent Local Unlock Cache & Budget Store (Asia/Shanghai day boundaries)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnlockedShareRecord {
+    pub share_id: i64,
+    #[serde(default)]
+    pub resource_id: i64,
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub share_kind: String,
+    #[serde(default)]
+    pub offline_type: String,
+    pub url: String,
+    #[serde(default)]
+    pub receive_code: String,
+    #[serde(default)]
+    pub cost_points: i32,
+    #[serde(default)]
+    pub already_unlocked: bool,
+    #[serde(default)]
+    pub unlocked_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AccountCheckinState {
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    result: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedState {
+    #[serde(default)]
+    unlocked: BTreeMap<String, UnlockedShareRecord>,
+    #[serde(default)]
+    daily_spent: BTreeMap<String, i32>,
+    #[serde(default)]
+    account_daily_unlocks: BTreeMap<String, BTreeMap<String, i32>>,
+    #[serde(default)]
+    account_checkins: BTreeMap<String, AccountCheckinState>,
+    #[serde(default)]
+    last_checkin_date: String,
+    #[serde(default)]
+    last_checkin_result: String,
+    #[serde(default)]
+    auth_tokens: BTreeMap<String, String>,
+}
+
+fn shanghai_date_key() -> String {
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string()
+}
+
+pub struct Dian115StateStore {
+    path: Option<PathBuf>,
+    state: Mutex<PersistedState>,
+}
+
+impl Dian115StateStore {
+    pub fn open(state_dir: Option<&Path>, instance_id: &str) -> Self {
+        let path = state_dir.filter(|p| !p.as_os_str().is_empty()).map(|dir| {
+            let safe: String = instance_id
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let name = if safe.is_empty() { "default".into() } else { safe };
+            dir.join("dian115").join(format!("{name}.json"))
+        });
+        let loaded = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            state: Mutex::new(loaded),
+        }
+    }
+
+    fn save_locked(&self, st: &PersistedState) {
+        let Some(ref path) = self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(raw) = serde_json::to_vec(st) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, raw).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    pub fn get_unlocked(&self, share_id: i64) -> Option<UnlockedShareRecord> {
+        if share_id <= 0 {
+            return None;
+        }
+        let st = self.state.lock().ok()?;
+        let rec = st.unlocked.get(&share_id.to_string())?.clone();
+        (!rec.url.trim().is_empty()).then_some(rec)
+    }
+
+    pub fn save_unlocked(&self, mut rec: UnlockedShareRecord) {
+        if rec.share_id <= 0 || rec.url.trim().is_empty() {
+            return;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if rec.unlocked_at == 0 {
+            rec.unlocked_at = Utc::now().timestamp();
+        }
+        let today = shanghai_date_key();
+        if rec.cost_points > 0 {
+            *st.daily_spent.entry(today.clone()).or_insert(0) += rec.cost_points;
+        }
+        let acct_key = rec.account.trim().to_ascii_lowercase();
+        if !acct_key.is_empty() && !rec.already_unlocked {
+            *st.account_daily_unlocks
+                .entry(acct_key)
+                .or_default()
+                .entry(today)
+                .or_insert(0) += 1;
+        }
+        st.unlocked.insert(rec.share_id.to_string(), rec);
+        self.save_locked(&st);
+    }
+
+    pub fn today_spent(&self) -> i32 {
+        let today = shanghai_date_key();
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.daily_spent.get(&today).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn account_today_unlocks(&self, account_key: &str) -> i32 {
+        let key = account_key.trim().to_ascii_lowercase();
+        let today = shanghai_date_key();
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.account_daily_unlocks.get(&key)?.get(&today).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn unlocked_count(&self) -> usize {
+        self.state.lock().map(|st| st.unlocked.len()).unwrap_or(0)
+    }
+
+    pub fn clear_unlocked(&self) -> usize {
+        let Ok(mut st) = self.state.lock() else {
+            return 0;
+        };
+        let n = st.unlocked.len();
+        st.unlocked.clear();
+        self.save_locked(&st);
+        n
+    }
+
+    pub fn get_saved_auth_token(&self, email: &str) -> String {
+        let norm = email.trim().to_ascii_lowercase();
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.auth_tokens.get(&norm).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn save_auth_token(&self, email: &str, token: &str) {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return;
+        }
+        let norm = email.trim().to_ascii_lowercase();
+        if let Ok(mut st) = self.state.lock() {
+            st.auth_tokens.insert(norm, tok.to_owned());
+            self.save_locked(&st);
+        }
+    }
+
+    pub fn clear_auth_token(&self, email: &str) {
+        let norm = email.trim().to_ascii_lowercase();
+        if let Ok(mut st) = self.state.lock() {
+            st.auth_tokens.remove(&norm);
+            self.save_locked(&st);
+        }
+    }
+
+    pub fn get_checkin_state(&self, account_key: &str) -> (String, String) {
+        let key = account_key.trim().to_ascii_lowercase();
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.account_checkins.get(&key).cloned())
+            .map(|c| (c.date, c.result))
+            .unwrap_or_default()
+    }
+
+    pub fn save_checkin_result(&self, account_key: &str, date: &str, result: &str) {
+        let key = account_key.trim().to_ascii_lowercase();
+        if let Ok(mut st) = self.state.lock() {
+            st.account_checkins.insert(
+                key,
+                AccountCheckinState {
+                    date: date.to_owned(),
+                    result: result.to_owned(),
+                },
+            );
+            st.last_checkin_date = date.to_owned();
+            st.last_checkin_result = result.to_owned();
+            self.save_locked(&st);
+        }
+    }
+}
+
+// ============================================================================
+// 6. Dian115 Portal Client (per account)
+// ============================================================================
+
+struct BrowserSessionState {
+    portal_token: String,
+    browser_proof: String,
+    browser_cookie: String,
+    signing_key: Option<SigningKey>,
+    server_offset_ms: i64,
+    session_expires_at: Option<Instant>,
+    sign_with_query: bool,
+    last_known_points: Option<i32>,
+}
+
+struct RateState {
+    unlock_timestamps: Vec<Instant>,
+    risk_cooldown_until: Option<Instant>,
+    risk_cooldown_msg: String,
+}
+
+struct EntitlementsState {
+    cached: Option<PortalEntitlements>,
+    cached_at: Option<Instant>,
+    daily_exhausted_date: String,
+    big_pkg_exhausted_date: String,
+}
+
+/// Rejection metadata from `/api/portal/unlock` that did NOT charge points (safe to fail over).
+#[derive(Debug, Clone)]
+pub struct UnlockRejection {
+    pub code: String,
+    pub message: String,
+    pub failover_safe: bool,
+}
+
+pub struct Dian115Client {
+    base_url: String,
+    email: String,
+    password: String,
+    http: reqwest::Client,
+    store: Arc<Dian115StateStore>,
+    solver: Option<TurnstileSolverClient>,
+    turnstile_timeout: Duration,
+    max_unlocks_per_min: usize,
+    auth: Mutex<BrowserSessionState>,
+    handshake_lock: AsyncMutex<()>,
+    login_lock: AsyncMutex<()>,
+    rate: Mutex<RateState>,
+    entitlements: Mutex<EntitlementsState>,
+    detail_cache: Mutex<HashMap<String, (PortalResourceDetailResponse, Instant)>>,
+    policy_cache: Mutex<Option<(PortalPolicy, Instant)>>,
+}
+
+impl Dian115Client {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        base_url: String,
+        raw_token: String,
+        email: String,
+        password: String,
+        http: reqwest::Client,
+        store: Arc<Dian115StateStore>,
+        solver: Option<TurnstileSolverClient>,
+        turnstile_timeout: Duration,
+        max_unlocks_per_min: usize,
+    ) -> Self {
+        let mut tok = extract_portal_token(&raw_token);
+        if tok.is_empty() && !email.trim().is_empty() {
+            tok = store.get_saved_auth_token(&email);
+        }
+        Self {
+            base_url: base_url.trim().trim_end_matches('/').to_owned(),
+            email: email.trim().to_owned(),
+            password: password.trim().to_owned(),
+            http,
+            store,
+            solver,
+            turnstile_timeout,
+            max_unlocks_per_min: max_unlocks_per_min.clamp(1, HARD_MAX_UNLOCKS_PER_MIN),
+            auth: Mutex::new(BrowserSessionState {
+                portal_token: tok,
+                browser_proof: String::new(),
+                browser_cookie: String::new(),
+                signing_key: None,
+                server_offset_ms: 0,
+                session_expires_at: None,
+                sign_with_query: false,
+                last_known_points: None,
+            }),
+            handshake_lock: AsyncMutex::new(()),
+            login_lock: AsyncMutex::new(()),
+            rate: Mutex::new(RateState {
+                unlock_timestamps: Vec::new(),
+                risk_cooldown_until: None,
+                risk_cooldown_msg: String::new(),
+            }),
+            entitlements: Mutex::new(EntitlementsState {
+                cached: None,
+                cached_at: None,
+                daily_exhausted_date: String::new(),
+                big_pkg_exhausted_date: String::new(),
+            }),
+            detail_cache: Mutex::new(HashMap::new()),
+            policy_cache: Mutex::new(None),
+        }
+    }
+
+    pub fn has_auth_material(&self) -> bool {
+        let has_tok = self
+            .auth
+            .lock()
+            .map(|a| !a.portal_token.is_empty())
+            .unwrap_or(false);
+        has_tok || (!self.email.is_empty() && !self.password.is_empty())
+    }
+
+    pub fn in_risk_cooldown(&self) -> bool {
+        self.rate
+            .lock()
+            .ok()
+            .and_then(|r| r.risk_cooldown_until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn unlock_ready(&self) -> bool {
+        let Ok(r) = self.rate.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if r.risk_cooldown_until.is_some_and(|u| now < u) {
+            return false;
+        }
+        let cutoff = now.checked_sub(Duration::from_secs(60));
+        let count = r
+            .unlock_timestamps
+            .iter()
+            .filter(|&&ts| cutoff.is_none_or(|c| ts > c))
+            .count();
+        count < self.max_unlocks_per_min
+    }
+
+    fn reserve_unlock_slot(&self) -> Result<()> {
+        let mut r = self.rate.lock().unwrap();
+        let now = Instant::now();
+        if let Some(until) = r.risk_cooldown_until
+            && now < until
+        {
+            return Err(HexError::RateLimited(format!(
+                "颠影风控冷却中：{}",
+                r.risk_cooldown_msg
+            )));
+        }
+        if let Some(cutoff) = now.checked_sub(Duration::from_secs(60)) {
+            r.unlock_timestamps.retain(|&ts| ts > cutoff);
+        }
+        if r.unlock_timestamps.len() >= self.max_unlocks_per_min {
+            return Err(HexError::RateLimited(format!(
+                "颠影每分钟解锁频控触发（上限 {} 次/分）",
+                self.max_unlocks_per_min
+            )));
+        }
+        r.unlock_timestamps.push(now);
+        Ok(())
+    }
+
+    fn trigger_cooldown(&self, dur: Duration, reason: &str) {
+        if let Ok(mut r) = self.rate.lock() {
+            r.risk_cooldown_until = Some(Instant::now() + dur);
+            r.risk_cooldown_msg = reason.to_owned();
+        }
+    }
+
+    pub fn last_known_points(&self) -> Option<i32> {
+        self.auth.lock().ok().and_then(|a| a.last_known_points)
+    }
+
+    fn set_last_known_points(&self, pts: i32) {
+        if let Ok(mut a) = self.auth.lock() {
+            a.last_known_points = Some(pts);
+        }
+    }
+
+    fn adjust_last_known_points(&self, delta: i32) {
+        if let Ok(mut a) = self.auth.lock()
+            && let Some(cur) = a.last_known_points
+        {
+            a.last_known_points = Some((cur + delta).max(0));
+        }
+    }
+
+    fn invalidate_browser_session(&self) {
+        if let Ok(mut a) = self.auth.lock() {
+            a.browser_proof.clear();
+            a.browser_cookie.clear();
+            a.session_expires_at = None;
+        }
+    }
+
+    fn apply_common_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: &str,
+        referer_path: &str,
+    ) -> reqwest::RequestBuilder {
+        let rpath = if referer_path.is_empty() {
+            "/"
+        } else {
+            referer_path
+        };
+        let mut req = req
+            .header("User-Agent", DEFAULT_USER_AGENT)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Referer", format!("{}{rpath}", self.base_url));
+        if matches!(method, "POST" | "PUT" | "PATCH") {
+            req = req.header("Origin", &self.base_url);
+        }
+        req
+    }
+
+    /// Two-step browser handshake:
+    /// 1. `GET /api/portal/auth/browser-challenge` -> proof
+    /// 2. `POST /api/portal/auth/browser-session` with ephemeral ECDSA P-256 JWK -> `__Host-portal_browser` cookie & `server_time_ms` offset
+    pub async fn ensure_browser_session(&self) -> Result<()> {
+        let valid = self
+            .auth
+            .lock()
+            .map(|a| {
+                !a.browser_proof.is_empty()
+                    && !a.browser_cookie.is_empty()
+                    && a.signing_key.is_some()
+                    && a.session_expires_at.is_some_and(|e| Instant::now() < e)
+            })
+            .unwrap_or(false);
+        if valid {
+            return Ok(());
+        }
+
+        let _guard = self.handshake_lock.lock().await;
+        let valid2 = self
+            .auth
+            .lock()
+            .map(|a| {
+                !a.browser_proof.is_empty()
+                    && !a.browser_cookie.is_empty()
+                    && a.signing_key.is_some()
+                    && a.session_expires_at.is_some_and(|e| Instant::now() < e)
+            })
+            .unwrap_or(false);
+        if valid2 {
+            return Ok(());
+        }
+
+        // Step 1: browser-challenge
+        let chal_resp = self
+            .apply_common_headers(
+                self.http
+                    .get(format!("{}/api/portal/auth/browser-challenge", self.base_url)),
+                "GET",
+                "/me",
+            )
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("browser-challenge failed: {e}")))?;
+        if !chal_resp.status().is_success() {
+            return Err(HexError::upstream(format!(
+                "browser-challenge HTTP {}",
+                chal_resp.status()
+            )));
+        }
+        let chal: Value = chal_resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(e.to_string()))?;
+        let proof = chal
+            .get("proof")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let chal_ttl = chal.get("ttl").and_then(Value::as_u64).unwrap_or(300);
+        if proof.is_empty() {
+            return Err(HexError::upstream("browser-challenge 未返回 proof"));
+        }
+
+        // Step 2: browser-session
+        let (sk, jwk) = generate_browser_keypair();
+        let sess_resp = self
+            .apply_common_headers(
+                self.http
+                    .post(format!("{}/api/portal/auth/browser-session", self.base_url))
+                    .header("X-Portal-Browser-Proof", &proof)
+                    .json(&json!({ "public_jwk": jwk })),
+                "POST",
+                "/me",
+            )
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("browser-session failed: {e}")))?;
+        if !sess_resp.status().is_success() {
+            return Err(HexError::upstream(format!(
+                "browser-session HTTP {}",
+                sess_resp.status()
+            )));
+        }
+        let browser_cookie =
+            extract_cookie_from_headers(sess_resp.headers(), "__Host-portal_browser");
+        let sess: Value = sess_resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(e.to_string()))?;
+        if browser_cookie.is_empty() {
+            return Err(HexError::upstream(
+                "browser-session 未返回 __Host-portal_browser Cookie",
+            ));
+        }
+
+        let server_ms = sess
+            .get("server_time_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let offset_ms = if server_ms > 0 {
+            server_ms - Utc::now().timestamp_millis()
+        } else {
+            0
+        };
+        let sess_ttl = sess.get("ttl").and_then(Value::as_u64).unwrap_or(chal_ttl);
+        let ttl_secs = chal_ttl.min(sess_ttl).saturating_sub(60).max(60);
+
+        if let Ok(mut a) = self.auth.lock() {
+            a.browser_proof = proof;
+            a.browser_cookie = browser_cookie;
+            a.signing_key = Some(sk);
+            a.server_offset_ms = offset_ms;
+            a.session_expires_at = Some(Instant::now() + Duration::from_secs(ttl_secs));
+        }
+        Ok(())
+    }
+
+    pub async fn get_policy(&self) -> Result<PortalPolicy> {
+        if let Ok(cache) = self.policy_cache.lock()
+            && let Some((ref pol, until)) = *cache
+            && Instant::now() < until
+        {
+            return Ok(pol.clone());
+        }
+        let (status, body, _) = self
+            .signed_request_raw("GET", "/api/portal/auth/policy", "/login", None, false)
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(HexError::upstream(format!("get_policy HTTP {status}")));
+        }
+        let pol: PortalPolicy =
+            serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))?;
+        if let Ok(mut cache) = self.policy_cache.lock() {
+            *cache = Some((pol.clone(), Instant::now() + Duration::from_secs(300)));
+        }
+        Ok(pol)
+    }
+
+    async fn acquire_turnstile_token(&self, action: &str) -> Result<String> {
+        let pol = self.get_policy().await?;
+        if !pol.turnstile_enabled {
+            return Ok(String::new());
+        }
+        let site_key = pol.turnstile_site_key.trim();
+        if site_key.is_empty() {
+            return Err(HexError::Auth("颠影 Turnstile 策略缺少 site_key".into()));
+        }
+        let Some(ref solver) = self.solver else {
+            return Err(HexError::Auth(
+                "颠影开启了 Turnstile，请配置 turnstile_solver_url 或提供 portal_token Cookie"
+                    .into(),
+            ));
+        };
+        let page_url = format!("{}/login", self.base_url);
+        solver
+            .solve(&page_url, site_key, action, self.turnstile_timeout)
+            .await
+    }
+
+    /// Login with email + password to `/api/portal/auth/login` and persist the 30-day `portal_token`.
+    pub async fn login_with_credentials(&self) -> Result<()> {
+        if self.email.is_empty() || self.password.is_empty() {
+            return Err(HexError::Auth("未配置登录邮箱与密码或 portal_token".into()));
+        }
+        let turnstile_token = self.acquire_turnstile_token("portal_login").await?;
+        let mut payload = json!({
+            "email": self.email,
+            "password": self.password,
+        });
+        if !turnstile_token.is_empty() {
+            payload["turnstile_token"] = json!(turnstile_token);
+        }
+        let (status, body, headers) = self
+            .signed_request_raw(
+                "POST",
+                "/api/portal/auth/login",
+                "/login",
+                Some(&payload),
+                false,
+            )
+            .await?;
+        let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let code = val.get("code").and_then(Value::as_str).unwrap_or("");
+        if !(200..300).contains(&status) || (!code.is_empty() && code != "ok") {
+            let msg = val.get("msg").and_then(Value::as_str).unwrap_or(code);
+            return Err(HexError::Auth(format!(
+                "颠影邮箱登录失败 (HTTP {status}): {msg}"
+            )));
+        }
+
+        let mut tok = extract_cookie_from_headers(&headers, "__Host-portal_token");
+        if tok.is_empty() {
+            tok = extract_cookie_from_headers(&headers, "portal_token");
+        }
+        if tok.is_empty() {
+            tok = val
+                .get("token")
+                .or_else(|| val.get("portal_token"))
+                .or_else(|| val.pointer("/data/token"))
+                .or_else(|| val.pointer("/data/portal_token"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+        }
+        if tok.is_empty() {
+            return Err(HexError::Auth("颠影登录成功但未提取到 portal_token".into()));
+        }
+        if let Ok(mut a) = self.auth.lock() {
+            a.portal_token = tok.clone();
+        }
+        self.store.save_auth_token(&self.email, &tok);
+        Ok(())
+    }
+
+    pub async fn relogin(&self) -> Result<()> {
+        if self.email.is_empty() || self.password.is_empty() {
+            return Err(HexError::InvalidInput("未配置邮箱密码，无法重登".into()));
+        }
+        if let Ok(mut a) = self.auth.lock() {
+            a.portal_token.clear();
+        }
+        if let Ok(mut dc) = self.detail_cache.lock() {
+            dc.clear();
+        }
+        self.store.clear_auth_token(&self.email);
+        self.login_with_credentials().await
+    }
+
+    async fn ensure_auth_token(&self) -> Result<()> {
+        let has_tok = self
+            .auth
+            .lock()
+            .map(|a| !a.portal_token.is_empty())
+            .unwrap_or(false);
+        if has_tok {
+            return Ok(());
+        }
+        let _guard = self.login_lock.lock().await;
+        let has_tok2 = self
+            .auth
+            .lock()
+            .map(|a| !a.portal_token.is_empty())
+            .unwrap_or(false);
+        if has_tok2 {
+            return Ok(());
+        }
+        self.login_with_credentials().await
+    }
+
+    /// Execute a signed portal API request with automatic browser-proof recovery,
+    /// query-sig fallback, and 401 re-login retry.
+    pub async fn signed_request_raw(
+        &self,
+        method: &str,
+        path_with_query: &str,
+        referer_path: &str,
+        payload: Option<&Value>,
+        require_auth: bool,
+    ) -> Result<(u16, Vec<u8>, reqwest::header::HeaderMap)> {
+        if self.in_risk_cooldown() {
+            return Err(HexError::RateLimited("颠影处于风控冷却期".into()));
+        }
+        if require_auth {
+            Box::pin(self.ensure_auth_token()).await?;
+        }
+
+        let mut retried_proof = false;
+        let mut retried_query_sig = false;
+        let mut retried_auth = false;
+        let has_query = path_with_query.contains('?');
+
+        loop {
+            self.ensure_browser_session().await?;
+            let (tok, proof, browser_cookie, sk, offset_ms, include_query) = {
+                let a = self.auth.lock().unwrap();
+                (
+                    a.portal_token.clone(),
+                    a.browser_proof.clone(),
+                    a.browser_cookie.clone(),
+                    a.signing_key.clone(),
+                    a.server_offset_ms,
+                    a.sign_with_query,
+                )
+            };
+            let sk = sk.ok_or_else(|| HexError::Crypto("browser signing key missing".into()))?;
+            let ts_ms = Utc::now().timestamp_millis() + offset_ms;
+            let nonce = random_nonce_b64url(24);
+            let sig = sign_portal_request(&sk, method, path_with_query, ts_ms, &nonce, include_query);
+
+            let req_method = reqwest::Method::from_bytes(method.as_bytes())
+                .unwrap_or(reqwest::Method::GET);
+            let mut req = self.http.request(req_method, format!("{}{path_with_query}", self.base_url));
+            req = self.apply_common_headers(req, method, referer_path);
+            if let Some(p) = payload {
+                req = req.json(p);
+            }
+            let cookie_hdr = build_cookie_header(&tok, &browser_cookie);
+            if !cookie_hdr.is_empty() {
+                req = req.header("Cookie", cookie_hdr);
+            }
+            req = req
+                .header("X-Portal-Browser-Proof", &proof)
+                .header("X-Portal-Browser-Ts", ts_ms.to_string())
+                .header("X-Portal-Browser-Nonce", &nonce)
+                .header("X-Portal-Browser-Sig", &sig);
+
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| HexError::Network(format!("请求颠影失败: {e}")))?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers().clone();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| HexError::Network(format!("读取响应失败: {e}")))?
+                .to_vec();
+
+            if status == 429 && !is_business_unlock_limit_429(&body) {
+                self.trigger_cooldown(
+                    Duration::from_secs(DEFAULT_RISK_COOLDOWN_SECS),
+                    "HTTP 429 请求过于频繁",
+                );
+                return Err(HexError::RateLimited("颠影返回 HTTP 429，已进入风控冷却".into()));
+            }
+            if status == 403 {
+                let low = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                if low.contains("cloudflare")
+                    || low.contains("just a moment")
+                    || serde_json::from_slice::<Value>(&body).is_err()
+                {
+                    self.trigger_cooldown(
+                        Duration::from_secs(DEFAULT_RISK_COOLDOWN_SECS),
+                        "HTTP 403 Cloudflare/地区拦截",
+                    );
+                    return Err(HexError::RiskBlocked(
+                        "颠影返回 HTTP 403（可能触发 Cloudflare 地区拦截）".into(),
+                    ));
+                }
+            }
+
+            let env_code = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("code").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()))
+                .unwrap_or_default();
+
+            if has_query
+                && matches!(
+                    env_code.as_str(),
+                    "browser_sig_invalid" | "browser_proof_invalid"
+                )
+                && !retried_query_sig
+            {
+                retried_query_sig = true;
+                if let Ok(mut a) = self.auth.lock() {
+                    a.sign_with_query = !include_query;
+                }
+                continue;
+            }
+            if is_browser_proof_error(&env_code) && !retried_proof {
+                retried_proof = true;
+                self.invalidate_browser_session();
+                continue;
+            }
+            if require_auth && (status == 401 || is_auth_token_error(&env_code)) {
+                if !retried_auth && !self.email.is_empty() && !self.password.is_empty() {
+                    retried_auth = true;
+                    if let Ok(mut a) = self.auth.lock() {
+                        a.portal_token.clear();
+                    }
+                    self.store.clear_auth_token(&self.email);
+                    Box::pin(self.login_with_credentials()).await?;
+                    continue;
+                }
+                return Err(HexError::Auth(format!(
+                    "颠影登录态已失效 (HTTP {status} / {env_code})"
+                )));
+            }
+            return Ok((status, body, headers));
+        }
+    }
+
+    pub async fn get_me(&self) -> Result<PortalMeResponse> {
+        let (status, body, _) = self
+            .signed_request_raw("GET", "/api/portal/me", "/me", None, true)
+            .await?;
+        let out: PortalMeResponse =
+            serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))?;
+        if !(200..300).contains(&status) || (!out.code.is_empty() && out.code != "ok") {
+            return Err(HexError::upstream(format!(
+                "获取颠影账号信息失败 (HTTP {status}): {}",
+                out.msg
+            )));
+        }
+        self.set_last_known_points(out.user.points);
+        Ok(out)
+    }
+
+    pub async fn get_entitlements(&self, force: bool) -> Result<PortalEntitlements> {
+        let today = shanghai_date_key();
+        if !force
+            && let Ok(es) = self.entitlements.lock()
+            && let (Some(ent), Some(at)) = (&es.cached, es.cached_at)
+            && at.elapsed() < Duration::from_secs(DEFAULT_ENTITLEMENTS_TTL_SECS)
+            && (ent.usage.date.is_empty() || ent.usage.date == today)
+        {
+            return Ok(ent.clone());
+        }
+        let (status, body, _) = self
+            .signed_request_raw("GET", "/api/portal/me/entitlements", "/me", None, true)
+            .await?;
+        if status == 404 || status == 405 {
+            return Err(HexError::Unsupported("entitlements endpoint unsupported".into()));
+        }
+        let val: Value =
+            serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))?;
+        let code = val.get("code").and_then(Value::as_str).unwrap_or("");
+        if !(200..300).contains(&status) || (!code.is_empty() && code != "ok") {
+            return Err(HexError::upstream(format!("entitlements HTTP {status}")));
+        }
+        let mut ent: PortalEntitlements = serde_json::from_value(
+            val.get("entitlements").cloned().unwrap_or(Value::Null),
+        )
+        .map_err(|e| HexError::Parse(e.to_string()))?;
+        if ent.usage.date.is_empty() {
+            ent.usage.date = today.clone();
+        }
+        if let Ok(mut es) = self.entitlements.lock() {
+            if ent.benefits.unlock_daily >= 0 && ent.remaining.unlock_daily <= 0 {
+                es.daily_exhausted_date = today.clone();
+            }
+            if ent.benefits.big_package_daily >= 0 && ent.remaining.big_package_daily <= 0 {
+                es.big_pkg_exhausted_date = today;
+            }
+            es.cached = Some(ent.clone());
+            es.cached_at = Some(Instant::now());
+        }
+        Ok(ent)
+    }
+
+    pub fn check_daily_unlock_quota(
+        &self,
+        is_big_package: bool,
+        reserve: i32,
+        enforce_reserve: bool,
+    ) -> std::result::Result<(i32, i32, bool), String> {
+        let today = shanghai_date_key();
+        let Ok(es) = self.entitlements.lock() else {
+            return Ok((0, 0, false));
+        };
+        if es.daily_exhausted_date == today {
+            return Err("今日解锁次数已达上限".into());
+        }
+        if is_big_package && es.big_pkg_exhausted_date == today {
+            return Err("今日大包解锁次数已达上限".into());
+        }
+        let Some(ref ent) = es.cached else {
+            return Ok((0, 0, false));
+        };
+        if !ent.usage.date.is_empty() && ent.usage.date != today {
+            return Ok((0, 0, false));
+        }
+        let u_lim = ent.benefits.unlock_daily;
+        let u_rem = ent.remaining.unlock_daily;
+        if u_lim >= 0 && u_rem <= 0 {
+            return Err(format!("今日解锁已达上限（{}/{u_lim}）", ent.usage.unlocks));
+        }
+        if enforce_reserve && reserve > 0 && u_lim >= 0 && u_rem <= reserve {
+            return Err(format!(
+                "今日剩余解锁 {u_rem} 次，触发每日预留保护（保留 {reserve} 次）"
+            ));
+        }
+        if is_big_package {
+            let bp_lim = ent.benefits.big_package_daily;
+            let bp_rem = ent.remaining.big_package_daily;
+            if bp_lim >= 0 && bp_rem <= 0 {
+                return Err(format!(
+                    "今日大包额度已耗尽（{}/{bp_lim}）",
+                    ent.usage.big_package_unlocks
+                ));
+            }
+            let eff = if bp_lim < 0 || (u_lim >= 0 && u_rem < bp_rem) {
+                u_rem
+            } else {
+                bp_rem
+            };
+            return Ok((eff, ent.usage.big_package_unlocks, true));
+        }
+        let eff = if u_lim < 0 { -1 } else { u_rem };
+        Ok((eff, ent.usage.unlocks, true))
+    }
+
+    fn record_unlock_usage(&self, is_big_package: bool, already: bool) {
+        if already {
+            return;
+        }
+        let today = shanghai_date_key();
+        if let Ok(mut es) = self.entitlements.lock() {
+            let mut mark_daily = false;
+            let mut mark_big = false;
+            if let Some(ref mut ent) = es.cached
+                && (ent.usage.date.is_empty() || ent.usage.date == today)
+            {
+                ent.usage.unlocks += 1;
+                if ent.benefits.unlock_daily >= 0 && ent.remaining.unlock_daily > 0 {
+                    ent.remaining.unlock_daily -= 1;
+                    if ent.remaining.unlock_daily == 0 {
+                        mark_daily = true;
+                    }
+                }
+                if is_big_package {
+                    ent.usage.big_package_unlocks += 1;
+                    if ent.benefits.big_package_daily >= 0 && ent.remaining.big_package_daily > 0 {
+                        ent.remaining.big_package_daily -= 1;
+                        if ent.remaining.big_package_daily == 0 {
+                            mark_big = true;
+                        }
+                    }
+                }
+            }
+            if mark_daily {
+                es.daily_exhausted_date = today.clone();
+            }
+            if mark_big {
+                es.big_pkg_exhausted_date = today;
+            }
+        }
+    }
+
+    pub async fn get_resource_detail(
+        &self,
+        media_type: &str,
+        tmdb_id: i64,
+        season: i32,
+    ) -> Result<PortalResourceDetailResponse> {
+        let mt = normalize_media_type(media_type);
+        let s = if mt != "tv" {
+            0
+        } else if season <= 0 {
+            1
+        } else {
+            season
+        };
+        let key = encode_resource_key("tmdb", mt, tmdb_id, s);
+        self.get_resource_detail_by_key(&key).await
+    }
+
+    pub async fn get_resource_detail_by_id(
+        &self,
+        resource_id: i64,
+    ) -> Result<PortalResourceDetailResponse> {
+        if resource_id <= 0 {
+            return Err(HexError::InvalidInput("无效的颠影资源 ID".into()));
+        }
+        self.get_resource_detail_by_key(&resource_by_id_key(resource_id))
+            .await
+    }
+
+    pub async fn get_resource_detail_by_key(
+        &self,
+        key: &str,
+    ) -> Result<PortalResourceDetailResponse> {
+        if let Ok(cache) = self.detail_cache.lock()
+            && let Some((resp, expires)) = cache.get(key)
+            && Instant::now() < *expires
+        {
+            return Ok(resp.clone());
+        }
+        let path = format!("/api/portal/resource-detail?key={}", urlencoding::encode(key));
+        let referer = format!("/r/{key}");
+        let (status, body, _) = self
+            .signed_request_raw("GET", &path, &referer, None, true)
+            .await?;
+        if status == 404 {
+            return Ok(PortalResourceDetailResponse {
+                code: "ok".into(),
+                ..Default::default()
+            });
+        }
+        let mut out: PortalResourceDetailResponse =
+            serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))?;
+        if let Some(ref data) = out.data {
+            if out.shares.is_empty() && !data.shares.is_empty() {
+                out.shares = data.shares.clone();
+            }
+            if out.resource.id == 0 && data.resource.id != 0 {
+                out.resource = data.resource.clone();
+            }
+            if out.available_seasons.is_empty() && !data.available_seasons.is_empty() {
+                out.available_seasons = data.available_seasons.clone();
+            }
+        }
+        if out.code.eq_ignore_ascii_case("not_found") {
+            return Ok(PortalResourceDetailResponse {
+                code: "ok".into(),
+                ..Default::default()
+            });
+        }
+        if !(200..300).contains(&status) || (!out.code.is_empty() && !out.code.eq_ignore_ascii_case("ok"))
+        {
+            return Err(HexError::upstream(format!(
+                "查询颠影资源失败 (HTTP {status}): {}",
+                out.msg
+            )));
+        }
+        if let Ok(mut cache) = self.detail_cache.lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(
+                key.to_owned(),
+                (
+                    out.clone(),
+                    Instant::now() + Duration::from_secs(DEFAULT_DETAIL_CACHE_TTL_SECS),
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    pub async fn unlock_share(
+        &self,
+        share_id: i64,
+        resource_id: i64,
+    ) -> std::result::Result<PortalUnlockResult, UnlockRejection> {
+        if share_id <= 0 {
+            return Err(UnlockRejection {
+                code: "bad_request".into(),
+                message: "无效的 share_id".into(),
+                failover_safe: false,
+            });
+        }
+        if let Err(e) = self.reserve_unlock_slot() {
+            return Err(UnlockRejection {
+                code: "local_rate_limit".into(),
+                message: e.to_string(),
+                failover_safe: true,
+            });
+        }
+        let turnstile_tok = self
+            .acquire_turnstile_token("portal_unlock")
+            .await
+            .map_err(|e| UnlockRejection {
+                code: "turnstile_failed".into(),
+                message: e.to_string(),
+                failover_safe: false,
+            })?;
+        let mut req_body = json!({ "share_id": share_id });
+        if resource_id > 0 {
+            req_body["resource_id"] = json!(resource_id);
+        }
+        if !turnstile_tok.is_empty() {
+            req_body["turnstile_token"] = json!(turnstile_tok);
+        }
+
+        let (status, body, _) = self
+            .signed_request_raw(
+                "POST",
+                "/api/portal/unlock",
+                &share_page_path(share_id),
+                Some(&req_body),
+                true,
+            )
+            .await
+            .map_err(|e| UnlockRejection {
+                code: "request_error".into(),
+                message: e.to_string(),
+                failover_safe: false,
+            })?;
+
+        let raw: Value = serde_json::from_slice(&body).map_err(|e| UnlockRejection {
+            code: "parse_error".into(),
+            message: e.to_string(),
+            failover_safe: false,
+        })?;
+        let code = raw
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let msg = raw
+            .get("msg")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+
+        if !(200..300).contains(&status) || (!code.is_empty() && code != "ok") {
+            let today = shanghai_date_key();
+            let is_bp_limit = (code.contains("big_package")
+                && (code.contains("limit") || code.contains("quota")))
+                || (msg.contains("大包") && (msg.contains("上限") || msg.contains("耗尽")));
+            let is_daily = is_bp_limit
+                || code == "unlock_daily_limit"
+                || code.contains("daily_limit")
+                || msg.contains("今日解锁次数已达上限");
+            if is_daily {
+                if let Ok(mut es) = self.entitlements.lock() {
+                    if is_bp_limit {
+                        es.big_pkg_exhausted_date = today;
+                    } else {
+                        es.daily_exhausted_date = today;
+                    }
+                }
+                return Err(UnlockRejection {
+                    code,
+                    message: if msg.is_empty() { "今日解锁已达上限".into() } else { msg },
+                    failover_safe: true,
+                });
+            }
+            if code == "points_insufficient" || msg.contains("积分不足") {
+                return Err(UnlockRejection {
+                    code,
+                    message: if msg.is_empty() { "积分不足".into() } else { msg },
+                    failover_safe: true,
+                });
+            }
+            if code == "unlock_cooldown" || msg.contains("解锁冷却") {
+                self.trigger_cooldown(Duration::from_secs(15), "解锁冷却中");
+                return Err(UnlockRejection {
+                    code,
+                    message: if msg.is_empty() { "解锁冷却中".into() } else { msg },
+                    failover_safe: true,
+                });
+            }
+            return Err(UnlockRejection {
+                code,
+                message: if msg.is_empty() {
+                    format!("颠影解锁失败 HTTP {status}")
+                } else {
+                    msg
+                },
+                failover_safe: false,
+            });
+        }
+
+        let payload = raw.get("payload").unwrap_or(&Value::Null);
+        let unlock = raw.get("unlock").unwrap_or(&Value::Null);
+        let raw_url = first_non_empty(&[
+            payload.get("url_115").and_then(Value::as_str).unwrap_or(""),
+            payload.get("url").and_then(Value::as_str).unwrap_or(""),
+            payload.get("magnet").and_then(Value::as_str).unwrap_or(""),
+            payload.get("ed2k").and_then(Value::as_str).unwrap_or(""),
+            raw.get("url_115").and_then(Value::as_str).unwrap_or(""),
+            raw.get("url").and_then(Value::as_str).unwrap_or(""),
+        ]);
+        let share_code = first_non_empty(&[
+            payload.get("share_code").and_then(Value::as_str).unwrap_or(""),
+            raw.get("share_code").and_then(Value::as_str).unwrap_or(""),
+        ]);
+        let rc_raw = first_non_empty(&[
+            payload.get("receive_code").and_then(Value::as_str).unwrap_or(""),
+            raw.get("receive_code").and_then(Value::as_str).unwrap_or(""),
+        ]);
+        let (resolved_url, receive_code) = normalize_unlocked_link(&raw_url, &share_code, &rc_raw);
+        if resolved_url.is_empty() {
+            return Err(UnlockRejection {
+                code: "empty_url".into(),
+                message: "颠影解锁成功但未返回有效链接".into(),
+                failover_safe: false,
+            });
+        }
+
+        let already = raw.get("already").and_then(Value::as_bool).unwrap_or(false)
+            || raw.get("owner").and_then(Value::as_bool).unwrap_or(false)
+            || unlock.get("already").and_then(Value::as_bool).unwrap_or(false)
+            || unlock.get("owner").and_then(Value::as_bool).unwrap_or(false)
+            || unlock.get("is_unlocked").and_then(Value::as_bool).unwrap_or(false);
+        let cost = unlock
+            .get("cost_points")
+            .or_else(|| raw.get("cost_points"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        if cost > 0 {
+            self.adjust_last_known_points(-cost);
+        }
+
+        Ok(PortalUnlockResult {
+            url: resolved_url,
+            receive_code,
+            share_kind: payload
+                .get("share_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            offline_type: payload
+                .get("offline_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+            cost_points: cost.max(0),
+            already,
+            owner: raw.get("owner").and_then(Value::as_bool).unwrap_or(false)
+                || unlock.get("owner").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    pub async fn signin(&self, mode: &str) -> Result<PortalSigninResult> {
+        let mode_norm = if mode.trim().eq_ignore_ascii_case("lucky") {
+            "lucky"
+        } else {
+            "normal"
+        };
+        let (status, body, _) = self
+            .signed_request_raw(
+                "POST",
+                "/api/portal/signin",
+                "/me/signin",
+                Some(&json!({ "mode": mode_norm })),
+                true,
+            )
+            .await?;
+        let val: Value =
+            serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))?;
+        let code = val
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let msg = val.get("msg").and_then(Value::as_str).unwrap_or("").trim();
+        if code == "already_signed" || msg.contains("已签到") {
+            return Ok(PortalSigninResult {
+                already_signed: true,
+                message: if msg.is_empty() {
+                    "今日已签到".into()
+                } else {
+                    msg.to_owned()
+                },
+                ..Default::default()
+            });
+        }
+        if !(200..300).contains(&status) || (!code.is_empty() && code != "ok") {
+            return Err(HexError::upstream(format!(
+                "颠影签到失败 (HTTP {status}): {msg}"
+            )));
+        }
+        let delta = val
+            .get("points_delta")
+            .or_else(|| val.get("reward"))
+            .or_else(|| val.get("points"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        let balance = val
+            .get("points_balance")
+            .or_else(|| val.get("balance"))
+            .or_else(|| val.pointer("/user/points"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        let streak = val
+            .get("consecutive_signin")
+            .or_else(|| val.get("streak"))
+            .or_else(|| val.pointer("/user/consecutive_signin"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        if balance > 0 {
+            self.set_last_known_points(balance);
+        } else if delta > 0 {
+            self.adjust_last_known_points(delta);
+        }
+        let message = if delta > 0 {
+            format!("签到成功（+{delta} 积分）")
+        } else if !msg.is_empty() {
+            msg.to_owned()
+        } else {
+            "签到成功".into()
+        };
+        Ok(PortalSigninResult {
+            already_signed: false,
+            points_delta: delta,
+            points_balance: balance,
+            consecutive_signin: streak,
+            message,
+        })
+    }
+
+    pub async fn list_big_packages(&self, params: &Value) -> Result<Value> {
+        let mut qp = vec!["kind=big_package".to_owned()];
+        for (k, def) in [("sort", "new"), ("page", "1"), ("size", "16")] {
+            let v = params
+                .get(k)
+                .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| def.to_owned());
+            qp.push(format!("{k}={}", urlencoding::encode(&v)));
+        }
+        for k in ["q", "unlock_state", "min_cost", "max_cost", "min_size_gb", "max_size_gb", "published_days"] {
+            if let Some(v) = params.get(k) {
+                let s = match v {
+                    Value::String(s) => s.trim().to_owned(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                if !s.is_empty() {
+                    qp.push(format!("{k}={}", urlencoding::encode(&s)));
+                }
+            }
+        }
+        let path = format!("/api/portal/resources?{}", qp.join("&"));
+        let (status, body, _) = self
+            .signed_request_raw("GET", &path, "/big-packages", None, true)
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(HexError::upstream(format!("big_packages HTTP {status}")));
+        }
+        serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))
+    }
+
+    pub async fn list_collections(&self, params: &Value) -> Result<Value> {
+        let mut qp = Vec::new();
+        for (k, def) in [("sort", "updated"), ("page", "1"), ("size", "30")] {
+            let v = params
+                .get(k)
+                .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| def.to_owned());
+            qp.push(format!("{k}={}", urlencoding::encode(&v)));
+        }
+        for k in ["q", "min_items", "max_items", "updated_days"] {
+            if let Some(v) = params.get(k) {
+                let s = match v {
+                    Value::String(s) => s.trim().to_owned(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                if !s.is_empty() {
+                    qp.push(format!("{k}={}", urlencoding::encode(&s)));
+                }
+            }
+        }
+        let path = format!("/api/portal/collections?{}", qp.join("&"));
+        let (status, body, _) = self
+            .signed_request_raw("GET", &path, "/collections", None, true)
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(HexError::upstream(format!("collections HTTP {status}")));
+        }
+        serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))
+    }
+
+    pub async fn get_collection_detail(&self, collection_id: i64) -> Result<(Value, Value)> {
+        if collection_id <= 0 {
+            return Err(HexError::InvalidInput("无效的片单 ID".into()));
+        }
+        let referer = format!("/collections/{collection_id}");
+        let (s1, b1, _) = self
+            .signed_request_raw(
+                "GET",
+                &format!("/api/portal/collections/{collection_id}"),
+                &referer,
+                None,
+                true,
+            )
+            .await?;
+        if !(200..300).contains(&s1) {
+            return Err(HexError::upstream(format!("collection detail HTTP {s1}")));
+        }
+        let (s2, b2, _) = self
+            .signed_request_raw(
+                "GET",
+                &format!("/api/portal/collections/{collection_id}/items"),
+                &referer,
+                None,
+                true,
+            )
+            .await?;
+        if !(200..300).contains(&s2) {
+            return Err(HexError::upstream(format!("collection items HTTP {s2}")));
+        }
+        let col: Value = serde_json::from_slice(&b1).map_err(|e| HexError::Parse(e.to_string()))?;
+        let items: Value =
+            serde_json::from_slice(&b2).map_err(|e| HexError::Parse(e.to_string()))?;
+        Ok((col, items))
+    }
+}
+
+// ============================================================================
+// 7. Multi-Account Pool & Full Dian115Source
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Dian115AccountSpec {
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Full configuration for authentic Dian115 (MADREEL) `Dian115Source`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Dian115Config {
+    pub id: String,
+    #[serde(default = "default_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub token: String,
+    /// Multi-account specs or newline-delimited `email|password|token` text.
+    #[serde(default)]
+    pub accounts: Vec<Dian115AccountSpec>,
+    #[serde(default)]
+    pub accounts_text: String,
+    #[serde(default)]
+    pub turnstile_solver_url: String,
+    #[serde(default)]
+    pub turnstile_solver_key: String,
+    #[serde(default = "default_turnstile_timeout")]
+    pub turnstile_timeout_sec: u64,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub insecure_tls: bool,
+    #[serde(default)]
+    pub auto_unlock_paid: bool,
+    #[serde(default = "default_max_cost")]
+    pub max_unlock_cost_per_item: i32,
+    #[serde(default = "default_daily_budget")]
+    pub daily_point_budget: i32,
+    #[serde(default = "default_min_reserve")]
+    pub min_points_reserve: i32,
+    #[serde(default)]
+    pub daily_unlock_reserve: i32,
+    #[serde(default = "default_true")]
+    pub include_offline: bool,
+    #[serde(default = "default_signin_mode")]
+    pub signin_mode: String,
+    #[serde(default = "default_max_unlocks_min")]
+    pub max_unlocks_per_min: usize,
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+}
+
+fn default_base_url() -> String {
+    DEFAULT_DIAN115_BASE_URL.into()
+}
+fn default_turnstile_timeout() -> u64 {
+    DEFAULT_TURNSTILE_TIMEOUT_SECS
+}
+fn default_max_cost() -> i32 {
+    10
+}
+fn default_daily_budget() -> i32 {
+    30
+}
+fn default_min_reserve() -> i32 {
+    50
+}
+fn default_true() -> bool {
+    true
+}
+fn default_signin_mode() -> String {
+    "normal".into()
+}
+fn default_max_unlocks_min() -> usize {
+    DEFAULT_MAX_UNLOCKS_PER_MIN
+}
+
+impl Default for Dian115Config {
+    fn default() -> Self {
+        Self {
+            id: "dian115".into(),
+            base_url: default_base_url(),
+            email: String::new(),
+            password: String::new(),
+            token: String::new(),
+            accounts: Vec::new(),
+            accounts_text: String::new(),
+            turnstile_solver_url: String::new(),
+            turnstile_solver_key: String::new(),
+            turnstile_timeout_sec: default_turnstile_timeout(),
+            proxy_url: String::new(),
+            insecure_tls: false,
+            auto_unlock_paid: false,
+            max_unlock_cost_per_item: default_max_cost(),
+            daily_point_budget: default_daily_budget(),
+            min_points_reserve: default_min_reserve(),
+            daily_unlock_reserve: 0,
+            include_offline: true,
+            signin_mode: default_signin_mode(),
+            max_unlocks_per_min: default_max_unlocks_min(),
+            state_dir: None,
+        }
+    }
+}
+
+pub struct Dian115Account {
+    pub key: String,
+    pub label: String,
+    pub email: String,
+    pub is_primary: bool,
+    pub client: Arc<Dian115Client>,
+}
+
+#[derive(Debug, Clone)]
+struct KnownShareMeta {
+    resource_id: i64,
+    share_kind: String,
+    offline_type: String,
+    unlock_cost: i32,
+    is_unlocked: bool,
+    is_big_package: bool,
+}
+
+/// Parse multi-account textarea lines (`email|password` or `email|password|portal_token`).
+pub fn parse_extra_account_lines(raw: &str) -> Result<Vec<Dian115AccountSpec>> {
+    let norm = raw.replace("\r\n", "\n").replace('\r', "\n").replace('｜', "|");
+    let mut out = Vec::new();
+    for (idx, line) in norm.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = if trimmed.contains('|') {
+            trimmed.split('|').collect()
+        } else if trimmed.contains('\t') {
+            trimmed.split('\t').collect()
+        } else {
+            vec![trimmed]
+        };
+        if parts.len() < 2 {
+            return Err(HexError::InvalidInput(format!(
+                "第 {} 行格式无效（应为 邮箱|密码 或 邮箱|密码|Cookie）",
+                idx + 1
+            )));
+        }
+        let email = parts[0].trim().to_owned();
+        let password = parts[1].trim().to_owned();
+        let token = if parts.len() >= 3 {
+            parts[2..].join("|").trim().to_owned()
+        } else {
+            String::new()
+        };
+        if email.is_empty() && token.is_empty() {
+            return Err(HexError::InvalidInput(format!("第 {} 行缺少邮箱", idx + 1)));
+        }
+        if password.is_empty() && token.is_empty() {
+            return Err(HexError::InvalidInput(format!(
+                "第 {} 行缺少密码或 Cookie",
+                idx + 1
+            )));
+        }
+        out.push(Dian115AccountSpec {
+            email,
+            password,
+            token,
+        });
+    }
+    Ok(out)
+}
+
+/// Dian115 (MADREEL `https://m.dian115.com`) 115 share & offline index source
+/// with optional legacy Nullbr compatibility fallback.
+pub struct Dian115Source {
+    id: String,
+    base_url: String,
+    /// Legacy Nullbr fallback credentials (only used when `app_id` is explicitly set with a non-dian115 URL).
+    nullbr_app_id: String,
+    nullbr_api_key: String,
+    http: reqwest::Client,
+    accounts: Vec<Dian115Account>,
+    store: Arc<Dian115StateStore>,
+    auto_unlock_paid: bool,
+    max_unlock_cost_per_item: i32,
+    daily_point_budget: i32,
+    min_points_reserve: i32,
+    daily_unlock_reserve: i32,
+    include_offline: bool,
+    signin_mode: String,
+    known_shares: Mutex<HashMap<i64, KnownShareMeta>>,
+}
+
 impl Dian115Source {
+    /// Backwards-compatible constructor.
+    /// Defaults to authentic Dian115 MADREEL protocol (`https://m.dian115.com`, treating `api_key`
+    /// as `portal_token` Cookie). Only falls back to legacy Nullbr mode if `app_id` is non-empty
+    /// and `base_url` points to a Nullbr endpoint (not `dian115`).
     pub fn new(
         id: impl Into<String>,
         base_url: impl Into<String>,
         app_id: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
+        let id_str = id.into();
+        let raw_base = base_url.into();
+        let base = if raw_base.trim().is_empty() {
+            DEFAULT_DIAN115_BASE_URL.to_owned()
+        } else {
+            raw_base.trim().trim_end_matches('/').to_owned()
+        };
+        let app_id_str = app_id.into().trim().to_owned();
+        let api_key_str = api_key.into().trim().to_owned();
+        let http = configure_http_client(20, None, false, Some(DEFAULT_USER_AGENT), false)
             .unwrap_or_default();
+        let store = Arc::new(Dian115StateStore::open(None, &id_str));
+
+        let use_nullbr =
+            !app_id_str.is_empty() && !base.to_ascii_lowercase().contains("dian115");
+        let accounts = if !use_nullbr {
+            let client = Arc::new(Dian115Client::new(
+                base.clone(),
+                api_key_str.clone(),
+                String::new(),
+                String::new(),
+                http.clone(),
+                store.clone(),
+                None,
+                Duration::from_secs(DEFAULT_TURNSTILE_TIMEOUT_SECS),
+                DEFAULT_MAX_UNLOCKS_PER_MIN,
+            ));
+            vec![Dian115Account {
+                key: "primary".into(),
+                label: "主账号".into(),
+                email: String::new(),
+                is_primary: true,
+                client,
+            }]
+        } else {
+            Vec::new()
+        };
+
         Self {
-            id: id.into(),
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            app_id: app_id.into(),
-            api_key: api_key.into(),
+            id: id_str,
+            base_url: base,
+            nullbr_app_id: if use_nullbr { app_id_str } else { String::new() },
+            nullbr_api_key: if use_nullbr { api_key_str } else { String::new() },
             http,
+            accounts,
+            store,
+            auto_unlock_paid: false,
+            max_unlock_cost_per_item: 10,
+            daily_point_budget: 30,
+            min_points_reserve: 50,
+            daily_unlock_reserve: 0,
+            include_offline: true,
+            signin_mode: "normal".into(),
+            known_shares: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Construct a full-featured authentic Dian115 MADREEL source from `Dian115Config`.
+    pub fn from_config(cfg: Dian115Config) -> Result<Self> {
+        let base_url = if cfg.base_url.trim().is_empty() {
+            DEFAULT_DIAN115_BASE_URL.to_owned()
+        } else {
+            cfg.base_url.trim().trim_end_matches('/').to_owned()
+        };
+        reqwest::Url::parse(&base_url)
+            .map_err(|e| HexError::InvalidInput(format!("颠影站点地址无效: {e}")))?;
+
+        let proxy = (!cfg.proxy_url.trim().is_empty()).then_some(cfg.proxy_url.as_str());
+        let http = configure_http_client(
+            20,
+            proxy,
+            cfg.insecure_tls,
+            Some(DEFAULT_USER_AGENT),
+            false,
+        )?;
+        let store = Arc::new(Dian115StateStore::open(cfg.state_dir.as_deref(), &cfg.id));
+        let solver = (!cfg.turnstile_solver_url.trim().is_empty()).then(|| {
+            TurnstileSolverClient::new(&cfg.turnstile_solver_url, &cfg.turnstile_solver_key)
+        });
+        let turnstile_timeout = Duration::from_secs(cfg.turnstile_timeout_sec.clamp(15, 120));
+
+        let mut specs = Vec::new();
+        let mut seen = HashSet::new();
+        if !cfg.token.trim().is_empty()
+            || (!cfg.email.trim().is_empty() && !cfg.password.trim().is_empty())
+        {
+            let dedup = account_dedup_key(&cfg.email, &cfg.token);
+            seen.insert(dedup);
+            specs.push(Dian115AccountSpec {
+                email: cfg.email.clone(),
+                password: cfg.password.clone(),
+                token: cfg.token.clone(),
+            });
+        }
+        for s in cfg.accounts {
+            let dedup = account_dedup_key(&s.email, &s.token);
+            if seen.insert(dedup) {
+                specs.push(s);
+            }
+        }
+        if !cfg.accounts_text.trim().is_empty() {
+            for s in parse_extra_account_lines(&cfg.accounts_text)? {
+                let dedup = account_dedup_key(&s.email, &s.token);
+                if seen.insert(dedup) {
+                    specs.push(s);
+                }
+            }
+        }
+        if specs.is_empty() {
+            return Err(HexError::InvalidInput(
+                "请填写颠影登录邮箱与密码（或 portal_token Cookie / 多账号列表）".into(),
+            ));
+        }
+
+        let mut accounts = Vec::with_capacity(specs.len());
+        for (idx, sp) in specs.into_iter().enumerate() {
+            let is_primary = idx == 0;
+            let key = if !sp.email.trim().is_empty() {
+                sp.email.trim().to_ascii_lowercase()
+            } else if is_primary {
+                "primary".into()
+            } else {
+                format!("account-{}", idx + 1)
+            };
+            let label = if !sp.email.trim().is_empty() {
+                sp.email.trim().to_owned()
+            } else if is_primary {
+                "主账号".into()
+            } else {
+                format!("账号 {}", idx + 1)
+            };
+            let cli = Arc::new(Dian115Client::new(
+                base_url.clone(),
+                sp.token,
+                sp.email.clone(),
+                sp.password,
+                http.clone(),
+                store.clone(),
+                solver.clone(),
+                turnstile_timeout,
+                cfg.max_unlocks_per_min,
+            ));
+            accounts.push(Dian115Account {
+                key,
+                label,
+                email: sp.email.trim().to_ascii_lowercase(),
+                is_primary,
+                client: cli,
+            });
+        }
+
+        Ok(Self {
+            id: if cfg.id.trim().is_empty() {
+                "dian115".into()
+            } else {
+                cfg.id.trim().to_owned()
+            },
+            base_url,
+            nullbr_app_id: String::new(),
+            nullbr_api_key: String::new(),
+            http,
+            accounts,
+            store,
+            auto_unlock_paid: cfg.auto_unlock_paid,
+            max_unlock_cost_per_item: cfg.max_unlock_cost_per_item,
+            daily_point_budget: cfg.daily_point_budget,
+            min_points_reserve: cfg.min_points_reserve,
+            daily_unlock_reserve: cfg.daily_unlock_reserve,
+            include_offline: cfg.include_offline,
+            signin_mode: if cfg.signin_mode.trim().eq_ignore_ascii_case("lucky") {
+                "lucky".into()
+            } else {
+                "normal".into()
+            },
+            known_shares: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn is_nullbr_fallback(&self) -> bool {
+        !self.nullbr_app_id.is_empty()
+    }
+
+    pub fn account_count(&self) -> usize {
+        self.accounts.len()
+    }
+
+    fn read_clients(&self) -> Vec<&Dian115Account> {
+        let mut healthy: Vec<&Dian115Account> = self
+            .accounts
+            .iter()
+            .filter(|a| !a.client.in_risk_cooldown())
+            .collect();
+        let cooling: Vec<&Dian115Account> = self
+            .accounts
+            .iter()
+            .filter(|a| a.client.in_risk_cooldown())
+            .collect();
+        healthy.extend(cooling);
+        healthy
+    }
+
+    fn remember_shares(&self, shares: &[PortalShare], fallback_res_id: i64, default_bp: bool) {
+        let Ok(mut map) = self.known_shares.lock() else {
+            return;
+        };
+        if map.len() + shares.len() > 4096 {
+            map.clear();
+        }
+        for sh in shares {
+            if sh.id <= 0 || is_inactive_share_status(&sh.status) {
+                continue;
+            }
+            let rid = if sh.resource_id > 0 {
+                sh.resource_id
+            } else {
+                fallback_res_id
+            };
+            map.insert(
+                sh.id,
+                KnownShareMeta {
+                    resource_id: rid,
+                    share_kind: sh.share_kind.trim().to_ascii_lowercase(),
+                    offline_type: sh.offline_type.trim().to_ascii_lowercase(),
+                    unlock_cost: sh.unlock_cost.max(0),
+                    is_unlocked: sh.is_unlocked,
+                    is_big_package: default_bp || sh.source.eq_ignore_ascii_case("big_package"),
+                },
+            );
+        }
+    }
+
+    /// Select least-used eligible account respecting auth, cooldown, per-minute limit,
+    /// daily entitlements quota, daily unlock reserve, and min points reserve.
+    fn select_account_for_unlock<'a>(
+        &'a self,
+        cost: i32,
+        enforce_reserve: bool,
+        is_big_package: bool,
+        enforce_daily_reserve: bool,
+        excluded: &HashSet<String>,
+        preferred: Option<&str>,
+    ) -> std::result::Result<&'a Dian115Account, Vec<String>> {
+        let mut candidates: Vec<(&Dian115Account, i32, i32, bool)> = Vec::new();
+        let mut reasons = Vec::new();
+
+        for acc in &self.accounts {
+            if let Some(pref) = preferred
+                && !pref.trim().is_empty()
+                && !acc.key.eq_ignore_ascii_case(pref.trim())
+                && !acc.email.eq_ignore_ascii_case(pref.trim())
+            {
+                continue;
+            }
+            if excluded.contains(&acc.key) {
+                continue;
+            }
+            if !acc.client.has_auth_material() {
+                reasons.push(format!("{} 未配置认证信息", acc.label));
+                continue;
+            }
+            if acc.client.in_risk_cooldown() {
+                reasons.push(format!("{} 处于风控冷却中", acc.label));
+                continue;
+            }
+            if !acc.client.unlock_ready() {
+                reasons.push(format!("{} 已达每分钟解锁频控上限", acc.label));
+                continue;
+            }
+            let (eff_rem, quota_used, has_quota) = match acc.client.check_daily_unlock_quota(
+                is_big_package,
+                self.daily_unlock_reserve,
+                enforce_daily_reserve,
+            ) {
+                Ok(v) => v,
+                Err(r) => {
+                    reasons.push(format!("{} {r}", acc.label));
+                    continue;
+                }
+            };
+            let pts = acc.client.last_known_points();
+            if enforce_reserve && cost > 0
+                && let Some(p) = pts
+            {
+                if self.min_points_reserve > 0 && p - cost < self.min_points_reserve {
+                    reasons.push(format!(
+                        "{} 剩余约 {p} 积分，解锁 {cost} 积分后低于保底保留 {}",
+                        acc.label, self.min_points_reserve
+                    ));
+                    continue;
+                }
+                if self.min_points_reserve <= 0 && p < cost {
+                    reasons.push(format!("{} 剩余 {p} 积分不足以支付 {cost} 积分", acc.label));
+                    continue;
+                }
+            }
+            let store_used = self.store.account_today_unlocks(&acc.key);
+            let used = if has_quota {
+                store_used.max(quota_used)
+            } else {
+                store_used
+            };
+            let solvent = pts.is_none_or(|p| cost <= 0 || p >= cost);
+            candidates.push((acc, used, eff_rem, solvent));
+        }
+
+        if candidates.is_empty() {
+            return Err(reasons);
+        }
+        candidates.sort_by(|a, b| {
+            b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)).then_with(|| {
+                // Higher remaining quota preferred (-1 = unlimited ranks first)
+                match (a.2 < 0, b.2 < 0) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => b.2.cmp(&a.2),
+                }
+            })
+        });
+        Ok(candidates[0].0)
+    }
+
+    /// Two-phase lazy unlock with points budget guardrails, entitlements sync, and multi-account failover.
+    pub async fn unlock_share_with_pool(
+        &self,
+        share_id: i64,
+        mut resource_id: i64,
+        allow_paid_unlock: bool,
+        is_big_package_req: bool,
+        preferred_account: Option<&str>,
+    ) -> Result<(PortalUnlockResult, String, String)> {
+        if share_id <= 0 {
+            return Err(HexError::InvalidInput("无效的颠影 share_id".into()));
+        }
+
+        // 1. Local cache hit -> 0 API calls, 0 points spent!
+        if let Some(cached) = self.store.get_unlocked(share_id) {
+            return Ok((
+                PortalUnlockResult {
+                    url: cached.url,
+                    receive_code: cached.receive_code,
+                    share_kind: cached.share_kind,
+                    offline_type: cached.offline_type,
+                    cost_points: 0,
+                    already: true,
+                    owner: false,
+                },
+                cached.account.clone(),
+                cached.account,
+            ));
+        }
+
+        // 2. Budget & big-package guardrails for automatic subscription unlocks
+        let known = self
+            .known_shares
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&share_id).cloned());
+        if resource_id <= 0
+            && let Some(ref k) = known
+        {
+            resource_id = k.resource_id;
+        }
+        let is_big_package = is_big_package_req || known.as_ref().is_some_and(|k| k.is_big_package);
+        let cost = known.as_ref().map(|k| k.unlock_cost).unwrap_or(0);
+        let already_known = known.as_ref().is_some_and(|k| k.is_unlocked);
+
+        if !allow_paid_unlock {
+            if is_big_package {
+                return Err(HexError::RiskBlocked(
+                    "该资源属于颠影大包专区，自动订阅不会自动解锁大包".into(),
+                ));
+            }
+            if !already_known && cost > 0 {
+                if !self.auto_unlock_paid {
+                    return Err(HexError::RiskBlocked(format!(
+                        "该颠影资源需消耗 {cost} 积分，自动积分解锁已关闭"
+                    )));
+                }
+                if self.max_unlock_cost_per_item > 0 && cost > self.max_unlock_cost_per_item {
+                    return Err(HexError::RiskBlocked(format!(
+                        "该颠影资源需消耗 {cost} 积分，超出单次上限 {}",
+                        self.max_unlock_cost_per_item
+                    )));
+                }
+                let spent = self.store.today_spent();
+                if self.daily_point_budget > 0 && spent + cost > self.daily_point_budget {
+                    return Err(HexError::RiskBlocked(format!(
+                        "今日已消耗 {spent} 积分，本次需 {cost} 积分，超出每日预算 {}",
+                        self.daily_point_budget
+                    )));
+                }
+            } else if known.is_none() && !self.auto_unlock_paid {
+                return Err(HexError::RiskBlocked(
+                    "颠影自动积分解锁已关闭且未知该资源积分消耗".into(),
+                ));
+            }
+        }
+
+        // 3. Lazy entitlements refresh
+        for acc in &self.accounts {
+            if acc.client.has_auth_material() && !acc.client.in_risk_cooldown() {
+                let _ = acc.client.get_entitlements(false).await;
+            }
+        }
+
+        // 4. Select account and failover on safe rejections
+        let enforce_reserve = !allow_paid_unlock && cost > 0 && !already_known;
+        let enforce_daily_reserve = !allow_paid_unlock && !already_known;
+        let mut excluded = HashSet::new();
+        let max_attempts = self.accounts.len().max(1);
+        let mut last_err = String::new();
+
+        for _ in 0..max_attempts {
+            let selected = match self.select_account_for_unlock(
+                cost,
+                enforce_reserve,
+                is_big_package,
+                enforce_daily_reserve,
+                &excluded,
+                preferred_account,
+            ) {
+                Ok(a) => a,
+                Err(reasons) => {
+                    return Err(HexError::RiskBlocked(format!(
+                        "没有可用的颠影账号执行解锁：{}",
+                        if reasons.is_empty() {
+                            last_err
+                        } else {
+                            reasons.join("；")
+                        }
+                    )));
+                }
+            };
+
+            match selected.client.unlock_share(share_id, resource_id).await {
+                Ok(res) => {
+                    let already = res.already || res.owner;
+                    selected.client.record_unlock_usage(is_big_package, already);
+                    self.store.save_unlocked(UnlockedShareRecord {
+                        share_id,
+                        resource_id,
+                        account: selected.key.clone(),
+                        share_kind: if !res.share_kind.is_empty() {
+                            res.share_kind.clone()
+                        } else {
+                            known.as_ref().map(|k| k.share_kind.clone()).unwrap_or_default()
+                        },
+                        offline_type: if !res.offline_type.is_empty() {
+                            res.offline_type.clone()
+                        } else {
+                            known
+                                .as_ref()
+                                .map(|k| k.offline_type.clone())
+                                .unwrap_or_default()
+                        },
+                        url: res.url.clone(),
+                        receive_code: res.receive_code.clone(),
+                        cost_points: res.cost_points,
+                        already_unlocked: already,
+                        unlocked_at: Utc::now().timestamp(),
+                    });
+                    return Ok((res, selected.key.clone(), selected.label.clone()));
+                }
+                Err(rej) => {
+                    if rej.failover_safe && preferred_account.is_none() && self.accounts.len() > 1 {
+                        excluded.insert(selected.key.clone());
+                        last_err = rej.message;
+                        continue;
+                    }
+                    return Err(HexError::RiskBlocked(rej.message));
+                }
+            }
+        }
+        Err(HexError::RiskBlocked(format!(
+            "所有颠影账号解锁均失败: {last_err}"
+        )))
+    }
+
+    /// Resolve a `dian115:<share_id>:<resource_id>` external ID into a real 115/magnet/ed2k payload.
+    pub async fn fetch_payload(
+        &self,
+        external_id: &str,
+        allow_paid_unlock: bool,
+    ) -> Result<SourcePayload> {
+        let (share_id, resource_id) = parse_external_id(external_id)
+            .ok_or_else(|| HexError::InvalidInput(format!("无效的颠影资源标识: {external_id:?}")))?;
+        let (res, _, _) = self
+            .unlock_share_with_pool(share_id, resource_id, allow_paid_unlock, false, None)
+            .await?;
+        let is_magnet = res.url.to_ascii_lowercase().starts_with("magnet:?");
+        Ok(SourcePayload {
+            kind: if is_magnet { "magnet" } else { "link" }.into(),
+            magnet: if is_magnet { res.url.clone() } else { String::new() },
+            url: res.url.clone(),
+            receive_code: res.receive_code,
+            info_hash: if is_magnet {
+                extract_magnet_info_hash(&res.url).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            cost_points: res.cost_points,
+            already_unlocked: res.already,
+            ..Default::default()
+        })
+    }
+
+    /// Dispatch all 11 standard Dian115 plugin actions:
+    /// `checkin`/`signin`, `account_info`, `entitlements`, `list_big_packages`, `big_package_detail`,
+    /// `list_collections`, `collection_detail`, `unlock_share`, `relogin`, `test_turnstile`, `clear_unlock_cache`.
+    pub async fn execute_action(
+        &self,
+        action_id: &str,
+        params: &Value,
+    ) -> Result<SourceActionResponse> {
+        let act = action_id.trim().to_ascii_lowercase();
+        match act.as_str() {
+            "checkin" | "signin" => {
+                let mode = params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&self.signin_mode);
+                let today = shanghai_date_key();
+                let mut results = Vec::new();
+                let mut total_delta = 0;
+                for acc in &self.accounts {
+                    match acc.client.signin(mode).await {
+                        Ok(r) => {
+                            total_delta += r.points_delta;
+                            self.store.save_checkin_result(&acc.key, &today, &r.message);
+                            results.push(json!({
+                                "account_key": acc.key,
+                                "ok": true,
+                                "already_signed": r.already_signed,
+                                "points_delta": r.points_delta,
+                                "points_balance": r.points_balance,
+                                "consecutive_signin": r.consecutive_signin,
+                                "message": r.message,
+                            }));
+                        }
+                        Err(e) => {
+                            results.push(json!({
+                                "account_key": acc.key,
+                                "ok": false,
+                                "error": e.to_string(),
+                            }));
+                        }
+                    }
+                }
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("颠影签到完成（累计 +{total_delta} 积分）"),
+                    data: json!({ "date": today, "mode": mode, "points_delta": total_delta, "accounts": results }),
+                })
+            }
+            "account_info" | "account_status" => {
+                let mut total_points = 0;
+                let mut entries = Vec::new();
+                for acc in &self.accounts {
+                    match acc.client.get_me().await {
+                        Ok(me) => {
+                            total_points += me.user.points;
+                            let ent = acc.client.get_entitlements(false).await.ok();
+                            entries.push(json!({
+                                "account_key": acc.key,
+                                "ok": true,
+                                "user": me.user,
+                                "unlock_count": me.unlock_count,
+                                "entitlements": ent,
+                                "today_unlocks": self.store.account_today_unlocks(&acc.key),
+                            }));
+                        }
+                        Err(e) => {
+                            entries.push(json!({ "account_key": acc.key, "ok": false, "error": e.to_string() }));
+                        }
+                    }
+                }
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("总积分 {total_points}（{} 个账号）", self.accounts.len()),
+                    data: json!({
+                        "points": total_points,
+                        "today_spent_points": self.store.today_spent(),
+                        "daily_point_budget": self.daily_point_budget,
+                        "cached_unlocked_count": self.store.unlocked_count(),
+                        "accounts": entries,
+                    }),
+                })
+            }
+            "entitlements" => {
+                let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let mut entries = Vec::new();
+                for acc in &self.accounts {
+                    match acc.client.get_entitlements(force).await {
+                        Ok(ent) => entries.push(json!({ "account_key": acc.key, "ok": true, "entitlements": ent })),
+                        Err(e) => entries.push(json!({ "account_key": acc.key, "ok": false, "error": e.to_string() })),
+                    }
+                }
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("已同步 {} 个账号的每日额度", entries.len()),
+                    data: json!({ "accounts": entries }),
+                })
+            }
+            "list_big_packages" => {
+                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let data = cli.list_big_packages(params).await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: "获取颠影大包列表成功".into(),
+                    data,
+                })
+            }
+            "big_package_detail" => {
+                let rid = params
+                    .get("resource_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let detail = cli.get_resource_detail_by_id(rid).await?;
+                self.remember_shares(&detail.shares, rid, true);
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("大包详情：{}", detail.resource.title),
+                    data: serde_json::to_value(&detail).unwrap_or(Value::Null),
+                })
+            }
+            "list_collections" => {
+                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let data = cli.list_collections(params).await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: "获取颠影片单列表成功".into(),
+                    data,
+                })
+            }
+            "collection_detail" => {
+                let cid = params
+                    .get("collection_id")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let (col, items) = cli.get_collection_detail(cid).await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("获取片单 #{cid} 详情成功"),
+                    data: json!({ "collection": col, "items": items }),
+                })
+            }
+            "unlock_share" => {
+                let mut sid = params.get("share_id").and_then(Value::as_i64).unwrap_or(0);
+                let mut rid = params.get("resource_id").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(ext) = params.get("external_id").and_then(Value::as_str)
+                    && let Some((s, r)) = parse_external_id(ext)
+                {
+                    if sid <= 0 {
+                        sid = s;
+                    }
+                    if rid <= 0 {
+                        rid = r;
+                    }
+                }
+                let is_bp = params
+                    .get("is_big_package")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let pref = params.get("account").and_then(Value::as_str);
+                let (res, acc_key, acc_label) = self
+                    .unlock_share_with_pool(sid, rid, true, is_bp, pref)
+                    .await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("解锁成功 · 使用账号：{acc_label}"),
+                    data: json!({
+                        "share_id": sid,
+                        "resource_id": rid,
+                        "url": res.url,
+                        "receive_code": res.receive_code,
+                        "cost_points": res.cost_points,
+                        "already": res.already,
+                        "account_key": acc_key,
+                    }),
+                })
+            }
+            "relogin" => {
+                let mut ok_n = 0;
+                for acc in &self.accounts {
+                    if acc.client.relogin().await.is_ok() {
+                        ok_n += 1;
+                    }
+                }
+                Ok(SourceActionResponse {
+                    ok: ok_n > 0,
+                    message: format!("已重新登录 {ok_n}/{} 个颠影账号", self.accounts.len()),
+                    data: json!({ "relogged": ok_n }),
+                })
+            }
+            "test_turnstile" => {
+                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let pol = cli.get_policy().await?;
+                if !pol.turnstile_enabled {
+                    return Ok(SourceActionResponse {
+                        ok: true,
+                        message: "当前站点未开启 Turnstile".into(),
+                        data: json!({ "turnstile_enabled": false }),
+                    });
+                }
+                let tok = cli.acquire_turnstile_token("portal_login").await?;
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("Turnstile 求解成功（token 长度 {}）", tok.len()),
+                    data: json!({ "turnstile_enabled": true, "token_length": tok.len() }),
+                })
+            }
+            "clear_unlock_cache" => {
+                let cleared = self.store.clear_unlocked();
+                Ok(SourceActionResponse {
+                    ok: true,
+                    message: format!("已清理 {cleared} 条本地解锁缓存"),
+                    data: json!({ "cleared": cleared }),
+                })
+            }
+            _ => Err(HexError::Unsupported(format!("不支持的颠影动作: {action_id}"))),
+        }
+    }
+
+    async fn search_nullbr_fallback(&self, query: &SearchQuery) -> Result<Vec<SourceItem>> {
+        let url = if let Some(tmdb_id) = query.tmdb_id {
+            let kind = if query.media_type == "tv" { "tv" } else { "movie" };
+            format!("{}/{kind}/{tmdb_id}/115", self.base_url)
+        } else {
+            format!(
+                "{}/search?query={}",
+                self.base_url,
+                urlencoding::encode(&query.keyword)
+            )
+        };
+        let mut req = self.http.get(&url);
+        if !self.nullbr_app_id.is_empty() {
+            req = req.header("X-APP-ID", &self.nullbr_app_id);
+        }
+        if !self.nullbr_api_key.is_empty() {
+            req = req.header("X-API-KEY", &self.nullbr_api_key);
+        }
+        let val: Value = req
+            .send()
+            .await
+            .map_err(|e| HexError::Network(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| HexError::upstream(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(e.to_string()))?;
+
+        let arr = val
+            .get("115")
+            .or_else(|| val.get("items"))
+            .or_else(|| val.pointer("/data/items"))
+            .or_else(|| val.pointer("/data/list"))
+            .or_else(|| val.get("data"))
+            .and_then(Value::as_array);
+        let mut out = Vec::new();
+        if let Some(items) = arr {
+            for item in items {
+                let link = item
+                    .get("share_link")
+                    .or_else(|| item.get("url"))
+                    .or_else(|| item.get("link"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if link.is_empty() {
+                    continue;
+                }
+                let title = item
+                    .get("title")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&query.keyword)
+                    .to_owned();
+                let size = item.get("size").and_then(Value::as_i64).unwrap_or(0);
+                let rc = item
+                    .get("receive_code")
+                    .or_else(|| item.get("access_code"))
+                    .or_else(|| item.get("password"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                out.push(SourceItem {
+                    external_id: make_fingerprint("dian115", link),
+                    source_kind: "cloud_share".into(),
+                    provider: "115".into(),
+                    title,
+                    download_url: link.to_owned(),
+                    receive_code: rc,
+                    size_bytes: size,
+                    unlocked: true,
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn search_portal(&self, query: &SearchQuery) -> Result<SourceItemsResponse> {
+        let Some(tmdb_id) = query.tmdb_id.filter(|&id| id > 0) else {
+            // If no TMDB ID, allow keyword lookup via big_package resources when keyword is given
+            if !query.keyword.trim().is_empty()
+                && let Some(acc) = self.read_clients().first()
+                && let Ok(val) = acc
+                    .client
+                    .list_big_packages(&json!({ "q": query.keyword.trim(), "page": 1, "size": 20 }))
+                    .await
+            {
+                let mut items = Vec::new();
+                if let Some(arr) = val.get("items").and_then(Value::as_array) {
+                    for entry in arr {
+                        let res = entry.get("resource").unwrap_or(&Value::Null);
+                        let rid = res.get("id").and_then(Value::as_i64).unwrap_or(0);
+                        let title = res
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if rid > 0 && !title.is_empty() {
+                            items.push(SourceItem {
+                                external_id: format!("dian115-res:{rid}"),
+                                source_kind: "cloud_share".into(),
+                                provider: "115".into(),
+                                title: title.to_owned(),
+                                detail_url: format!(
+                                    "{}{}",
+                                    self.base_url,
+                                    resource_by_id_page_path(rid)
+                                ),
+                                size_bytes: entry
+                                    .get("max_size_bytes")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                                requires_unlock: !entry
+                                    .get("is_unlocked")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                unlock_cost: entry
+                                    .get("min_unlock_cost")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0) as i32,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                return Ok(SourceItemsResponse {
+                    items,
+                    warnings: Vec::new(),
+                });
+            }
+            return Ok(SourceItemsResponse {
+                items: Vec::new(),
+                warnings: vec![
+                    "颠影按 TMDB ID 精确检索，请从发现/订阅或带 TMDB ID 的搜索发起".into(),
+                ],
+            });
+        };
+
+        let media_type = normalize_media_type(&query.media_type);
+        let season = if media_type == "tv" {
+            query.season.unwrap_or(1).max(1)
+        } else {
+            0
+        };
+
+        let mut detail = None;
+        let mut last_err = None;
+        for acc in self.read_clients() {
+            match acc.client.get_resource_detail(media_type, tmdb_id, season).await {
+                Ok(d) => {
+                    detail = Some(d);
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        let Some(detail) = detail else {
+            return Ok(SourceItemsResponse::default());
+        };
+        if detail.shares.is_empty() {
+            return Ok(SourceItemsResponse::default());
+        }
+
+        let is_bp = detail.resource.kind.eq_ignore_ascii_case("big_package");
+        self.remember_shares(&detail.shares, detail.resource.id, is_bp);
+
+        let mut items = Vec::with_capacity(detail.shares.len());
+        for sh in &detail.shares {
+            if sh.id <= 0 || is_inactive_share_status(&sh.status) {
+                continue;
+            }
+            let (source_kind, provider) = classify_portal_share(sh);
+            if source_kind.is_empty() {
+                continue;
+            }
+            if source_kind != "cloud_share" && !self.include_offline {
+                continue;
+            }
+
+            let res_id = if sh.resource_id > 0 {
+                sh.resource_id
+            } else {
+                detail.resource.id
+            };
+            let ext_id = format_external_id(sh.id, res_id);
+
+            let mut download_url = String::new();
+            let mut receive_code = String::new();
+            let mut unlocked = sh.is_unlocked;
+            let mut requires_unlock = true;
+            let mut unlock_cost = if unlocked { 0 } else { sh.unlock_cost.max(0) };
+
+            if let Some(cached) = self.store.get_unlocked(sh.id) {
+                download_url = cached.url;
+                receive_code = cached.receive_code;
+                unlocked = true;
+                requires_unlock = false;
+                unlock_cost = 0;
+            } else {
+                let inline_raw = first_non_empty(&[&sh.url_115, &sh.url]);
+                let (u, rc) = normalize_unlocked_link(&inline_raw, &sh.share_code, &sh.receive_code);
+                if !u.is_empty() {
+                    download_url = u;
+                    receive_code = rc;
+                    unlocked = true;
+                    requires_unlock = false;
+                    unlock_cost = 0;
+                }
+            }
+
+            let ed2k = if source_kind == "ed2k" && download_url.to_ascii_lowercase().starts_with("ed2k://") {
+                download_url.clone()
+            } else {
+                String::new()
+            };
+
+            let (title, subtitle) = build_share_title_and_subtitle(&detail.resource, sh, media_type, season);
+            let item_season = if media_type == "tv" {
+                if sh.season > 0 {
+                    sh.season
+                } else if sh.seasons.len() == 1 && sh.seasons[0] > 0 {
+                    sh.seasons[0]
+                } else {
+                    season
+                }
+            } else {
+                0
+            };
+            let item_episode = if sh.episodes.len() == 1 && sh.episodes[0] > 0 {
+                sh.episodes[0]
+            } else {
+                0
+            };
+
+            items.push(SourceItem {
+                external_id: ext_id,
+                source_kind: source_kind.into(),
+                provider: provider.into(),
+                category: media_type.into(),
+                title,
+                subtitle,
+                detail_url: format!("{}{}", self.base_url, share_page_path(sh.id)),
+                download_url,
+                receive_code,
+                ed2k,
+                imdb_id: detail.resource.imdb_id.trim().to_owned(),
+                tmdb_id,
+                season: item_season,
+                episode: item_episode,
+                size_bytes: sh.total_size_bytes,
+                published_at: parse_portal_timestamp(&sh.created_at),
+                files_hint: sh.file_list.iter().take(50).cloned().collect(),
+                requires_unlock,
+                unlock_cost,
+                unlocked,
+                ..Default::default()
+            });
+        }
+
+        Ok(SourceItemsResponse {
+            items,
+            warnings: Vec::new(),
+        })
     }
 }
 
@@ -46,80 +3471,661 @@ impl ResourceSource for Dian115Source {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<CandidateInput>> {
-        let url = if let Some(tmdb_id) = query.tmdb_id {
-            let kind = if query.media_type == "tv" { "tv" } else { "movie" };
-            format!("{}/{kind}/{tmdb_id}/115", self.base_url)
-        } else {
-            format!(
-                "{}/search?query={}",
-                self.base_url,
-                urlencoding::encode(&query.keyword)
-            )
-        };
-        let mut req = self.http.get(&url);
-        if !self.app_id.is_empty() {
-            req = req.header("X-APP-ID", &self.app_id);
-        }
-        if !self.api_key.is_empty() {
-            req = req.header("X-API-KEY", &self.api_key);
-        }
-        let val: Value = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(e.to_string()))?;
-
-        let mut out = Vec::new();
-        let arr = val
-            .get("115")
-            .or_else(|| val.get("items"))
-            .or_else(|| val.get("data").and_then(|d| d.get("items")))
-            .or_else(|| val.get("data").and_then(|d| d.get("list")))
-            .or_else(|| val.get("data"))
-            .and_then(|v| v.as_array());
-        if let Some(items) = arr {
-            for item in items {
-                let link = item
-                    .get("share_link")
-                    .or_else(|| item.get("url"))
-                    .or_else(|| item.get("link"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if link.is_empty() {
-                    continue;
-                }
-                let title = item
-                    .get("title")
-                    .or_else(|| item.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&query.keyword)
-                    .to_owned();
-                let size = item.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
-                let receive_code = item
-                    .get("receive_code")
-                    .or_else(|| item.get("access_code"))
-                    .or_else(|| item.get("password"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                out.push(CandidateInput {
-                    fingerprint: make_fingerprint("dian115", link),
+        let resp = self.search_rich(query).await?;
+        Ok(resp
+            .items
+            .into_iter()
+            .map(|it| {
+                let dl_or_ext = if !it.download_url.is_empty() {
+                    it.download_url.clone()
+                } else {
+                    it.external_id.clone()
+                };
+                CandidateInput {
+                    fingerprint: make_fingerprint("dian115", &dl_or_ext),
                     source_kind: "dian115".into(),
-                    title,
-                    download_url: link.to_owned(),
-                    receive_code,
-                    size_bytes: size,
+                    title: it.title,
+                    download_url: it.download_url,
+                    receive_code: it.receive_code,
+                    size_bytes: it.size_bytes,
                     seeders: None,
                     hit_and_run: None,
                     download_factor: None,
+                }
+            })
+            .collect())
+    }
+
+    async fn search_rich(&self, query: &SearchQuery) -> Result<SourceItemsResponse> {
+        if self.is_nullbr_fallback() {
+            let items = self.search_nullbr_fallback(query).await?;
+            return Ok(SourceItemsResponse {
+                items,
+                warnings: Vec::new(),
+            });
+        }
+        self.search_portal(query).await
+    }
+
+    async fn diagnose(&self) -> Result<SourceDiagnoseResult> {
+        let start = Instant::now();
+        if self.is_nullbr_fallback() {
+            return Ok(SourceDiagnoseResult {
+                ok: true,
+                latency_ms: 0,
+                message: "Nullbr 兼容回退模式".into(),
+                sample_count: 0,
+                checks: vec![DiagnoseCheck {
+                    name: "mode".into(),
+                    ok: true,
+                    message: "legacy nullbr fallback".into(),
+                }],
+            });
+        }
+        let mut checks = Vec::new();
+        let Some(first) = self.read_clients().into_iter().next() else {
+            return Ok(SourceDiagnoseResult {
+                ok: false,
+                latency_ms: 0,
+                message: "未配置可用颠影账号".into(),
+                sample_count: 0,
+                checks,
+            });
+        };
+        match first.client.get_policy().await {
+            Ok(pol) => checks.push(DiagnoseCheck {
+                name: "policy".into(),
+                ok: true,
+                message: format!(
+                    "站点可达，Turnstile {}",
+                    if pol.turnstile_enabled { "开启" } else { "关闭" }
+                ),
+            }),
+            Err(e) => {
+                checks.push(DiagnoseCheck {
+                    name: "policy".into(),
+                    ok: false,
+                    message: e.to_string(),
+                });
+                return Ok(SourceDiagnoseResult {
+                    ok: false,
+                    latency_ms: start.elapsed().as_millis() as i64,
+                    message: format!("颠影连通失败: {e}"),
+                    sample_count: 0,
+                    checks,
                 });
             }
         }
-        Ok(out)
+        let mut ok_accounts = 0usize;
+        let mut total_points = 0i32;
+        for acc in &self.accounts {
+            match acc.client.get_me().await {
+                Ok(me) => {
+                    ok_accounts += 1;
+                    total_points += me.user.points;
+                    checks.push(DiagnoseCheck {
+                        name: acc.key.clone(),
+                        ok: true,
+                        message: format!("{} · 积分 {}", acc.label, me.user.points),
+                    });
+                }
+                Err(e) => checks.push(DiagnoseCheck {
+                    name: acc.key.clone(),
+                    ok: false,
+                    message: e.to_string(),
+                }),
+            }
+        }
+        Ok(SourceDiagnoseResult {
+            ok: ok_accounts > 0,
+            latency_ms: start.elapsed().as_millis() as i64,
+            message: format!(
+                "{ok_accounts}/{} 个颠影账号可用，总积分 {total_points}",
+                self.accounts.len()
+            ),
+            sample_count: ok_accounts,
+            checks,
+        })
+    }
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+pub fn format_external_id(share_id: i64, resource_id: i64) -> String {
+    if resource_id > 0 {
+        format!("dian115:{share_id}:{resource_id}")
+    } else {
+        format!("dian115:{share_id}")
+    }
+}
+
+pub fn parse_external_id(raw: &str) -> Option<(i64, i64)> {
+    let s = raw.trim().strip_prefix("dian115:").unwrap_or(raw.trim());
+    let mut parts = s.split(':');
+    let sid = parts.next()?.trim().parse::<i64>().ok().filter(|&v| v > 0)?;
+    let rid = parts
+        .next()
+        .and_then(|p| p.trim().parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(0);
+    Some((sid, rid))
+}
+
+pub fn extract_portal_token(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("cookie:") {
+        s = s[7..].trim();
+    }
+    if !s.contains('=') {
+        return s.to_owned();
+    }
+    let mut fallback = String::new();
+    for part in s.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches(['"', '\'']);
+            if v.is_empty() {
+                continue;
+            }
+            if k == "__Host-portal_token" {
+                return v.to_owned();
+            }
+            if k == "portal_token" {
+                fallback = v.to_owned();
+            }
+        }
+    }
+    fallback
+}
+
+fn extract_cookie_from_headers(headers: &reqwest::header::HeaderMap, target: &str) -> String {
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(sc) = val.to_str() {
+            let first = sc.split(';').next().unwrap_or(sc);
+            if let Some((k, v)) = first.split_once('=')
+                && k.trim() == target
+            {
+                return v.trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn build_cookie_header(portal_tok: &str, browser_cookie: &str) -> String {
+    let mut parts = Vec::new();
+    if !portal_tok.is_empty() {
+        parts.push(format!("portal_token={portal_tok}"));
+        parts.push(format!("__Host-portal_token={portal_tok}"));
+    }
+    if !browser_cookie.is_empty() {
+        parts.push(format!("__Host-portal_browser={browser_cookie}"));
+    }
+    parts.join("; ")
+}
+
+fn is_browser_proof_error(code: &str) -> bool {
+    matches!(
+        code,
+        "browser_proof_required"
+            | "browser_proof_invalid"
+            | "browser_session_required"
+            | "browser_session_invalid"
+            | "browser_sig_invalid"
+    )
+}
+
+fn is_auth_token_error(code: &str) -> bool {
+    matches!(
+        code,
+        "no_token" | "unauthorized" | "invalid_token" | "token_revoked" | "token_expired"
+    )
+}
+
+fn is_business_unlock_limit_429(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let code = val
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let msg = val.get("msg").and_then(Value::as_str).unwrap_or("");
+    code == "unlock_daily_limit"
+        || code == "unlock_cooldown"
+        || code.contains("daily_limit")
+        || (code.contains("big_package") && (code.contains("limit") || code.contains("quota")))
+        || msg.contains("今日解锁次数已达上限")
+        || (msg.contains("大包") && (msg.contains("上限") || msg.contains("耗尽")))
+}
+
+fn is_inactive_share_status(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "expired"
+            | "deleted"
+            | "disabled"
+            | "rejected"
+            | "invalid"
+            | "removed"
+            | "banned"
+            | "hidden"
+            | "inactive"
+    )
+}
+
+fn classify_portal_share(sh: &PortalShare) -> (&'static str, &'static str) {
+    match sh.share_kind.trim().to_ascii_lowercase().as_str() {
+        "" | "115" => ("cloud_share", "115"),
+        "offline" => {
+            if sh.offline_type.trim().eq_ignore_ascii_case("ed2k") {
+                ("ed2k", "ed2k")
+            } else {
+                ("magnet", "magnet")
+            }
+        }
+        _ => ("", ""),
+    }
+}
+
+fn normalize_unlocked_link(raw_url: &str, share_code: &str, receive_code: &str) -> (String, String) {
+    let mut u = raw_url.trim().to_owned();
+    let mut rc = receive_code.trim().to_owned();
+    let sc = share_code.trim();
+
+    if u.is_empty() && !sc.is_empty() {
+        u = format!("https://115cdn.com/s/{sc}");
+        if !rc.is_empty() {
+            u.push_str(&format!("?password={}", urlencoding::encode(&rc)));
+        }
+        return (u, rc);
+    }
+    if !u.is_empty() && rc.is_empty()
+        && let Ok(parsed) = reqwest::Url::parse(&u)
+    {
+        for (k, v) in parsed.query_pairs() {
+            if matches!(
+                k.to_ascii_lowercase().as_str(),
+                "password" | "pwd" | "receive_code"
+            ) && !v.trim().is_empty()
+            {
+                rc = v.trim().to_owned();
+                break;
+            }
+        }
+    }
+    if !u.is_empty()
+        && !rc.is_empty()
+        && (u.contains("115.com/s/") || u.contains("115cdn.com/s/") || u.contains("anxia.com/s/"))
+        && !u.to_ascii_lowercase().contains("password=")
+    {
+        let sep = if u.contains('?') { '&' } else { '?' };
+        u.push_str(&format!("{sep}password={}", urlencoding::encode(&rc)));
+    }
+    (u, rc)
+}
+
+fn first_non_empty(vals: &[&str]) -> String {
+    vals.iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn account_dedup_key(email: &str, token: &str) -> String {
+    let ne = email.trim().to_ascii_lowercase();
+    if !ne.is_empty() {
+        return format!("email:{ne}");
+    }
+    let nt = token.trim();
+    if !nt.is_empty() {
+        let sum = Sha256::digest(nt.as_bytes());
+        return format!("token:{}", hex::encode(&sum[..8]));
+    }
+    "empty".into()
+}
+
+fn build_share_title_and_subtitle(
+    res: &PortalResource,
+    sh: &PortalShare,
+    media_type: &str,
+    query_season: i32,
+) -> (String, String) {
+    let mut base_title = first_non_empty(&[
+        &sh.title_override,
+        &sh.offline_title,
+        &sh.file_name,
+        &sh.resource_title,
+        &res.title,
+    ]);
+    if base_title.is_empty() {
+        base_title = format!("颠影资源 #{}", sh.id);
+    }
+    let base_low = base_title.to_ascii_lowercase();
+    let mut specs = Vec::new();
+    if media_type == "tv" {
+        let s_num = if sh.season > 0 {
+            sh.season
+        } else {
+            query_season
+        };
+        if s_num > 0 {
+            let s_tag = format!("S{s_num:02}");
+            if !base_low.contains(&s_tag.to_ascii_lowercase())
+                && !base_title.contains(&format!("第{s_num}季"))
+            {
+                specs.push(s_tag);
+            }
+        }
+    }
+    let mut add_spec = |val: &str| {
+        let v = val.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false") {
+            return;
+        }
+        if !base_low.contains(&v.to_ascii_lowercase()) {
+            specs.push(v.to_owned());
+        }
+    };
+    add_spec(&sh.tag_decoded.resolution);
+    add_spec(&sh.tag_decoded.source);
+    add_spec(&sh.tag_decoded.hdr);
+    add_spec(&sh.tag_decoded.video_codec);
+    add_spec(&sh.tag_decoded.audio_codec);
+    if (sh.has_chinese_subtitle || sh.tag_decoded.chn_sub == "true" || sh.tag_decoded.chn_sub == "1")
+        && !base_low.contains("中字")
+        && !base_low.contains("中英")
+    {
+        specs.push("中字".into());
+    }
+    let title = if specs.is_empty() {
+        base_title
+    } else {
+        format!("{base_title} [{}]", specs.join(" "))
+    };
+    let mut sub_parts = Vec::new();
+    if !sh.total_size_human.trim().is_empty() {
+        sub_parts.push(sh.total_size_human.trim().to_owned());
+    }
+    if sh.episode_count > 0 {
+        sub_parts.push(format!("{} 集", sh.episode_count));
+    }
+    if !sh.subtitle_label.trim().is_empty() {
+        sub_parts.push(sh.subtitle_label.trim().to_owned());
+    }
+    (title, sub_parts.join(" · "))
+}
+
+fn parse_portal_timestamp(raw: &str) -> i64 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return dt.timestamp();
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Utc.from_utc_datetime(&ndt).timestamp();
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(ndt) = d.and_hms_opt(0, 0, 0)
+    {
+        return Utc.from_utc_datetime(&ndt).timestamp();
+    }
+    if let Ok(n) = s.parse::<i64>()
+        && n > 0
+    {
+        return if n > 1_000_000_000_000 { n / 1000 } else { n };
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::signature::Verifier as _;
+
+    #[test]
+    fn encodes_and_decodes_xor_resource_key_matching_go_protocol() {
+        let key = encode_resource_key("tmdb", "movie", 693134, 0);
+        // Must match XOR mask [55, 161, 92, 233] + Base64 RawURL
+        let raw = b"1|tmdb|movie|693134|0";
+        let expected_bytes: Vec<u8> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ RESOURCE_KEY_MASK[i % 4])
+            .collect();
+        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(expected_bytes);
+        assert_eq!(key, expected);
+        assert_eq!(decode_resource_key(&key).unwrap(), "1|tmdb|movie|693134|0");
+        assert_eq!(resource_page_path("tv", 1399, 0), format!("/r/{}", encode_resource_key("tmdb", "tv", 1399, 1)));
+    }
+
+    #[test]
+    fn generates_p256_jwk_and_verifiable_ieee_p1363_64byte_signature() {
+        let (sk, jwk) = generate_browser_keypair();
+        assert_eq!(jwk.kty, "EC");
+        assert_eq!(jwk.crv, "P-256");
+        let x_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&jwk.x)
+            .unwrap();
+        let y_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&jwk.y)
+            .unwrap();
+        assert_eq!(x_bytes.len(), 32);
+        assert_eq!(y_bytes.len(), 32);
+
+        let ts_ms = 1_740_000_000_123_i64;
+        let nonce = "test-nonce-xyz";
+        let sig_b64 = sign_portal_request(
+            &sk,
+            "GET",
+            "/api/portal/resource-detail?key=abc",
+            ts_ms,
+            nonce,
+            false,
+        );
+        let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&sig_b64)
+            .unwrap();
+        assert_eq!(sig_bytes.len(), 64);
+
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        let expected_payload = format!(
+            "portal-browser-request/v1\nGET\n/api/portal/resource-detail\n{ts_ms}\n{nonce}"
+        );
+        sk.verifying_key()
+            .verify(expected_payload.as_bytes(), &sig)
+            .expect("IEEE P1363 P-256 signature must verify");
+    }
+
+    #[test]
+    fn parses_flexible_json_and_multi_account_lines() {
+        let raw = r#"{
+            "code": "ok",
+            "resource": { "id": "42", "title": "三体", "tmdb_id": "197067", "is_unlocked": 1 },
+            "shares": [{
+                "id": "9001",
+                "unlock_cost": "5",
+                "is_unlocked": "false",
+                "total_size_bytes": "21474836480",
+                "seasons": "1,2",
+                "file_list": [{"name":"ep01.mkv"},{"file_name":"ep02.mkv"}],
+                "tag_decoded": "{\"resolution\":\"2160p\",\"hdr\":\"DV\",\"chn_sub\":true}"
+            }]
+        }"#;
+        let parsed: PortalResourceDetailResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.resource.id, 42);
+        assert_eq!(parsed.resource.tmdb_id, 197067);
+        assert!(parsed.resource.is_unlocked);
+        assert_eq!(parsed.shares.len(), 1);
+        assert_eq!(parsed.shares[0].id, 9001);
+        assert_eq!(parsed.shares[0].seasons, vec![1, 2]);
+        assert_eq!(parsed.shares[0].file_list, vec!["ep01.mkv", "ep02.mkv"]);
+        assert_eq!(parsed.shares[0].tag_decoded.resolution, "2160p");
+        assert_eq!(parsed.shares[0].tag_decoded.chn_sub, "true");
+
+        let specs = parse_extra_account_lines(
+            "# comment\nuser1@test.com|pass1\nuser2@test.com|pass2|portal_token=eyJabc\n",
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(extract_portal_token(&specs[1].token), "eyJabc");
+    }
+
+    #[test]
+    fn enforces_budget_guardrail_when_auto_unlock_disabled() {
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "d1".into(),
+            token: "fake-token".into(),
+            auto_unlock_paid: false,
+            ..Default::default()
+        })
+        .unwrap();
+        src.remember_shares(
+            &[PortalShare {
+                id: 777,
+                resource_id: 88,
+                unlock_cost: 5,
+                is_unlocked: false,
+                ..Default::default()
+            }],
+            88,
+            false,
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(src.unlock_share_with_pool(777, 88, false, false, None))
+            .unwrap_err();
+        assert!(matches!(err, HexError::RiskBlocked(_)));
+    }
+
+    #[tokio::test]
+    async fn browser_challenge_session_and_signed_requests_work_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sig_header_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sig_c = sig_header_seen.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut cl: Option<usize> = None;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&data[..pos]).lines() {
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                cl = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end {
+                        if let Some(c) = cl {
+                            if data.len() >= hend + c {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&data).to_string();
+                let path = raw
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let low = raw.to_ascii_lowercase();
+                if low.contains("x-portal-browser-sig:") && low.contains("x-portal-browser-proof: proof-ok") {
+                    sig_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let (ct, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                    (
+                        "application/json",
+                        json!({
+                            "code": "ok",
+                            "proof": "proof-ok",
+                            "ttl": 300
+                        })
+                        .to_string(),
+                        "",
+                    )
+                } else if path == "/api/portal/auth/browser-session" {
+                    (
+                        "application/json",
+                        json!({
+                            "code": "ok",
+                            "server_time_ms": Utc::now().timestamp_millis(),
+                            "ttl": 600
+                        })
+                        .to_string(),
+                        "Set-Cookie: __Host-portal_browser=bsid-1; Path=/\r\n",
+                    )
+                } else if path == "/api/portal/me" {
+                    (
+                        "application/json",
+                        json!({
+                            "code": "ok",
+                            "user": {
+                                "id": 101,
+                                "email": "u@example.com",
+                                "username": "alice",
+                                "points": 88,
+                                "vip_level": 2
+                            },
+                            "signed_in_today": false
+                        })
+                        .to_string(),
+                        "",
+                    )
+                } else {
+                    ("application/json", json!({"code": "ok"}).to_string(), "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "d-e2e".into(),
+            base_url: format!("http://{addr}"),
+            token: "tok-123".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let resp = src.execute_action("account_info", &json!({})).await.unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data.get("points").and_then(Value::as_i64), Some(88));
+        assert!(sig_header_seen.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

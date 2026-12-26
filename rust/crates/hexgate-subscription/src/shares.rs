@@ -1,0 +1,1297 @@
+//! Pinned share tracking, variety multi-part episode follow-up (`上/中/下/加更/Part1..3`),
+//! and persistent 7-day `subscription_share_list_cache` & `subscription_share_skips` integration.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use hexgate_core::{HexError, Result};
+use hexgate_db::{
+    MediaSeasonRow, ResourceCandidateRow, Store, SubscriptionActivityRow, SubscriptionAttemptRow,
+    SubscriptionShareListCacheRow, SubscriptionWantedItemRow,
+};
+use hexgate_organizer::parser::{is_ignored_sample_or_extra, is_video_file};
+use hexgate_organizer::variety::map_absolute_episode;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::identity::{
+    match_candidate_identity, match_candidate_to_pending_units, parse_candidate,
+    prepare_media_identity, CandidateIdentityInput, MediaIdentity,
+};
+use crate::smart::WantedSelectionState;
+
+pub const SHARE_LIST_CACHE_TTL_DAYS: i64 = 7;
+pub const SHARE_LIST_NEGATIVE_TTL_HOURS: i64 = 24;
+pub const SHARE_SKIP_TTL_DAYS: i64 = 7;
+pub const STATIC_PINNED_RECHECK_HOURS: i64 = 12;
+pub const DEFAULT_PART_FOLLOWUP_WINDOW_DAYS: i64 = 7;
+pub const MAX_TRACKED_EPISODE_PARTS: usize = 3;
+
+const SUB_META_USER_KEY: &str = "__subscription_meta__";
+
+static RE_115_SHARE_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:115(?:cdn)?\.com|anxia\.com)/s/([a-z0-9_-]+)(?:[/?#]|$)").unwrap()
+});
+
+static RE_PART_CN_UPPER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:上集|上篇|上期|上)(?:[）)\]】\s._-]|$)").unwrap()
+});
+static RE_PART_CN_MID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:中集|中篇|中期|中)(?:[）)\]】\s._-]|$)").unwrap()
+});
+static RE_PART_CN_LOWER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:下集|下篇|下期|下)(?:[）)\]】\s._-]|$)").unwrap()
+});
+static RE_PART_JIAGENG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:加更版?|加长版?)").unwrap());
+static RE_PART_ASCII: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:part|pt)[\s._-]*([1-9])(?:$|[\s._\-\]\)])").unwrap());
+
+/// A long-running cloud share link pinned to a subscription for incremental tracking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedShare {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub receive_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    /// `"active"` | `"backup"` | `"expired"` | `"banned"`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_checked_at: String,
+    #[serde(default)]
+    pub last_file_count: usize,
+}
+
+/// One file entry returned when listing a cloud share.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareFileEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub size: i64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareListFetchStatus {
+    Ok {
+        title: String,
+        entries: Vec<ShareFileEntry>,
+    },
+    Expired,
+    Banned,
+    TransientError(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedShareList {
+    pub share_code: String,
+    pub status: String,
+    pub share_title: String,
+    pub entries: Vec<ShareFileEntry>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareTransferRequest {
+    pub storage_id: String,
+    pub share_url: String,
+    pub receive_code: String,
+    pub provider: String,
+    pub file_ids: Vec<String>,
+    pub file_names: Vec<String>,
+    pub subscription_id: i64,
+    pub tmdb_id: i64,
+    pub media_type: String,
+    pub canonical_title: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareTransferOutcome {
+    pub remote_path: String,
+    pub pipeline_job_id: Option<i64>,
+    pub transferred_files: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareWatchReport {
+    pub subscription_id: i64,
+    pub checked_shares: usize,
+    pub cache_hits: usize,
+    pub skipped_by_skip_table: usize,
+    pub transferred_units: usize,
+    pub expired_shares: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Backend trait for listing files inside a cloud share link.
+#[async_trait]
+pub trait ShareListFetcher: Send + Sync {
+    async fn list_share_files(
+        &self,
+        storage_id: &str,
+        share_url: &str,
+        receive_code: &str,
+    ) -> Result<ShareListFetchStatus>;
+}
+
+/// Backend trait for transferring selected file IDs from a cloud share link.
+#[async_trait]
+pub trait ShareTransferBackend: Send + Sync {
+    async fn transfer_share(&self, req: &ShareTransferRequest) -> Result<ShareTransferOutcome>;
+}
+
+// =============================================================================
+// 115 Share Code & Persistent 7-Day Cache / Skip Table
+// =============================================================================
+
+/// Extracts canonical lowercase 115 `share_code` from `115.com` / `115cdn.com` / `anxia.com` URLs.
+pub fn extract_115_share_code(raw_url: &str) -> Option<String> {
+    RE_115_SHARE_CODE
+        .captures(raw_url.trim())
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// Builds stable unit keys (`"movie"`, `"s1e5"`, ...) for `subscription_share_skips`.
+pub fn wanted_unit_keys(media_kind: &str, units: &[SubscriptionWantedItemRow]) -> Vec<String> {
+    if units.is_empty() {
+        return Vec::new();
+    }
+    if media_kind.trim().eq_ignore_ascii_case("movie") {
+        return vec!["movie".to_owned()];
+    }
+    let mut set = BTreeSet::new();
+    for u in units {
+        if u.season_number > 0 || u.episode_number > 0 {
+            set.insert(format!("s{}e{}", u.season_number, u.episode_number));
+        } else {
+            set.insert(format!("unit:{}", u.id));
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Persistent 7-day share list cache + per-subscription share skip manager backed by Stage 1B tables.
+#[derive(Clone)]
+pub struct ShareCacheManager {
+    store: Store,
+}
+
+impl ShareCacheManager {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    pub async fn load_cached_share_list(&self, share_code: &str) -> Result<Option<CachedShareList>> {
+        let Some(row) = self.store.get_share_list_cache(share_code).await? else {
+            return Ok(None);
+        };
+        let status = row.status.trim().to_ascii_lowercase();
+        let entries = if status == "ok" {
+            match row.entries_gzip.as_deref() {
+                Some(bytes) if !bytes.is_empty() => {
+                    serde_json::from_slice::<Vec<ShareFileEntry>>(bytes).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Some(CachedShareList {
+            share_code: row.share_code,
+            status,
+            share_title: row.share_title,
+            entries,
+            expires_at: row.expires_at,
+        }))
+    }
+
+    pub async fn save_share_list_cache(
+        &self,
+        share_code: &str,
+        provider: &str,
+        status: &ShareListFetchStatus,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let code = share_code.trim().to_ascii_lowercase();
+        if code.is_empty() {
+            return Ok(());
+        }
+        let prov = if provider.trim().is_empty() {
+            "115".to_owned()
+        } else {
+            provider.trim().to_ascii_lowercase()
+        };
+        let row = match status {
+            ShareListFetchStatus::Ok { title, entries } => {
+                let encoded = serde_json::to_vec(entries)
+                    .map_err(|e| HexError::Other(format!("encode share entries: {e}")))?;
+                SubscriptionShareListCacheRow {
+                    share_code: code,
+                    provider: prov,
+                    status: "ok".to_owned(),
+                    share_title: title.clone(),
+                    entries_gzip: Some(encoded),
+                    expires_at: (now + ChronoDuration::days(SHARE_LIST_CACHE_TTL_DAYS)).to_rfc3339(),
+                    updated_at: now.to_rfc3339(),
+                }
+            }
+            ShareListFetchStatus::Expired => SubscriptionShareListCacheRow {
+                share_code: code,
+                provider: prov,
+                status: "expired".to_owned(),
+                share_title: String::new(),
+                entries_gzip: None,
+                expires_at: (now + ChronoDuration::hours(SHARE_LIST_NEGATIVE_TTL_HOURS))
+                    .to_rfc3339(),
+                updated_at: now.to_rfc3339(),
+            },
+            ShareListFetchStatus::Banned => SubscriptionShareListCacheRow {
+                share_code: code,
+                provider: prov,
+                status: "banned".to_owned(),
+                share_title: String::new(),
+                entries_gzip: None,
+                expires_at: (now + ChronoDuration::hours(SHARE_LIST_NEGATIVE_TTL_HOURS))
+                    .to_rfc3339(),
+                updated_at: now.to_rfc3339(),
+            },
+            ShareListFetchStatus::TransientError(_) => return Ok(()),
+        };
+        self.store.upsert_share_list_cache(&row).await
+    }
+
+    /// Returns `true` iff every unit key in `unit_keys` has already been scanned & recorded as no-match
+    /// for `(subscription_id, share_code)` within the 7-day skip TTL.
+    pub async fn is_share_skipped_for_units(
+        &self,
+        subscription_id: i64,
+        share_code: &str,
+        unit_keys: &[String],
+    ) -> Result<bool> {
+        if subscription_id <= 0 || share_code.trim().is_empty() || unit_keys.is_empty() {
+            return Ok(false);
+        }
+        let Some(row) = self.store.get_share_skip(subscription_id, share_code).await? else {
+            return Ok(false);
+        };
+        let checked: Vec<String> =
+            serde_json::from_str(&row.checked_units_json).unwrap_or_default();
+        if checked.is_empty() {
+            return Ok(false);
+        }
+        let checked_set: HashSet<String> = checked
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        Ok(unit_keys
+            .iter()
+            .all(|k| checked_set.contains(&k.trim().to_ascii_lowercase())))
+    }
+
+    pub async fn record_share_no_match_skip(
+        &self,
+        subscription_id: i64,
+        share_code: &str,
+        unit_keys: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if subscription_id <= 0 || share_code.trim().is_empty() || unit_keys.is_empty() {
+            return Ok(());
+        }
+        let expires_at = (now + ChronoDuration::days(SHARE_SKIP_TTL_DAYS)).to_rfc3339();
+        self.store
+            .merge_share_skip_units(subscription_id, share_code, unit_keys, &expires_at)
+            .await
+    }
+
+    pub async fn prune_expired(&self) -> Result<(u64, u64)> {
+        let lists = self.store.prune_expired_share_list_cache().await?;
+        let skips = self.store.prune_expired_share_skips().await?;
+        Ok((lists, skips))
+    }
+}
+
+// =============================================================================
+// Pinned Shares Persistence & Incremental Watch
+// =============================================================================
+
+pub async fn save_pinned_shares(
+    store: &Store,
+    subscription_id: i64,
+    shares: &[PinnedShare],
+) -> Result<()> {
+    let json = serde_json::to_string(shares)
+        .map_err(|e| HexError::Other(format!("encode pinned shares: {e}")))?;
+    store
+        .put_user_preference(
+            SUB_META_USER_KEY,
+            &format!("sub:{subscription_id}:pinned_shares"),
+            &json,
+        )
+        .await
+}
+
+pub async fn load_pinned_shares(store: &Store, subscription_id: i64) -> Result<Vec<PinnedShare>> {
+    let Some(pref) = store
+        .get_user_preference(
+            SUB_META_USER_KEY,
+            &format!("sub:{subscription_id}:pinned_shares"),
+        )
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_str(&pref.value_json).unwrap_or_default())
+}
+
+/// Matches video entries inside a share to pending wanted items, excluding samples/trailers/extras.
+pub fn match_share_files_to_wanted(
+    media_kind: &str,
+    entries: &[ShareFileEntry],
+    pending: &[SubscriptionWantedItemRow],
+    seasons: &[MediaSeasonRow],
+) -> (Vec<String>, Vec<SubscriptionWantedItemRow>) {
+    if pending.is_empty() || entries.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if media_kind.eq_ignore_ascii_case("movie") {
+        let best = entries
+            .iter()
+            .filter(|e| !e.is_dir && is_video_file(&e.name) && !is_ignored_sample_or_extra(&e.name))
+            .max_by_key(|e| e.size);
+        return match best {
+            Some(e) => (vec![e.id.clone()], pending.to_vec()),
+            None => (Vec::new(), Vec::new()),
+        };
+    }
+
+    let mut pending_map: HashMap<(i32, i32), SubscriptionWantedItemRow> =
+        HashMap::with_capacity(pending.len());
+    let mut seasons_seen = HashSet::new();
+    let mut single_season = 0_i32;
+    for w in pending {
+        pending_map.insert((w.season_number as i32, w.episode_number as i32), w.clone());
+        seasons_seen.insert(w.season_number as i32);
+        single_season = w.season_number as i32;
+    }
+    if seasons_seen.len() != 1 {
+        single_season = 0;
+    }
+
+    let season_ep_counts: Vec<(i32, i32)> = seasons
+        .iter()
+        .filter(|s| s.season_number > 0 && s.episode_count > 0)
+        .map(|s| (s.season_number as i32, s.episode_count as i32))
+        .collect();
+
+    let mut best_by_unit: HashMap<i64, (&ShareFileEntry, SubscriptionWantedItemRow)> = HashMap::new();
+    for e in entries {
+        if e.is_dir || !is_video_file(&e.name) || is_ignored_sample_or_extra(&e.name) {
+            continue;
+        }
+        let target_str = if e.path.trim().is_empty() {
+            &e.name
+        } else {
+            &e.path
+        };
+        let parsed = parse_candidate(&CandidateIdentityInput {
+            title: target_str.clone(),
+            ..Default::default()
+        });
+        if parsed.is_variety_extra || parsed.episodes.is_empty() {
+            continue;
+        }
+        let mut sn = parsed.season;
+        if !parsed.season_explicit && sn <= 0 {
+            sn = if single_season > 0 { single_season } else { 1 };
+        }
+        for &ep in &parsed.episodes {
+            let (mapped_s, mapped_e) =
+                map_absolute_episode(sn, ep, parsed.season_explicit, &season_ep_counts);
+            let matched = pending_map
+                .get(&(mapped_s, mapped_e))
+                .or_else(|| pending_map.get(&(sn, ep)));
+            if let Some(u) = matched {
+                best_by_unit
+                    .entry(u.id)
+                    .and_modify(|(prev, _)| {
+                        if e.size > prev.size {
+                            *prev = e;
+                        }
+                    })
+                    .or_insert((e, u.clone()));
+            }
+        }
+    }
+
+    let mut file_ids = Vec::new();
+    let mut seen_fids = HashSet::new();
+    let mut matched_units = Vec::new();
+    let mut sorted_items: Vec<_> = best_by_unit.into_values().collect();
+    sorted_items.sort_by_key(|(_, u)| (u.season_number, u.episode_number));
+    for (entry, unit) in sorted_items {
+        if seen_fids.insert(entry.id.clone()) {
+            file_ids.push(entry.id.clone());
+        }
+        matched_units.push(unit);
+    }
+    (file_ids, matched_units)
+}
+
+/// Watches pinned shares bound to a subscription, honoring 7-day list cache & 7-day skip table.
+#[derive(Clone)]
+pub struct PinnedShareWatcher {
+    store: Store,
+    cache: ShareCacheManager,
+}
+
+impl PinnedShareWatcher {
+    pub fn new(store: Store) -> Self {
+        let cache = ShareCacheManager::new(store.clone());
+        Self { store, cache }
+    }
+
+    pub async fn watch_subscription_pinned_shares(
+        &self,
+        subscription_id: i64,
+        fetcher: &dyn ShareListFetcher,
+        transfer: &dyn ShareTransferBackend,
+        force_check: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ShareWatchReport> {
+        let mut report = ShareWatchReport {
+            subscription_id,
+            ..Default::default()
+        };
+        let Some(sub) = self.store.get_subscription(subscription_id).await? else {
+            return Ok(report);
+        };
+        if sub.status == "paused" {
+            return Ok(report);
+        }
+        let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
+            return Ok(report);
+        };
+        let seasons = self.store.list_media_seasons(media.id).await?;
+        let mut shares = load_pinned_shares(&self.store, subscription_id).await?;
+        if shares.is_empty() {
+            return Ok(report);
+        }
+
+        let mut pending: Vec<SubscriptionWantedItemRow> = self
+            .store
+            .list_wanted_items(subscription_id)
+            .await?
+            .into_iter()
+            .filter(|w| {
+                w.in_scope
+                    && matches!(w.status.as_str(), "wanted" | "waiting" | "awaiting_subtitles")
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(report);
+        }
+
+        let mut shares_changed = false;
+        let now_str = now.to_rfc3339();
+        let storage_id = if sub.target_storage_id.trim().is_empty() {
+            "115".to_owned()
+        } else {
+            sub.target_storage_id.trim().to_owned()
+        };
+
+        for sh in &mut shares {
+            if pending.is_empty() {
+                break;
+            }
+            if sh.status == "expired" || sh.status == "banned" {
+                continue;
+            }
+            let share_code = extract_115_share_code(&sh.url).unwrap_or_default();
+            let unit_keys = wanted_unit_keys(&media.kind, &pending);
+
+            // 1. Check 7-day skip table before making any remote list call (unless forced).
+            if !force_check
+                && !share_code.is_empty()
+                && self
+                    .cache
+                    .is_share_skipped_for_units(subscription_id, &share_code, &unit_keys)
+                    .await?
+            {
+                report.skipped_by_skip_table += 1;
+                continue;
+            }
+
+            // 2. Check 7-day share list cache (bypassed on force_check or after 12h static recheck).
+            let mut entries_opt: Option<Vec<ShareFileEntry>> = None;
+            let recheck_due = !sh.last_checked_at.trim().is_empty()
+                && hexgate_db::parse_compat_timestamp(&sh.last_checked_at)
+                    .is_some_and(|t| now - t >= ChronoDuration::hours(STATIC_PINNED_RECHECK_HOURS));
+            if !force_check && !recheck_due && !share_code.is_empty()
+                && let Some(cached) = self.cache.load_cached_share_list(&share_code).await?
+            {
+                report.cache_hits += 1;
+                match cached.status.as_str() {
+                    "expired" | "banned" => {
+                        sh.status = cached.status;
+                        sh.last_checked_at = now_str.clone();
+                        shares_changed = true;
+                        report.expired_shares += 1;
+                        continue;
+                    }
+                    "ok" => {
+                        entries_opt = Some(cached.entries);
+                    }
+                    _ => {}
+                }
+            }
+
+            // 3. Live fetch when cache missed or recheck due.
+            let entries = match entries_opt {
+                Some(e) => e,
+                None => {
+                    report.checked_shares += 1;
+                    let status = fetcher
+                        .list_share_files(&storage_id, &sh.url, &sh.receive_code)
+                        .await?;
+                    if !share_code.is_empty() {
+                        self.cache
+                            .save_share_list_cache(&share_code, &sh.provider, &status, now)
+                            .await?;
+                    }
+                    sh.last_checked_at = now_str.clone();
+                    shares_changed = true;
+                    match status {
+                        ShareListFetchStatus::Ok { entries, .. } => {
+                            sh.status = "active".to_owned();
+                            sh.last_file_count = entries.len();
+                            entries
+                        }
+                        ShareListFetchStatus::Expired => {
+                            sh.status = "expired".to_owned();
+                            report.expired_shares += 1;
+                            let _ = self
+                                .store
+                                .record_subscription_activity(&SubscriptionActivityRow {
+                                    subscription_id,
+                                    event_type: "pinned_share_invalid".into(),
+                                    dedupe_key: format!("pinned_dead:{subscription_id}:{}", sh.url),
+                                    summary: format!("固定分享链已失效（expired）: {}", sh.url),
+                                    ..Default::default()
+                                })
+                                .await;
+                            continue;
+                        }
+                        ShareListFetchStatus::Banned => {
+                            sh.status = "banned".to_owned();
+                            report.expired_shares += 1;
+                            let _ = self
+                                .store
+                                .record_subscription_activity(&SubscriptionActivityRow {
+                                    subscription_id,
+                                    event_type: "pinned_share_invalid".into(),
+                                    dedupe_key: format!("pinned_dead:{subscription_id}:{}", sh.url),
+                                    summary: format!("固定分享链已封禁（banned）: {}", sh.url),
+                                    ..Default::default()
+                                })
+                                .await;
+                            continue;
+                        }
+                        ShareListFetchStatus::TransientError(msg) => {
+                            report.warnings.push(format!("{} 列举失败: {}", sh.url, msg));
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            let (selected_fids, matched_units) =
+                match_share_files_to_wanted(&media.kind, &entries, &pending, &seasons);
+            if selected_fids.is_empty() || matched_units.is_empty() {
+                if !share_code.is_empty() {
+                    self.cache
+                        .record_share_no_match_skip(subscription_id, &share_code, &unit_keys, now)
+                        .await?;
+                }
+                continue;
+            }
+
+            let wanted_ids: Vec<i64> = matched_units.iter().map(|u| u.id).collect();
+            let claimed_ids = self
+                .store
+                .claim_wanted_items(
+                    &wanted_ids,
+                    &["wanted", "waiting", "awaiting_subtitles"],
+                    "grabbed",
+                )
+                .await?;
+            if claimed_ids.is_empty() {
+                continue;
+            }
+
+            let selected_names: Vec<String> = entries
+                .iter()
+                .filter(|e| selected_fids.contains(&e.id))
+                .map(|e| e.name.clone())
+                .collect();
+            let attempt_id = self
+                .store
+                .create_subscription_attempt(&SubscriptionAttemptRow {
+                    subscription_id,
+                    candidate_fingerprint: format!(
+                        "pinned:{}",
+                        if share_code.is_empty() {
+                            sh.url.as_str()
+                        } else {
+                            share_code.as_str()
+                        }
+                    ),
+                    units_json: serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".into()),
+                    delivery_method: "pinned_share".into(),
+                    owned_by_hexgate: true,
+                    target_storage_id: storage_id.clone(),
+                    selected_files_json: serde_json::to_string(&selected_fids)
+                        .unwrap_or_else(|_| "[]".into()),
+                    status: "submitting".into(),
+                    ..Default::default()
+                })
+                .await?;
+
+            let transfer_req = ShareTransferRequest {
+                storage_id: storage_id.clone(),
+                share_url: sh.url.clone(),
+                receive_code: sh.receive_code.clone(),
+                provider: if sh.provider.is_empty() {
+                    "115".into()
+                } else {
+                    sh.provider.clone()
+                },
+                file_ids: selected_fids.clone(),
+                file_names: selected_names,
+                subscription_id,
+                tmdb_id: media.tmdb_id,
+                media_type: media.kind.clone(),
+                canonical_title: media.title.clone(),
+            };
+
+            match transfer.transfer_share(&transfer_req).await {
+                Ok(outcome) => {
+                    if let Some(mut att) = self.store.get_subscription_attempt(attempt_id).await? {
+                        att.status = "imported".into();
+                        att.remote_path = outcome.remote_path.clone();
+                        att.pipeline_job_id = outcome.pipeline_job_id;
+                        self.store.save_subscription_attempt(&att).await?;
+                    }
+                    let next_status = if outcome.pipeline_job_id.is_some() {
+                        "organizing"
+                    } else {
+                        "fulfilled"
+                    };
+                    for mut u in matched_units
+                        .into_iter()
+                        .filter(|u| claimed_ids.contains(&u.id))
+                    {
+                        u.status = next_status.to_owned();
+                        u.current_storage_id = storage_id.clone();
+                        if !outcome.remote_path.is_empty() {
+                            u.current_file_path = outcome.remote_path.clone();
+                        }
+                        if next_status == "fulfilled" {
+                            u.fulfilled_at = Some(now_str.clone());
+                        }
+                        self.store.upsert_wanted_item(&u).await?;
+                    }
+                    report.transferred_units += claimed_ids.len();
+                    let _ = self
+                        .store
+                        .record_subscription_activity(&SubscriptionActivityRow {
+                            subscription_id,
+                            event_type: "pinned_share_transferred".into(),
+                            summary: format!(
+                                "固定分享增量秒存 {} 集（精准选集 {} 个文件）",
+                                claimed_ids.len(),
+                                selected_fids.len()
+                            ),
+                            ..Default::default()
+                        })
+                        .await;
+                    pending.retain(|p| !claimed_ids.contains(&p.id));
+                }
+                Err(e) => {
+                    if let Some(mut att) = self.store.get_subscription_attempt(attempt_id).await? {
+                        att.status = "failed".into();
+                        att.failure_reason = e.to_string();
+                        self.store.save_subscription_attempt(&att).await?;
+                    }
+                    for mut u in matched_units
+                        .into_iter()
+                        .filter(|u| claimed_ids.contains(&u.id))
+                    {
+                        u.status = "wanted".into();
+                        self.store.upsert_wanted_item(&u).await?;
+                    }
+                    report
+                        .warnings
+                        .push(format!("固定分享转存失败({}): {e}", sh.url));
+                }
+            }
+        }
+
+        if shares_changed {
+            save_pinned_shares(&self.store, subscription_id, &shares).await?;
+        }
+        Ok(report)
+    }
+}
+
+// =============================================================================
+// Variety Multi-Part Follow-Up (`上/中/下/加更/Part1..3`)
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PartFollowupOptions {
+    /// When `true`, `加更`/`加更版` is tracked as part 4 alongside `上/中/下` (parts 1..3).
+    #[serde(default)]
+    pub include_jiageng: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartFollowupPlan {
+    pub wanted_id: i64,
+    pub season_number: i64,
+    pub episode_number: i64,
+    pub missing_part_num: i32,
+    pub fulfilled_parts: Vec<i32>,
+    pub candidate_fingerprint: String,
+    pub candidate_title: String,
+}
+
+/// Detects variety / split-episode part index (`上`=1, `中`=2, `下`=3, optional `加更`=4, `Part1..9`).
+pub fn detect_episode_part_from_title(title: &str, opts: &PartFollowupOptions) -> Option<i32> {
+    let parsed = parse_candidate(&CandidateIdentityInput {
+        title: title.to_owned(),
+        ..Default::default()
+    });
+    if parsed.episode_part_num > 0 {
+        return Some(parsed.episode_part_num);
+    }
+    if let Some(cap) = RE_PART_ASCII.captures(title)
+        && let Some(m) = cap.get(1)
+        && let Ok(n) = m.as_str().parse::<i32>()
+    {
+        return Some(n);
+    }
+    if RE_PART_CN_UPPER.is_match(title) {
+        return Some(1);
+    }
+    if RE_PART_CN_MID.is_match(title) {
+        return Some(2);
+    }
+    if RE_PART_CN_LOWER.is_match(title) {
+        return Some(3);
+    }
+    if opts.include_jiageng && RE_PART_JIAGENG.is_match(title) {
+        return Some(4);
+    }
+    None
+}
+
+pub fn merge_unique_parts(existing: &[i32], incoming: &[i32]) -> Vec<i32> {
+    let mut set = BTreeSet::new();
+    for &p in existing.iter().chain(incoming.iter()) {
+        if p > 0 {
+            set.insert(p);
+        }
+    }
+    set.into_iter().collect()
+}
+
+pub fn has_part_num(parts: &[i32], target: i32) -> bool {
+    target > 0 && parts.contains(&target)
+}
+
+pub fn format_part_list_label(parts: &[i32]) -> String {
+    parts
+        .iter()
+        .map(|p| format!("Part{p}"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn has_active_part_followup_window(
+    status: &str,
+    sel: Option<&WantedSelectionState>,
+    now: DateTime<Utc>,
+) -> bool {
+    if status != "fulfilled" {
+        return false;
+    }
+    let Some(s) = sel else {
+        return false;
+    };
+    if s.fulfilled_parts.is_empty() {
+        return false;
+    }
+    s.part_window_until.is_some_and(|until| until > now)
+}
+
+/// Merges `active_part_nums` + any part extracted from `organized_path` into `fulfilled_parts`,
+/// opening/extending the 7-day follow-up window until all parts are gathered.
+pub fn commit_part_state_on_fulfilled(
+    sel: Option<&WantedSelectionState>,
+    organized_path: &str,
+    now: DateTime<Utc>,
+    opts: &PartFollowupOptions,
+) -> Option<WantedSelectionState> {
+    let extra_parts: Vec<i32> = if !organized_path.trim().is_empty() {
+        detect_episode_part_from_title(organized_path, opts)
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let incoming = match sel {
+        Some(s) => merge_unique_parts(&s.active_part_nums, &extra_parts),
+        None => extra_parts,
+    };
+
+    if !incoming.is_empty() {
+        let mut next = sel.cloned().unwrap_or_default();
+        next.fulfilled_parts = merge_unique_parts(&next.fulfilled_parts, &incoming);
+        next.active_part_nums.clear();
+        next.part_followup_pending = false;
+        next.phase.clear();
+        next.anchor_at = None;
+        next.wait_until = None;
+        next.expected_import_at = None;
+        next.best_candidate_title.clear();
+        next.best_candidate_quality.clear();
+        next.best_series_key.clear();
+        next.prediction = None;
+
+        let max_parts = if opts.include_jiageng {
+            MAX_TRACKED_EPISODE_PARTS + 1
+        } else {
+            MAX_TRACKED_EPISODE_PARTS
+        };
+        if next.fulfilled_parts.len() < max_parts {
+            next.part_window_until = Some(now + ChronoDuration::days(DEFAULT_PART_FOLLOWUP_WINDOW_DAYS));
+            if !next.upgrade_pending && next.pending_deletion_id == 0 {
+                next.reason = format!(
+                    "已收齐分片 {}，等待同集其余分片",
+                    format_part_list_label(&next.fulfilled_parts)
+                );
+            }
+        } else {
+            next.part_window_until = None;
+            if !next.upgrade_pending && next.pending_deletion_id == 0 {
+                next.reason = format!("已收齐分片 {}", format_part_list_label(&next.fulfilled_parts));
+            }
+        }
+        return Some(next);
+    }
+
+    // Full non-part episode delivered: preserve only upgrade/pending-deletion/stickiness metadata.
+    if let Some(s) = sel {
+        let mut next = s.clone();
+        next.fulfilled_parts.clear();
+        next.active_part_nums.clear();
+        next.part_followup_pending = false;
+        next.part_window_until = None;
+        if !next.is_effectively_empty() {
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// Zero-loss rollback when a follow-up part fails: restores earlier `fulfilled_parts` & window intact.
+pub fn revert_part_followup_state(sel: &WantedSelectionState) -> Option<WantedSelectionState> {
+    if !sel.part_followup_pending {
+        return None;
+    }
+    let parts = merge_unique_parts(&[], &sel.fulfilled_parts);
+    if parts.is_empty() {
+        return None;
+    }
+    Some(WantedSelectionState {
+        fulfilled_parts: parts.clone(),
+        part_window_until: sel.part_window_until,
+        reason: format!("已收齐分片 {}，等待同集其余分片", format_part_list_label(&parts)),
+        locked_series_key: sel.locked_series_key.clone(),
+        current_quality: sel.current_quality.clone(),
+        ..Default::default()
+    })
+}
+
+/// Plans missing variety sibling parts (e.g. `Part2`/`中`/`下`/`加更`) for partially fulfilled episodes
+/// within the active follow-up window without duplicating already-fulfilled parts or overwriting earlier files.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_part_followup_candidates(
+    media: &MediaIdentity,
+    seasons: &[MediaSeasonRow],
+    fulfilled_units: &[(SubscriptionWantedItemRow, WantedSelectionState)],
+    candidates: &[ResourceCandidateRow],
+    blacklisted_fps: &HashSet<String>,
+    delivered_fps: &HashSet<String>,
+    opts: &PartFollowupOptions,
+    now: DateTime<Utc>,
+) -> Vec<PartFollowupPlan> {
+    if !media.kind.eq_ignore_ascii_case("tv") || fulfilled_units.is_empty() || candidates.is_empty()
+    {
+        return Vec::new();
+    }
+
+    let mut active_units = Vec::new();
+    let mut parts_by_unit: HashMap<i64, Vec<i32>> = HashMap::new();
+    for (u, st) in fulfilled_units {
+        if has_active_part_followup_window(&u.status, Some(st), now) {
+            parts_by_unit.insert(u.id, merge_unique_parts(&[], &st.fulfilled_parts));
+            active_units.push(u.clone());
+        }
+    }
+    if active_units.is_empty() {
+        return Vec::new();
+    }
+
+    let prepared = prepare_media_identity(media.clone());
+    let mut plans = Vec::new();
+    let mut planned_keys: HashSet<(i64, i32)> = HashSet::new();
+
+    for cand in candidates {
+        if blacklisted_fps.contains(&cand.fingerprint) || delivered_fps.contains(&cand.fingerprint)
+        {
+            continue;
+        }
+        let combined = format!("{} {}", cand.title, cand.subtitle);
+        let Some(part_num) = detect_episode_part_from_title(&combined, opts) else {
+            continue;
+        };
+        let cand_in = CandidateIdentityInput::from(cand);
+        let mut parsed = parse_candidate(&cand_in);
+        // When `include_jiageng` is opted in, allow jiageng part 4 to pass L1 extra guard.
+        if opts.include_jiageng && part_num == 4 {
+            parsed.is_variety_extra = false;
+            parsed.episode_part_num = 4;
+        }
+        if parsed.is_season_pack {
+            continue;
+        }
+        let id_match = match_candidate_identity(&prepared.media, &cand_in, &parsed);
+        if !id_match.matched || id_match.id_conflict {
+            continue;
+        }
+        let matched = match_candidate_to_pending_units(
+            now,
+            &media.kind,
+            media.year,
+            &cand_in,
+            &parsed,
+            &id_match,
+            seasons,
+            &active_units,
+        );
+        for u in matched {
+            let fulfilled = parts_by_unit.get(&u.id).cloned().unwrap_or_default();
+            if has_part_num(&fulfilled, part_num) {
+                continue;
+            }
+            if planned_keys.insert((u.id, part_num)) {
+                plans.push(PartFollowupPlan {
+                    wanted_id: u.id,
+                    season_number: u.season_number,
+                    episode_number: u.episode_number,
+                    missing_part_num: part_num,
+                    fulfilled_parts: fulfilled,
+                    candidate_fingerprint: cand.fingerprint.clone(),
+                    candidate_title: cand.title.clone(),
+                });
+            }
+        }
+    }
+
+    plans.sort_by_key(|p| (p.season_number, p.episode_number, p.missing_part_num));
+    plans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hexgate_db::{Database, MediaItemRow, SubscriptionRow};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockShareBackend {
+        fetch_calls: AtomicUsize,
+        transfer_calls: AtomicUsize,
+        status: ShareListFetchStatus,
+    }
+
+    #[async_trait]
+    impl ShareListFetcher for MockShareBackend {
+        async fn list_share_files(
+            &self,
+            _storage_id: &str,
+            _share_url: &str,
+            _receive_code: &str,
+        ) -> Result<ShareListFetchStatus> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.status.clone())
+        }
+    }
+
+    #[async_trait]
+    impl ShareTransferBackend for MockShareBackend {
+        async fn transfer_share(&self, req: &ShareTransferRequest) -> Result<ShareTransferOutcome> {
+            self.transfer_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ShareTransferOutcome {
+                remote_path: format!("/Inbox/{}", req.canonical_title),
+                pipeline_job_id: Some(77),
+                transferred_files: req.file_ids.len(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_share_watch_uses_7_day_cache_and_skip_table() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Severance".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        for ep in 1..=2 {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "tv".into(),
+                    season_number: 1,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: "2022-02-18".into(),
+                    status: "wanted".into(),
+                    search_attempts: 0,
+                    current_file_path: String::new(),
+                    current_storage_id: String::new(),
+                    active_info_hash: String::new(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // Pin two shares: first has no matching episodes (should be skipped on 2nd tick), second has S01E01.
+        save_pinned_shares(
+            &store,
+            sub_id,
+            &[PinnedShare {
+                url: "https://115cdn.com/s/sw_nomatch?password=abcd".into(),
+                receive_code: "abcd".into(),
+                provider: "115".into(),
+                status: "active".into(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        let nomatch_backend = MockShareBackend {
+            fetch_calls: AtomicUsize::new(0),
+            transfer_calls: AtomicUsize::new(0),
+            status: ShareListFetchStatus::Ok {
+                title: "Other Show".into(),
+                entries: vec![ShareFileEntry {
+                    id: "f99".into(),
+                    name: "Other.Show.S03E09.1080p.mkv".into(),
+                    path: "Other.Show.S03E09.1080p.mkv".into(),
+                    size: 2_000_000_000,
+                    is_dir: false,
+                }],
+            },
+        };
+        let watcher = PinnedShareWatcher::new(store.clone());
+        let now = Utc::now();
+
+        let r1 = watcher
+            .watch_subscription_pinned_shares(sub_id, &nomatch_backend, &nomatch_backend, false, now)
+            .await
+            .unwrap();
+        assert_eq!(r1.checked_shares, 1);
+        assert_eq!(r1.transferred_units, 0);
+
+        // Second pass must hit 7-day skip table -> 0 live fetches!
+        let r2 = watcher
+            .watch_subscription_pinned_shares(
+                sub_id,
+                &nomatch_backend,
+                &nomatch_backend,
+                false,
+                now + ChronoDuration::minutes(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.skipped_by_skip_table, 1);
+        assert_eq!(nomatch_backend.fetch_calls.load(Ordering::SeqCst), 1);
+
+        // Now pin a matching share with S01E01 -> transfers S01E01 and creates attempt!
+        save_pinned_shares(
+            &store,
+            sub_id,
+            &[PinnedShare {
+                url: "https://115cdn.com/s/sw_good123?password=wxyz".into(),
+                receive_code: "wxyz".into(),
+                provider: "115".into(),
+                status: "active".into(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let match_backend = MockShareBackend {
+            fetch_calls: AtomicUsize::new(0),
+            transfer_calls: AtomicUsize::new(0),
+            status: ShareListFetchStatus::Ok {
+                title: "Severance S01".into(),
+                entries: vec![ShareFileEntry {
+                    id: "f1".into(),
+                    name: "Severance.S01E01.2160p.WEB-DL.mkv".into(),
+                    path: "Severance.S01E01.2160p.WEB-DL.mkv".into(),
+                    size: 4_000_000_000,
+                    is_dir: false,
+                }],
+            },
+        };
+        let r3 = watcher
+            .watch_subscription_pinned_shares(sub_id, &match_backend, &match_backend, false, now)
+            .await
+            .unwrap();
+        assert_eq!(r3.transferred_units, 1);
+        assert_eq!(match_backend.transfer_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn variety_part_followup_catches_missing_mid_lower_and_jiageng_parts() {
+        let now = Utc::now();
+        let media = MediaIdentity {
+            kind: "tv".into(),
+            tmdb_id: 777001,
+            title: "大侦探".into(),
+            year: 2024,
+            ..Default::default()
+        };
+        let opts = PartFollowupOptions {
+            include_jiageng: true,
+        };
+        let st1 = commit_part_state_on_fulfilled(None, "大侦探.S09E01(上).2160p.mkv", now, &opts)
+            .unwrap();
+        assert_eq!(st1.fulfilled_parts, vec![1]);
+        assert!(st1.part_window_until.is_some());
+
+        let wanted = SubscriptionWantedItemRow {
+            id: 10,
+            subscription_id: 1,
+            media_item_id: 1,
+            kind: "tv".into(),
+            season_number: 9,
+            episode_number: 1,
+            in_scope: true,
+            air_date: "2024-03-01".into(),
+            status: "fulfilled".into(),
+            search_attempts: 1,
+            current_file_path: "/tv/大侦探/Season 9/S09E01.Part1.mkv".into(),
+            current_storage_id: "115".into(),
+            active_info_hash: String::new(),
+            emby_synced: true,
+            grabbed_at: None,
+            fulfilled_at: Some(now.to_rfc3339()),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let candidates = vec![
+            ResourceCandidateRow {
+                fingerprint: "fp-up".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01(上).2160p.WEB-DL.mkv".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-down".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01(下).2160p.WEB-DL.mkv".into(),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-jiageng".into(),
+                source_kind: "cloud_share".into(),
+                title: "大侦探.S09E01.加更版.2160p.WEB-DL.mkv".into(),
+                ..Default::default()
+            },
+        ];
+
+        let plans = plan_part_followup_candidates(
+            &media,
+            &[],
+            &[(wanted, st1)],
+            &candidates,
+            &HashSet::new(),
+            &HashSet::new(),
+            &opts,
+            now + ChronoDuration::hours(2),
+        );
+        // Part 1 already fulfilled -> skipped; Part 3 (下) and Part 4 (加更) planned!
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].missing_part_num, 3);
+        assert_eq!(plans[1].missing_part_num, 4);
+    }
+}

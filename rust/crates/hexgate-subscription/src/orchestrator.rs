@@ -1,0 +1,3541 @@
+//! Strict Cloud-First link router & post-delivery closed-loop orchestrator
+//! (aligned with Go `pipeline.go`, `pt_orchestrator.go`, `episode_claims.go`, and `upgrade.go`).
+//!
+//! Guarantees:
+//! - Strict link classification (`p115_share`/`ed2k`/`magnet`/`torrent`/`quark_share`/`pan123_share`/`alipan_share`/`baidu_share`/`other_https`)
+//!   that NEVER routes third-party cloud shares (Quark/123/Aliyun/Baidu) or arbitrary HTTPS links to 115 offline or qB/TR.
+//! - Cloud-First delivery routing honoring `delivery_order` (default: `cloud_share -> hexpool_rapid -> cloud_offline -> pt_upload`).
+//! - Complete post-delivery lifecycle:
+//!   1. `poll_cloud_offline_attempts`: polls 115 offline -> creates locked `media_pipeline_jobs` -> updates attempt/activity
+//!   2. `poll_pt_attempts`: season-pack episode-plan expansion + atomic `download_episode_claims`, cloud-arrival & directory landing brake,
+//!      parallel trial swap, seed guard (`cleanup_pending`), hardlink staging & upload handoff -> locked `media_pipeline_jobs`
+//!   3. `poll_organizing_wanted`: verifies organizer outputs -> marks wanted fulfilled -> enqueues wash deletion with zero-loss failure rollback
+//!   4. `recover_stuck_deliveries`: reclaims stuck `submitting` attempts & orphaned `grabbed` units -> releases claims -> blacklists & writes share skips
+
+use std::collections::{HashMap, HashSet};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use hexgate_core::{HexError, Result, SubscriptionConfig};
+use hexgate_db::{
+    parse_compat_timestamp, DownloadEpisodeClaimInput, MediaItemRow, MediaPipelineJobRow,
+    MediaSeasonRow, PendingDeletionRow, ResourceCandidateRow, Store, SubscriptionActivityRow,
+    SubscriptionAttemptRow, SubscriptionNoticeRow, SubscriptionRow, SubscriptionWantedItemRow,
+};
+use hexgate_organizer::episode_plan::{
+    build_download_episode_plan, EpisodePlanBuildInput, EpisodePlanFileInput,
+};
+use hexgate_organizer::media_context::{LockedMediaContext, MediaOrigin};
+use serde::{Deserialize, Serialize};
+
+use crate::identity::{
+    match_candidate_identity, match_candidate_to_pending_units, parse_candidate,
+    prepare_media_identity, CandidateIdentityInput, MediaIdentity,
+};
+use crate::shares::{
+    commit_part_state_on_fulfilled, extract_115_share_code, revert_part_followup_state,
+    wanted_unit_keys, PartFollowupOptions, ShareCacheManager,
+};
+use crate::smart::WantedSelectionState;
+
+pub const DEFAULT_DELIVERY_ORDER: &[&str] = &[
+    "cloud_share",
+    "hexpool_rapid",
+    "cloud_offline",
+    "pt_upload",
+];
+pub const DEFAULT_CLOUD_OFFLINE_TIMEOUT_MINS: i64 = 45;
+pub const DEFAULT_STUCK_DELIVERY_MINS: i64 = 10;
+pub const DEFAULT_TRIAL_MIN_BYTES_GROWTH: i64 = 5 * 1024 * 1024;
+pub const DEFAULT_MAX_PT_UPLOAD_RETRIES: i64 = 5;
+pub const DEFAULT_PT_CLAIM_TTL_HOURS: i64 = 12;
+pub const DEFAULT_WASH_PURGE_DELAY_HOURS: i64 = 24;
+
+const WANTED_STATE_USER_KEY: &str = "__subscription_meta__";
+
+// =============================================================================
+// 1. Strict Cloud-First Link Classification & Delivery Routing (FIX P0-13)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceLinkKind {
+    P115Share,
+    Ed2k,
+    Magnet,
+    Torrent,
+    QuarkShare,
+    Pan123Share,
+    AlipanShare,
+    BaiduShare,
+    OtherHttps,
+    Unknown,
+}
+
+impl ResourceLinkKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::P115Share => "p115_share",
+            Self::Ed2k => "ed2k",
+            Self::Magnet => "magnet",
+            Self::Torrent => "torrent",
+            Self::QuarkShare => "quark_share",
+            Self::Pan123Share => "pan123_share",
+            Self::AlipanShare => "alipan_share",
+            Self::BaiduShare => "baidu_share",
+            Self::OtherHttps => "other_https",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Cloud provider name when this link is a cloud share URL.
+    pub fn cloud_provider(&self) -> Option<&'static str> {
+        match self {
+            Self::P115Share => Some("115"),
+            Self::QuarkShare => Some("quark"),
+            Self::Pan123Share => Some("123"),
+            Self::AlipanShare => Some("aliyun"),
+            Self::BaiduShare => Some("baidu"),
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` for third-party cloud shares (Quark/123/Aliyun/Baidu) that must NEVER be
+/// submitted to 115 offline download or PT/BT downloaders (qB/TR).
+pub fn is_third_party_cloud_share(kind: ResourceLinkKind) -> bool {
+    matches!(
+        kind,
+        ResourceLinkKind::QuarkShare
+            | ResourceLinkKind::Pan123Share
+            | ResourceLinkKind::AlipanShare
+            | ResourceLinkKind::BaiduShare
+    )
+}
+
+/// Accurately classifies a resource URL + optional source kind into a strict `ResourceLinkKind`.
+pub fn classify_resource_link(url: &str, source_kind: &str) -> ResourceLinkKind {
+    let raw = url.trim();
+    let lower = raw.to_ascii_lowercase();
+    let sk = source_kind.trim().to_ascii_lowercase();
+
+    if lower.starts_with("ed2k://") {
+        return ResourceLinkKind::Ed2k;
+    }
+    if lower.starts_with("magnet:?") {
+        return ResourceLinkKind::Magnet;
+    }
+    if lower.contains("115.com/s/")
+        || lower.contains("115cdn.com/s/")
+        || lower.contains("anxia.com/s/")
+    {
+        return ResourceLinkKind::P115Share;
+    }
+    if lower.contains("pan.quark.cn/s/") || lower.contains("quark.cn/s/") {
+        return ResourceLinkKind::QuarkShare;
+    }
+    if lower.contains("123pan.com/s/")
+        || lower.contains("123pan.cn/s/")
+        || lower.contains("123684.com/s/")
+        || lower.contains("123865.com/s/")
+        || lower.contains("123912.com/s/")
+    {
+        return ResourceLinkKind::Pan123Share;
+    }
+    if lower.contains("alipan.com/s/") || lower.contains("aliyundrive.com/s/") {
+        return ResourceLinkKind::AlipanShare;
+    }
+    if lower.contains("pan.baidu.com/s/") || lower.contains("yun.baidu.com/s/") {
+        return ResourceLinkKind::BaiduShare;
+    }
+
+    if lower.ends_with(".torrent")
+        || lower.contains(".torrent?")
+        || lower.contains("passkey=")
+        || lower.contains("downhash=")
+        || lower.contains("download.php?")
+    {
+        return ResourceLinkKind::Torrent;
+    }
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if matches!(sk.as_str(), "torrent" | "pt") {
+            return ResourceLinkKind::Torrent;
+        }
+        return ResourceLinkKind::OtherHttps;
+    }
+
+    match sk.as_str() {
+        "ed2k" => ResourceLinkKind::Ed2k,
+        "magnet" => ResourceLinkKind::Magnet,
+        "torrent" | "pt" => ResourceLinkKind::Torrent,
+        _ => ResourceLinkKind::Unknown,
+    }
+}
+
+fn is_public_anime_bt_source(source_plugin_type: &str, provider: &str) -> bool {
+    let pt = source_plugin_type.trim().to_ascii_lowercase();
+    if pt == "pt" {
+        return false;
+    }
+    if pt == "anime" {
+        return true;
+    }
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "mikan" | "nyaa" | "dmhy" | "acgrip" | "anime"
+    )
+}
+
+fn is_private_pt_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("passkey=") || lower.contains("downhash=") || lower.contains("download.php?")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum DeliveryRoute {
+    HexpoolRapid,
+    CloudShare { provider: String },
+    CloudOffline { offline_url: String },
+    PtUpload { download_url: String },
+    Blocked { reason: String },
+}
+
+impl DeliveryRoute {
+    pub fn method_name(&self) -> &'static str {
+        match self {
+            Self::HexpoolRapid => "hexpool_rapid",
+            Self::CloudShare { .. } => "cloud_share",
+            Self::CloudOffline { .. } => "cloud_offline",
+            Self::PtUpload { .. } => "pt_upload",
+            Self::Blocked { .. } => "blocked",
+        }
+    }
+
+    pub fn is_usable(&self) -> bool {
+        !matches!(self, Self::Blocked { .. })
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(
+            self,
+            Self::HexpoolRapid | Self::CloudShare { .. } | Self::CloudOffline { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliveryCapabilities {
+    pub storage_provider: String,
+    pub supports_share_transfer: bool,
+    pub supports_offline_download: bool,
+    pub supports_hexpool_rapid: bool,
+    pub has_downloader: bool,
+    pub allow_paid_lazy_unlock: bool,
+}
+
+impl Default for DeliveryCapabilities {
+    fn default() -> Self {
+        Self {
+            storage_provider: "115".to_owned(),
+            supports_share_transfer: true,
+            supports_offline_download: true,
+            supports_hexpool_rapid: true,
+            has_downloader: true,
+            allow_paid_lazy_unlock: true,
+        }
+    }
+}
+
+/// Strictly routes a candidate honoring Cloud-First `delivery_order` while enforcing hard link safety:
+/// - Quark / 123 / Alipan / Baidu share links are NEVER routed to 115 offline or qB/TR!
+/// - Arbitrary `other_https` links are NEVER routed to 115 offline!
+/// - Private PT torrents are NEVER routed to 115 offline!
+pub fn route_candidate_delivery(
+    cand: &ResourceCandidateRow,
+    delivery_order: &[String],
+    caps: &DeliveryCapabilities,
+    source_plugin_type: &str,
+) -> (DeliveryRoute, usize) {
+    if cand.requires_unlock && cand.unlock_cost > 0 && !caps.allow_paid_lazy_unlock {
+        return (
+            DeliveryRoute::Blocked {
+                reason: "paid_unlock_disallowed".to_owned(),
+            },
+            usize::MAX,
+        );
+    }
+
+    let url = cand.download_url.trim();
+    let link_kind = classify_resource_link(url, &cand.source_kind);
+    let storage_prov = caps.storage_provider.trim().to_ascii_lowercase();
+    let cand_prov = cand.provider.trim().to_ascii_lowercase();
+    let is_private_pt = source_plugin_type.trim().eq_ignore_ascii_case("pt")
+        || cand.source_kind.trim().eq_ignore_ascii_case("pt")
+        || is_private_pt_url(url);
+
+    // Hard block: third-party cloud share links (Quark/123/Aliyun/Baidu) must NEVER leak to 115 offline or qB/TR!
+    if is_third_party_cloud_share(link_kind) {
+        let share_prov = link_kind.cloud_provider().unwrap_or("");
+        if !caps.supports_share_transfer
+            || (!storage_prov.is_empty() && storage_prov != share_prov)
+        {
+            return (
+                DeliveryRoute::Blocked {
+                    reason: format!(
+                        "unsupported_third_party_cloud_share:{}:target_storage={}",
+                        link_kind.as_str(),
+                        storage_prov
+                    ),
+                },
+                usize::MAX,
+            );
+        }
+    }
+
+    // Hard block: arbitrary HTTP/HTTPS links cannot be blindly sent to 115 offline or BT downloader.
+    if link_kind == ResourceLinkKind::OtherHttps
+        && !matches!(
+            cand.source_kind.trim().to_ascii_lowercase().as_str(),
+            "hexpool" | "hexpool_rapid"
+        )
+        && cand.ed2k.trim().is_empty()
+        && cand.info_hash.trim().is_empty()
+    {
+        return (
+            DeliveryRoute::Blocked {
+                reason: "unsupported_other_https_link".to_owned(),
+            },
+            usize::MAX,
+        );
+    }
+
+    let default_order: Vec<String> = DEFAULT_DELIVERY_ORDER
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let order: &[String] = if delivery_order.is_empty() {
+        &default_order
+    } else {
+        delivery_order
+    };
+    let hp_rank = order
+        .iter()
+        .position(|s| s.trim().eq_ignore_ascii_case("hexpool_rapid"));
+
+    for (rank, step) in order.iter().enumerate() {
+        match step.trim().to_ascii_lowercase().as_str() {
+            "hexpool_rapid" => {
+                let sk = cand.source_kind.trim().to_ascii_lowercase();
+                if (sk != "hexpool" && sk != "hexpool_rapid") || cand.sha1.trim().is_empty() {
+                    continue;
+                }
+                if !caps.supports_hexpool_rapid {
+                    continue;
+                }
+                if !storage_prov.is_empty() && !cand_prov.is_empty() && storage_prov != cand_prov {
+                    continue;
+                }
+                return (DeliveryRoute::HexpoolRapid, rank * 2);
+            }
+            "cloud_share" => {
+                let Some(share_prov) = link_kind.cloud_provider().or_else(|| {
+                    if cand.source_kind.trim().eq_ignore_ascii_case("cloud_share")
+                        && cand.requires_unlock
+                    {
+                        if cand_prov.is_empty() {
+                            None
+                        } else {
+                            Some(match cand_prov.as_str() {
+                                "115" => "115",
+                                "quark" => "quark",
+                                "123" => "123",
+                                "aliyun" | "alipan" => "aliyun",
+                                "baidu" => "baidu",
+                                _ => "",
+                            })
+                        }
+                        .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                if !caps.supports_share_transfer {
+                    continue;
+                }
+                if !storage_prov.is_empty() && storage_prov != share_prov {
+                    continue;
+                }
+                let eff_rank = if cand.requires_unlock && cand.unlock_cost > 0 {
+                    if let Some(hr) = hp_rank
+                        && hr > rank
+                    {
+                        hr * 2 + 1
+                    } else {
+                        rank * 2 + 1
+                    }
+                } else {
+                    rank * 2
+                };
+                return (
+                    DeliveryRoute::CloudShare {
+                        provider: share_prov.to_owned(),
+                    },
+                    eff_rank,
+                );
+            }
+            "cloud_offline" => {
+                if !caps.supports_offline_download || is_private_pt || is_third_party_cloud_share(link_kind) {
+                    continue;
+                }
+                let offline_url = match link_kind {
+                    ResourceLinkKind::Magnet => {
+                        if !url.is_empty() {
+                            url.to_owned()
+                        } else if !cand.info_hash.trim().is_empty() {
+                            format!("magnet:?xt=urn:btih:{}", cand.info_hash.trim().to_ascii_lowercase())
+                        } else {
+                            continue;
+                        }
+                    }
+                    ResourceLinkKind::Ed2k => {
+                        if !cand.ed2k.trim().is_empty() {
+                            cand.ed2k.trim().to_owned()
+                        } else if !url.is_empty() {
+                            url.to_owned()
+                        } else {
+                            continue;
+                        }
+                    }
+                    ResourceLinkKind::Torrent => {
+                        if is_public_anime_bt_source(source_plugin_type, &cand.provider)
+                            && !cand.info_hash.trim().is_empty()
+                        {
+                            format!(
+                                "magnet:?xt=urn:btih:{}",
+                                cand.info_hash.trim().to_ascii_lowercase()
+                            )
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => {
+                        if !cand.ed2k.trim().is_empty() {
+                            cand.ed2k.trim().to_owned()
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                let eff_rank = if cand.requires_unlock && cand.unlock_cost > 0 {
+                    rank * 2 + 1
+                } else {
+                    rank * 2
+                };
+                return (DeliveryRoute::CloudOffline { offline_url }, eff_rank);
+            }
+            "pt_upload" => {
+                if !caps.has_downloader || is_third_party_cloud_share(link_kind) {
+                    continue;
+                }
+                if !matches!(link_kind, ResourceLinkKind::Torrent | ResourceLinkKind::Magnet) {
+                    continue;
+                }
+                let dl_url = if !url.is_empty() {
+                    url.to_owned()
+                } else if !cand.info_hash.trim().is_empty() {
+                    format!(
+                        "magnet:?xt=urn:btih:{}",
+                        cand.info_hash.trim().to_ascii_lowercase()
+                    )
+                } else {
+                    continue;
+                };
+                return (
+                    DeliveryRoute::PtUpload {
+                        download_url: dl_url,
+                    },
+                    rank * 2,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    (
+        DeliveryRoute::Blocked {
+            reason: format!("no_eligible_route:link={}", link_kind.as_str()),
+        },
+        usize::MAX,
+    )
+}
+
+/// Ranked candidate paired with its resolved strict Cloud-First delivery route.
+#[derive(Debug, Clone)]
+pub struct RoutedCandidate {
+    pub candidate: ResourceCandidateRow,
+    pub route: DeliveryRoute,
+    pub tier_rank: usize,
+    pub quality_score: f64,
+}
+
+/// Strictly prioritizes usable cloud routes ahead of PT routes according to `delivery_order`.
+/// Whenever at least one cloud candidate is available, PT candidates rank strictly behind it.
+pub fn rank_cloud_first_candidates(
+    candidates: &[(ResourceCandidateRow, f64, String)], // (candidate, quality_score, source_plugin_type)
+    delivery_order: &[String],
+    caps: &DeliveryCapabilities,
+) -> Vec<RoutedCandidate> {
+    let mut out = Vec::new();
+    for (cand, score, plugin_type) in candidates {
+        let (route, tier_rank) = route_candidate_delivery(cand, delivery_order, caps, plugin_type);
+        if !route.is_usable() {
+            continue;
+        }
+        out.push(RoutedCandidate {
+            candidate: cand.clone(),
+            route,
+            tier_rank,
+            quality_score: *score,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.tier_rank
+            .cmp(&b.tier_rank)
+            .then_with(|| b.quality_score.total_cmp(&a.quality_score))
+            .then_with(|| a.candidate.unlock_cost.cmp(&b.candidate.unlock_cost))
+            .then_with(|| b.candidate.id.cmp(&a.candidate.id))
+    });
+    out
+}
+
+// =============================================================================
+// 2. Post-Delivery Backend Traits (Mockable for Unit Tests & Stage 3 Wiring)
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineTaskState {
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfflineTaskStatus {
+    pub state: OfflineTaskState,
+    #[serde(default)]
+    pub item_name: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[async_trait]
+pub trait OfflinePoller: Send + Sync {
+    async fn check_cloud_offline(
+        &self,
+        storage_id: &str,
+        task_id: &str,
+        remote_path: &str,
+    ) -> Result<OfflineTaskStatus>;
+
+    /// Optional hook to snapshot the completed offline directory before launching `media_pipeline_jobs`.
+    async fn prepare_offline_snapshot(
+        &self,
+        _storage_id: &str,
+        _task_id: &str,
+        _item_name: &str,
+        _locked_ctx: &LockedMediaContext,
+    ) -> Result<i64> {
+        Ok(0)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtTorrentFile {
+    pub index: i64,
+    pub name: String,
+    pub size: i64,
+    pub selected: bool,
+    pub progress: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtTorrentStatus {
+    pub info_hash: String,
+    pub state: String,
+    pub progress: f64,
+    pub downloaded_bytes: i64,
+    pub download_speed: i64,
+    pub seeding_time_sec: i64,
+    pub ratio: f64,
+    pub save_path: String,
+    pub root_name: String,
+    pub files: Vec<PtTorrentFile>,
+}
+
+impl PtTorrentStatus {
+    pub fn is_completed(&self) -> bool {
+        self.progress >= 0.9999
+            || self.state.eq_ignore_ascii_case("seeding")
+            || self.state.eq_ignore_ascii_case("completed")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingCheckResult {
+    pub readable: bool,
+    pub local_dir: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtStageUploadRequest {
+    pub attempt_id: i64,
+    pub storage_id: String,
+    pub downloader_id: String,
+    pub save_path: String,
+    pub stage_dir: String,
+    pub selected_file_indexes: Vec<i64>,
+    pub files: Vec<PtTorrentFile>,
+    pub locked_context: LockedMediaContext,
+    pub cleanup_staging: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtStageUploadOutcome {
+    pub remote_path: String,
+    pub snapshot_id: i64,
+    pub staged_file_count: usize,
+    pub used_hardlink: bool,
+}
+
+#[async_trait]
+pub trait PtDeliveryBackend: Send + Sync {
+    async fn get_torrent(
+        &self,
+        downloader_id: &str,
+        info_hash: &str,
+        include_files: bool,
+    ) -> Result<Option<PtTorrentStatus>>;
+
+    async fn add_trial_torrent(
+        &self,
+        downloader_id: &str,
+        candidate: &ResourceCandidateRow,
+        selected_files: &[i64],
+    ) -> Result<String>;
+
+    async fn delete_tasks(
+        &self,
+        downloader_id: &str,
+        hashes: &[String],
+        delete_files: bool,
+    ) -> Result<()>;
+
+    async fn check_local_landing_dir(
+        &self,
+        downloader_id: &str,
+        save_path: &str,
+    ) -> Result<LandingCheckResult>;
+
+    async fn stage_and_upload(&self, req: &PtStageUploadRequest) -> Result<PtStageUploadOutcome>;
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PipelineJobInspection {
+    /// `"pending"` | `"queued"` | `"running"` | `"succeeded"` | `"done"` | `"failed"` | `"needs_review"` | `"cancelled"`
+    pub status: String,
+    pub used_organizer: bool,
+    pub organized_files: Vec<(i64, i64, String)>, // (season, episode, remote_path)
+    pub error_message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WashDeletionRequest {
+    pub storage_id: String,
+    pub old_remote_path: String,
+    pub new_remote_path: String,
+    pub reason: String,
+}
+
+#[async_trait]
+pub trait WashCleanupBackend: Send + Sync {
+    async fn inspect_pipeline_job(&self, pipeline_job_id: i64) -> Result<PipelineJobInspection>;
+    async fn enqueue_wash_deletion(&self, req: &WashDeletionRequest) -> Result<i64>;
+}
+
+// =============================================================================
+// 3. Reports & Persisted Wanted Selection State Helpers
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OfflinePollReport {
+    pub checked: usize,
+    pub completed: usize,
+    pub timed_out_or_failed: usize,
+    pub pipeline_jobs_created: Vec<i64>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PtPollReport {
+    pub checked_attempts: usize,
+    pub cloud_landing_braked: usize,
+    pub dir_landing_braked: usize,
+    pub trial_started: usize,
+    pub trial_promoted: usize,
+    pub trial_failed: usize,
+    pub stalled_fallback: usize,
+    pub staged_uploaded: usize,
+    pub seed_cleaned: usize,
+    pub pipeline_jobs_created: Vec<i64>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrganizingPollReport {
+    pub checked: usize,
+    pub fulfilled: usize,
+    pub wash_deletions_enqueued: usize,
+    pub wash_reverted: usize,
+    pub normal_reverted: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StuckRecoveryReport {
+    pub expired_claims_released: u64,
+    pub stuck_attempts_recovered: usize,
+    pub orphaned_grabbed_recovered: usize,
+    pub share_skips_recorded: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SeasonPackClaimResult {
+    pub acquired_claim_ids: Vec<i64>,
+    pub claimed_wanted_ids: Vec<i64>,
+    pub selected_file_indexes: Vec<i64>,
+    pub conflict_count: usize,
+    pub split_package_detected: bool,
+}
+
+pub async fn save_wanted_selection_state(
+    store: &Store,
+    wanted_id: i64,
+    state: Option<&WantedSelectionState>,
+) -> Result<()> {
+    let key = format!("wanted:{wanted_id}:state");
+    match state {
+        Some(st) if !st.is_effectively_empty() => {
+            let json = serde_json::to_string(st)
+                .map_err(|e| HexError::Other(format!("encode wanted selection state: {e}")))?;
+            store
+                .put_user_preference(WANTED_STATE_USER_KEY, &key, &json)
+                .await
+        }
+        _ => {
+            let _ = store.delete_user_preference(WANTED_STATE_USER_KEY, &key).await?;
+            Ok(())
+        }
+    }
+}
+
+pub async fn load_wanted_selection_state(
+    store: &Store,
+    wanted_id: i64,
+) -> Result<Option<WantedSelectionState>> {
+    let key = format!("wanted:{wanted_id}:state");
+    let Some(row) = store.get_user_preference(WANTED_STATE_USER_KEY, &key).await? else {
+        return Ok(None);
+    };
+    let parsed: WantedSelectionState = serde_json::from_str(&row.value_json).unwrap_or_default();
+    if parsed.is_effectively_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parsed))
+    }
+}
+
+// =============================================================================
+// 4. Full Post-Delivery Closed-Loop Orchestrator
+// =============================================================================
+
+#[derive(Clone)]
+pub struct PostDeliveryOrchestrator {
+    store: Store,
+    config: SubscriptionConfig,
+}
+
+impl PostDeliveryOrchestrator {
+    pub fn new(store: Store, config: SubscriptionConfig) -> Self {
+        Self { store, config }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Builds an authoritative `LockedMediaContext` (Stage 2C) for post-delivery `media_pipeline_jobs`.
+    pub fn build_locked_media_context(
+        &self,
+        sub: &SubscriptionRow,
+        media: &MediaItemRow,
+        units: &[SubscriptionWantedItemRow],
+    ) -> LockedMediaContext {
+        let mut ctx = LockedMediaContext::locked(&media.kind, media.tmdb_id, &media.title)
+            .with_year(media.year as i32);
+        ctx.origin = MediaOrigin::Subscription;
+        ctx.subscription_id = sub.id;
+        ctx.original_title = media.original_title.clone();
+        ctx.correlation_id = format!("sub-{}-tmdb-{}", sub.id, media.tmdb_id);
+        if media.kind.eq_ignore_ascii_case("tv") && !units.is_empty() {
+            let seasons: HashSet<i64> = units.iter().map(|u| u.season_number).collect();
+            if seasons.len() == 1 {
+                let s = *seasons.iter().next().unwrap() as i32;
+                ctx.season_number = Some(s);
+                let min_ep = units.iter().map(|u| u.episode_number).min().unwrap_or(0) as i32;
+                let max_ep = units.iter().map(|u| u.episode_number).max().unwrap_or(0) as i32;
+                if min_ep > 0 && max_ep >= min_ep {
+                    ctx.start_episode_number = min_ep;
+                    ctx.total_episode_count = max_ep - min_ep + 1;
+                }
+            }
+        }
+        ctx
+    }
+
+    async fn create_locked_pipeline_job(
+        &self,
+        sub: &SubscriptionRow,
+        attempt_id: i64,
+        ctx: &LockedMediaContext,
+        snapshot_id: i64,
+        overwrite_existing: bool,
+    ) -> Result<i64> {
+        ctx.validate()?;
+        let corr_id = if attempt_id > 0 {
+            format!("sub-{}-att-{}-tmdb-{}", sub.id, attempt_id, ctx.tmdb_id)
+        } else {
+            format!(
+                "sub-{}-tmdb-{}-{}",
+                sub.id,
+                ctx.tmdb_id,
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            )
+        };
+        let job = MediaPipelineJobRow {
+            id: 0,
+            correlation_id: corr_id,
+            identity_mode: "locked".into(),
+            origin: "subscription".into(),
+            subscription_id: sub.id,
+            media_request_id: 0,
+            media_type: ctx.media_type.clone(),
+            tmdb_id: ctx.tmdb_id,
+            canonical_title: ctx.canonical_title.clone(),
+            original_title: ctx.original_title.clone(),
+            media_year: i64::from(ctx.year.unwrap_or(0)),
+            season_number: ctx.season_number.map(i64::from),
+            start_episode_number: i64::from(ctx.start_episode_number),
+            total_episode_count: i64::from(ctx.total_episode_count),
+            organizer_task_index: sub.organizer_task_index.unwrap_or(0),
+            strm_task_indexes_json: if sub.strm_task_indexes_json.trim().is_empty() {
+                "[]".into()
+            } else {
+                sub.strm_task_indexes_json.clone()
+            },
+            auto_organize: true,
+            auto_generate_strm: true,
+            overwrite_existing,
+            snapshot_id,
+            stage: "organize".into(),
+            status: "pending".into(),
+            error_code: String::new(),
+            error_message: String::new(),
+            attempts: 0,
+            last_attempt_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        self.store.create_media_pipeline_job(&job).await
+    }
+
+    /// Expands a season pack torrent via Stage 2C `build_download_episode_plan` and atomically
+    /// acquires episode claims via Stage 1B `acquire_episode_claims_batch` + `bind_episode_claims_attempt`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn expand_and_claim_season_pack(
+        &self,
+        sub: &SubscriptionRow,
+        media: &MediaItemRow,
+        seasons: &[MediaSeasonRow],
+        pending_units: &[SubscriptionWantedItemRow],
+        files: &[PtTorrentFile],
+        attempt_id: i64,
+        info_hash: &str,
+        all_or_nothing: bool,
+    ) -> Result<SeasonPackClaimResult> {
+        let mut season_eps = HashMap::new();
+        for s in seasons {
+            if s.season_number > 0 && s.episode_count > 0 {
+                season_eps.insert(s.season_number as i32, s.episode_count as i32);
+            }
+        }
+        let plan_files: Vec<EpisodePlanFileInput> = files
+            .iter()
+            .map(|f| EpisodePlanFileInput {
+                index: f.index,
+                path: f.name.clone(),
+                size: f.size,
+            })
+            .collect();
+        let plan = build_download_episode_plan(&EpisodePlanBuildInput {
+            plan_key: format!("sub:{}:att:{attempt_id}", sub.id),
+            subscription_id: Some(sub.id),
+            attempt_id: (attempt_id > 0).then_some(attempt_id),
+            pipeline_job_id: None,
+            tmdb_id: media.tmdb_id,
+            media_type: media.kind.clone(),
+            media_title: media.title.clone(),
+            season_hint: pending_units
+                .first()
+                .map(|u| u.season_number as i32)
+                .unwrap_or(0),
+            season_episodes: season_eps,
+            library_season_offset: 0,
+            library_episode_offset: 0,
+            files: plan_files,
+        })?;
+
+        let mut pending_by_coord: HashMap<(i64, i64), &SubscriptionWantedItemRow> = HashMap::new();
+        for u in pending_units {
+            pending_by_coord.insert((u.season_number, u.episode_number), u);
+        }
+
+        let expires_at = (Utc::now() + ChronoDuration::hours(DEFAULT_PT_CLAIM_TTL_HOURS)).to_rfc3339();
+        let mut claim_inputs = Vec::new();
+        let mut selected_by_wanted: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut seen_wanted = HashSet::new();
+
+        for row in &plan.items {
+            if !row.selected {
+                continue;
+            }
+            let coord = if media.kind.eq_ignore_ascii_case("movie") {
+                (0, 0)
+            } else {
+                (row.canonical_season, row.canonical_episode)
+            };
+            if let Some(u) = pending_by_coord.get(&coord) {
+                selected_by_wanted
+                    .entry(u.id)
+                    .or_default()
+                    .push(row.file_index);
+                if seen_wanted.insert(u.id) {
+                    claim_inputs.push(DownloadEpisodeClaimInput {
+                        scope_key: format!("sub:{}:s{}", sub.id, u.season_number),
+                        episode: u.episode_number,
+                        subscription_id: sub.id,
+                        wanted_item_id: Some(u.id),
+                        attempt_id: (attempt_id > 0).then_some(attempt_id),
+                        task_id: info_hash.to_owned(),
+                        source_type: "pt_upload".into(),
+                        owner: format!("sub-{}/pt_upload", sub.id),
+                        expires_at: Some(expires_at.clone()),
+                    });
+                }
+            }
+        }
+
+        if claim_inputs.is_empty() {
+            return Ok(SeasonPackClaimResult {
+                split_package_detected: plan.split_package_detected,
+                ..Default::default()
+            });
+        }
+
+        let (acquired, conflicts) = self
+            .store
+            .acquire_episode_claims_batch(&claim_inputs, all_or_nothing)
+            .await?;
+
+        let mut acquired_ids = Vec::with_capacity(acquired.len());
+        let mut claimed_wanted = Vec::new();
+        let mut selected_files = Vec::new();
+        for c in &acquired {
+            acquired_ids.push(c.id);
+            if let Some(u) = pending_units.iter().find(|u| {
+                format!("sub:{}:s{}", sub.id, u.season_number) == c.scope_key
+                    && u.episode_number == c.episode
+            }) {
+                claimed_wanted.push(u.id);
+                if let Some(fids) = selected_by_wanted.get(&u.id) {
+                    selected_files.extend(fids.iter().copied());
+                }
+            }
+        }
+        selected_files.sort_unstable();
+        selected_files.dedup();
+
+        if attempt_id > 0 && !acquired_ids.is_empty() {
+            self.store
+                .bind_episode_claims_attempt(&acquired_ids, attempt_id, info_hash)
+                .await?;
+        }
+        if !conflicts.is_empty() {
+            let _ = self
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: sub.id,
+                    event_type: "episode_claim_conflict".into(),
+                    dedupe_key: format!("claim_conflict:{}:pt_upload:{}", sub.id, conflicts.len()),
+                    summary: format!(
+                        "季包原子占坑拦截 {} 集并发重复下载（通道：pt_upload）",
+                        conflicts.len()
+                    ),
+                    ..Default::default()
+                })
+                .await;
+        }
+
+        Ok(SeasonPackClaimResult {
+            acquired_claim_ids: acquired_ids,
+            claimed_wanted_ids: claimed_wanted,
+            selected_file_indexes: selected_files,
+            conflict_count: conflicts.len(),
+            split_package_detected: plan.split_package_detected,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Poll 1: Cloud Offline Attempts (115 offline -> Locked MediaPipelineJob)
+    // -------------------------------------------------------------------------
+
+    pub async fn poll_cloud_offline_attempts(
+        &self,
+        poller: &dyn OfflinePoller,
+        now: DateTime<Utc>,
+    ) -> Result<OfflinePollReport> {
+        let mut report = OfflinePollReport::default();
+        let attempts = self
+            .store
+            .list_active_attempts_by_method(Some("cloud_offline"))
+            .await?;
+        let timeout_mins = if self.config.cloud_offline_timeout_minutes > 0 {
+            self.config.cloud_offline_timeout_minutes as i64
+        } else {
+            DEFAULT_CLOUD_OFFLINE_TIMEOUT_MINS
+        };
+        let timeout_dur = ChronoDuration::minutes(timeout_mins);
+
+        for mut att in attempts {
+            let Some(sub) = self.store.get_subscription(att.subscription_id).await? else {
+                continue;
+            };
+            if sub.status == "paused" {
+                continue;
+            }
+            report.checked += 1;
+
+            let unit_ids: Vec<i64> = serde_json::from_str(&att.units_json).unwrap_or_default();
+            let check = poller
+                .check_cloud_offline(&att.target_storage_id, &att.offline_task_id, &att.remote_path)
+                .await;
+
+            match check {
+                Ok(st) if st.state == OfflineTaskState::Completed => {
+                    let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
+                        continue;
+                    };
+                    let units = self.load_wanted_by_ids(&unit_ids).await?;
+                    let locked_ctx = self.build_locked_media_context(&sub, &media, &units);
+                    let snap_id = poller
+                        .prepare_offline_snapshot(
+                            &att.target_storage_id,
+                            &att.offline_task_id,
+                            &st.item_name,
+                            &locked_ctx,
+                        )
+                        .await
+                        .unwrap_or(0);
+                    let has_upgrade = self.any_unit_has_upgrade(&unit_ids).await?;
+                    let job_id = self
+                        .create_locked_pipeline_job(&sub, att.id, &locked_ctx, snap_id, has_upgrade)
+                        .await?;
+
+                    att.status = "imported".into();
+                    att.pipeline_job_id = Some(job_id);
+                    att.failure_reason.clear();
+                    self.store.save_subscription_attempt(&att).await?;
+
+                    for mut u in units {
+                        u.status = "organizing".into();
+                        u.current_storage_id = att.target_storage_id.clone();
+                        self.store.upsert_wanted_item(&u).await?;
+                        let mut sel = load_wanted_selection_state(&self.store, u.id)
+                            .await?
+                            .unwrap_or_default();
+                        sel.active_attempt_id = Some(att.id);
+                        sel.pipeline_job_id = Some(job_id);
+                        save_wanted_selection_state(&self.store, u.id, Some(&sel)).await?;
+                    }
+
+                    let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+                    report.completed += 1;
+                    report.pipeline_jobs_created.push(job_id);
+
+                    let _ = self
+                        .store
+                        .record_subscription_activity(&SubscriptionActivityRow {
+                            subscription_id: att.subscription_id,
+                            event_type: "cloud_offline_completed".into(),
+                            dedupe_key: format!("offline_ok:{}:{}", att.subscription_id, job_id),
+                            summary: format!(
+                                "云端离线任务完成（{} 单元），已创建锁定整理流水线 #{}",
+                                unit_ids.len(),
+                                job_id
+                            ),
+                            ..Default::default()
+                        })
+                        .await;
+                }
+                Ok(st) if st.state == OfflineTaskState::Failed => {
+                    let reason = if st.message.trim().is_empty() {
+                        "云端离线任务失败，已拉黑该候选等待换源".to_owned()
+                    } else {
+                        st.message
+                    };
+                    self.fail_and_release_attempt(&mut att, &unit_ids, &reason, true, now)
+                        .await?;
+                    report.timed_out_or_failed += 1;
+                    let _ = self
+                        .store
+                        .record_subscription_activity(&SubscriptionActivityRow {
+                            subscription_id: att.subscription_id,
+                            event_type: "cloud_offline_failed".into(),
+                            dedupe_key: format!("offline_fail:{}:{}", att.subscription_id, att.id),
+                            summary: reason,
+                            ..Default::default()
+                        })
+                        .await;
+                }
+                Ok(_) => {
+                    let created_at =
+                        parse_compat_timestamp(&att.created_at).unwrap_or(now);
+                    if now - created_at >= timeout_dur {
+                        let reason = format!(
+                            "云端离线超过 {} 分钟未完成，已拉黑并释放单元换源重试",
+                            timeout_mins
+                        );
+                        self.fail_and_release_attempt(&mut att, &unit_ids, &reason, true, now)
+                            .await?;
+                        report.timed_out_or_failed += 1;
+                        let _ = self
+                            .store
+                            .record_subscription_activity(&SubscriptionActivityRow {
+                                subscription_id: att.subscription_id,
+                                event_type: "cloud_offline_timeout".into(),
+                                dedupe_key: format!(
+                                    "offline_timeout:{}:{}",
+                                    att.subscription_id, att.id
+                                ),
+                                summary: reason,
+                                ..Default::default()
+                            })
+                            .await;
+                    }
+                }
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("查询离线任务 #{} 失败: {e}", att.id));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    // -------------------------------------------------------------------------
+    // Poll 2: PT Attempts (Landing Brake, Trial Swap, Seed Guard, Hardlink Stage)
+    // -------------------------------------------------------------------------
+
+    pub async fn poll_pt_attempts(
+        &self,
+        backend: &dyn PtDeliveryBackend,
+        now: DateTime<Utc>,
+    ) -> Result<PtPollReport> {
+        let mut report = PtPollReport::default();
+        let attempts = self
+            .store
+            .list_attempts_by_statuses(
+                Some("pt_upload"),
+                &[
+                    "submitting",
+                    "active",
+                    "trial",
+                    "replacement_pending",
+                    "cleanup_pending",
+                ],
+            )
+            .await?;
+
+        let stalled_mins = self.config.stalled_minutes_before_replace.max(1) as i64;
+        let fallback_mins = self.config.stalled_minutes_before_fallback.max(stalled_mins as u64) as i64;
+        let trial_min_bytes = if self.config.trial_min_bytes_growth > 0 {
+            self.config.trial_min_bytes_growth as i64
+        } else {
+            DEFAULT_TRIAL_MIN_BYTES_GROWTH
+        };
+
+        for mut att in attempts {
+            report.checked_attempts += 1;
+
+            // A. Seed guard cleanup for completed & uploaded torrents.
+            if att.status == "cleanup_pending" {
+                if self.try_cleanup_seed_guarded_attempt(&mut att, backend).await? {
+                    report.seed_cleaned += 1;
+                }
+                continue;
+            }
+
+            let Some(sub) = self.store.get_subscription(att.subscription_id).await? else {
+                continue;
+            };
+            if sub.status == "paused" {
+                continue;
+            }
+            let unit_ids: Vec<i64> = serde_json::from_str(&att.units_json).unwrap_or_default();
+
+            // B. Cloud-first arrival landing brake: if a faster cloud source already fulfilled
+            //    ALL wanted units of this PT attempt, brake immediately instead of wasting ratio/upload!
+            if !unit_ids.is_empty() && self.all_units_fulfilled(&unit_ids).await? {
+                let (can_del, retain_reason) = self.can_safely_delete_torrent(&att, None).await?;
+                if can_del && !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
+                    let _ = backend
+                        .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+                        .await;
+                    att.status = "superseded".into();
+                    att.failure_reason = "云源已先到达满足全部单元，触发落地刹车取消 PT 任务".into();
+                } else {
+                    att.status = "retained".into();
+                    att.failure_reason = format!("云源已先到达触发落地刹车（{retain_reason}）");
+                }
+                self.store.save_subscription_attempt(&att).await?;
+                let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+                let _ = self
+                    .store
+                    .record_subscription_activity(&SubscriptionActivityRow {
+                        subscription_id: att.subscription_id,
+                        event_type: "pt_cloud_landing_brake".into(),
+                        dedupe_key: format!("cloud_brake:{}:{}", att.subscription_id, att.id),
+                        summary: att.failure_reason.clone(),
+                        ..Default::default()
+                    })
+                    .await;
+                report.cloud_landing_braked += 1;
+                continue;
+            }
+
+            // C. Submitting timeout (> 10m).
+            if att.status == "submitting" {
+                let created = parse_compat_timestamp(&att.created_at).unwrap_or(now);
+                if now - created > ChronoDuration::minutes(DEFAULT_STUCK_DELIVERY_MINS) {
+                    if att.owned_by_hexgate
+                        && !att.info_hash.is_empty()
+                        && !att.downloader_id.is_empty()
+                    {
+                        let _ = backend
+                            .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+                            .await;
+                    }
+                    self.fail_and_release_attempt(
+                        &mut att,
+                        &unit_ids,
+                        "PT 提交下载任务超时，已取消等待重试",
+                        false,
+                        now,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
+
+            if att.info_hash.is_empty() || att.downloader_id.is_empty() {
+                continue;
+            }
+            if att.status == "active"
+                && let Some(ref retry_at) = att.next_upload_retry
+                && parse_compat_timestamp(retry_at).is_some_and(|t| now < t)
+            {
+                continue;
+            }
+
+            let task = match backend
+                .get_torrent(&att.downloader_id, &att.info_hash, false)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("查询下载任务({})失败: {e}", att.info_hash));
+                    continue;
+                }
+            };
+
+            let Some(task) = task else {
+                if att.status == "trial" {
+                    self.fail_trial_and_restore_original(&mut att, "试用源任务在下载器中消失")
+                        .await?;
+                    report.trial_failed += 1;
+                } else {
+                    self.fail_and_release_attempt(
+                        &mut att,
+                        &unit_ids,
+                        "下载任务已在下载器中被移除",
+                        false,
+                        now,
+                    )
+                    .await?;
+                }
+                continue;
+            };
+
+            if !task.save_path.is_empty() && att.save_path.is_empty() {
+                att.save_path = task.save_path.clone();
+            }
+
+            // D. Trial attempt promotion or failure.
+            if att.status == "trial" {
+                if task.downloaded_bytes >= trial_min_bytes || task.is_completed() {
+                    self.promote_trial_attempt(&mut att, &task, backend).await?;
+                    report.trial_promoted += 1;
+                    if task.is_completed()
+                        && let Some(job_id) = self
+                            .handle_completed_pt_attempt(&mut att, &sub, &task, backend, now, &mut report)
+                            .await?
+                    {
+                        report.pipeline_jobs_created.push(job_id);
+                    }
+                    continue;
+                }
+                let stalled = self.update_stall_tracker(&mut att, &task, now).await?;
+                if stalled >= ChronoDuration::minutes(stalled_mins) {
+                    self.fail_trial_and_restore_original(
+                        &mut att,
+                        &format!("试用源 {stalled_mins} 分钟无有效下载增长"),
+                    )
+                    .await?;
+                    if att.owned_by_hexgate {
+                        let _ = backend
+                            .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+                            .await;
+                    }
+                    report.trial_failed += 1;
+                }
+                continue;
+            }
+
+            // E. Completed PT torrent -> hardlink staging & upload handoff -> locked MediaPipelineJob.
+            if task.is_completed()
+                && matches!(
+                    att.status.as_str(),
+                    "active" | "submitting" | "replacement_pending"
+                )
+            {
+                if att.status == "replacement_pending" {
+                    self.cancel_sibling_trials(&att, backend).await?;
+                    att.status = "active".into();
+                    self.store.save_subscription_attempt(&att).await?;
+                }
+                if let Some(job_id) = self
+                    .handle_completed_pt_attempt(&mut att, &sub, &task, backend, now, &mut report)
+                    .await?
+                {
+                    report.pipeline_jobs_created.push(job_id);
+                }
+                continue;
+            }
+
+            // F. Active stall tracking -> directory landing brake -> parallel trial swap -> fallback.
+            if att.status == "active" {
+                let stalled = self.update_stall_tracker(&mut att, &task, now).await?;
+                if stalled >= ChronoDuration::minutes(stalled_mins) {
+                    let save_path = if !task.save_path.is_empty() {
+                        task.save_path.as_str()
+                    } else {
+                        att.save_path.as_str()
+                    };
+                    if !save_path.is_empty() {
+                        let landing = backend
+                            .check_local_landing_dir(&att.downloader_id, save_path)
+                            .await?;
+                        if !landing.readable {
+                            self.record_landing_brake_notice(&att, &landing).await?;
+                            report.dir_landing_braked += 1;
+                            continue;
+                        }
+                    }
+
+                    if self
+                        .start_parallel_trial_replacement(&mut att, &sub, backend, now)
+                        .await?
+                    {
+                        report.trial_started += 1;
+                        continue;
+                    }
+
+                    let eff_fallback = if task.downloaded_bytes > 0
+                        || att.last_downloaded_bytes > 0
+                        || task.progress >= 0.01
+                    {
+                        ChronoDuration::minutes(fallback_mins * 3)
+                    } else {
+                        ChronoDuration::minutes(fallback_mins)
+                    };
+                    if stalled >= eff_fallback {
+                        self.fallback_stalled_pt_attempt(&mut att, &unit_ids, stalled, backend, now)
+                            .await?;
+                        report.stalled_fallback += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    async fn update_stall_tracker(
+        &self,
+        att: &mut SubscriptionAttemptRow,
+        task: &PtTorrentStatus,
+        now: DateTime<Utc>,
+    ) -> Result<ChronoDuration> {
+        if task.downloaded_bytes > att.last_downloaded_bytes {
+            att.last_downloaded_bytes = task.downloaded_bytes;
+            att.stalled_since = None;
+            self.store.save_subscription_attempt(att).await?;
+            return Ok(ChronoDuration::zero());
+        }
+        if task.download_speed > 0 {
+            att.stalled_since = None;
+            self.store.save_subscription_attempt(att).await?;
+            return Ok(ChronoDuration::zero());
+        }
+        match att
+            .stalled_since
+            .as_deref()
+            .and_then(parse_compat_timestamp)
+        {
+            Some(since) => Ok(now - since),
+            None => {
+                att.stalled_since = Some(now.to_rfc3339());
+                self.store.save_subscription_attempt(att).await?;
+                Ok(ChronoDuration::zero())
+            }
+        }
+    }
+
+    async fn record_landing_brake_notice(
+        &self,
+        att: &SubscriptionAttemptRow,
+        landing: &LandingCheckResult,
+    ) -> Result<()> {
+        let reason = if landing.reason.trim().is_empty() {
+            format!(
+                "下载器 {} 落点目录不可见（{}），触发目录级落地刹车",
+                att.downloader_id, landing.local_dir
+            )
+        } else {
+            landing.reason.clone()
+        };
+        let _ = self
+            .store
+            .upsert_subscription_notice(&SubscriptionNoticeRow {
+                dedupe_key: format!("landing_brake:{}:{}", att.downloader_id, landing.local_dir),
+                scope: "landing_brake".into(),
+                severity: "error".into(),
+                status: "active".into(),
+                target_id: att.downloader_id.clone(),
+                payload_json: serde_json::json!({
+                    "downloader_id": att.downloader_id,
+                    "local_dir": landing.local_dir,
+                    "reason": reason,
+                })
+                .to_string(),
+                ..Default::default()
+            })
+            .await;
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: att.subscription_id,
+                event_type: "landing_brake_triggered".into(),
+                dedupe_key: format!("landing_brake:{}:{}", att.subscription_id, landing.local_dir),
+                summary: reason,
+                ..Default::default()
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn start_parallel_trial_replacement(
+        &self,
+        old_att: &mut SubscriptionAttemptRow,
+        sub: &SubscriptionRow,
+        backend: &dyn PtDeliveryBackend,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
+            return Ok(false);
+        };
+        let seasons = self.store.list_media_seasons(media.id).await?;
+        let unit_ids: Vec<i64> = serde_json::from_str(&old_att.units_json).unwrap_or_default();
+        let units = self.load_wanted_by_ids(&unit_ids).await?;
+        if units.is_empty() {
+            return Ok(false);
+        }
+
+        let blacklisted = self.store.list_blacklisted_fingerprints(sub.id).await?;
+        let candidates = self
+            .store
+            .list_candidates_for_media(
+                &hexgate_db::MediaCandidateFilter {
+                    tmdb_id: media.tmdb_id,
+                    imdb_id: media.imdb_id.clone(),
+                    douban_id: media.douban_id.clone(),
+                    titles: vec![media.title.clone(), media.original_title.clone()],
+                    now_iso: Some(now.to_rfc3339()),
+                },
+                200,
+            )
+            .await?;
+
+        let ident = MediaIdentity::from_media_row(&media, &seasons);
+        let prepared = prepare_media_identity(ident);
+        let mut best_cand: Option<ResourceCandidateRow> = None;
+
+        for cand in candidates {
+            let link_kind = classify_resource_link(&cand.download_url, &cand.source_kind);
+            if !matches!(link_kind, ResourceLinkKind::Torrent | ResourceLinkKind::Magnet) {
+                continue;
+            }
+            if cand.fingerprint == old_att.candidate_fingerprint
+                || (!old_att.info_hash.is_empty()
+                    && cand.info_hash.eq_ignore_ascii_case(&old_att.info_hash))
+                || blacklisted.contains(&cand.fingerprint)
+            {
+                continue;
+            }
+            if cand.hit_and_run == Some(true) && self.config.seed_guard.respect_hr {
+                continue;
+            }
+            let cand_in = CandidateIdentityInput::from(&cand);
+            let parsed = parse_candidate(&cand_in);
+            let id_match = match_candidate_identity(&prepared.media, &cand_in, &parsed);
+            if !id_match.matched || id_match.id_conflict {
+                continue;
+            }
+            let matched = match_candidate_to_pending_units(
+                now,
+                &media.kind,
+                media.year as i32,
+                &cand_in,
+                &parsed,
+                &id_match,
+                &seasons,
+                &units,
+            );
+            if matched.len() >= units.len() {
+                best_cand = Some(cand);
+                break;
+            }
+        }
+
+        let Some(alt) = best_cand else {
+            return Ok(false);
+        };
+
+        let new_hash = match backend
+            .add_trial_torrent(&old_att.downloader_id, &alt, &[])
+            .await
+        {
+            Ok(h) if !h.trim().is_empty() => h.trim().to_ascii_lowercase(),
+            _ => return Ok(false),
+        };
+
+        old_att.status = "replacement_pending".into();
+        self.store.save_subscription_attempt(old_att).await?;
+
+        let _trial_id = self
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub.id,
+                candidate_id: (alt.id > 0).then_some(alt.id),
+                candidate_fingerprint: alt.fingerprint.clone(),
+                units_json: old_att.units_json.clone(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: old_att.target_storage_id.clone(),
+                downloader_id: old_att.downloader_id.clone(),
+                info_hash: new_hash,
+                status: "trial".into(),
+                replaced_attempt_id: Some(old_att.id),
+                ..Default::default()
+            })
+            .await?;
+
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: sub.id,
+                event_type: "pt_trial_started".into(),
+                summary: format!("PT 任务停滞，已并行启动试用换源：{}", alt.title),
+                ..Default::default()
+            })
+            .await;
+        Ok(true)
+    }
+
+    async fn promote_trial_attempt(
+        &self,
+        trial_att: &mut SubscriptionAttemptRow,
+        task: &PtTorrentStatus,
+        backend: &dyn PtDeliveryBackend,
+    ) -> Result<()> {
+        trial_att.status = "active".into();
+        trial_att.last_downloaded_bytes = task.downloaded_bytes;
+        trial_att.stalled_since = None;
+        self.store.save_subscription_attempt(trial_att).await?;
+
+        let unit_ids: Vec<i64> = serde_json::from_str(&trial_att.units_json).unwrap_or_default();
+        for mut u in self.load_wanted_by_ids(&unit_ids).await? {
+            u.active_info_hash = trial_att.info_hash.clone();
+            self.store.upsert_wanted_item(&u).await?;
+            let mut sel = load_wanted_selection_state(&self.store, u.id)
+                .await?
+                .unwrap_or_default();
+            sel.active_attempt_id = Some(trial_att.id);
+            save_wanted_selection_state(&self.store, u.id, Some(&sel)).await?;
+        }
+
+        if let Some(old_id) = trial_att.replaced_attempt_id
+            && let Some(mut old_att) = self.store.get_subscription_attempt(old_id).await?
+        {
+            old_att.blacklisted = true;
+            let (can_del, retain_reason) = self
+                .can_safely_delete_torrent(&old_att, Some(trial_att))
+                .await?;
+            if can_del && !old_att.info_hash.is_empty() && !old_att.downloader_id.is_empty() {
+                let _ = backend
+                    .delete_tasks(&old_att.downloader_id, std::slice::from_ref(&old_att.info_hash), true)
+                    .await;
+                old_att.status = "superseded".into();
+                old_att.failure_reason = "已由试用源晋升替换并安全清理旧种".into();
+            } else {
+                old_att.status = "retained".into();
+                old_att.failure_reason = retain_reason;
+            }
+            self.store.save_subscription_attempt(&old_att).await?;
+            let _ = self.store.release_episode_claims_by_attempt(old_att.id).await?;
+        }
+
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: trial_att.subscription_id,
+                event_type: "pt_trial_promoted".into(),
+                summary: format!("试用 PT 源 {} 已产生有效增长并正式晋升", trial_att.info_hash),
+                ..Default::default()
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn fail_trial_and_restore_original(
+        &self,
+        trial_att: &mut SubscriptionAttemptRow,
+        reason: &str,
+    ) -> Result<()> {
+        trial_att.status = "failed".into();
+        trial_att.blacklisted = true;
+        trial_att.failure_reason = reason.to_owned();
+        self.store.save_subscription_attempt(trial_att).await?;
+
+        if let Some(old_id) = trial_att.replaced_attempt_id
+            && let Some(mut old_att) = self.store.get_subscription_attempt(old_id).await?
+            && old_att.status == "replacement_pending"
+        {
+            old_att.status = "active".into();
+            self.store.save_subscription_attempt(&old_att).await?;
+        }
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: trial_att.subscription_id,
+                event_type: "pt_trial_failed".into(),
+                summary: format!("并行试用源失败已拉黑（{reason}）"),
+                ..Default::default()
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn cancel_sibling_trials(
+        &self,
+        orig: &SubscriptionAttemptRow,
+        backend: &dyn PtDeliveryBackend,
+    ) -> Result<()> {
+        let trials = self
+            .store
+            .list_attempts_by_statuses(Some("pt_upload"), &["trial"])
+            .await?;
+        for mut tr in trials {
+            if tr.replaced_attempt_id != Some(orig.id) {
+                continue;
+            }
+            if tr.owned_by_hexgate && !tr.info_hash.is_empty() && !tr.downloader_id.is_empty() {
+                let _ = backend
+                    .delete_tasks(&tr.downloader_id, std::slice::from_ref(&tr.info_hash), true)
+                    .await;
+            }
+            tr.status = "cancelled".into();
+            tr.failure_reason = "原种先完成，取消并行试用源".into();
+            self.store.save_subscription_attempt(&tr).await?;
+        }
+        Ok(())
+    }
+
+    async fn fallback_stalled_pt_attempt(
+        &self,
+        att: &mut SubscriptionAttemptRow,
+        unit_ids: &[i64],
+        stalled: ChronoDuration,
+        backend: &dyn PtDeliveryBackend,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mins = stalled.num_minutes();
+        att.blacklisted = true;
+        let (can_del, retain_reason) = self.can_safely_delete_torrent(att, None).await?;
+        if can_del && !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
+            let _ = backend
+                .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+                .await;
+            att.status = "failed".into();
+            att.failure_reason = format!("PT 任务持续停滞 {mins} 分钟且无备用种，已清理并拉黑回退");
+        } else {
+            att.status = "retained".into();
+            att.failure_reason = format!("PT 任务停滞 {mins} 分钟已拉黑回退（{retain_reason}）");
+        }
+        self.store.save_subscription_attempt(att).await?;
+        let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+        self.release_wanted_units_safely(unit_ids, now).await?;
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: att.subscription_id,
+                event_type: "pt_stalled_fallback".into(),
+                dedupe_key: format!("stalled_fallback:{}:{}", att.subscription_id, att.id),
+                summary: att.failure_reason.clone(),
+                ..Default::default()
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn can_safely_delete_torrent(
+        &self,
+        old_att: &SubscriptionAttemptRow,
+        new_att: Option<&SubscriptionAttemptRow>,
+    ) -> Result<(bool, String)> {
+        if !old_att.owned_by_hexgate {
+            return Ok((false, "非 Hexgate 创建的任务（保留不做删除）".into()));
+        }
+        if self.config.seed_guard.respect_hr
+            && let Some(cand_id) = old_att.candidate_id
+        {
+            match self.store.get_resource_candidate(cand_id).await? {
+                None => {
+                    return Ok((
+                        false,
+                        "无法核验 H&R 候选记录，保守保留旧种防止违规".into(),
+                    ));
+                }
+                Some(c) if c.hit_and_run == Some(true) => {
+                    return Ok((false, "命中 H&R 保种护栏，保留旧种防止违规".into()));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(na) = new_att
+            && !old_att.info_hash.is_empty()
+            && old_att.info_hash.eq_ignore_ascii_case(&na.info_hash)
+        {
+            return Ok((false, "新旧任务共享同一 info_hash，禁止删除".into()));
+        }
+        Ok((true, String::new()))
+    }
+
+    async fn try_cleanup_seed_guarded_attempt(
+        &self,
+        att: &mut SubscriptionAttemptRow,
+        backend: &dyn PtDeliveryBackend,
+    ) -> Result<bool> {
+        let (can_del, reason) = self.can_safely_delete_torrent(att, None).await?;
+        if !can_del {
+            att.status = "retained".into();
+            att.failure_reason = reason;
+            self.store.save_subscription_attempt(att).await?;
+            return Ok(false);
+        }
+        let Some(task) = backend
+            .get_torrent(&att.downloader_id, &att.info_hash, false)
+            .await?
+        else {
+            att.status = "imported".into();
+            self.store.save_subscription_attempt(att).await?;
+            return Ok(true);
+        };
+        let min_hours = if self.config.seed_guard.min_seed_hours > 0 {
+            i64::from(self.config.seed_guard.min_seed_hours)
+        } else {
+            72
+        };
+        let min_ratio = if self.config.seed_guard.min_seed_ratio > 0.0 {
+            self.config.seed_guard.min_seed_ratio
+        } else {
+            1.0
+        };
+        if task.seeding_time_sec < min_hours * 3600 || task.ratio < min_ratio {
+            return Ok(false);
+        }
+        backend
+            .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+            .await?;
+        att.status = "imported".into();
+        self.store.save_subscription_attempt(att).await?;
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: att.subscription_id,
+                event_type: "pt_seed_guard_cleaned".into(),
+                summary: format!(
+                    "满足保种要求（做种 {:.1}h / 分享率 {:.2}），已自动清理本地做种文件",
+                    (task.seeding_time_sec as f64) / 3600.0,
+                    task.ratio
+                ),
+                ..Default::default()
+            })
+            .await;
+        Ok(true)
+    }
+
+    async fn handle_completed_pt_attempt(
+        &self,
+        att: &mut SubscriptionAttemptRow,
+        sub: &SubscriptionRow,
+        task: &PtTorrentStatus,
+        backend: &dyn PtDeliveryBackend,
+        now: DateTime<Utc>,
+        report: &mut PtPollReport,
+    ) -> Result<Option<i64>> {
+        let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
+            return Ok(None);
+        };
+        let full_task = backend
+            .get_torrent(&att.downloader_id, &att.info_hash, true)
+            .await?
+            .unwrap_or_else(|| task.clone());
+
+        let save_path = if !full_task.save_path.is_empty() {
+            full_task.save_path.clone()
+        } else {
+            att.save_path.clone()
+        };
+        if !save_path.is_empty() {
+            let landing = backend
+                .check_local_landing_dir(&att.downloader_id, &save_path)
+                .await?;
+            if !landing.readable {
+                self.record_landing_brake_notice(att, &landing).await?;
+                att.next_upload_retry = Some((now + ChronoDuration::minutes(10)).to_rfc3339());
+                att.failure_reason = landing.reason;
+                self.store.save_subscription_attempt(att).await?;
+                report.dir_landing_braked += 1;
+                return Ok(None);
+            }
+        }
+
+        let unit_ids: Vec<i64> = serde_json::from_str(&att.units_json).unwrap_or_default();
+        let active_units: Vec<SubscriptionWantedItemRow> = self
+            .load_wanted_by_ids(&unit_ids)
+            .await?
+            .into_iter()
+            .filter(|u| u.status != "fulfilled")
+            .collect();
+        let active_unit_ids: Vec<i64> = active_units.iter().map(|u| u.id).collect();
+        let locked_ctx = self.build_locked_media_context(sub, &media, &active_units);
+
+        let stage_root = if self.config.staging_dir.trim().is_empty() {
+            "staging".to_owned()
+        } else {
+            self.config.staging_dir.trim().to_owned()
+        };
+        let stage_dir = format!("{}/attempt-{}", stage_root.trim_end_matches('/'), att.id);
+        let selected_indexes: Vec<i64> =
+            serde_json::from_str(&att.selected_files_json).unwrap_or_default();
+        let target_storage = if !sub.target_storage_id.trim().is_empty() {
+            sub.target_storage_id.trim().to_owned()
+        } else {
+            att.target_storage_id.clone()
+        };
+
+        att.stage_local_path = stage_dir.clone();
+        att.status = "uploading".into();
+        self.store.save_subscription_attempt(att).await?;
+
+        let upload_res = backend
+            .stage_and_upload(&PtStageUploadRequest {
+                attempt_id: att.id,
+                storage_id: target_storage.clone(),
+                downloader_id: att.downloader_id.clone(),
+                save_path,
+                stage_dir,
+                selected_file_indexes: selected_indexes,
+                files: full_task.files,
+                locked_context: locked_ctx.clone(),
+                cleanup_staging: self.config.cleanup_staging_after_upload,
+            })
+            .await;
+
+        let outcome = match upload_res {
+            Ok(o) => o,
+            Err(e) => {
+                att.upload_retry_count += 1;
+                if att.upload_retry_count >= DEFAULT_MAX_PT_UPLOAD_RETRIES {
+                    self.fail_and_release_attempt(
+                        att,
+                        &active_unit_ids,
+                        &format!("PT 暂存上传连续失败 {} 次: {e}", att.upload_retry_count),
+                        false,
+                        now,
+                    )
+                    .await?;
+                } else {
+                    let backoff_mins = 5_i64 * (1_i64 << (att.upload_retry_count - 1).min(4));
+                    att.status = "active".into();
+                    att.next_upload_retry =
+                        Some((now + ChronoDuration::minutes(backoff_mins)).to_rfc3339());
+                    att.failure_reason = e.to_string();
+                    self.store.save_subscription_attempt(att).await?;
+                }
+                report.warnings.push(format!("PT 暂存上传失败: {e}"));
+                return Ok(None);
+            }
+        };
+
+        let has_upgrade = self.any_unit_has_upgrade(&active_unit_ids).await?;
+        let job_id = self
+            .create_locked_pipeline_job(sub, att.id, &locked_ctx, outcome.snapshot_id, has_upgrade)
+            .await?;
+
+        att.failure_reason.clear();
+        att.upload_retry_count = 0;
+        att.next_upload_retry = None;
+        att.remote_path = outcome.remote_path.clone();
+        att.pipeline_job_id = Some(job_id);
+        att.status = if self.config.seed_guard.auto_delete_after_satisfied && att.owned_by_hexgate
+        {
+            "cleanup_pending".into()
+        } else {
+            "imported".into()
+        };
+        self.store.save_subscription_attempt(att).await?;
+
+        for mut u in active_units {
+            u.status = "organizing".into();
+            u.current_storage_id = target_storage.clone();
+            if !outcome.remote_path.is_empty() {
+                u.current_file_path = outcome.remote_path.clone();
+            }
+            self.store.upsert_wanted_item(&u).await?;
+            let mut sel = load_wanted_selection_state(&self.store, u.id)
+                .await?
+                .unwrap_or_default();
+            sel.active_attempt_id = Some(att.id);
+            sel.pipeline_job_id = Some(job_id);
+            save_wanted_selection_state(&self.store, u.id, Some(&sel)).await?;
+        }
+
+        let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+        let _ = self
+            .store
+            .release_episode_claims_by_wanted_ids(&active_unit_ids)
+            .await?;
+        report.staged_uploaded += 1;
+
+        let mode_label = if outcome.used_hardlink {
+            "硬链暂存"
+        } else {
+            "复制暂存"
+        };
+        let _ = self
+            .store
+            .record_subscription_activity(&SubscriptionActivityRow {
+                subscription_id: sub.id,
+                event_type: "pt_uploaded_to_cloud".into(),
+                summary: format!(
+                    "PT 下载完成，经{mode_label}上传 {} 个文件至云盘并创建整理流水线 #{}",
+                    outcome.staged_file_count, job_id
+                ),
+                ..Default::default()
+            })
+            .await;
+
+        Ok(Some(job_id))
+    }
+
+    // -------------------------------------------------------------------------
+    // Poll 3: Organizing Wanted -> Fulfill + Wash Deletion w/ Failure Rollback
+    // -------------------------------------------------------------------------
+
+    pub async fn poll_organizing_wanted(
+        &self,
+        backend: &dyn WashCleanupBackend,
+        now: DateTime<Utc>,
+    ) -> Result<OrganizingPollReport> {
+        let mut report = OrganizingPollReport::default();
+        let items = self.store.list_wanted_by_status("organizing", 200).await?;
+        if items.is_empty() {
+            return Ok(report);
+        }
+
+        let mut inspected_cache: HashMap<i64, PipelineJobInspection> = HashMap::new();
+        let mut touched_subs = HashSet::new();
+        let now_str = now.to_rfc3339();
+
+        for mut w in items {
+            let Some(sub) = self.store.get_subscription(w.subscription_id).await? else {
+                continue;
+            };
+            if sub.status == "paused" {
+                continue;
+            }
+            let sel = load_wanted_selection_state(&self.store, w.id).await?;
+            let Some(job_id) = sel.as_ref().and_then(|s| s.pipeline_job_id) else {
+                continue;
+            };
+            report.checked += 1;
+
+            let insp = if let Some(cached) = inspected_cache.get(&job_id) {
+                cached.clone()
+            } else {
+                let fetched = backend.inspect_pipeline_job(job_id).await?;
+                inspected_cache.insert(job_id, fetched.clone());
+                fetched
+            };
+
+            let status_norm = insp.status.trim().to_ascii_lowercase();
+            match status_norm.as_str() {
+                "succeeded" | "done" => {
+                    let picked_path = pick_organized_path(&w, &insp);
+                    if insp.used_organizer && picked_path.is_empty() {
+                        // Organizer succeeded globally but produced no file matching this unit!
+                        // Zero-loss rollback for wash/part-followup; revert normal unit to wanted.
+                        self.rollback_organizing_unit(
+                            &mut w,
+                            sel.as_ref(),
+                            &format!("整理流水线 #{job_id} 未产出匹配文件，中止旧文件回收并无损回退"),
+                            true,
+                            &mut report,
+                        )
+                        .await?;
+                        touched_subs.insert(w.subscription_id);
+                        continue;
+                    }
+
+                    let new_path = if !picked_path.is_empty() {
+                        picked_path.clone()
+                    } else {
+                        w.current_file_path.clone()
+                    };
+
+                    // Wash / upgrade deletion (ONLY after new file is verified!)
+                    let mut pending_del_id = 0_i64;
+                    if let Some(ref s) = sel
+                        && s.upgrade_pending
+                        && !s.upgrade_from_file_path.trim().is_empty()
+                        && !new_path.trim().is_empty()
+                        && !same_cloud_path(&s.upgrade_from_file_path, &new_path)
+                    {
+                        let storage_id = if !s.upgrade_from_storage_id.trim().is_empty() {
+                            s.upgrade_from_storage_id.clone()
+                        } else {
+                            w.current_storage_id.clone()
+                        };
+                        let del_req = WashDeletionRequest {
+                            storage_id: storage_id.clone(),
+                            old_remote_path: s.upgrade_from_file_path.clone(),
+                            new_remote_path: new_path.clone(),
+                            reason: format!(
+                                "订阅洗版替换：{} -> {}",
+                                s.upgrade_from_file_path, new_path
+                            ),
+                        };
+                        match backend.enqueue_wash_deletion(&del_req).await {
+                            Ok(id) => {
+                                pending_del_id = if id > 0 {
+                                    id
+                                } else {
+                                    // Also record into Stage 1B pending_deletions table for auditability.
+                                    self.store
+                                        .enqueue_pending_deletion(&PendingDeletionRow {
+                                            id: 0,
+                                            source: "subscription_wash".into(),
+                                            driver_name: storage_id,
+                                            remote_file_id: String::new(),
+                                            remote_path: del_req.old_remote_path,
+                                            local_path: String::new(),
+                                            size_bytes: 0,
+                                            reason: del_req.reason,
+                                            status: "pending".into(),
+                                            purge_after: (now
+                                                + ChronoDuration::hours(
+                                                    DEFAULT_WASH_PURGE_DELAY_HOURS,
+                                                ))
+                                            .to_rfc3339(),
+                                            error_message: String::new(),
+                                            created_at: String::new(),
+                                            updated_at: String::new(),
+                                        })
+                                        .await?
+                                };
+                                report.wash_deletions_enqueued += 1;
+                            }
+                            Err(e) => {
+                                // Wash deletion queue failed: do NOT lose track; rollback cleanly to preserve safety!
+                                report.warnings.push(format!(
+                                    "洗版旧文件入回收队列失败({}): {e}",
+                                    s.upgrade_from_file_path
+                                ));
+                                self.rollback_organizing_unit(
+                                    &mut w,
+                                    sel.as_ref(),
+                                    &format!("洗版旧文件回收登记失败（{e}），已回退保留原版本"),
+                                    false,
+                                    &mut report,
+                                )
+                                .await?;
+                                touched_subs.insert(w.subscription_id);
+                                continue;
+                            }
+                        }
+                    }
+
+                    let next_sel = if let Some(ref s) = sel
+                        && s.upgrade_pending
+                    {
+                        Some(WantedSelectionState {
+                            phase: "ready".into(),
+                            reason: format!("洗版完成，旧文件已登记待清理 #{pending_del_id}"),
+                            pending_deletion_id: pending_del_id,
+                            current_quality: s.upgrade_target_quality.clone(),
+                            locked_series_key: s.locked_series_key.clone(),
+                            ..Default::default()
+                        })
+                    } else {
+                        commit_part_state_on_fulfilled(
+                            sel.as_ref(),
+                            &new_path,
+                            now,
+                            &PartFollowupOptions::default(),
+                        )
+                    };
+
+                    w.status = "fulfilled".into();
+                    w.current_file_path = new_path;
+                    w.fulfilled_at = Some(now_str.clone());
+                    self.store.upsert_wanted_item(&w).await?;
+                    save_wanted_selection_state(&self.store, w.id, next_sel.as_ref()).await?;
+                    let _ = self
+                        .store
+                        .release_episode_claims_by_wanted_ids(&[w.id])
+                        .await?;
+                    report.fulfilled += 1;
+                    touched_subs.insert(w.subscription_id);
+
+                    let ev_type = if sel.as_ref().is_some_and(|s| s.upgrade_pending) {
+                        "upgrade_completed"
+                    } else {
+                        "organize_completed"
+                    };
+                    let _ = self
+                        .store
+                        .record_subscription_activity(&SubscriptionActivityRow {
+                            subscription_id: w.subscription_id,
+                            wanted_item_id: Some(w.id),
+                            event_type: ev_type.into(),
+                            summary: format!(
+                                "S{:02}E{:02} 整理完成并标记已满足",
+                                w.season_number, w.episode_number
+                            ),
+                            ..Default::default()
+                        })
+                        .await;
+                }
+                "failed" | "needs_review" => {
+                    let msg = if insp.error_message.trim().is_empty() {
+                        "媒体流水线整理失败"
+                    } else {
+                        insp.error_message.trim()
+                    };
+                    self.rollback_organizing_unit(&mut w, sel.as_ref(), msg, true, &mut report)
+                        .await?;
+                    touched_subs.insert(w.subscription_id);
+                }
+                "cancelled" => {
+                    self.rollback_organizing_unit(
+                        &mut w,
+                        sel.as_ref(),
+                        "流水线已取消",
+                        false,
+                        &mut report,
+                    )
+                    .await?;
+                    touched_subs.insert(w.subscription_id);
+                }
+                _ => {}
+            }
+        }
+
+        // Recompute subscription active <-> completed for touched subscriptions.
+        for sub_id in touched_subs {
+            let _ = self.recompute_sub_status(sub_id).await;
+        }
+        Ok(report)
+    }
+
+    async fn rollback_organizing_unit(
+        &self,
+        w: &mut SubscriptionWantedItemRow,
+        sel: Option<&WantedSelectionState>,
+        reason: &str,
+        blacklist_attempt: bool,
+        report: &mut OrganizingPollReport,
+    ) -> Result<()> {
+        if blacklist_attempt
+            && let Some(att_id) = sel.and_then(|s| s.active_attempt_id)
+            && let Some(mut att) = self.store.get_subscription_attempt(att_id).await?
+        {
+            att.status = "failed".into();
+            att.blacklisted = true;
+            att.failure_reason = reason.to_owned();
+            self.store.save_subscription_attempt(&att).await?;
+            let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+        }
+
+        if let Some(s) = sel
+            && s.upgrade_pending
+            && s.upgrade_from_quality.is_some()
+        {
+            // Zero-loss wash rollback: restore previous fulfilled file & quality snapshot untouched.
+            w.status = "fulfilled".into();
+            w.current_storage_id = s.upgrade_from_storage_id.clone();
+            w.current_file_path = s.upgrade_from_file_path.clone();
+            self.store.upsert_wanted_item(w).await?;
+            let restored = WantedSelectionState {
+                current_quality: s.upgrade_from_quality.clone(),
+                locked_series_key: s.locked_series_key.clone(),
+                ..Default::default()
+            };
+            save_wanted_selection_state(&self.store, w.id, Some(&restored)).await?;
+            report.wash_reverted += 1;
+            let _ = self
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: w.subscription_id,
+                    wanted_item_id: Some(w.id),
+                    event_type: "upgrade_failed_reverted".into(),
+                    summary: format!("洗版失败（{reason}），已无损回退保留原云端版本"),
+                    ..Default::default()
+                })
+                .await;
+            return Ok(());
+        }
+
+        if let Some(s) = sel
+            && s.part_followup_pending
+        {
+            let restored = revert_part_followup_state(s);
+            w.status = "fulfilled".into();
+            self.store.upsert_wanted_item(w).await?;
+            save_wanted_selection_state(&self.store, w.id, restored.as_ref()).await?;
+            report.normal_reverted += 1;
+            let _ = self
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: w.subscription_id,
+                    wanted_item_id: Some(w.id),
+                    event_type: "part_followup_failed_reverted".into(),
+                    summary: format!("同集分片整理失败（{reason}），已无损保留已有分片"),
+                    ..Default::default()
+                })
+                .await;
+            return Ok(());
+        }
+
+        w.status = "wanted".into();
+        w.current_file_path.clear();
+        self.store.upsert_wanted_item(w).await?;
+        save_wanted_selection_state(&self.store, w.id, None).await?;
+        let _ = self
+            .store
+            .release_episode_claims_by_wanted_ids(&[w.id])
+            .await?;
+        report.normal_reverted += 1;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Poll 4: Stuck Delivery Recovery (Claims + Blacklist + Share Skips)
+    // -------------------------------------------------------------------------
+
+    pub async fn recover_stuck_deliveries(
+        &self,
+        stuck_after_mins: i64,
+        now: DateTime<Utc>,
+    ) -> Result<StuckRecoveryReport> {
+        let mut report = StuckRecoveryReport {
+            expired_claims_released: self.store.release_expired_episode_claims().await?,
+            ..Default::default()
+        };
+        let threshold = ChronoDuration::minutes(stuck_after_mins.max(1));
+        let share_cache = ShareCacheManager::new(self.store.clone());
+
+        // 1. Recover stuck `submitting` attempts past threshold.
+        let submitting = self
+            .store
+            .list_attempts_by_statuses(None, &["submitting"])
+            .await?;
+        for mut att in submitting {
+            let created = parse_compat_timestamp(&att.created_at).unwrap_or(now);
+            if now - created < threshold {
+                continue;
+            }
+            let unit_ids: Vec<i64> = serde_json::from_str(&att.units_json).unwrap_or_default();
+            self.fail_and_release_attempt(
+                &mut att,
+                &unit_ids,
+                "投递提交阶段超时卡死，已自动释放并拉黑防死循环",
+                true,
+                now,
+            )
+            .await?;
+            report.stuck_attempts_recovered += 1;
+
+            // If bad candidate came from a 115 share, also write it to `subscription_share_skips`.
+            let share_code = extract_115_share_code(&att.remote_path)
+                .or_else(|| {
+                    att.candidate_fingerprint
+                        .strip_prefix("pinned:")
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    att.candidate_fingerprint
+                        .strip_prefix("115:")
+                        .map(str::to_owned)
+                });
+            if let Some(code) = share_code.filter(|s| !s.is_empty()) {
+                let units = self.load_wanted_by_ids(&unit_ids).await?;
+                let media_kind = units.first().map(|u| u.kind.as_str()).unwrap_or("tv");
+                let keys = wanted_unit_keys(media_kind, &units);
+                if !keys.is_empty() {
+                    share_cache
+                        .record_share_no_match_skip(att.subscription_id, &code, &keys, now)
+                        .await?;
+                    report.share_skips_recorded += 1;
+                }
+            }
+
+            let _ = self
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: att.subscription_id,
+                    event_type: "stuck_delivery_recovered".into(),
+                    dedupe_key: format!("stuck_att:{}:{}", att.subscription_id, att.id),
+                    summary: format!(
+                        "超时卡死投递 #{} 已回收并拉黑，释放 {} 个单元重新寻源",
+                        att.id,
+                        unit_ids.len()
+                    ),
+                    ..Default::default()
+                })
+                .await;
+        }
+
+        // 2. Recover orphaned `grabbed` wanted items stuck past threshold.
+        let grabbed = self.store.list_wanted_by_status("grabbed", 200).await?;
+        let mut stale_ids = Vec::new();
+        for w in grabbed {
+            let updated = parse_compat_timestamp(&w.updated_at).unwrap_or(now);
+            if now - updated >= threshold {
+                stale_ids.push(w.id);
+            }
+        }
+        if !stale_ids.is_empty() {
+            self.release_wanted_units_safely(&stale_ids, now).await?;
+            let _ = self
+                .store
+                .release_episode_claims_by_wanted_ids(&stale_ids)
+                .await?;
+            report.orphaned_grabbed_recovered = stale_ids.len();
+        }
+
+        Ok(report)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Internal Helpers
+    // -------------------------------------------------------------------------
+
+    async fn load_wanted_by_ids(&self, ids: &[i64]) -> Result<Vec<SubscriptionWantedItemRow>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(w) = self.store.get_wanted_item(id).await? {
+                out.push(w);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn all_units_fulfilled(&self, unit_ids: &[i64]) -> Result<bool> {
+        let units = self.load_wanted_by_ids(unit_ids).await?;
+        Ok(!units.is_empty() && units.iter().all(|u| u.status == "fulfilled"))
+    }
+
+    async fn any_unit_has_upgrade(&self, unit_ids: &[i64]) -> Result<bool> {
+        for &id in unit_ids {
+            if let Some(sel) = load_wanted_selection_state(&self.store, id).await?
+                && sel.upgrade_pending
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn fail_and_release_attempt(
+        &self,
+        att: &mut SubscriptionAttemptRow,
+        unit_ids: &[i64],
+        reason: &str,
+        blacklist: bool,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        att.status = "failed".into();
+        att.blacklisted = att.blacklisted || blacklist;
+        att.failure_reason = reason.to_owned();
+        self.store.save_subscription_attempt(att).await?;
+        let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+        self.release_wanted_units_safely(unit_ids, now).await
+    }
+
+    async fn release_wanted_units_safely(
+        &self,
+        unit_ids: &[i64],
+        _now: DateTime<Utc>,
+    ) -> Result<()> {
+        for &id in unit_ids {
+            let Some(mut w) = self.store.get_wanted_item(id).await? else {
+                continue;
+            };
+            if w.status == "fulfilled" {
+                continue;
+            }
+            let sel = load_wanted_selection_state(&self.store, id).await?;
+            if let Some(ref s) = sel
+                && s.upgrade_pending
+                && s.upgrade_from_quality.is_some()
+            {
+                w.status = "fulfilled".into();
+                w.current_storage_id = s.upgrade_from_storage_id.clone();
+                w.current_file_path = s.upgrade_from_file_path.clone();
+                self.store.upsert_wanted_item(&w).await?;
+                let restored = WantedSelectionState {
+                    current_quality: s.upgrade_from_quality.clone(),
+                    locked_series_key: s.locked_series_key.clone(),
+                    ..Default::default()
+                };
+                save_wanted_selection_state(&self.store, id, Some(&restored)).await?;
+                continue;
+            }
+            if let Some(ref s) = sel
+                && s.part_followup_pending
+            {
+                let restored = revert_part_followup_state(s);
+                w.status = "fulfilled".into();
+                self.store.upsert_wanted_item(&w).await?;
+                save_wanted_selection_state(&self.store, id, restored.as_ref()).await?;
+                continue;
+            }
+            w.status = "wanted".into();
+            w.active_info_hash.clear();
+            self.store.upsert_wanted_item(&w).await?;
+            save_wanted_selection_state(&self.store, id, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn recompute_sub_status(&self, subscription_id: i64) -> Result<()> {
+        let Some(sub) = self.store.get_subscription(subscription_id).await? else {
+            return Ok(());
+        };
+        if sub.status == "paused" {
+            return Ok(());
+        }
+        let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
+            return Ok(());
+        };
+        let wanted = self.store.list_wanted_items(subscription_id).await?;
+        let mut in_scope = 0_usize;
+        let mut has_open = false;
+        for w in &wanted {
+            if !w.in_scope {
+                continue;
+            }
+            in_scope += 1;
+            if w.status != "fulfilled" {
+                has_open = true;
+                break;
+            }
+        }
+        let ongoing = media.kind.eq_ignore_ascii_case("tv")
+            && sub.follow_future
+            && matches!(
+                media.status.trim().to_ascii_lowercase().as_str(),
+                "returning series" | "in production" | "planned"
+            );
+        let next = if has_open || ongoing || in_scope == 0 {
+            "active"
+        } else {
+            "completed"
+        };
+        if sub.status != next {
+            self.store
+                .update_subscription_status(subscription_id, next)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+fn pick_organized_path(w: &SubscriptionWantedItemRow, insp: &PipelineJobInspection) -> String {
+    if w.kind.eq_ignore_ascii_case("movie") {
+        return insp
+            .organized_files
+            .first()
+            .map(|(_, _, p)| p.clone())
+            .unwrap_or_default();
+    }
+    insp.organized_files
+        .iter()
+        .find(|(s, e, _)| *s == w.season_number && *e == w.episode_number)
+        .map(|(_, _, p)| p.clone())
+        .unwrap_or_default()
+}
+
+fn same_cloud_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+    norm(a) == norm(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ruleset::QualitySnapshot;
+    use hexgate_db::Database;
+    use std::sync::Mutex;
+
+    #[test]
+    fn cloud_first_router_blocks_quark_123_alipan_baidu_and_prioritizes_cloud_over_pt() {
+        let caps_115 = DeliveryCapabilities::default(); // storage_provider = "115"
+        let order: Vec<String> = DEFAULT_DELIVERY_ORDER.iter().map(|s| (*s).into()).collect();
+
+        // Third-party cloud shares MUST NEVER route to 115 offline or qB/TR!
+        for (url, expected_kind) in [
+            ("https://pan.quark.cn/s/abc12345", ResourceLinkKind::QuarkShare),
+            ("https://www.123pan.com/s/xyz999", ResourceLinkKind::Pan123Share),
+            ("https://www.alipan.com/s/ali888", ResourceLinkKind::AlipanShare),
+            ("https://pan.baidu.com/s/1bd777", ResourceLinkKind::BaiduShare),
+        ] {
+            assert_eq!(classify_resource_link(url, "cloud_share"), expected_kind);
+            let cand = ResourceCandidateRow {
+                fingerprint: format!("fp-{url}"),
+                source_kind: "cloud_share".into(),
+                download_url: url.into(),
+                ..Default::default()
+            };
+            let (route, _) = route_candidate_delivery(&cand, &order, &caps_115, "pansou");
+            assert!(
+                matches!(route, DeliveryRoute::Blocked { .. }),
+                "expected {url} to be blocked for 115 storage, got {route:?}"
+            );
+        }
+
+        // Arbitrary HTTPS URL MUST NEVER route to 115 offline!
+        let other_https = ResourceCandidateRow {
+            fingerprint: "fp-http".into(),
+            source_kind: "tg".into(),
+            download_url: "https://example.com/page/12345".into(),
+            ..Default::default()
+        };
+        let (route_other, _) = route_candidate_delivery(&other_https, &order, &caps_115, "tg");
+        assert!(matches!(route_other, DeliveryRoute::Blocked { .. }));
+
+        // Private PT torrent MUST route to PtUpload (never 115 offline)
+        let pt_cand = ResourceCandidateRow {
+            id: 1,
+            fingerprint: "fp-pt".into(),
+            source_kind: "torrent".into(),
+            download_url: "https://tracker.example/download.php?id=9&passkey=secret".into(),
+            info_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ..Default::default()
+        };
+        let (route_pt, rank_pt) = route_candidate_delivery(&pt_cand, &order, &caps_115, "pt");
+        assert!(matches!(route_pt, DeliveryRoute::PtUpload { .. }));
+
+        // 115 share MUST route to CloudShare and outrank PT strictly!
+        let p115_cand = ResourceCandidateRow {
+            id: 2,
+            fingerprint: "fp-115".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            download_url: "https://115cdn.com/s/sw3abc123?password=9x8y".into(),
+            ..Default::default()
+        };
+        let (route_115, rank_115) = route_candidate_delivery(&p115_cand, &order, &caps_115, "pansou");
+        assert_eq!(
+            route_115,
+            DeliveryRoute::CloudShare {
+                provider: "115".into()
+            }
+        );
+        assert!(rank_115 < rank_pt);
+
+        let ranked = rank_cloud_first_candidates(
+            &[
+                (pt_cand, 95.0, "pt".into()),
+                (p115_cand, 60.0, "pansou".into()),
+            ],
+            &order,
+            &caps_115,
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].route.method_name(), "cloud_share");
+        assert_eq!(ranked[1].route.method_name(), "pt_upload");
+    }
+
+    struct MockPtBackend {
+        torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+        deleted: Mutex<Vec<String>>,
+        landing_ok: bool,
+    }
+
+    #[async_trait]
+    impl PtDeliveryBackend for MockPtBackend {
+        async fn get_torrent(
+            &self,
+            _downloader_id: &str,
+            info_hash: &str,
+            _include_files: bool,
+        ) -> Result<Option<PtTorrentStatus>> {
+            Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+        }
+
+        async fn add_trial_torrent(
+            &self,
+            _downloader_id: &str,
+            _candidate: &ResourceCandidateRow,
+            _selected_files: &[i64],
+        ) -> Result<String> {
+            Ok("trial_hash_999".into())
+        }
+
+        async fn delete_tasks(
+            &self,
+            _downloader_id: &str,
+            hashes: &[String],
+            _delete_files: bool,
+        ) -> Result<()> {
+            self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+            Ok(())
+        }
+
+        async fn check_local_landing_dir(
+            &self,
+            _downloader_id: &str,
+            save_path: &str,
+        ) -> Result<LandingCheckResult> {
+            Ok(LandingCheckResult {
+                readable: self.landing_ok,
+                local_dir: save_path.to_owned(),
+                reason: if self.landing_ok {
+                    String::new()
+                } else {
+                    "mount missing".into()
+                },
+            })
+        }
+
+        async fn stage_and_upload(&self, req: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+            Ok(PtStageUploadOutcome {
+                remote_path: format!("/Inbox/pt-{}", req.attempt_id),
+                snapshot_id: 42,
+                staged_file_count: req.files.len().max(1),
+                used_hardlink: true,
+            })
+        }
+    }
+
+    struct MockWashBackend {
+        inspections: Mutex<HashMap<i64, PipelineJobInspection>>,
+        fail_enqueue: bool,
+        enqueued: Mutex<Vec<WashDeletionRequest>>,
+    }
+
+    #[async_trait]
+    impl WashCleanupBackend for MockWashBackend {
+        async fn inspect_pipeline_job(&self, pipeline_job_id: i64) -> Result<PipelineJobInspection> {
+            Ok(self
+                .inspections
+                .lock()
+                .unwrap()
+                .get(&pipeline_job_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn enqueue_wash_deletion(&self, req: &WashDeletionRequest) -> Result<i64> {
+            if self.fail_enqueue {
+                return Err(HexError::upstream("recycle bin unavailable"));
+            }
+            self.enqueued.lock().unwrap().push(req.clone());
+            Ok(0) // orchestrator persists into pending_deletions table
+        }
+    }
+
+    #[tokio::test]
+    async fn pt_season_pack_claims_cloud_landing_brake_wash_deletion_rollback_and_stuck_recovery() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Severance".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Ended".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let media = store.get_media_item(media_id).await.unwrap().unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub = store.get_subscription(sub_id).await.unwrap().unwrap();
+
+        for ep in 1..=3 {
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: media_id,
+                    kind: "tv".into(),
+                    season_number: 1,
+                    episode_number: ep,
+                    in_scope: true,
+                    air_date: "2022-02-18".into(),
+                    status: "wanted".into(),
+                    search_attempts: 0,
+                    current_file_path: String::new(),
+                    current_storage_id: String::new(),
+                    active_info_hash: String::new(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+
+        // 1. Season pack atomic claim expansion
+        let pack_files = vec![
+            PtTorrentFile {
+                index: 0,
+                name: "Severance.S01E01.2160p.mkv".into(),
+                size: 3_000_000_000,
+                selected: true,
+                progress: 0.0,
+            },
+            PtTorrentFile {
+                index: 1,
+                name: "Severance.S01E02.2160p.mkv".into(),
+                size: 3_000_000_000,
+                selected: true,
+                progress: 0.0,
+            },
+        ];
+        let att_pt_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-pack".into(),
+                units_json: serde_json::to_string(&vec![wanted[0].id, wanted[1].id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "pack_hash_111".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let claimed = orch
+            .expand_and_claim_season_pack(
+                &sub,
+                &media,
+                &[],
+                &wanted,
+                &pack_files,
+                att_pt_id,
+                "pack_hash_111",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.claimed_wanted_ids.len(), 2);
+        assert_eq!(claimed.selected_file_indexes, vec![0, 1]);
+
+        // Duplicate concurrent season pack claim must see 2 conflicts!
+        let dup = orch
+            .expand_and_claim_season_pack(
+                &sub,
+                &media,
+                &[],
+                &wanted,
+                &pack_files,
+                999,
+                "other_hash",
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.conflict_count, 2);
+        assert!(dup.acquired_claim_ids.is_empty());
+
+        // 2. Cloud-first landing brake: cloud delivers S01E01 & S01E02 first -> PT brakes & deletes!
+        for (idx, item) in wanted.iter().enumerate().take(2) {
+            let mut u = item.clone();
+            u.status = "fulfilled".into();
+            u.current_file_path = format!("/tv/Severance/Season 1/S01E0{}.mkv", idx + 1);
+            store.upsert_wanted_item(&u).await.unwrap();
+        }
+        let pt_backend = MockPtBackend {
+            torrents: Mutex::new(HashMap::new()),
+            deleted: Mutex::new(Vec::new()),
+            landing_ok: true,
+        };
+        let pt_rep = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        assert_eq!(pt_rep.cloud_landing_braked, 1);
+        assert_eq!(pt_backend.deleted.lock().unwrap().as_slice(), &["pack_hash_111"]);
+        assert!(store.list_active_episode_claims(Some(sub_id), 10).await.unwrap().is_empty());
+
+        // 3. Wash deletion on organizing success + zero-loss rollback on organizing failure
+        let old_snap = QualitySnapshot {
+            version: 1,
+            resolution: "1080p".into(),
+            source_tier: "web-dl".into(),
+            ..Default::default()
+        };
+        let new_snap = QualitySnapshot {
+            version: 1,
+            resolution: "2160p".into(),
+            source_tier: "remux".into(),
+            ..Default::default()
+        };
+
+        // Unit 0: wash succeeds -> enqueues old file into pending_deletions
+        let mut u0 = store.get_wanted_item(wanted[0].id).await.unwrap().unwrap();
+        u0.status = "organizing".into();
+        u0.current_storage_id = "115".into();
+        store.upsert_wanted_item(&u0).await.unwrap();
+        save_wanted_selection_state(
+            &store,
+            u0.id,
+            Some(&WantedSelectionState {
+                phase: "upgrading".into(),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115".into(),
+                upgrade_from_file_path: "/tv/Severance/Season 1/S01E01.1080p.mkv".into(),
+                upgrade_from_quality: Some(old_snap.clone()),
+                upgrade_target_quality: Some(new_snap.clone()),
+                pipeline_job_id: Some(501),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Unit 1: wash fails -> zero-loss rollback keeps old 1080p fulfilled untouched!
+        let mut u1 = store.get_wanted_item(wanted[1].id).await.unwrap().unwrap();
+        u1.status = "organizing".into();
+        u1.current_storage_id = "115".into();
+        store.upsert_wanted_item(&u1).await.unwrap();
+        save_wanted_selection_state(
+            &store,
+            u1.id,
+            Some(&WantedSelectionState {
+                phase: "upgrading".into(),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115".into(),
+                upgrade_from_file_path: "/tv/Severance/Season 1/S01E02.1080p.mkv".into(),
+                upgrade_from_quality: Some(old_snap.clone()),
+                upgrade_target_quality: Some(new_snap.clone()),
+                pipeline_job_id: Some(502),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut insps = HashMap::new();
+        insps.insert(
+            501,
+            PipelineJobInspection {
+                status: "succeeded".into(),
+                used_organizer: true,
+                organized_files: vec![(1, 1, "/tv/Severance/Season 1/S01E01.2160p.REMUX.mkv".into())],
+                error_message: String::new(),
+            },
+        );
+        insps.insert(
+            502,
+            PipelineJobInspection {
+                status: "failed".into(),
+                used_organizer: true,
+                organized_files: vec![],
+                error_message: "STRM verify failed".into(),
+            },
+        );
+        let wash_backend = MockWashBackend {
+            inspections: Mutex::new(insps),
+            fail_enqueue: false,
+            enqueued: Mutex::new(Vec::new()),
+        };
+
+        let org_rep = orch
+            .poll_organizing_wanted(&wash_backend, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(org_rep.fulfilled, 1);
+        assert_eq!(org_rep.wash_deletions_enqueued, 1);
+        assert_eq!(org_rep.wash_reverted, 1);
+
+        // Verify Unit 0 upgraded & old file queued in pending_deletions
+        let u0_after = store.get_wanted_item(u0.id).await.unwrap().unwrap();
+        assert_eq!(u0_after.status, "fulfilled");
+        assert_eq!(
+            u0_after.current_file_path,
+            "/tv/Severance/Season 1/S01E01.2160p.REMUX.mkv"
+        );
+        let pending_dels = store.list_pending_deletions(10).await.unwrap();
+        assert_eq!(pending_dels.len(), 1);
+        assert_eq!(
+            pending_dels[0].remote_path,
+            "/tv/Severance/Season 1/S01E01.1080p.mkv"
+        );
+
+        // Verify Unit 1 rolled back with ZERO loss to original 1080p path!
+        let u1_after = store.get_wanted_item(u1.id).await.unwrap().unwrap();
+        assert_eq!(u1_after.status, "fulfilled");
+        assert_eq!(
+            u1_after.current_file_path,
+            "/tv/Severance/Season 1/S01E02.1080p.mkv"
+        );
+
+        // 4. Stuck delivery recovery: stuck submitting 115 share attempt -> blacklisted + share_skips + unit restored!
+        let mut u2 = store.get_wanted_item(wanted[2].id).await.unwrap().unwrap();
+        u2.status = "grabbed".into();
+        store.upsert_wanted_item(&u2).await.unwrap();
+        let stuck_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "pinned:sw_stuck123".into(),
+                units_json: serde_json::to_string(&vec![u2.id]).unwrap(),
+                delivery_method: "cloud_share".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                remote_path: "https://115cdn.com/s/sw_stuck123".into(),
+                status: "submitting".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let rec_rep = orch
+            .recover_stuck_deliveries(10, Utc::now() + ChronoDuration::minutes(30))
+            .await
+            .unwrap();
+        assert_eq!(rec_rep.stuck_attempts_recovered, 1);
+        assert_eq!(rec_rep.share_skips_recorded, 1);
+        let stuck_after = store.get_subscription_attempt(stuck_att_id).await.unwrap().unwrap();
+        assert_eq!(stuck_after.status, "failed");
+        assert!(stuck_after.blacklisted);
+        let u2_after = store.get_wanted_item(u2.id).await.unwrap().unwrap();
+        assert_eq!(u2_after.status, "wanted");
+        let skip = store.get_share_skip(sub_id, "sw_stuck123").await.unwrap();
+        assert!(skip.is_some());
+    }
+
+    struct MockOfflinePoller {
+        status: OfflineTaskStatus,
+    }
+
+    #[async_trait]
+    impl OfflinePoller for MockOfflinePoller {
+        async fn check_cloud_offline(
+            &self,
+            _storage_id: &str,
+            _task_id: &str,
+            _remote_path: &str,
+        ) -> Result<OfflineTaskStatus> {
+            Ok(self.status.clone())
+        }
+
+        async fn prepare_offline_snapshot(
+            &self,
+            _storage_id: &str,
+            _task_id: &str,
+            _item_name: &str,
+            locked_ctx: &LockedMediaContext,
+        ) -> Result<i64> {
+            locked_ctx.validate()?;
+            Ok(99)
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_offline_poll_creates_locked_pipeline_and_handles_timeout_and_pt_trial_seed_guard() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            cloud_offline_timeout_minutes: 30,
+            stalled_minutes_before_replace: 15,
+            stalled_minutes_before_fallback: 60,
+            seed_guard: hexgate_core::SubscriptionSeedGuard {
+                respect_hr: true,
+                min_seed_hours: 24,
+                min_seed_ratio: 1.5,
+                auto_delete_after_satisfied: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                douban_id: String::new(),
+                title: "盗梦空间".into(),
+                original_title: "Inception".into(),
+                year: 2010,
+                status: "Released".into(),
+                release_date: "2010-07-16".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+
+        // 1. Offline completion creates locked MediaPipelineJob
+        let off_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-off1".into(),
+                units_json: serde_json::to_string(&vec![wanted[0].id]).unwrap(),
+                delivery_method: "cloud_offline".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                offline_task_id: "off-hash-1".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ok_poller = MockOfflinePoller {
+            status: OfflineTaskStatus {
+                state: OfflineTaskState::Completed,
+                item_name: "Inception.2010.2160p.mkv".into(),
+                message: String::new(),
+            },
+        };
+        let rep_ok = orch
+            .poll_cloud_offline_attempts(&ok_poller, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(rep_ok.completed, 1);
+        assert_eq!(rep_ok.pipeline_jobs_created.len(), 1);
+        let job = store
+            .get_media_pipeline_job(rep_ok.pipeline_jobs_created[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.identity_mode, "locked");
+        assert_eq!(job.tmdb_id, 27205);
+        assert_eq!(job.snapshot_id, 99);
+        assert_eq!(
+            store.get_subscription_attempt(off_att_id).await.unwrap().unwrap().status,
+            "imported"
+        );
+
+        // 2. Offline timeout blacklists attempt & releases wanted unit
+        let off_timeout_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-off-slow".into(),
+                units_json: serde_json::to_string(&vec![wanted[0].id]).unwrap(),
+                delivery_method: "cloud_offline".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                offline_task_id: "off-hash-slow".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let running_poller = MockOfflinePoller {
+            status: OfflineTaskStatus {
+                state: OfflineTaskState::Running,
+                item_name: String::new(),
+                message: String::new(),
+            },
+        };
+        let rep_to = orch
+            .poll_cloud_offline_attempts(&running_poller, Utc::now() + ChronoDuration::minutes(40))
+            .await
+            .unwrap();
+        assert_eq!(rep_to.timed_out_or_failed, 1);
+        let timed_att = store
+            .get_subscription_attempt(off_timeout_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timed_att.status, "failed");
+        assert!(timed_att.blacklisted);
+
+        // 3. PT completion -> hardlink stage upload -> cleanup_pending -> seed guard holds until satisfied
+        let pt_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-pt-seed".into(),
+                units_json: serde_json::to_string(&vec![wanted[0].id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "seed_hash_abc".into(),
+                save_path: "/downloads/inception".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut torrents = HashMap::new();
+        torrents.insert(
+            "seed_hash_abc".to_owned(),
+            PtTorrentStatus {
+                info_hash: "seed_hash_abc".into(),
+                state: "seeding".into(),
+                progress: 1.0,
+                downloaded_bytes: 20_000_000_000,
+                download_speed: 0,
+                seeding_time_sec: 3600, // 1h < 24h min_seed_hours
+                ratio: 0.5,             // 0.5 < 1.5 min_seed_ratio
+                save_path: "/downloads/inception".into(),
+                root_name: "Inception.2010".into(),
+                files: vec![PtTorrentFile {
+                    index: 0,
+                    name: "Inception.2010.2160p.mkv".into(),
+                    size: 20_000_000_000,
+                    selected: true,
+                    progress: 1.0,
+                }],
+            },
+        );
+        let pt_backend = MockPtBackend {
+            torrents: Mutex::new(torrents),
+            deleted: Mutex::new(Vec::new()),
+            landing_ok: true,
+        };
+        let p1 = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        assert_eq!(p1.staged_uploaded, 1);
+        assert_eq!(p1.pipeline_jobs_created.len(), 1);
+        assert_eq!(
+            store.get_subscription_attempt(pt_att_id).await.unwrap().unwrap().status,
+            "cleanup_pending"
+        );
+
+        // Seed guard blocks premature deletion (1h / 0.5 ratio)
+        let p2 = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        assert_eq!(p2.seed_cleaned, 0);
+        assert!(pt_backend.deleted.lock().unwrap().is_empty());
+
+        // Once seed requirements met (30h / 2.0 ratio) -> seed guard deletes cleanly
+        {
+            let mut map = pt_backend.torrents.lock().unwrap();
+            let t = map.get_mut("seed_hash_abc").unwrap();
+            t.seeding_time_sec = 30 * 3600;
+            t.ratio = 2.0;
+        }
+        let p3 = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        assert_eq!(p3.seed_cleaned, 1);
+        assert_eq!(
+            pt_backend.deleted.lock().unwrap().as_slice(),
+            &["seed_hash_abc"]
+        );
+        assert_eq!(
+            store.get_subscription_attempt(pt_att_id).await.unwrap().unwrap().status,
+            "imported"
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_landing_brake_trial_swap_hr_retention_and_wash_enqueue_error_rollback() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 60,
+            trial_min_bytes_growth: 1024,
+            seed_guard: hexgate_core::SubscriptionSeedGuard {
+                respect_hr: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 438631,
+                imdb_id: "tt1160419".into(),
+                douban_id: String::new(),
+                title: "沙丘".into(),
+                original_title: "Dune".into(),
+                year: 2021,
+                status: "Released".into(),
+                release_date: "2021-10-22".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2021-10-22".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115".into(),
+                active_info_hash: "hr_old_hash".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+
+        // Seed H&R candidate (old stalled) and clean alternative candidate (for trial swap)
+        let hr_cand = store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-hr-old".into(),
+                source_kind: "torrent".into(),
+                title: "Dune.2021.2160p.WEB-DL.HEVC-OldGrp".into(),
+                download_url: "https://pt.example/download.php?id=1&passkey=x".into(),
+                info_hash: "hr_old_hash".into(),
+                tmdb_id: 438631,
+                hit_and_run: Some(true),
+                seeders: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _alt_cand = store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-clean-alt".into(),
+                source_kind: "torrent".into(),
+                title: "Dune.2021.2160p.WEB-DL.HEVC-AltGrp".into(),
+                download_url: "https://pt.example/download.php?id=2&passkey=x".into(),
+                info_hash: "clean_alt_hash".into(),
+                tmdb_id: 438631,
+                hit_and_run: Some(false),
+                seeders: Some(50),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let old_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_id: Some(hr_cand.id),
+                candidate_fingerprint: "fp-hr-old".into(),
+                units_json: serde_json::to_string(&vec![wanted[0].id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "hr_old_hash".into(),
+                save_path: "/downloads/dune".into(),
+                status: "active".into(),
+                stalled_since: Some((now - ChronoDuration::minutes(30)).to_rfc3339()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 1. Broken host mount -> triggers directory landing brake + writes notice, NO trial swap!
+        let mut tmap = HashMap::new();
+        tmap.insert(
+            "hr_old_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "hr_old_hash".into(),
+                state: "stalledDL".into(),
+                progress: 0.0,
+                downloaded_bytes: 0,
+                download_speed: 0,
+                save_path: "/downloads/dune".into(),
+                ..Default::default()
+            },
+        );
+        let broken_backend = MockPtBackend {
+            torrents: Mutex::new(tmap.clone()),
+            deleted: Mutex::new(Vec::new()),
+            landing_ok: false,
+        };
+        let r_brake = orch.poll_pt_attempts(&broken_backend, now).await.unwrap();
+        assert_eq!(r_brake.dir_landing_braked, 1);
+        assert_eq!(r_brake.trial_started, 0);
+        let notices = store
+            .list_active_subscription_notices(Some("landing_brake"))
+            .await
+            .unwrap();
+        assert_eq!(notices.len(), 1);
+
+        // 2. Mount fixed -> stalled attempt spawns parallel trial -> trial grows -> promotes & RETAINS H&R old torrent!
+        let ok_backend = MockPtBackend {
+            torrents: Mutex::new(tmap),
+            deleted: Mutex::new(Vec::new()),
+            landing_ok: true,
+        };
+        let r_start = orch.poll_pt_attempts(&ok_backend, now).await.unwrap();
+        assert_eq!(r_start.trial_started, 1);
+        assert_eq!(
+            store.get_subscription_attempt(old_att_id).await.unwrap().unwrap().status,
+            "replacement_pending"
+        );
+
+        ok_backend.torrents.lock().unwrap().insert(
+            "trial_hash_999".to_owned(),
+            PtTorrentStatus {
+                info_hash: "trial_hash_999".into(),
+                state: "downloading".into(),
+                progress: 0.25,
+                downloaded_bytes: 5_000_000,
+                download_speed: 1_000_000,
+                save_path: "/downloads/dune".into(),
+                ..Default::default()
+            },
+        );
+        let r_prom = orch.poll_pt_attempts(&ok_backend, now).await.unwrap();
+        assert_eq!(r_prom.trial_promoted, 1);
+        // Because old attempt is H&R, seed guard retains it instead of deleting!
+        assert!(ok_backend.deleted.lock().unwrap().is_empty());
+        assert_eq!(
+            store.get_subscription_attempt(old_att_id).await.unwrap().unwrap().status,
+            "retained"
+        );
+
+        // 3. Wash deletion enqueue error triggers zero-loss rollback!
+        let mut w0 = store.get_wanted_item(wanted[0].id).await.unwrap().unwrap();
+        w0.status = "organizing".into();
+        store.upsert_wanted_item(&w0).await.unwrap();
+        save_wanted_selection_state(
+            &store,
+            w0.id,
+            Some(&WantedSelectionState {
+                phase: "upgrading".into(),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115".into(),
+                upgrade_from_file_path: "/movies/Dune.2021.1080p.mkv".into(),
+                upgrade_from_quality: Some(QualitySnapshot {
+                    version: 1,
+                    resolution: "1080p".into(),
+                    source_tier: "web-dl".into(),
+                    ..Default::default()
+                }),
+                pipeline_job_id: Some(808),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut insps = HashMap::new();
+        insps.insert(
+            808,
+            PipelineJobInspection {
+                status: "succeeded".into(),
+                used_organizer: true,
+                organized_files: vec![(0, 0, "/movies/Dune.2021.2160p.REMUX.mkv".into())],
+                error_message: String::new(),
+            },
+        );
+        let failing_wash = MockWashBackend {
+            inspections: Mutex::new(insps),
+            fail_enqueue: true,
+            enqueued: Mutex::new(Vec::new()),
+        };
+        let wash_rep = orch.poll_organizing_wanted(&failing_wash, now).await.unwrap();
+        assert_eq!(wash_rep.wash_reverted, 1);
+        let w0_after = store.get_wanted_item(w0.id).await.unwrap().unwrap();
+        assert_eq!(w0_after.status, "fulfilled");
+        assert_eq!(w0_after.current_file_path, "/movies/Dune.2021.1080p.mkv");
+    }
+}

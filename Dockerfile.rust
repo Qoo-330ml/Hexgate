@@ -1,0 +1,83 @@
+ARG RUST_VERSION=1.94
+
+# ==============================================================================
+# Stage 1: 前端 SPA 构建（与 Go 版 Dockerfile 保持 1:1 一致）
+# ==============================================================================
+FROM node:20-alpine AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci
+COPY frontend/ ./
+RUN npm run build
+
+# ==============================================================================
+# Stage 2: Rust Release 单二进制构建（11-crate 工作区，零 Caddy / 零 FFmpeg）
+# rust/Cargo.toml 声明 edition = "2024" 且 rust-version = "1.94"，
+# 默认使用官方 rust:1.94-bookworm（与 debian:bookworm-slim 运行时 glibc 对齐）
+# ==============================================================================
+FROM rust:${RUST_VERSION}-bookworm AS rust-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src/rust
+# 仅拷贝清单与源码目录，避免将宿主机本地 rust/target、.cargo-home、.tmp 混入镜像层
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates/ ./crates/
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/rust/target \
+    cargo build --release --locked --bin hexgate-rs \
+    && mkdir -p /out \
+    && cp /src/rust/target/release/hexgate-rs /out/hexgate-rs
+
+# ==============================================================================
+# Stage 3: 精简运行镜像（Debian Bookworm Slim，零 Caddy / 零 FFmpeg / 零外置插件）
+# ==============================================================================
+FROM debian:bookworm-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gosu \
+    tini \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV TZ=Asia/Shanghai \
+    PUID=0 \
+    PGID=0 \
+    CONFIG_PATH=/data/config.yaml \
+    SERVER_PORT=2084 \
+    HEXGATE_PLAYBACK_ADDR=0.0.0.0:2083 \
+    HEXGATE_WEB_DIST=/app/frontend/dist \
+    HEXGATE_LOG_DIR=/data/logs \
+    RUST_LOG=info
+
+COPY --from=rust-builder /out/hexgate-rs /usr/local/bin/hexgate-rs
+COPY --from=frontend-builder /frontend/dist /app/frontend/dist
+COPY data/config.example.yaml /app/config.example.yaml
+
+COPY entrypoint.rust.sh /entrypoint.sh
+RUN chmod 0755 /usr/local/bin/hexgate-rs /entrypoint.sh \
+    && chmod 0644 /app/config.example.yaml \
+    && mkdir -p /data /data/avatars /data/logs /data/plugins/state /strm /media
+
+# 2083: 原生 Axum Emby/302 播放入口（兼容 Go 版 Caddy :2083 既有 STRM）
+# 2084: 管理台 + 用户门户 + SPA + REST API + /healthz
+# 可选多 Emby 端口说明：若需暴露附加 Emby 实例端口（如 2077-2082），
+# 请在 docker-compose.yml / docker run 中按需补充端口映射
+EXPOSE 2083 2084
+
+VOLUME ["/data", "/strm", "/media"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${SERVER_PORT:-2084}/healthz" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
+CMD ["/usr/local/bin/hexgate-rs"]

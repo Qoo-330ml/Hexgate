@@ -3,6 +3,7 @@
 
 pub mod cookiesync;
 pub mod economy;
+pub mod emby_client;
 pub mod embymonitor;
 pub mod filemanager;
 pub mod hexpool;
@@ -10,36 +11,91 @@ pub mod iplocation;
 pub mod mediasegments;
 pub mod notification;
 pub mod payment;
+pub mod playbackstate;
 
 use hexgate_db::Store;
 use hexgate_drivers::DriverRegistry;
 use hexgate_p115::Pool115;
 
 pub use cookiesync::{
-    decrypt_cookiecloud_payload, encrypt_cookiecloud_payload, fetch_cookiecloud,
-    format_cookie_header, match_domain_cookies, CookieCloudItem, CookieCloudPayload,
+    builtin_pt_site_catalog, decrypt_cookiecloud_payload, encrypt_cookiecloud_payload,
+    fetch_cookiecloud, find_pt_preset_by_id, format_cookie_header, format_cookie_header_at,
+    host_matches, is_cookie_expired, match_domain_cookies, match_pt_preset_by_host,
+    sync_cookies_to_pt_instances, CookieCloudItem, CookieCloudPayload, PtCookieSyncReport,
+    PtSitePreset,
 };
 pub use economy::{
-    CheckinResult, CouponClaimResult, EconomyService, EconomyStats, PointsCouponRow,
-    PointsRedeemOrderRow, PointsShopItemRow, WalletTransactionRow,
+    AdjustGranulesRequest, CheckinCalendar, CheckinDayStatus, CheckinResult, CouponClaimResult,
+    CreateAdminCouponRequest, CreateUserRedPacketRequest, DetailedCheckinResult, EconomyService,
+    EconomySettings, EconomyStats, GracePassSummary, GraceWorker, GraceWorkerStatus,
+    InflationStats, OrderFulfilledPointsResult, OrderRefundedPointsEvent, PointsCouponRow,
+    PointsDiscountQuote, PointsRedeemOrderRow, PointsShopItemRow, PortalAuthResult,
+    SelfUnbanResult, WalletTransactionRow, WalletTypeBreakdown, BAN_REASON_EXPIRED_GRACE,
+    ECONOMY_SETTINGS_KEY,
+};
+pub use emby_client::{
+    EmbyAuthUser, EmbyEpisodeItem, EmbyHttpClient, EmbyItemDetailMeta, EmbyRawSession,
+    EmbySeriesItem, EmbyUser, StopSessionAttempt, StopSessionResult,
 };
 pub use embymonitor::{
-    ActivePlaybackSession, EmbyInviteRow, EmbyMonitorService, EmbyPlaybackSessionRow,
-    EmbyRiskEventRow, EmbyUserGroupRow, MonitorStatus, RiskAlert,
+    extract_ip, match_client_control_violation, network_key, ActivePlaybackSession, EmbyInviteRow,
+    EmbyMonitorService, EmbyPlaybackSessionRow, EmbyRiskEventRow, EmbyShadowSyncSummary,
+    EmbyUserGroupRow, MonitorStatus, PollSessionsSummary, RiskAlert,
 };
-pub use filemanager::FileManagerService;
+pub use filemanager::{
+    move_local_path_with_exdev_fallback, BridgeCopyResult, CrossDriverSearchHit,
+    FileManagerService, LocalEntry, LocalFileManager, LocalRoot, P115RapidTransferRequest,
+    P115RapidTransferResult, TransferCancelToken, TransferEndpoint, TransferProgress,
+};
 pub use hexpool::{
-    ChallengeRequest, ChallengeResponse, HexPoolService, HexPoolStats, HexPoolTransferLogRow,
+    build_ws_url, compute_webhook_signature, parse_sign_check, sha1_upper_hex, validate_sha1,
+    validate_sign_check, verify_webhook_signature, verify_webhook_signature_at, ApplyNodeRequest,
+    ApplyNodeResponse, ApplyStatusRequest, ApplyStatusResponse, AssistLimiter, AssistPermit,
+    AssistQuotaSnapshot, BatchDeleteRequest, BatchDeleteResponse, BatchUpsertRequest,
+    BatchUpsertResponse, BrowseQuery, ChallengeRequest, ChallengeResponse, HexPoolGatewayClient,
+    HexPoolService, HexPoolStats, HexPoolTransferLogRow, HexPoolTunnelClient, ReceiveBatchResult,
+    ReceiveItemInput, ReceiveItemOutcome, RegisterNodeRequest, RegisterNodeResponse, ResourceItem,
+    ResourceListResponse, ResourceMetadata, WsMessage, HEXPOOL_HEADER_SIGNATURE,
+    HEXPOOL_HEADER_TIMESTAMP, MAX_RANGE_BYTES,
 };
-pub use iplocation::{IpLocation, IpLocationService};
+pub use iplocation::{
+    build_hiofd_security_fields, format_go_location, is_private_or_loopback, parse_ip138_html,
+    IpLocation, IpLocationInfo, IpLocationService,
+};
 pub use mediasegments::{
-    MediaSegmentsService, SeasonIntroMarkRow, SegmentLookupQuery, SegmentStatusSummary,
+    inject_emby_chapters, inject_emby_items_list_chapters, normalize_imdb_id,
+    normalize_segment_type, parse_introdb_segments, parse_theintrodb_v4_segments,
+    parse_theintrodb_v4_segments_with_runtime, to_emby_segment_type, validate_segment,
+    BackfillRunOutcome, EmbySegmentItem, EmbySegmentsResponse, MediaSegmentBackfillWorker,
+    MediaSegmentsService, ResolveSegmentsResult, ResolvedSegment, SeasonIntroMarkRow,
+    SegmentFetchResult, SegmentItemMeta, SegmentLookupQuery, SegmentStatusSummary,
+    SYNTHETIC_CREDITS_DURATION_MS, TICKS_PER_MILLISECOND,
 };
-pub use notification::{NotificationChannel, NotificationMessage, NotificationService};
+pub use notification::{
+    build_coalesced_arrival_messages, decrypt_wechat_work_callback, encrypt_wechat_work_callback,
+    extract_serverchan3_uid, extract_wechat_work_xml_encrypt, is_notification_event_enabled,
+    render_webhook_body, safe_wechat_work_card_description, serverchan3_endpoint,
+    verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer, ArrivalItem,
+    NotificationChannel, NotificationMessage, NotificationService, RichNotificationMessage,
+    WeChatWorkArticle,
+};
 pub use payment::{
-    parse_yuan_to_cents, sign_epay_params, sign_xorpay_callback, verify_epay_signature,
-    verify_xorpay_signature, CreateOrderRequest, DiscountPreview, OrderSummary, PaymentOrderRow,
-    PaymentProductRow, PaymentService, PaymentStats,
+    alipay_deeplink, build_epay_pay_url, cents_to_yuan, csv_safe_cell,
+    decrypt_provisioning_payload, derive_provisioning_key, encrypt_provisioning_payload,
+    generate_order_id, generate_refund_id, inspect_notify_url, parse_yuan_to_cents,
+    sign_epay_params, sign_xorpay_callback, verify_epay_notify_params, verify_epay_signature,
+    verify_xorpay_notify_params, verify_xorpay_signature, AnomalyOrderItem, CreateOrderFullOutput,
+    CreateOrderFullRequest, CreateOrderRequest, CreatePayRequest, CreatePayResponse,
+    DailyReconcileRow, DiscountPreview, EpayNotifyPayload, MarkPaidOutcome, NotifyHandleResult,
+    NotifyPayload, OrderSummary, PaymentOrderRow, PaymentProductRow, PaymentReconciler,
+    PaymentService, PaymentStats, ProvisioningPayload, QueryPayResponse, ReconcileAnomalies,
+    ReconcileSummary, ReconcileTotals, ReconcilerStatus, ReconciliationReport,
+    RefundGatewayResponse, RefundOrderOutput, RefundOrderRequest, RevokeResult,
+    SlidingWindowLimiter, StockDriftItem, XorPayClient,
+};
+pub use playbackstate::{
+    is_playback_reopen_request, PlaybackStateService, PlaybackStateSnapshot,
+    DEFAULT_DETAIL_PREHEAT_DEBOUNCE_MS, DEFAULT_PLAYBACK_LEASE_TTL,
 };
 
 #[derive(Clone)]
@@ -52,22 +108,31 @@ pub struct ServicesHub {
     pub economy: EconomyService,
     pub payment: PaymentService,
     pub filemanager: FileManagerService,
+    pub playbackstate: PlaybackStateService,
 }
 
 impl ServicesHub {
     pub fn new(store: Store, pool115: Pool115, drivers: DriverRegistry) -> Self {
+        let iplocation = IpLocationService::new(store.clone());
+        let monitor = EmbyMonitorService::new(store.clone()).with_iplocation(iplocation.clone());
+        let notifications = NotificationService::new().with_store(store.clone());
+        let filemanager = FileManagerService::new(drivers, store.clone()).with_pool115(pool115.clone());
         Self {
             hexpool: HexPoolService::new(store.clone(), pool115),
             segments: MediaSegmentsService::new(store.clone()),
-            monitor: EmbyMonitorService::new(store.clone()),
-            notifications: NotificationService::new(),
-            iplocation: IpLocationService::new(store.clone()),
+            monitor,
+            notifications,
+            iplocation,
             economy: EconomyService::new(store.clone()),
-            payment: PaymentService::new(store.clone()),
-            filemanager: FileManagerService::new(drivers, store),
+            payment: PaymentService::new(store),
+            filemanager,
+            playbackstate: PlaybackStateService::new(),
         }
     }
 }
+
+#[cfg(test)]
+mod stage2e_tests;
 
 #[cfg(test)]
 mod tests {

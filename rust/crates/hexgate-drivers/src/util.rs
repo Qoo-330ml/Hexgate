@@ -1,0 +1,612 @@
+use std::collections::HashMap;
+use std::io::{Read, SeekFrom};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use hexgate_core::{HexError, Result, normalize_cloud_path};
+use md5::{Digest as _, Md5};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha1::Sha1;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+const STREAM_CHUNK_CAP: usize = 256 * 1024;
+static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generate `N` cryptographically strong random bytes via `/dev/urandom`,
+/// falling back to SHA-1 mixed time/pid/counter entropy if unavailable.
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut out).is_ok()
+    {
+        return out;
+    }
+    let mut offset = 0usize;
+    while offset < N {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut h = Sha1::new();
+        h.update(now.to_le_bytes());
+        h.update(seq.to_le_bytes());
+        h.update(pid.to_le_bytes());
+        let digest = h.finalize();
+        let take = (N - offset).min(digest.len());
+        out[offset..offset + take].copy_from_slice(&digest[..take]);
+        offset += take;
+    }
+    out
+}
+
+pub(crate) fn random_hex_16() -> String {
+    hex::encode(random_bytes::<16>())
+}
+
+pub(crate) fn random_hex_8() -> String {
+    hex::encode(random_bytes::<8>())
+}
+
+pub(crate) fn random_uuid_v4() -> String {
+    let mut b = random_bytes::<16>();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+pub(crate) fn random_u64_below(max_val: u64) -> u64 {
+    if max_val == 0 {
+        return 0;
+    }
+    let b = random_bytes::<8>();
+    u64::from_le_bytes(b) % max_val
+}
+
+pub(crate) fn state_key_hash(key: &str) -> String {
+    let sum = Sha1::digest(key.as_bytes());
+    hex::encode(&sum[..12])
+}
+
+/// Build a reqwest client with optional timeout, TLS skip-verify, and redirect policy.
+pub(crate) fn build_http_client(
+    timeout: Option<Duration>,
+    insecure_tls: bool,
+    redirect: reqwest::redirect::Policy,
+) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .danger_accept_invalid_certs(insecure_tls)
+        .redirect(redirect)
+        .pool_max_idle_per_host(16);
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    builder.build().unwrap_or_default()
+}
+
+/// Stream an entire local file into a `reqwest::Body` without buffering the whole file in memory.
+pub(crate) async fn stream_file_body(path: &Path) -> Result<(reqwest::Body, u64)> {
+    let file = tokio::fs::File::open(path).await?;
+    let size = file.metadata().await?.len();
+    let stream = ReaderStream::with_capacity(file, STREAM_CHUNK_CAP);
+    Ok((reqwest::Body::wrap_stream(stream), size))
+}
+
+/// Stream a byte range `[offset, offset + len)` of a local file into a `reqwest::Body` with O(1) RAM.
+pub(crate) async fn stream_file_range_body(
+    path: &Path,
+    offset: u64,
+    len: u64,
+) -> Result<reqwest::Body> {
+    if len == 0 {
+        return Ok(reqwest::Body::from(Vec::<u8>::new()));
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).await?;
+    }
+    let limited = file.take(len);
+    let stream = ReaderStream::with_capacity(limited, STREAM_CHUNK_CAP);
+    Ok(reqwest::Body::wrap_stream(stream))
+}
+
+/// Compute MD5 digest of an entire file by streaming 256 KiB chunks (O(1) RAM).
+pub(crate) async fn hash_file_md5_hex(path: &Path, uppercase: bool) -> Result<(String, u64)> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_CAP];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest = hasher.finalize();
+    let encoded = if uppercase {
+        hex::encode_upper(digest)
+    } else {
+        hex::encode(digest)
+    };
+    Ok((encoded, total))
+}
+
+/// Compute SHA-1 digest of an entire file by streaming 256 KiB chunks (O(1) RAM).
+pub(crate) async fn hash_file_sha1_hex(path: &Path, uppercase: bool) -> Result<(String, u64)> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_CAP];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest = hasher.finalize();
+    let encoded = if uppercase {
+        hex::encode_upper(digest)
+    } else {
+        hex::encode(digest)
+    };
+    Ok((encoded, total))
+}
+
+/// Compute raw 16-byte MD5 digest of `[offset, offset + len)` by streaming chunks (O(1) RAM).
+pub(crate) async fn hash_file_range_md5(path: &Path, offset: u64, len: u64) -> Result<[u8; 16]> {
+    let mut file = tokio::fs::File::open(path).await?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).await?;
+    }
+    let mut hasher = Md5::new();
+    let mut remaining = len;
+    let mut buf = vec![0u8; STREAM_CHUNK_CAP.min(len.max(1) as usize)];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+/// Percent-encode each segment of a normalized cloud path while preserving `/` separators.
+/// Spaces are encoded as `%20` (never `+`).
+pub(crate) fn escape_url_path_segments(raw_path: &str) -> String {
+    let clean = normalize_cloud_path(raw_path);
+    if clean == "/" {
+        return "/".to_owned();
+    }
+    let parts: Vec<String> = clean
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect();
+    if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Query-escape a string compatible with Go's `url.QueryEscape` (spaces as `+`).
+pub(crate) fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Determine whether an `Authorization` header must be stripped when following a redirect
+/// from `orig` to `target` (cross-origin OR HTTPS -> non-HTTPS downgrade).
+pub(crate) fn should_strip_auth(orig: &reqwest::Url, target: &reqwest::Url) -> bool {
+    !same_origin(orig, target)
+        || (orig.scheme().eq_ignore_ascii_case("https")
+            && !target.scheme().eq_ignore_ascii_case("https"))
+}
+
+pub(crate) fn load_json_state<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = std::fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub(crate) fn save_json_state<T: Serialize>(path: &Path, val: &T) {
+    let Ok(raw) = serde_json::to_vec_pretty(val) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &raw).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+pub(crate) fn unix_to_datetime(raw: i64) -> Option<DateTime<Utc>> {
+    if raw <= 0 {
+        return None;
+    }
+    let sec = if raw > 1_000_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    };
+    Utc.timestamp_opt(sec, 0).single()
+}
+
+pub(crate) fn parse_flexible_datetime(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim().trim_matches('"');
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    // RFC 1123 with "GMT" suffix (standard HTTP-date)
+    if let Some(stripped) = s.strip_suffix(" GMT") {
+        let with_tz = format!("{stripped} +0000");
+        if let Ok(dt) = DateTime::parse_from_rfc2822(&with_tz) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(Utc.from_utc_datetime(&ndt));
+        }
+    }
+    None
+}
+
+pub(crate) fn format_http_date(dt: DateTime<Utc>) -> String {
+    dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+pub(crate) fn guess_mime_type(file_name: &str) -> &'static str {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mkv" => "video/x-matroska",
+        "mp4" | "m4v" => "video/mp4",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "ts" | "m2ts" => "video/mp2t",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "aac" | "m4a" => "audio/mp4",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "srt" => "application/x-subrip",
+        "ass" | "ssa" | "nfo" | "txt" | "strm" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Simple bounded TTL map for caching resolved links, negative flags, or entry metadata.
+pub(crate) struct TtlMap<K, V> {
+    inner: std::sync::RwLock<HashMap<K, (V, Instant)>>,
+    max_entries: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> TtlMap<K, V> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(HashMap::new()),
+            max_entries: max_entries.max(16),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &K) -> Option<V> {
+        let now = Instant::now();
+        let guard = self.inner.read().ok()?;
+        let (val, exp) = guard.get(key)?;
+        if now <= *exp {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(&self, key: K, val: V, ttl: Duration) {
+        if ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let exp = now + ttl;
+        if let Ok(mut guard) = self.inner.write() {
+            if guard.len() >= self.max_entries {
+                guard.retain(|_, (_, e)| now <= *e);
+                if guard.len() >= self.max_entries {
+                    guard.clear();
+                }
+            }
+            guard.insert(key, (val, exp));
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.clear();
+        }
+    }
+}
+
+/// Ensure a non-empty single path segment (no `/`, `\`, `.`, `..`, or NUL).
+pub(crate) fn validate_entry_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(HexError::InvalidInput(format!("invalid name: {name}")));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+pub(crate) mod mock_http {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct RecordedRequest {
+        pub method: String,
+        pub path: String,
+        pub headers: HashMap<String, String>,
+        pub body: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct MockResponse {
+        pub status: u16,
+        pub headers: Vec<(String, String)>,
+        pub body: Vec<u8>,
+    }
+
+    impl MockResponse {
+        pub(crate) fn json(status: u16, val: serde_json::Value) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: serde_json::to_vec(&val).unwrap_or_default(),
+            }
+        }
+
+        pub(crate) fn text(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".into(), content_type.into())],
+                body: body.into(),
+            }
+        }
+
+        pub(crate) fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+            self.headers.push((k.into(), v.into()));
+            self
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct MockServer {
+        pub base_url: String,
+        pub recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    impl MockServer {
+        pub(crate) async fn start<F>(handler: F) -> Self
+        where
+            F: Fn(RecordedRequest) -> MockResponse + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base_url = format!("http://127.0.0.1:{}", addr.port());
+            let recorded: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+            let rec_clone = recorded.clone();
+            let handler = Arc::new(handler);
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rec = rec_clone.clone();
+                    let h = handler.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_conn(stream, rec, h).await;
+                    });
+                }
+            });
+
+            Self {
+                base_url,
+                recorded,
+                handle,
+            }
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn requests(&self) -> Vec<RecordedRequest> {
+            self.recorded.lock().unwrap().clone()
+        }
+    }
+
+    async fn handle_conn<F>(
+        stream: tokio::net::TcpStream,
+        recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+        handler: Arc<F>,
+    ) -> std::io::Result<()>
+    where
+        F: Fn(RecordedRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut req_line = String::new();
+            let n = reader.read_line(&mut req_line).await?;
+            if n == 0 {
+                break;
+            }
+            let req_line = req_line.trim_end_matches(['\r', '\n']);
+            if req_line.is_empty() {
+                continue;
+            }
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_owned();
+            let path = parts.next().unwrap_or("/").to_owned();
+
+            let mut headers = HashMap::new();
+            loop {
+                let mut line = String::new();
+                let hn = reader.read_line(&mut line).await?;
+                if hn == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                }
+            }
+
+            let mut body = Vec::new();
+            if headers
+                .get("transfer-encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+            {
+                loop {
+                    let mut size_line = String::new();
+                    reader.read_line(&mut size_line).await?;
+                    let hex_len = size_line
+                        .trim()
+                        .split(';')
+                        .next()
+                        .unwrap_or("0")
+                        .trim();
+                    let chunk_len = usize::from_str_radix(hex_len, 16).unwrap_or(0);
+                    if chunk_len == 0 {
+                        let mut crlf = String::new();
+                        let _ = reader.read_line(&mut crlf).await;
+                        break;
+                    }
+                    let mut chunk = vec![0u8; chunk_len];
+                    reader.read_exact(&mut chunk).await?;
+                    body.extend_from_slice(&chunk);
+                    let mut crlf = [0u8; 2];
+                    let _ = reader.read_exact(&mut crlf).await;
+                }
+            } else if let Some(cl) = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                && cl > 0
+            {
+                body.resize(cl, 0);
+                reader.read_exact(&mut body).await?;
+            }
+
+            let req = RecordedRequest {
+                method,
+                path,
+                headers: headers.clone(),
+                body,
+            };
+            recorded.lock().unwrap().push(req.clone());
+            let resp = handler(req);
+
+            let reason = match resp.status {
+                200 => "OK",
+                201 => "Created",
+                204 => "No Content",
+                207 => "Multi-Status",
+                301 => "Moved Permanently",
+                302 => "Found",
+                307 => "Temporary Redirect",
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                404 => "Not Found",
+                405 => "Method Not Allowed",
+                409 => "Conflict",
+                429 => "Too Many Requests",
+                _ => "Status",
+            };
+            let mut raw = format!(
+                "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                resp.status,
+                reason,
+                resp.body.len()
+            );
+            for (k, v) in &resp.headers {
+                raw.push_str(&format!("{k}: {v}\r\n"));
+            }
+            raw.push_str("\r\n");
+            let stream = reader.get_mut();
+            stream.write_all(raw.as_bytes()).await?;
+            stream.write_all(&resp.body).await?;
+            stream.flush().await?;
+            break;
+        }
+        Ok(())
+    }
+}

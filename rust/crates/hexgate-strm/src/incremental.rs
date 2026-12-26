@@ -9,12 +9,29 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::baseline::{
-    load_baseline_snapshot, save_baseline_snapshot, BaselineFileEntry, ObservedFile,
+    load_baseline_snapshot_with_meta, save_baseline_snapshot, BaselineFileEntry, LoadedBaseline,
+    ObservedFile,
 };
-use crate::generator::{StrmGenerator, StrmRunReport};
+use crate::generator::{StrmGenerator, StrmRunOptions, StrmRunReport};
 
 const INCREMENTAL_PAGE_LIMIT: usize = 500;
 const INCREMENTAL_MAX_PAGES: usize = 10;
+
+/// Target account descriptor for multi-account incremental STRM synchronization.
+#[derive(Clone)]
+pub struct AccountSyncTarget {
+    /// Canonical account identifier (e.g. `CookieAccount::quota_key()` such as `"uid:12345"` or
+    /// account name), used to isolate life-event cursors and baselines per 115 account.
+    pub account_key: String,
+    /// Configured storage/account display name matching `StrmTaskConfig::storage_name`.
+    pub account_name: String,
+    /// Storage driver backing this account.
+    pub driver: Arc<dyn StorageDriver>,
+    /// Optional explicit binding generation; `<= 0` resolves from SQLite's high-water mark.
+    pub binding_generation: i64,
+    /// When `true`, tasks with empty or `"115"` `storage_name` are routed to this account.
+    pub is_default: bool,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IncrementalReport {
@@ -36,6 +53,33 @@ pub fn is_strm_relevant_event_type(event_type: i32) -> bool {
         event_type,
         1 | 2 | 5 | 6 | 7 | 14 | 17 | 18 | 19 | 20 | 22 | 23 | 24
     )
+}
+
+/// Build an account-scoped baseline key so multiple 115 accounts never collide even when two
+/// tasks share the same name.
+pub fn scoped_baseline_task_key(account_key: &str, task_name: &str) -> String {
+    let acct = account_key.trim();
+    let name = task_name.trim();
+    if acct.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{acct}::{name}")
+    }
+}
+
+/// Resolve the effective account key from caller input and driver identity (never falls back to
+/// hardcoded `"primary"` when the driver exposes a real account name).
+pub fn resolve_account_key(requested: &str, driver: &dyn StorageDriver) -> String {
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let drv = driver.account_name().trim();
+    if !drv.is_empty() {
+        drv.to_owned()
+    } else {
+        "default".to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,22 +127,40 @@ fn parent_cloud_path(path: &str) -> Option<String> {
     }
 }
 
-fn is_media_name(name: &str, strm_exts: &std::collections::HashSet<String>) -> bool {
+fn matches_ext_set(name: &str, exts: &std::collections::HashSet<String>) -> bool {
     Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| format!(".{}", e.to_ascii_lowercase()))
-        .is_some_and(|ext| strm_exts.contains(&ext))
+        .is_some_and(|ext| exts.contains(&ext))
+}
+
+fn task_belongs_to_account(task: &StrmTaskConfig, target: &AccountSyncTarget) -> bool {
+    let stype = task.storage_type.trim();
+    if !stype.is_empty()
+        && !stype.eq_ignore_ascii_case("115")
+        && !stype.eq_ignore_ascii_case("115open")
+    {
+        return false;
+    }
+    let sname = task.storage_name.trim();
+    if sname.is_empty() || sname.eq_ignore_ascii_case("115") {
+        return target.is_default;
+    }
+    sname.eq_ignore_ascii_case(target.account_name.trim())
+        || sname.eq_ignore_ascii_case(target.account_key.trim())
+        || sname.eq_ignore_ascii_case(target.driver.account_name().trim())
 }
 
 /// True incremental 115 `/behavior/detail` syncer matching Go `IncrementalSync`:
 /// - Skips polling completely when no enabled STRM tasks exist (0 API calls)
 /// - First boot (`cursor == ""`): calls `list_changes(0, 1)` ONLY to seed the cursor (0 full scans!)
 /// - Subsequent ticks: paginates up to 10 pages x 500 events until reaching the previous cursor
-/// - Applies file create/move/rename/delete events in-memory against each task's persisted
-///   `BaselineSnapshot` (`dir_map` + `file_map`) with **zero extra 115 API calls**, falling back
-///   to targeted `run_task()` ONLY for a specific task whose directory was moved/deleted/extracted,
-///   whose baseline is missing/expired (>7 days), or when >5000 events caused truncation.
+/// - Applies file create/move/rename/delete events (including incremental sidecar downloads!) in-memory
+///   against each task's persisted `BaselineSnapshot` (`dir_map` + `file_map`) with **zero extra 115
+///   API calls**, falling back to targeted `run_task()` ONLY when a directory was moved/deleted/extracted,
+///   when the baseline is missing/expired (>7 days)/generation-fenced, or when >5000 events truncated.
+/// - Supports multi-account independent cursor and baseline tracking via [`AccountSyncTarget`].
 #[derive(Clone)]
 pub struct IncrementalSyncer {
     store: Store,
@@ -110,6 +172,62 @@ impl IncrementalSyncer {
         Self { store, generator }
     }
 
+    /// Poll and incrementally synchronize all configured accounts independently, tracking each
+    /// account's life-event cursor and baseline under its own `account_key`.
+    pub async fn poll_and_sync_multi_accounts(
+        &self,
+        accounts: &[AccountSyncTarget],
+        global_cfg: &StrmConfig,
+        tasks: &[StrmTaskConfig],
+    ) -> Result<Vec<IncrementalReport>> {
+        let mut reports = Vec::with_capacity(accounts.len());
+        for acct in accounts {
+            let scoped_tasks: Vec<StrmTaskConfig> = tasks
+                .iter()
+                .filter(|t| t.enabled && task_belongs_to_account(t, acct))
+                .cloned()
+                .collect();
+            if scoped_tasks.is_empty() {
+                continue;
+            }
+            let rep = self
+                .poll_and_sync_inner(
+                    &resolve_account_key(&acct.account_key, acct.driver.as_ref()),
+                    acct.binding_generation,
+                    acct.driver.clone(),
+                    global_cfg,
+                    &scoped_tasks,
+                    true,
+                )
+                .await?;
+            reports.push(rep);
+        }
+        Ok(reports)
+    }
+
+    /// Poll and incrementally synchronize one account descriptor.
+    pub async fn poll_and_sync_account(
+        &self,
+        account: &AccountSyncTarget,
+        global_cfg: &StrmConfig,
+        tasks: &[StrmTaskConfig],
+    ) -> Result<IncrementalReport> {
+        let scoped_tasks: Vec<StrmTaskConfig> = tasks
+            .iter()
+            .filter(|t| t.enabled && task_belongs_to_account(t, account))
+            .cloned()
+            .collect();
+        self.poll_and_sync_inner(
+            &resolve_account_key(&account.account_key, account.driver.as_ref()),
+            account.binding_generation,
+            account.driver.clone(),
+            global_cfg,
+            &scoped_tasks,
+            true,
+        )
+        .await
+    }
+
     pub async fn poll_and_sync(
         &self,
         account_key: &str,
@@ -118,6 +236,65 @@ impl IncrementalSyncer {
         global_cfg: &StrmConfig,
         tasks: &[StrmTaskConfig],
     ) -> Result<IncrementalReport> {
+        let resolved_key = resolve_account_key(account_key, driver.as_ref());
+        self.poll_and_sync_inner(
+            &resolved_key,
+            binding_generation,
+            driver,
+            global_cfg,
+            tasks,
+            false,
+        )
+        .await
+    }
+
+    async fn load_task_baseline(
+        &self,
+        account_key: &str,
+        driver_account_name: &str,
+        task_name: &str,
+        use_scoped_key: bool,
+    ) -> Result<(String, Option<LoadedBaseline>)> {
+        let scoped_key = scoped_baseline_task_key(account_key, task_name);
+        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, &scoped_key).await? {
+            return Ok((scoped_key, Some(loaded)));
+        }
+        if let Some(loaded) = load_baseline_snapshot_with_meta(&self.store, task_name).await? {
+            let stored_acct = loaded.account_key.trim();
+            let compatible = stored_acct.is_empty()
+                || stored_acct.eq_ignore_ascii_case(account_key)
+                || stored_acct.eq_ignore_ascii_case(driver_account_name);
+            if compatible {
+                let save_key = if use_scoped_key {
+                    scoped_key
+                } else {
+                    task_name.to_owned()
+                };
+                return Ok((save_key, Some(loaded)));
+            }
+        }
+        let target_key = if use_scoped_key {
+            scoped_key
+        } else {
+            task_name.to_owned()
+        };
+        Ok((target_key, None))
+    }
+
+    async fn poll_and_sync_inner(
+        &self,
+        account_key: &str,
+        binding_generation: i64,
+        driver: Arc<dyn StorageDriver>,
+        global_cfg: &StrmConfig,
+        tasks: &[StrmTaskConfig],
+        use_scoped_baseline_key: bool,
+    ) -> Result<IncrementalReport> {
+        let effective_gen = self
+            .generator
+            .resolve_binding_generation(binding_generation)
+            .await;
+
         let mut report = IncrementalReport {
             account_key: account_key.to_owned(),
             ..Default::default()
@@ -145,7 +322,7 @@ impl IncrementalSyncer {
                         .store
                         .upsert_life_event_state(
                             account_key,
-                            binding_generation,
+                            effective_gen,
                             &prev_cursor_raw,
                             0,
                             &e.to_string(),
@@ -167,11 +344,12 @@ impl IncrementalSyncer {
                 chrono::Utc::now().timestamp().to_string()
             };
             self.store
-                .upsert_life_event_state(account_key, binding_generation, &seed_cursor, 0, "")
+                .upsert_life_event_state(account_key, effective_gen, &seed_cursor, 0, "")
                 .await?;
             info!(
                 account = account_key,
                 cursor = %seed_cursor,
+                generation = effective_gen,
                 "seeded incremental 115 life-event cursor on first run (no full scan)"
             );
             return Ok(report);
@@ -191,7 +369,7 @@ impl IncrementalSyncer {
                         .store
                         .upsert_life_event_state(
                             account_key,
-                            binding_generation,
+                            effective_gen,
                             &prev_cursor_raw,
                             0,
                             &e.to_string(),
@@ -304,7 +482,7 @@ impl IncrementalSyncer {
 
         if unprocessed_relevant.is_empty() && !truncated {
             self.store
-                .upsert_life_event_state(account_key, binding_generation, &newest_cursor, 0, "")
+                .upsert_life_event_state(account_key, effective_gen, &newest_cursor, 0, "")
                 .await?;
             return Ok(report);
         }
@@ -313,10 +491,52 @@ impl IncrementalSyncer {
         unprocessed_relevant.sort_by_key(|(_, ev)| (ev.update_time, ev.id));
 
         let strm_exts = build_ext_set(&global_cfg.strm_exts);
+        let meta_exts = build_ext_set(&global_cfg.metadata_exts);
         let now_unix = chrono::Utc::now().timestamp();
+        let all_output_dirs: Vec<String> = global_cfg
+            .tasks
+            .iter()
+            .map(|t| {
+                if !t.output_dir.trim().is_empty() {
+                    t.output_dir.clone()
+                } else {
+                    global_cfg.output_dir.clone()
+                }
+            })
+            .filter(|s| !s.trim().is_empty())
+            .collect();
 
         for task in enabled_tasks {
-            let loaded_snap = load_baseline_snapshot(&self.store, &task.name).await?;
+            let (baseline_key, loaded_meta) = self
+                .load_task_baseline(
+                    account_key,
+                    driver.account_name(),
+                    &task.name,
+                    use_scoped_baseline_key,
+                )
+                .await?;
+
+            // Binding generation fence: if persisted baseline belongs to an older generation,
+            // invalidate it and fall back to full scan.
+            let generation_matches = loaded_meta.as_ref().is_some_and(|m| {
+                m.binding_generation <= 0 || m.binding_generation == effective_gen
+            });
+            let loaded_snap = if generation_matches {
+                loaded_meta.map(|m| m.snapshot)
+            } else {
+                if let Some(stale) = loaded_meta {
+                    warn!(
+                        task = %task.name,
+                        account = account_key,
+                        old_gen = stale.binding_generation,
+                        new_gen = effective_gen,
+                        "binding_generation changed; invalidating stale STRM baseline"
+                    );
+                    let _ = self.store.delete_strm_baseline(&baseline_key).await;
+                }
+                None
+            };
+
             let can_apply_incrementally = !truncated
                 && loaded_snap
                     .as_ref()
@@ -353,36 +573,33 @@ impl IncrementalSyncer {
                                 && !ev.file_name.is_empty()
                             {
                                 let full_path = join_cloud_path(&parent_path, &ev.file_name);
-                                let is_media = is_media_name(&ev.file_name, &strm_exts);
+                                let is_media = matches_ext_set(&ev.file_name, &strm_exts);
+                                let is_meta =
+                                    !is_media && matches_ext_set(&ev.file_name, &meta_exts);
                                 let mut pick_code = ev.pick_code.clone();
-                                if is_media
+                                if (is_media || (task.download_metadata && is_meta))
                                     && pick_code.is_empty()
-                                    && task.strm_format.eq_ignore_ascii_case("pickcode")
+                                    && (task.effective_strm_format() == "pickcode" || is_meta)
                                     && let Ok(Some(found)) = driver
                                         .search_file_in_dir(&ev.parent_id, &ev.file_name)
                                         .await
                                 {
                                     pick_code = found.pick_code;
                                 }
+                                let vf = VfsFile {
+                                    id: ev.file_id.clone(),
+                                    parent_id: ev.parent_id.clone(),
+                                    name: ev.file_name.clone(),
+                                    path: full_path.clone(),
+                                    sha1: ev.sha1.clone(),
+                                    pick_code: pick_code.clone(),
+                                    is_dir: false,
+                                    ..Default::default()
+                                };
                                 if is_media {
-                                    let vf = VfsFile {
-                                        id: ev.file_id.clone(),
-                                        parent_id: ev.parent_id.clone(),
-                                        name: ev.file_name.clone(),
-                                        path: full_path.clone(),
-                                        sha1: ev.sha1.clone(),
-                                        pick_code: pick_code.clone(),
-                                        is_dir: false,
-                                        ..Default::default()
-                                    };
                                     match self
                                         .generator
-                                        .apply_single_file(
-                                            global_cfg,
-                                            task,
-                                            &vf,
-                                            binding_generation,
-                                        )
+                                        .apply_single_file(global_cfg, task, &vf, effective_gen)
                                         .await
                                     {
                                         Ok(true) => {
@@ -410,6 +627,23 @@ impl IncrementalSyncer {
                                     snap.files.retain(|x| x.path != obs.path);
                                     snap.files.push(obs.clone());
                                     task_report.observed_files.push(obs);
+                                } else if task.download_metadata && is_meta {
+                                    match self
+                                        .generator
+                                        .download_single_sidecar(&driver, global_cfg, task, &vf)
+                                        .await
+                                    {
+                                        Ok(true) => {
+                                            task_report.metadata_downloaded += 1;
+                                            report.incremental_applied += 1;
+                                        }
+                                        Ok(false) => task_report.metadata_skipped += 1,
+                                        Err(e) => {
+                                            task_report
+                                                .errors
+                                                .push(format!("sidecar {full_path}: {e}"));
+                                        }
+                                    }
                                 }
                                 if !ev.file_id.is_empty() {
                                     snap.file_map.insert(
@@ -437,15 +671,23 @@ impl IncrementalSyncer {
                             let new_parent = snap.dir_map.get(&ev.parent_id).cloned();
                             if let Some(old) = old_entry {
                                 snap_dirty = true;
-                                if old.is_media
-                                    && self
+                                if old.is_media {
+                                    if self
                                         .generator
                                         .remove_single_file(task, &old.path)
                                         .await
                                         .unwrap_or(false)
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                    }
+                                } else if task.download_metadata
+                                    && matches_ext_set(&old.name, &meta_exts)
                                 {
-                                    task_report.orphans_deleted += 1;
-                                    report.incremental_applied += 1;
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &old.path)
+                                        .await;
                                 }
                                 snap.files.retain(|x| x.path != old.path);
                                 if let Some(parent_path) = new_parent {
@@ -460,27 +702,24 @@ impl IncrementalSyncer {
                                     } else {
                                         ev.pick_code.clone()
                                     };
-                                    let is_media = is_media_name(&file_name, &strm_exts);
+                                    let is_media = matches_ext_set(&file_name, &strm_exts);
+                                    let is_meta =
+                                        !is_media && matches_ext_set(&file_name, &meta_exts);
+                                    let vf = VfsFile {
+                                        id: ev.file_id.clone(),
+                                        parent_id: ev.parent_id.clone(),
+                                        name: file_name.clone(),
+                                        path: full_path.clone(),
+                                        size: old.size,
+                                        sha1: old.sha1.clone(),
+                                        pick_code: pick_code.clone(),
+                                        is_dir: false,
+                                        ..Default::default()
+                                    };
                                     if is_media {
-                                        let vf = VfsFile {
-                                            id: ev.file_id.clone(),
-                                            parent_id: ev.parent_id.clone(),
-                                            name: file_name.clone(),
-                                            path: full_path.clone(),
-                                            size: old.size,
-                                            sha1: old.sha1.clone(),
-                                            pick_code: pick_code.clone(),
-                                            is_dir: false,
-                                            ..Default::default()
-                                        };
                                         if self
                                             .generator
-                                            .apply_single_file(
-                                                global_cfg,
-                                                task,
-                                                &vf,
-                                                binding_generation,
-                                            )
+                                            .apply_single_file(global_cfg, task, &vf, effective_gen)
                                             .await
                                             .unwrap_or(false)
                                         {
@@ -497,6 +736,23 @@ impl IncrementalSyncer {
                                         };
                                         snap.files.push(obs.clone());
                                         task_report.observed_files.push(obs);
+                                    } else if task.download_metadata && is_meta {
+                                        match self
+                                            .generator
+                                            .download_single_sidecar(&driver, global_cfg, task, &vf)
+                                            .await
+                                        {
+                                            Ok(true) => {
+                                                task_report.metadata_downloaded += 1;
+                                                report.incremental_applied += 1;
+                                            }
+                                            Ok(false) => task_report.metadata_skipped += 1,
+                                            Err(e) => {
+                                                task_report
+                                                    .errors
+                                                    .push(format!("sidecar {full_path}: {e}"));
+                                            }
+                                        }
                                     }
                                     snap.file_map.insert(
                                         ev.file_id.clone(),
@@ -515,36 +771,33 @@ impl IncrementalSyncer {
                             {
                                 // File moved into scope from outside this task tree
                                 let full_path = join_cloud_path(&parent_path, &ev.file_name);
-                                let is_media = is_media_name(&ev.file_name, &strm_exts);
+                                let is_media = matches_ext_set(&ev.file_name, &strm_exts);
+                                let is_meta =
+                                    !is_media && matches_ext_set(&ev.file_name, &meta_exts);
                                 let mut pick_code = ev.pick_code.clone();
-                                if is_media
+                                if (is_media || (task.download_metadata && is_meta))
                                     && pick_code.is_empty()
-                                    && task.strm_format.eq_ignore_ascii_case("pickcode")
+                                    && (task.effective_strm_format() == "pickcode" || is_meta)
                                     && let Ok(Some(found)) = driver
                                         .search_file_in_dir(&ev.parent_id, &ev.file_name)
                                         .await
                                 {
                                     pick_code = found.pick_code;
                                 }
+                                let vf = VfsFile {
+                                    id: ev.file_id.clone(),
+                                    parent_id: ev.parent_id.clone(),
+                                    name: ev.file_name.clone(),
+                                    path: full_path.clone(),
+                                    sha1: ev.sha1.clone(),
+                                    pick_code: pick_code.clone(),
+                                    is_dir: false,
+                                    ..Default::default()
+                                };
                                 if is_media {
-                                    let vf = VfsFile {
-                                        id: ev.file_id.clone(),
-                                        parent_id: ev.parent_id.clone(),
-                                        name: ev.file_name.clone(),
-                                        path: full_path.clone(),
-                                        sha1: ev.sha1.clone(),
-                                        pick_code: pick_code.clone(),
-                                        is_dir: false,
-                                        ..Default::default()
-                                    };
                                     if self
                                         .generator
-                                        .apply_single_file(
-                                            global_cfg,
-                                            task,
-                                            &vf,
-                                            binding_generation,
-                                        )
+                                        .apply_single_file(global_cfg, task, &vf, effective_gen)
                                         .await
                                         .unwrap_or(false)
                                     {
@@ -562,6 +815,23 @@ impl IncrementalSyncer {
                                     snap.files.retain(|x| x.path != obs.path);
                                     snap.files.push(obs.clone());
                                     task_report.observed_files.push(obs);
+                                } else if task.download_metadata && is_meta {
+                                    match self
+                                        .generator
+                                        .download_single_sidecar(&driver, global_cfg, task, &vf)
+                                        .await
+                                    {
+                                        Ok(true) => {
+                                            task_report.metadata_downloaded += 1;
+                                            report.incremental_applied += 1;
+                                        }
+                                        Ok(false) => task_report.metadata_skipped += 1,
+                                        Err(e) => {
+                                            task_report
+                                                .errors
+                                                .push(format!("sidecar {full_path}: {e}"));
+                                        }
+                                    }
                                 }
                                 if !ev.file_id.is_empty() {
                                     snap.file_map.insert(
@@ -587,15 +857,23 @@ impl IncrementalSyncer {
                             }
                             if let Some(old) = snap.file_map.remove(&ev.file_id) {
                                 snap_dirty = true;
-                                if old.is_media
-                                    && self
+                                if old.is_media {
+                                    if self
                                         .generator
                                         .remove_single_file(task, &old.path)
                                         .await
                                         .unwrap_or(false)
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                    }
+                                } else if task.download_metadata
+                                    && matches_ext_set(&old.name, &meta_exts)
                                 {
-                                    task_report.orphans_deleted += 1;
-                                    report.incremental_applied += 1;
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &old.path)
+                                        .await;
                                 }
                                 snap.files.retain(|x| x.path != old.path);
                                 let parent_path = snap
@@ -612,27 +890,24 @@ impl IncrementalSyncer {
                                     } else {
                                         ev.pick_code.clone()
                                     };
-                                    let is_media = is_media_name(&ev.file_name, &strm_exts);
+                                    let is_media = matches_ext_set(&ev.file_name, &strm_exts);
+                                    let is_meta =
+                                        !is_media && matches_ext_set(&ev.file_name, &meta_exts);
+                                    let vf = VfsFile {
+                                        id: ev.file_id.clone(),
+                                        parent_id: ev.parent_id.clone(),
+                                        name: ev.file_name.clone(),
+                                        path: full_path.clone(),
+                                        size: old.size,
+                                        sha1: old.sha1.clone(),
+                                        pick_code: pick_code.clone(),
+                                        is_dir: false,
+                                        ..Default::default()
+                                    };
                                     if is_media {
-                                        let vf = VfsFile {
-                                            id: ev.file_id.clone(),
-                                            parent_id: ev.parent_id.clone(),
-                                            name: ev.file_name.clone(),
-                                            path: full_path.clone(),
-                                            size: old.size,
-                                            sha1: old.sha1.clone(),
-                                            pick_code: pick_code.clone(),
-                                            is_dir: false,
-                                            ..Default::default()
-                                        };
                                         if self
                                             .generator
-                                            .apply_single_file(
-                                                global_cfg,
-                                                task,
-                                                &vf,
-                                                binding_generation,
-                                            )
+                                            .apply_single_file(global_cfg, task, &vf, effective_gen)
                                             .await
                                             .unwrap_or(false)
                                         {
@@ -649,6 +924,23 @@ impl IncrementalSyncer {
                                         };
                                         snap.files.push(obs.clone());
                                         task_report.observed_files.push(obs);
+                                    } else if task.download_metadata && is_meta {
+                                        match self
+                                            .generator
+                                            .download_single_sidecar(&driver, global_cfg, task, &vf)
+                                            .await
+                                        {
+                                            Ok(true) => {
+                                                task_report.metadata_downloaded += 1;
+                                                report.incremental_applied += 1;
+                                            }
+                                            Ok(false) => task_report.metadata_skipped += 1,
+                                            Err(e) => {
+                                                task_report
+                                                    .errors
+                                                    .push(format!("sidecar {full_path}: {e}"));
+                                            }
+                                        }
                                     }
                                     snap.file_map.insert(
                                         ev.file_id.clone(),
@@ -672,33 +964,50 @@ impl IncrementalSyncer {
                             }
                             if let Some(old) = snap.file_map.remove(&ev.file_id) {
                                 snap_dirty = true;
-                                if old.is_media
-                                    && self
+                                if old.is_media {
+                                    if self
                                         .generator
                                         .remove_single_file(task, &old.path)
                                         .await
                                         .unwrap_or(false)
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                    }
+                                } else if task.download_metadata
+                                    && matches_ext_set(&old.name, &meta_exts)
                                 {
-                                    task_report.orphans_deleted += 1;
-                                    report.incremental_applied += 1;
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &old.path)
+                                        .await;
                                 }
                                 snap.files.retain(|x| x.path != old.path);
                             } else if let Some(parent_path) = snap.dir_map.get(&ev.parent_id)
                                 && !ev.file_name.is_empty()
-                                && is_media_name(&ev.file_name, &strm_exts)
                             {
                                 let full_path = join_cloud_path(parent_path, &ev.file_name);
-                                if self
-                                    .generator
-                                    .remove_single_file(task, &full_path)
-                                    .await
-                                    .unwrap_or(false)
+                                if matches_ext_set(&ev.file_name, &strm_exts) {
+                                    if self
+                                        .generator
+                                        .remove_single_file(task, &full_path)
+                                        .await
+                                        .unwrap_or(false)
+                                    {
+                                        task_report.orphans_deleted += 1;
+                                        report.incremental_applied += 1;
+                                    }
+                                    snap.files.retain(|x| x.path != full_path);
+                                    snap_dirty = true;
+                                } else if task.download_metadata
+                                    && matches_ext_set(&ev.file_name, &meta_exts)
                                 {
-                                    task_report.orphans_deleted += 1;
-                                    report.incremental_applied += 1;
+                                    let _ = self
+                                        .generator
+                                        .remove_single_sidecar(global_cfg, task, &full_path)
+                                        .await;
+                                    snap_dirty = true;
                                 }
-                                snap.files.retain(|x| x.path != full_path);
-                                snap_dirty = true;
                             }
                         }
                         // Extract / Recycle restore into monitored dir -> targeted full rescan
@@ -712,12 +1021,13 @@ impl IncrementalSyncer {
 
                 if !needs_full_rescan {
                     if snap_dirty {
+                        snap.task_key = baseline_key.clone();
                         snap.cursor = newest_cursor.clone();
                         if let Err(e) = save_baseline_snapshot(
                             &self.store,
-                            driver.account_name(),
+                            account_key,
                             &task.output_dir,
-                            binding_generation,
+                            effective_gen,
                             &snap.root_dir_id,
                             &snap,
                         )
@@ -726,7 +1036,10 @@ impl IncrementalSyncer {
                             warn!(task = %task.name, error = %e, "failed to save incremental STRM baseline");
                         }
                     }
-                    if task_report.strm_written > 0 || task_report.orphans_deleted > 0 {
+                    if task_report.strm_written > 0
+                        || task_report.orphans_deleted > 0
+                        || task_report.metadata_downloaded > 0
+                    {
                         report.strm_reports.push(task_report);
                     }
                 }
@@ -734,9 +1047,21 @@ impl IncrementalSyncer {
 
             if needs_full_rescan {
                 report.triggered_full_fallback = true;
+                let run_opts = StrmRunOptions {
+                    all_output_dirs: all_output_dirs.clone(),
+                    cancel: None,
+                    account_key: Some(account_key.to_owned()),
+                    baseline_task_key: Some(baseline_key.clone()),
+                };
                 match self
                     .generator
-                    .run_task(driver.clone(), global_cfg, task, binding_generation)
+                    .run_task_with_options(
+                        driver.clone(),
+                        global_cfg,
+                        task,
+                        effective_gen,
+                        run_opts,
+                    )
                     .await
                 {
                     Ok(r) => report.strm_reports.push(r),
@@ -753,7 +1078,7 @@ impl IncrementalSyncer {
                             .store
                             .upsert_life_event_state(
                                 account_key,
-                                binding_generation,
+                                effective_gen,
                                 &prev_cursor_raw,
                                 0,
                                 &e.to_string(),
@@ -768,7 +1093,7 @@ impl IncrementalSyncer {
         self.store
             .upsert_life_event_state(
                 account_key,
-                binding_generation,
+                effective_gen,
                 &newest_cursor,
                 report.new_events as i64,
                 "",
@@ -777,6 +1102,7 @@ impl IncrementalSyncer {
 
         info!(
             account = account_key,
+            generation = effective_gen,
             new_events = report.new_events,
             ignored_events = report.ignored_events,
             incremental_applied = report.incremental_applied,
@@ -800,14 +1126,30 @@ mod tests {
         BehaviorEvent, DownloadInfo, EventBus, HexError, SpaceInfo, UploadOutcome, VfsFile, VfsKind,
     };
     use hexgate_db::Database;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
     struct MockIncrementalDriver {
+        account_name: String,
         events: Mutex<Vec<BehaviorEvent>>,
         scan_calls: AtomicUsize,
         last_list_changes_limit: AtomicUsize,
         scanned_roots: Mutex<Vec<String>>,
+        download_url: Option<String>,
+    }
+
+    impl MockIncrementalDriver {
+        fn new(account_name: &str) -> Self {
+            Self {
+                account_name: account_name.to_owned(),
+                events: Mutex::new(vec![]),
+                scan_calls: AtomicUsize::new(0),
+                last_list_changes_limit: AtomicUsize::new(0),
+                scanned_roots: Mutex::new(Vec::new()),
+                download_url: None,
+            }
+        }
     }
 
     #[async_trait]
@@ -816,7 +1158,7 @@ mod tests {
             VfsKind::P115
         }
         fn account_name(&self) -> &str {
-            "mock-115"
+            &self.account_name
         }
         async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
             let id = if path == "/TV" { "cid-tv" } else { "cid-1" };
@@ -850,7 +1192,14 @@ mod tests {
                 ..Default::default()
             }])
         }
-        async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+        async fn resolve_download(&self, pc: &str, _ua: &str) -> Result<DownloadInfo> {
+            if let Some(ref url) = self.download_url {
+                return Ok(DownloadInfo {
+                    url: url.clone(),
+                    pick_code: pc.to_owned(),
+                    ..Default::default()
+                });
+            }
             Err(HexError::Unsupported("unused".into()))
         }
         async fn mkdir(&self, _parent_id: &str, _name: &str) -> Result<String> {
@@ -902,13 +1251,11 @@ mod tests {
                 update_time: 1_700_000_000,
                 ..Default::default()
             }]),
-            scan_calls: AtomicUsize::new(0),
-            last_list_changes_limit: AtomicUsize::new(0),
-            scanned_roots: Mutex::new(Vec::new()),
+            ..MockIncrementalDriver::new("mock-115")
         });
 
         let rep = syncer
-            .poll_and_sync("acct1", 1, driver.clone(), &StrmConfig::default(), &tasks)
+            .poll_and_sync("acct1", 0, driver.clone(), &StrmConfig::default(), &tasks)
             .await
             .unwrap();
         assert_eq!(driver.last_list_changes_limit.load(Ordering::SeqCst), 1);
@@ -916,10 +1263,29 @@ mod tests {
         assert!(!rep.triggered_full_fallback);
         let state = store.get_life_event_state("acct1").await.unwrap().unwrap();
         assert_eq!(state.cursor, "id:9001");
+        assert_eq!(state.binding_generation, 1);
     }
 
     #[tokio::test]
-    async fn applies_file_add_rename_delete_incrementally_with_zero_tree_scans() {
+    async fn applies_file_add_rename_delete_and_sidecar_incrementally_with_zero_tree_scans() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store();
         let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
@@ -932,7 +1298,8 @@ mod tests {
                 name: "movies".into(),
                 path: "/Movies".into(),
                 output_dir: out_movies.path().to_string_lossy().into_owned(),
-                strip_prefix: 1,
+                strip_prefix: 0,
+                download_metadata: true,
                 enabled: true,
                 ..Default::default()
             },
@@ -940,7 +1307,7 @@ mod tests {
                 name: "tv".into(),
                 path: "/TV".into(),
                 output_dir: out_tv.path().to_string_lossy().into_owned(),
-                strip_prefix: 1,
+                strip_prefix: 0,
                 enabled: true,
                 ..Default::default()
             },
@@ -948,10 +1315,8 @@ mod tests {
         let cfg = StrmConfig::default();
 
         let driver = Arc::new(MockIncrementalDriver {
-            events: Mutex::new(vec![]),
-            scan_calls: AtomicUsize::new(0),
-            last_list_changes_limit: AtomicUsize::new(0),
-            scanned_roots: Mutex::new(Vec::new()),
+            download_url: Some(format!("http://{addr}/sub.srt")),
+            ..MockIncrementalDriver::new("mock-115")
         });
 
         // Build initial baselines via run_task once for each task
@@ -984,25 +1349,38 @@ mod tests {
         assert_eq!(r1.ignored_events, 1);
         assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
 
-        // 2. Upload new movie in /Movies (cid-1) -> writes .strm + caches pickcode with 0 tree scans!
-        *driver.events.lock().unwrap() = vec![BehaviorEvent {
-            id: 102,
-            event_type: 2,
-            file_id: "f2".into(),
-            parent_id: "cid-1".into(),
-            file_name: "Arrival (2016).mkv".into(),
-            pick_code: "pc_arrival".into(),
-            update_time: 1_700_000_002,
-            ..Default::default()
-        }];
+        // 2. Upload new movie + subtitle in /Movies -> writes .strm AND downloads .srt with 0 tree scans!
+        *driver.events.lock().unwrap() = vec![
+            BehaviorEvent {
+                id: 102,
+                event_type: 2,
+                file_id: "f2".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Arrival (2016).mkv".into(),
+                pick_code: "pc_arrival".into(),
+                update_time: 1_700_000_002,
+                ..Default::default()
+            },
+            BehaviorEvent {
+                id: 1020,
+                event_type: 2,
+                file_id: "f2_sub".into(),
+                parent_id: "cid-1".into(),
+                file_name: "Arrival (2016).srt".into(),
+                pick_code: "pc_arrival_srt".into(),
+                update_time: 1_700_000_002,
+                ..Default::default()
+            },
+        ];
         let r2 = syncer
             .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
             .await
             .unwrap();
         assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
         assert!(!r2.triggered_full_fallback);
-        assert_eq!(r2.incremental_applied, 1);
+        assert_eq!(r2.incremental_applied, 2);
         assert!(out_movies.path().join("Arrival (2016).strm").exists());
+        assert!(out_movies.path().join("Arrival (2016).srt").exists());
         assert_eq!(
             store
                 .get_pickcode_by_path("/Movies/Arrival (2016).mkv", 1)
@@ -1013,17 +1391,15 @@ mod tests {
         );
 
         // 3. Rename + Delete applied incrementally with 0 tree scans!
-        *driver.events.lock().unwrap() = vec![
-            BehaviorEvent {
-                id: 103,
-                event_type: 24,
-                file_id: "f2".into(),
-                parent_id: "cid-1".into(),
-                file_name: "Arrival (2016) 4K.mkv".into(),
-                update_time: 1_700_000_003,
-                ..Default::default()
-            },
-        ];
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 1030,
+            event_type: 24,
+            file_id: "f2".into(),
+            parent_id: "cid-1".into(),
+            file_name: "Arrival (2016) 4K.mkv".into(),
+            update_time: 1_700_000_003,
+            ..Default::default()
+        }];
         let _ = syncer
             .poll_and_sync("acct1", 1, driver.clone(), &cfg, &tasks)
             .await
@@ -1033,7 +1409,7 @@ mod tests {
         assert!(out_movies.path().join("Arrival (2016) 4K.strm").exists());
 
         *driver.events.lock().unwrap() = vec![BehaviorEvent {
-            id: 104,
+            id: 1040,
             event_type: 22,
             file_id: "f2".into(),
             parent_id: "cid-1".into(),
@@ -1050,7 +1426,7 @@ mod tests {
 
         // 4. Directory delete inside /Movies triggers targeted scan ONLY for /Movies, NOT /TV!
         *driver.events.lock().unwrap() = vec![BehaviorEvent {
-            id: 105,
+            id: 1050,
             event_type: 22,
             file_id: "cid-1".into(),
             parent_id: "0".into(),
@@ -1064,6 +1440,166 @@ mod tests {
             .unwrap();
         assert!(r4.triggered_full_fallback);
         assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*driver.scanned_roots.lock().unwrap(), vec!["/Movies".to_owned()]);
+        assert_eq!(
+            *driver.scanned_roots.lock().unwrap(),
+            vec!["/Movies".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn tracks_cursors_and_baselines_independently_across_multiple_accounts() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator);
+
+        let out_a = tempfile::tempdir().unwrap();
+        let out_b = tempfile::tempdir().unwrap();
+
+        let drv_a = Arc::new(MockIncrementalDriver {
+            events: Mutex::new(vec![BehaviorEvent {
+                id: 500,
+                event_type: 2,
+                file_id: "fa".into(),
+                file_name: "A.mkv".into(),
+                update_time: 1_700_000_500,
+                ..Default::default()
+            }]),
+            ..MockIncrementalDriver::new("acct_a")
+        });
+        let drv_b = Arc::new(MockIncrementalDriver {
+            events: Mutex::new(vec![BehaviorEvent {
+                id: 800,
+                event_type: 2,
+                file_id: "fb".into(),
+                file_name: "B.mkv".into(),
+                update_time: 1_700_000_800,
+                ..Default::default()
+            }]),
+            ..MockIncrementalDriver::new("acct_b")
+        });
+
+        let tasks = vec![
+            StrmTaskConfig {
+                name: "shared-name".into(),
+                path: "/Movies".into(),
+                output_dir: out_a.path().to_string_lossy().into_owned(),
+                storage_name: "acct_a".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            StrmTaskConfig {
+                name: "shared-name".into(),
+                path: "/Movies".into(),
+                output_dir: out_b.path().to_string_lossy().into_owned(),
+                storage_name: "acct_b".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let targets = vec![
+            AccountSyncTarget {
+                account_key: "uid:10001".into(),
+                account_name: "acct_a".into(),
+                driver: drv_a.clone(),
+                binding_generation: 0,
+                is_default: true,
+            },
+            AccountSyncTarget {
+                account_key: "uid:20002".into(),
+                account_name: "acct_b".into(),
+                driver: drv_b.clone(),
+                binding_generation: 0,
+                is_default: false,
+            },
+        ];
+
+        let reps = syncer
+            .poll_and_sync_multi_accounts(&targets, &StrmConfig::default(), &tasks)
+            .await
+            .unwrap();
+        assert_eq!(reps.len(), 2);
+        assert_eq!(reps[0].account_key, "uid:10001");
+        assert_eq!(reps[1].account_key, "uid:20002");
+
+        let st_a = store
+            .get_life_event_state("uid:10001")
+            .await
+            .unwrap()
+            .unwrap();
+        let st_b = store
+            .get_life_event_state("uid:20002")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_a.cursor, "id:500");
+        assert_eq!(st_b.cursor, "id:800");
+    }
+
+    #[tokio::test]
+    async fn binding_generation_bump_invalidates_stale_baseline_and_triggers_rebuild() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let task = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: out_dir.path().to_string_lossy().into_owned(),
+            enabled: true,
+            ..Default::default()
+        };
+        let cfg = StrmConfig::default();
+        let driver = Arc::new(MockIncrementalDriver::new("acct1"));
+
+        // Seed baseline at generation 1
+        generator
+            .run_task(driver.clone(), &cfg, &task, 1)
+            .await
+            .unwrap();
+        driver.scan_calls.store(0, Ordering::SeqCst);
+        store
+            .upsert_life_event_state("acct1", 1, "id:10", 0, "")
+            .await
+            .unwrap();
+
+        // Bump global binding_generation high-water mark to 2 via account fingerprint change
+        let _ = store
+            .ensure_and_check_binding_generation("115:main", "fp_v1", "/Movies", "init")
+            .await
+            .unwrap();
+        let (new_gen, bumped) = store
+            .ensure_and_check_binding_generation("115:main", "fp_v2", "/Movies", "rebind")
+            .await
+            .unwrap();
+        assert!(bumped);
+        assert_eq!(new_gen, 2);
+
+        // Emit an event; passing binding_generation=0 resolves high-water=2, fences gen=1 baseline -> full rebuild!
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 11,
+            event_type: 2,
+            file_id: "f_new".into(),
+            parent_id: "cid-1".into(),
+            file_name: "NewMovie.mkv".into(),
+            pick_code: "pc_new".into(),
+            update_time: 1_700_000_011,
+            ..Default::default()
+        }];
+        let rep = syncer
+            .poll_and_sync("acct1", 0, driver.clone(), &cfg, &[task])
+            .await
+            .unwrap();
+        assert!(rep.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 1);
+
+        let refreshed = load_baseline_snapshot_with_meta(&store, "movies")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.binding_generation, 2);
     }
 }

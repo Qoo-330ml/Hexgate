@@ -1,13 +1,38 @@
-//! Multi-channel notification dispatcher (Telegram, Bark, ServerChan, DingTalk, WeCom, Webhook)
-//! with anomaly throttle deduplication.
+//! Multi-channel notification dispatcher (Telegram, Bark POST JSON, ServerChan³ `ft07.com`,
+//! DingTalk, WeCom Webhook, WeChat Work Self-Built App API + XML AES-256-CBC callback decrypt,
+//! Custom Template Webhook), `ArrivalCoalescer` (5s/15s batching), `Notification.Events` filter,
+//! mandatory share-secret redaction, and bounded + SQLite-persistent anomaly throttle.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use aes::Aes256;
+use base64::Engine as _;
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use chrono::Utc;
 use dashmap::DashMap;
+use hexgate_core::config::{
+    BarkNotificationConfig, GoNotificationConfig, ServerChanNotificationConfig,
+    WeChatWorkAppNotificationConfig, WebhookNotificationConfig,
+};
+use hexgate_core::hexlog::redact_sensitive_share_secrets;
 use hexgate_core::{HexError, Result};
+use hexgate_db::{AnomalyThrottleDecision, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha1::{Digest as _, Sha1};
+
+type Aes256CbcDec = cbc::Decryptor<Aes256>;
+type Aes256CbcEnc = cbc::Encryptor<Aes256>;
+
+const MAX_THROTTLE_ENTRIES: usize = 4096;
+const WECOM_PKCS7_BLOCK_SIZE: usize = 32;
+const DEFAULT_WECOM_API_BASE: &str = "https://qyapi.weixin.qq.com";
+const DEFAULT_COALESCE_QUIET: Duration = Duration::from_secs(5);
+const DEFAULT_COALESCE_MAX_WAIT: Duration = Duration::from_secs(15);
+pub const COALESCE_MAX_BATCH_FILES: usize = 200;
+pub const COALESCE_MAX_BATCH_TITLES: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -20,7 +45,7 @@ pub enum NotificationChannel {
     Webhook { url: String, secret: Option<String> },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotificationMessage {
     pub title: String,
     pub body: String,
@@ -30,10 +55,50 @@ pub struct NotificationMessage {
     pub throttle_secs: u64,
 }
 
+/// Rich Go-parity notification payload supporting image, icon, and deep-link card rendering.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RichNotificationMessage {
+    pub title: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub link: String,
+}
+
+impl From<&NotificationMessage> for RichNotificationMessage {
+    fn from(m: &NotificationMessage) -> Self {
+        Self {
+            title: m.title.clone(),
+            content: m.body.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeChatWorkArticle {
+    pub title: String,
+    pub description: String,
+    pub url: String,
+    pub picurl: String,
+}
+
+#[derive(Clone)]
+struct CachedWeComToken {
+    token: String,
+    expires_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct NotificationService {
     http: reqwest::Client,
     throttle: Arc<DashMap<String, Instant>>,
+    wecom_tokens: Arc<DashMap<String, CachedWeComToken>>,
+    store: Arc<RwLock<Option<Store>>>,
+    serverchan_host_override: Arc<RwLock<Option<String>>>,
 }
 
 impl Default for NotificationService {
@@ -51,32 +116,97 @@ impl NotificationService {
         Self {
             http,
             throttle: Arc::new(DashMap::new()),
+            wecom_tokens: Arc::new(DashMap::new()),
+            store: Arc::new(RwLock::new(None)),
+            serverchan_host_override: Arc::new(RwLock::new(None)),
         }
     }
 
+    pub fn with_store(self, store: Store) -> Self {
+        if let Ok(mut g) = self.store.write() {
+            *g = Some(store);
+        }
+        self
+    }
+
+    /// Override ServerChan³ base URL (e.g. `http://127.0.0.1:PORT`) for local integration tests.
+    pub fn with_serverchan_base_override(self, base: impl Into<String>) -> Self {
+        if let Ok(mut g) = self.serverchan_host_override.write() {
+            *g = Some(base.into().trim().trim_end_matches('/').to_owned());
+        }
+        self
+    }
+
+    /// Bounded in-memory anomaly suppression check (capped at 4096 keys).
     pub fn should_suppress(&self, key: &str, window_secs: u64) -> bool {
         if key.is_empty() || window_secs == 0 {
             return false;
         }
         let now = Instant::now();
+        let window = Duration::from_secs(window_secs);
         if let Some(prev) = self.throttle.get(key)
-            && now.saturating_duration_since(*prev) < Duration::from_secs(window_secs) {
-                return true;
+            && now.saturating_duration_since(*prev) < window
+        {
+            return true;
+        }
+        if self.throttle.len() >= MAX_THROTTLE_ENTRIES {
+            self.throttle
+                .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(3600));
+            if self.throttle.len() >= MAX_THROTTLE_ENTRIES {
+                let to_drop: Vec<String> = self
+                    .throttle
+                    .iter()
+                    .take(MAX_THROTTLE_ENTRIES / 4)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.throttle.remove(&k);
+                }
             }
+        }
         self.throttle.insert(key.to_owned(), now);
         false
     }
 
+    /// Persistent anomaly throttle backed by Stage 1B `Store::evaluate_log_anomaly_throttle`
+    /// (falling back to bounded in-memory throttle when no `Store` is attached).
+    pub async fn evaluate_anomaly_throttle(
+        &self,
+        fingerprint: &str,
+        category: &str,
+        sample_title: &str,
+        cooldown_secs: i64,
+    ) -> Result<AnomalyThrottleDecision> {
+        let store_opt = self.store.read().ok().and_then(|g| g.clone());
+        if let Some(store) = store_opt {
+            return store
+                .evaluate_log_anomaly_throttle(fingerprint, category, sample_title, cooldown_secs)
+                .await;
+        }
+        let suppressed = self.should_suppress(fingerprint, cooldown_secs.max(1) as u64);
+        Ok(AnomalyThrottleDecision {
+            allow: !suppressed,
+            suppressed_before: if suppressed { 1 } else { 0 },
+        })
+    }
+
+    /// Send via legacy `NotificationChannel`, applying mandatory share-secret redaction across
+    /// ALL channels, Bark POST JSON, and ServerChan³ URL resolution.
     pub async fn send(
         &self,
         channel: &NotificationChannel,
         msg: &NotificationMessage,
     ) -> Result<bool> {
         if let Some(key) = msg.throttle_key.as_deref()
-            && self.should_suppress(key, msg.throttle_secs.max(60)) {
-                return Ok(false);
-            }
-        let text = format!("{}\n{}", msg.title, msg.body);
+            && self.should_suppress(key, msg.throttle_secs.max(60))
+        {
+            return Ok(false);
+        }
+
+        let safe_title = redact_sensitive_share_secrets(msg.title.trim());
+        let safe_body = redact_sensitive_share_secrets(msg.body.trim());
+        let text = format!("{safe_title}\n{safe_body}");
+
         match channel {
             NotificationChannel::Telegram { bot_token, chat_id } => {
                 let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
@@ -84,28 +214,19 @@ impl NotificationService {
                     .await?;
             }
             NotificationChannel::Bark { endpoint } => {
-                let url = format!(
-                    "{}/{}/{}",
-                    endpoint.trim_end_matches('/'),
-                    urlencoding::encode(&msg.title),
-                    urlencoding::encode(&msg.body)
-                );
-                let resp = self
-                    .http
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| HexError::Network(e.to_string()))?;
-                if !resp.status().is_success() {
-                    return Err(HexError::Upstream {
-                        code: resp.status().as_u16() as i64,
-                        message: "bark notification failed".into(),
-                    });
-                }
+                self.post_json(
+                    endpoint.trim(),
+                    &json!({
+                        "title": safe_title,
+                        "body": safe_body,
+                        "group": "Hexgate"
+                    }),
+                )
+                .await?;
             }
             NotificationChannel::ServerChan { send_key } => {
-                let url = format!("https://sctapi.ftqq.com/{send_key}.send");
-                self.post_json(&url, &json!({ "title": msg.title, "desp": msg.body }))
+                let url = self.resolve_legacy_serverchan_url(send_key);
+                self.post_json(&url, &json!({ "title": safe_title, "desp": safe_body }))
                     .await?;
             }
             NotificationChannel::DingTalk { webhook_url } => {
@@ -123,7 +244,13 @@ impl NotificationService {
                 .await?;
             }
             NotificationChannel::Webhook { url, secret } => {
-                let mut req = self.http.post(url).json(msg);
+                let safe_msg = NotificationMessage {
+                    title: safe_title,
+                    body: safe_body,
+                    throttle_key: msg.throttle_key.clone(),
+                    throttle_secs: msg.throttle_secs,
+                };
+                let mut req = self.http.post(url).json(&safe_msg);
                 if let Some(s) = secret.as_deref().filter(|s| !s.is_empty()) {
                     req = req.header("X-Hexgate-Secret", s);
                 }
@@ -142,20 +269,1105 @@ impl NotificationService {
         Ok(true)
     }
 
+    /// Dispatch a notification using full Go `GoNotificationConfig` with `events` whitelist filter,
+    /// mandatory share-secret redaction, Bark POST JSON, ServerChan³ `ft07.com`, custom-template
+    /// Webhook, and WeChat Work Self-Built App API.
+    pub async fn send_go_config(
+        &self,
+        cfg: &GoNotificationConfig,
+        event_name: Option<&str>,
+        msg: &RichNotificationMessage,
+    ) -> Result<usize> {
+        if !cfg.enabled {
+            return Ok(0);
+        }
+        if let Some(ev) = event_name
+            && !is_notification_event_enabled(cfg, ev)
+        {
+            return Ok(0);
+        }
+
+        let mut safe = sanitize_rich_message(msg);
+        if safe.title.is_empty() {
+            safe.title = "Hexgate 通知".into();
+        }
+        if safe.content.is_empty() {
+            safe.content = safe.title.clone();
+        }
+
+        let typ = cfg.channel_type.trim().to_ascii_lowercase();
+        let mut sent = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+
+        if typ.is_empty() || typ == "all" || typ == "bark" {
+            for b in &cfg.barks {
+                if !b.enabled || b.url.trim().is_empty() {
+                    continue;
+                }
+                match self.send_bark_config(b, &safe).await {
+                    Ok(()) => sent += 1,
+                    Err(e) => errs.push(format!("{}: {e}", label_or(&b.name, "bark"))),
+                }
+            }
+        }
+        if typ.is_empty() || typ == "all" || typ == "webhook" {
+            for w in &cfg.webhooks {
+                if !w.enabled || w.url.trim().is_empty() {
+                    continue;
+                }
+                match self.send_webhook_config(w, &safe).await {
+                    Ok(()) => sent += 1,
+                    Err(e) => errs.push(format!("{}: {e}", label_or(&w.name, "webhook"))),
+                }
+            }
+        }
+        if typ.is_empty() || typ == "all" || typ == "serverchan" {
+            for s in &cfg.serverchans {
+                if !s.enabled || s.sendkey.trim().is_empty() || s.uid.trim().is_empty() {
+                    continue;
+                }
+                match self.send_serverchan3_config(s, &safe).await {
+                    Ok(()) => sent += 1,
+                    Err(e) => errs.push(format!("{}: {e}", label_or(&s.name, "serverchan"))),
+                }
+            }
+        }
+        if typ.is_empty() || typ == "all" || typ == "wechat_work_app" {
+            for wc in &cfg.wechat_work_apps {
+                if !wc.enabled
+                    || wc.corp_id.trim().is_empty()
+                    || wc.secret.trim().is_empty()
+                    || wc.agent_id.trim().is_empty()
+                {
+                    continue;
+                }
+                let to_user = wechat_work_to_user(&wc.admin_users);
+                match self.send_wechat_work_app_to(wc, &to_user, &safe).await {
+                    Ok(()) => sent += 1,
+                    Err(e) => errs.push(format!("{}: {e}", label_or(&wc.name, "wechat_work_app"))),
+                }
+            }
+        }
+
+        if sent == 0 && errs.is_empty() {
+            return Err(HexError::Config("no enabled notification channels configured".into()));
+        }
+        if !errs.is_empty() {
+            return Err(HexError::Upstream {
+                code: 0,
+                message: errs.join("; "),
+            });
+        }
+        Ok(sent)
+    }
+
+    pub async fn send_bark_config(
+        &self,
+        cfg: &BarkNotificationConfig,
+        msg: &RichNotificationMessage,
+    ) -> Result<()> {
+        let safe = sanitize_rich_message(msg);
+        let endpoint = cfg.url.trim();
+        if endpoint.is_empty() {
+            return Err(HexError::Config("bark url not configured".into()));
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("title".into(), json!(safe.title));
+        payload.insert("body".into(), json!(safe.content));
+        payload.insert("group".into(), json!("Hexgate"));
+        if !safe.image.is_empty() {
+            payload.insert("image".into(), json!(safe.image));
+        }
+        if !safe.icon.is_empty() {
+            payload.insert("icon".into(), json!(safe.icon));
+        }
+        self.post_json(endpoint, &serde_json::Value::Object(payload))
+            .await
+    }
+
+    pub async fn send_webhook_config(
+        &self,
+        cfg: &WebhookNotificationConfig,
+        msg: &RichNotificationMessage,
+    ) -> Result<()> {
+        let safe = sanitize_rich_message(msg);
+        let endpoint = cfg.url.trim();
+        if endpoint.is_empty() {
+            return Err(HexError::Config("webhook url not configured".into()));
+        }
+        let timestamp = Utc::now().to_rfc3339();
+        if !cfg.body.trim().is_empty() {
+            let raw = render_webhook_body(&cfg.body, &safe, &timestamp)?;
+            return self.post_raw_json(endpoint, raw).await;
+        }
+        let payload = json!({
+            "source": "hexgate",
+            "title": safe.title,
+            "content": safe.content,
+            "body": safe.content,
+            "image": safe.image,
+            "icon": safe.icon,
+            "link": safe.link,
+            "timestamp": timestamp,
+        });
+        self.post_json(endpoint, &payload).await
+    }
+
+    pub async fn send_serverchan3_config(
+        &self,
+        cfg: &ServerChanNotificationConfig,
+        msg: &RichNotificationMessage,
+    ) -> Result<()> {
+        let safe = sanitize_rich_message(msg);
+        let uid = cfg.uid.trim();
+        let sendkey = cfg.sendkey.trim();
+        if uid.is_empty() || sendkey.is_empty() {
+            return Err(HexError::Config(
+                "ServerChan3 uid and sendkey are required".into(),
+            ));
+        }
+        let endpoint = self.build_serverchan3_url(uid, sendkey);
+        let desp = if !safe.image.is_empty() {
+            format!("{}\n\n![]({})", safe.content, safe.image)
+        } else {
+            safe.content
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("title".into(), json!(safe.title));
+        payload.insert("desp".into(), json!(desp));
+        if !cfg.tags.trim().is_empty() {
+            payload.insert("tags".into(), json!(cfg.tags.trim()));
+        }
+        if !cfg.short.trim().is_empty() {
+            payload.insert("short".into(), json!(cfg.short.trim()));
+        }
+        self.post_json(&endpoint, &serde_json::Value::Object(payload))
+            .await
+    }
+
+    pub async fn send_wechat_work_app_to(
+        &self,
+        cfg: &WeChatWorkAppNotificationConfig,
+        to_user: &str,
+        msg: &RichNotificationMessage,
+    ) -> Result<()> {
+        let safe = sanitize_rich_message(msg);
+        let corp_id = cfg.corp_id.trim();
+        let secret = cfg.secret.trim();
+        let agent_id_str = cfg.agent_id.trim();
+        if corp_id.is_empty() || secret.is_empty() || agent_id_str.is_empty() {
+            return Err(HexError::Config(
+                "WeChat Work corp_id, secret, and agent_id are required".into(),
+            ));
+        }
+        let agent_id: i64 = agent_id_str
+            .parse()
+            .map_err(|_| HexError::Config("WeChat Work agent_id must be numeric".into()))?;
+        let target_user = if to_user.trim().is_empty() {
+            "@all"
+        } else {
+            to_user.trim()
+        };
+
+        let token = self.get_wechat_work_access_token(cfg).await?;
+        let endpoint = format!(
+            "{}/cgi-bin/message/send?access_token={}",
+            wechat_work_api_base(cfg),
+            urlencoding::encode(&token)
+        );
+        let payload = if !safe.image.is_empty() {
+            let url = if !safe.link.is_empty() {
+                safe.link.clone()
+            } else {
+                safe.image.clone()
+            };
+            json!({
+                "touser": target_user,
+                "msgtype": "news",
+                "agentid": agent_id,
+                "news": {
+                    "articles": [{
+                        "title": safe.title,
+                        "description": safe.content,
+                        "url": url,
+                        "picurl": safe.image,
+                    }]
+                }
+            })
+        } else if !safe.link.is_empty() {
+            json!({
+                "touser": target_user,
+                "msgtype": "textcard",
+                "agentid": agent_id,
+                "textcard": {
+                    "title": safe.title,
+                    "description": safe_wechat_work_card_description(&safe.content),
+                    "url": safe.link,
+                    "btntxt": "查看详情",
+                }
+            })
+        } else {
+            json!({
+                "touser": target_user,
+                "msgtype": "text",
+                "agentid": agent_id,
+                "text": {
+                    "content": format!("{}\n\n{}", safe.title, safe.content),
+                }
+            })
+        };
+
+        self.post_wechat_work_json(&endpoint, &payload, "send wechat work app message")
+            .await
+    }
+
+    pub async fn send_wechat_work_app_news(
+        &self,
+        cfg: &WeChatWorkAppNotificationConfig,
+        to_user: &str,
+        articles: &[WeChatWorkArticle],
+    ) -> Result<()> {
+        if articles.is_empty() {
+            return Err(HexError::InvalidInput("articles cannot be empty".into()));
+        }
+        let agent_id: i64 = cfg
+            .agent_id
+            .trim()
+            .parse()
+            .map_err(|_| HexError::Config("WeChat Work agent_id must be numeric".into()))?;
+        let token = self.get_wechat_work_access_token(cfg).await?;
+        let endpoint = format!(
+            "{}/cgi-bin/message/send?access_token={}",
+            wechat_work_api_base(cfg),
+            urlencoding::encode(&token)
+        );
+        let safe_articles: Vec<WeChatWorkArticle> = articles
+            .iter()
+            .map(|a| WeChatWorkArticle {
+                title: redact_sensitive_share_secrets(a.title.trim()),
+                description: redact_sensitive_share_secrets(a.description.trim()),
+                url: a.url.trim().to_owned(),
+                picurl: a.picurl.trim().to_owned(),
+            })
+            .collect();
+        let target = if to_user.trim().is_empty() {
+            "@all"
+        } else {
+            to_user.trim()
+        };
+        let payload = json!({
+            "touser": target,
+            "msgtype": "news",
+            "agentid": agent_id,
+            "news": { "articles": safe_articles },
+        });
+        self.post_wechat_work_json(&endpoint, &payload, "send wechat work news")
+            .await
+    }
+
+    /// Fetch and cache a WeChat Work app `access_token` per `(api_base, corp_id, secret)`.
+    pub async fn get_wechat_work_access_token(
+        &self,
+        cfg: &WeChatWorkAppNotificationConfig,
+    ) -> Result<String> {
+        let base = wechat_work_api_base(cfg);
+        let corp_id = cfg.corp_id.trim();
+        let secret = cfg.secret.trim();
+        let cache_key = format!("{base}|{corp_id}|{secret}");
+        let now = Instant::now();
+        if let Some(hit) = self.wecom_tokens.get(&cache_key)
+            && now < hit.expires_at
+            && !hit.token.is_empty()
+        {
+            return Ok(hit.token.clone());
+        }
+
+        let endpoint = format!(
+            "{base}/cgi-bin/gettoken?corpid={}&corpsecret={}",
+            urlencoding::encode(corp_id),
+            urlencoding::encode(secret)
+        );
+        let resp = self
+            .http
+            .get(&endpoint)
+            .header("User-Agent", "Hexgate")
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("wecom gettoken failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("wecom gettoken decode failed: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(HexError::Upstream {
+                code: status as i64,
+                message: format!("wecom gettoken HTTP {status}"),
+            });
+        }
+        let errcode = body.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+        if errcode != 0 {
+            let errmsg = body
+                .get("errmsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Err(HexError::Upstream {
+                code: errcode,
+                message: format!("wecom gettoken failed: {errmsg}"),
+            });
+        }
+        let token = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HexError::Upstream {
+                code: 0,
+                message: "wecom gettoken returned empty access_token".into(),
+            })?
+            .to_owned();
+        let expires_in = body
+            .get("expires_in")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(7200)
+            .max(60);
+        let skew = (expires_in / 10).min(120);
+        let ttl = expires_in.saturating_sub(skew).max(30);
+        self.wecom_tokens.insert(
+            cache_key,
+            CachedWeComToken {
+                token: token.clone(),
+                expires_at: Instant::now() + Duration::from_secs(ttl),
+            },
+        );
+        Ok(token)
+    }
+
+    async fn post_wechat_work_json(
+        &self,
+        endpoint: &str,
+        payload: &serde_json::Value,
+        action: &str,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(endpoint)
+            .header("User-Agent", "Hexgate")
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("{action} network error: {e}")))?;
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| HexError::Parse(format!("{action} decode failed: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err(HexError::Upstream {
+                code: status as i64,
+                message: format!("{action} HTTP {status}"),
+            });
+        }
+        let errcode = body.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+        if errcode != 0 {
+            let errmsg = body
+                .get("errmsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Err(HexError::Upstream {
+                code: errcode,
+                message: format!("{action} failed: {errmsg}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn build_serverchan3_url(&self, uid: &str, sendkey: &str) -> String {
+        if let Ok(g) = self.serverchan_host_override.read()
+            && let Some(ref base) = *g
+        {
+            return format!(
+                "{base}/{}/send/{}.send",
+                urlencoding::encode(uid),
+                urlencoding::encode(sendkey)
+            );
+        }
+        serverchan3_endpoint(uid, sendkey)
+    }
+
+    fn resolve_legacy_serverchan_url(&self, raw_send_key: &str) -> String {
+        let trimmed = raw_send_key.trim();
+        if let Some((uid, key)) = trimmed.split_once(':')
+            && !uid.trim().is_empty()
+            && !key.trim().is_empty()
+        {
+            return self.build_serverchan3_url(uid.trim(), key.trim());
+        }
+        if let Some(uid) = extract_serverchan3_uid(trimmed) {
+            return self.build_serverchan3_url(&uid, trimmed);
+        }
+        if let Ok(g) = self.serverchan_host_override.read()
+            && let Some(ref base) = *g
+        {
+            return format!("{base}/send/{}.send", urlencoding::encode(trimmed));
+        }
+        format!("https://sctapi.ftqq.com/{}.send", urlencoding::encode(trimmed))
+    }
+
     async fn post_json(&self, url: &str, payload: &serde_json::Value) -> Result<()> {
+        let raw =
+            serde_json::to_vec(payload).map_err(|e| HexError::Serialization(e.to_string()))?;
+        self.post_raw_json(url, raw).await
+    }
+
+    async fn post_raw_json(&self, url: &str, body: Vec<u8>) -> Result<()> {
         let resp = self
             .http
             .post(url)
-            .json(payload)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "Hexgate")
+            .body(body)
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
-                message: format!("notification failed for {url}"),
+                message: format!("notification failed for {url} (HTTP {})", resp.status()),
             });
         }
         Ok(())
+    }
+}
+
+// =============================================================================
+// ArrivalCoalescer (5s Quiet / 15s Max Wait Batch Coalescing)
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArrivalItem {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub episode: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub link: String,
+}
+
+type ArrivalEmitter = Arc<dyn Fn(RichNotificationMessage) + Send + Sync>;
+
+struct CoalescerInner {
+    items: Vec<ArrivalItem>,
+    generation: u64,
+    quiet_handle: Option<tokio::task::JoinHandle<()>>,
+    max_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Coalesces rapid media-arrival notifications into per-title grouped messages (default 5s quiet
+/// window / 15s max wait), degrading to a single batch summary when `> 200` files or `> 20` titles.
+#[derive(Clone)]
+pub struct ArrivalCoalescer {
+    quiet: Duration,
+    max_wait: Duration,
+    emit: ArrivalEmitter,
+    state: Arc<Mutex<CoalescerInner>>,
+}
+
+impl ArrivalCoalescer {
+    pub fn new<F>(quiet: Duration, max_wait: Duration, emit: F) -> Self
+    where
+        F: Fn(RichNotificationMessage) + Send + Sync + 'static,
+    {
+        Self {
+            quiet: if quiet.is_zero() {
+                DEFAULT_COALESCE_QUIET
+            } else {
+                quiet
+            },
+            max_wait: if max_wait.is_zero() {
+                DEFAULT_COALESCE_MAX_WAIT
+            } else {
+                max_wait
+            },
+            emit: Arc::new(emit),
+            state: Arc::new(Mutex::new(CoalescerInner {
+                items: Vec::new(),
+                generation: 0,
+                quiet_handle: None,
+                max_handle: None,
+            })),
+        }
+    }
+
+    pub fn add(&self, items: &[ArrivalItem]) {
+        if items.is_empty() {
+            return;
+        }
+        let overflow_items: Option<Vec<ArrivalItem>> = {
+            let mut st = self.state.lock().unwrap();
+            let was_empty = st.items.is_empty();
+            st.items.extend_from_slice(items);
+
+            if st.items.len() > COALESCE_MAX_BATCH_FILES {
+                if let Some(h) = st.quiet_handle.take() {
+                    h.abort();
+                }
+                if let Some(h) = st.max_handle.take() {
+                    h.abort();
+                }
+                st.generation += 1;
+                Some(std::mem::take(&mut st.items))
+            } else {
+                if was_empty {
+                    st.generation += 1;
+                    let generation = st.generation;
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let me = self.clone();
+                        let max_wait = self.max_wait;
+                        st.max_handle = Some(handle.spawn(async move {
+                            tokio::time::sleep(max_wait).await;
+                            me.flush_if_generation(generation);
+                        }));
+                    }
+                }
+                // Reset quiet debounce timer on every new arrival
+                if let Some(h) = st.quiet_handle.take() {
+                    h.abort();
+                }
+                let generation = st.generation;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let me = self.clone();
+                    let quiet = self.quiet;
+                    st.quiet_handle = Some(handle.spawn(async move {
+                        tokio::time::sleep(quiet).await;
+                        me.flush_if_generation(generation);
+                    }));
+                }
+                None
+            }
+        };
+
+        if let Some(batch) = overflow_items {
+            self.deliver(&batch);
+        }
+    }
+
+    pub fn flush_now(&self) {
+        let batch = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(h) = st.quiet_handle.take() {
+                h.abort();
+            }
+            if let Some(h) = st.max_handle.take() {
+                h.abort();
+            }
+            st.generation += 1;
+            std::mem::take(&mut st.items)
+        };
+        if !batch.is_empty() {
+            self.deliver(&batch);
+        }
+    }
+
+    fn flush_if_generation(&self, expected_gen: u64) {
+        let batch = {
+            let mut st = self.state.lock().unwrap();
+            if st.generation != expected_gen || st.items.is_empty() {
+                return;
+            }
+            if let Some(h) = st.quiet_handle.take() {
+                h.abort();
+            }
+            if let Some(h) = st.max_handle.take() {
+                h.abort();
+            }
+            st.generation += 1;
+            std::mem::take(&mut st.items)
+        };
+        self.deliver(&batch);
+    }
+
+    fn deliver(&self, items: &[ArrivalItem]) {
+        for msg in build_coalesced_arrival_messages(items) {
+            (self.emit)(msg);
+        }
+    }
+}
+
+/// Pure function grouping `ArrivalItem`s into coalesced notifications (Go `deliver()` parity).
+pub fn build_coalesced_arrival_messages(items: &[ArrivalItem]) -> Vec<RichNotificationMessage> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    struct Group {
+        title: String,
+        episodes: Vec<String>,
+        count: usize,
+        image: String,
+        link: String,
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for it in items {
+        let key = if !it.key.trim().is_empty() {
+            it.key.trim().to_owned()
+        } else if !it.title.trim().is_empty() {
+            it.title.trim().to_owned()
+        } else {
+            "_unknown".to_owned()
+        };
+        let g = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key.clone());
+            Group {
+                title: it.title.clone(),
+                episodes: Vec::new(),
+                count: 0,
+                image: it.image.clone(),
+                link: it.link.clone(),
+            }
+        });
+        g.count += 1;
+        if !it.episode.trim().is_empty() {
+            g.episodes.push(it.episode.trim().to_owned());
+        }
+        if g.image.is_empty() && !it.image.trim().is_empty() {
+            g.image = it.image.trim().to_owned();
+        }
+        if g.link.is_empty() && !it.link.trim().is_empty() {
+            g.link = it.link.trim().to_owned();
+        }
+    }
+
+    if items.len() > COALESCE_MAX_BATCH_FILES || order.len() > COALESCE_MAX_BATCH_TITLES {
+        return vec![RichNotificationMessage {
+            title: format!(
+                "媒体入库汇总（{} 部作品 · {} 个文件）",
+                order.len(),
+                items.len()
+            ),
+            content: format!(
+                "本轮共完成 {} 个媒体文件入库，涉及 {} 部影视作品（为防刷屏已自动合并为摘要通知）。",
+                items.len(),
+                order.len()
+            ),
+            ..Default::default()
+        }];
+    }
+
+    let mut out = Vec::with_capacity(order.len());
+    for k in order {
+        let g = &groups[&k];
+        let title = if g.title.trim().is_empty() {
+            k.as_str()
+        } else {
+            g.title.trim()
+        };
+        let content = if g.episodes.len() > 1 {
+            let preview: Vec<&str> = g.episodes.iter().take(5).map(String::as_str).collect();
+            let suffix = if g.episodes.len() > 5 {
+                format!(" 等共 {} 集", g.episodes.len())
+            } else {
+                String::new()
+            };
+            format!("新增 {} 集：{}{}", g.count, preview.join("、"), suffix)
+        } else if g.episodes.len() == 1 {
+            format!("新增剧集：{}", g.episodes[0])
+        } else if g.count > 1 {
+            format!("新增 {} 个文件", g.count)
+        } else {
+            "新媒体已整理入库".to_owned()
+        };
+        out.push(RichNotificationMessage {
+            title: format!("媒体入库｜{title}"),
+            content,
+            image: g.image.clone(),
+            icon: String::new(),
+            link: g.link.clone(),
+        });
+    }
+    out
+}
+
+// =============================================================================
+// Formatting, Whitelist, ServerChan³ & WeChat Work Crypto Helpers
+// =============================================================================
+
+/// Official ServerChan³ endpoint format: `https://{uid}.push.ft07.com/send/{sendkey}.send`.
+pub fn serverchan3_endpoint(uid: &str, send_key: &str) -> String {
+    format!(
+        "https://{}.push.ft07.com/send/{}.send",
+        urlencoding::encode(uid.trim()),
+        urlencoding::encode(send_key.trim())
+    )
+}
+
+/// Extract numeric UID from a ServerChan³ SendKey (`sctp{uid}t...`).
+pub fn extract_serverchan3_uid(send_key: &str) -> Option<String> {
+    let lower = send_key.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("sctp")?;
+    let t_pos = rest.find('t')?;
+    let uid = &rest[..t_pos];
+    if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+        Some(uid.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Check `Notification.Events` whitelist (empty list allows all events; `"*"` / `"all"` matches all).
+pub fn is_notification_event_enabled(cfg: &GoNotificationConfig, event: &str) -> bool {
+    let ev = event.trim();
+    if ev.is_empty() || cfg.events.is_empty() {
+        return true;
+    }
+    cfg.events.iter().any(|allowed| {
+        let a = allowed.trim();
+        a == "*" || a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case(ev)
+    })
+}
+
+/// Render custom Webhook JSON template replacing `{{source}}`, `{{title}}`, `{{content}}`,
+/// `{{body}}`, `{{image}}`, `{{icon}}`, `{{link}}`, `{{timestamp}}` with JSON-safe escaped values.
+pub fn render_webhook_body(
+    template: &str,
+    msg: &RichNotificationMessage,
+    timestamp: &str,
+) -> Result<Vec<u8>> {
+    let safe = sanitize_rich_message(msg);
+    let replacements = [
+        ("{{source}}", json_string_content("hexgate")),
+        ("{{title}}", json_string_content(&safe.title)),
+        ("{{content}}", json_string_content(&safe.content)),
+        ("{{body}}", json_string_content(&safe.content)),
+        ("{{image}}", json_string_content(&safe.image)),
+        ("{{icon}}", json_string_content(&safe.icon)),
+        ("{{link}}", json_string_content(&safe.link)),
+        ("{{timestamp}}", json_string_content(timestamp)),
+    ];
+    let mut rendered = template.to_owned();
+    for (pat, val) in replacements {
+        rendered = rendered.replace(pat, &val);
+    }
+    let _: serde_json::Value = serde_json::from_str(&rendered).map_err(|e| {
+        HexError::InvalidInput(format!(
+            "webhook body template rendered invalid JSON: {e}"
+        ))
+    })?;
+    Ok(rendered.into_bytes())
+}
+
+/// Convert multi-line text into WeChat Work `textcard` HTML `<div class="normal">...</div>`
+/// strictly capped at 512 bytes without breaking UTF-8 codepoints or HTML entities.
+pub fn safe_wechat_work_card_description(text: &str) -> String {
+    const LIMIT: usize = 512;
+    const OPEN: &str = r#"<div class="normal">"#;
+    const CLOSE: &str = "</div>";
+    let mut parts: Vec<String> = Vec::new();
+    let mut used_len = 0usize;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let overhead = OPEN.len() + CLOSE.len();
+        if used_len + overhead + 3 >= LIMIT {
+            break;
+        }
+        let avail = LIMIT - used_len - overhead;
+        let mut escaped = html_escape(line);
+        if escaped.len() > avail {
+            let mut chars: Vec<char> = line.chars().collect();
+            while !chars.is_empty() {
+                let cand: String = chars.iter().collect();
+                let esc = html_escape(&cand);
+                if esc.len() + "…".len() <= avail {
+                    escaped = format!("{esc}…");
+                    break;
+                }
+                chars.pop();
+            }
+            if chars.is_empty() {
+                escaped = "…".to_owned();
+            }
+        }
+        let block = format!("{OPEN}{escaped}{CLOSE}");
+        used_len += block.len();
+        parts.push(block);
+    }
+
+    if parts.is_empty() {
+        r#"<div class="normal">Hexgate 通知</div>"#.to_owned()
+    } else {
+        parts.join("")
+    }
+}
+
+/// Verify WeChat Work callback `msg_signature = hex(SHA1(sort([token, timestamp, nonce, encrypted])))`.
+pub fn verify_wechat_work_signature(
+    token: &str,
+    timestamp: &str,
+    nonce: &str,
+    encrypted: &str,
+    msg_signature: &str,
+) -> bool {
+    let mut parts = [
+        token.trim(),
+        timestamp.trim(),
+        nonce.trim(),
+        encrypted.trim(),
+    ];
+    parts.sort_unstable();
+    let joined = parts.concat();
+    let expected = hex::encode(Sha1::digest(joined.as_bytes()));
+    let provided = msg_signature.trim();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(provided.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Extract `<Encrypt>...</Encrypt>` inner payload (with or without `<![CDATA[...]]>`) from WeCom XML.
+pub fn extract_wechat_work_xml_encrypt(xml_body: &str) -> Result<String> {
+    let start_tag = xml_body
+        .find("<Encrypt>")
+        .ok_or_else(|| HexError::Parse("missing <Encrypt> tag in WeChat Work XML".into()))?;
+    let content_start = start_tag + "<Encrypt>".len();
+    let end_rel = xml_body[content_start..]
+        .find("</Encrypt>")
+        .ok_or_else(|| HexError::Parse("missing </Encrypt> closing tag".into()))?;
+    let inner = xml_body[content_start..content_start + end_rel].trim();
+    let stripped = inner
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(inner)
+        .trim();
+    if stripped.is_empty() {
+        return Err(HexError::Parse("empty <Encrypt> content".into()));
+    }
+    Ok(stripped.to_owned())
+}
+
+/// Verify signature and decrypt a WeChat Work AES-256-CBC callback message (32-byte PKCS#7 padding,
+/// 16-byte random prefix + 4-byte big-endian `msg_len` + `msg` + `corp_id`).
+pub fn decrypt_wechat_work_callback(
+    token: &str,
+    encoding_aes_key: &str,
+    msg_signature: &str,
+    timestamp: &str,
+    nonce: &str,
+    encrypted: &str,
+) -> Result<String> {
+    let enc = encrypted.trim();
+    if !verify_wechat_work_signature(token, timestamp, nonce, enc, msg_signature) {
+        return Err(HexError::Auth("invalid WeChat Work msg_signature".into()));
+    }
+    let key = decode_wechat_work_aes_key(encoding_aes_key)?;
+    let mut raw = base64::engine::general_purpose::STANDARD
+        .decode(enc)
+        .map_err(|e| HexError::Parse(format!("decode encrypted message failed: {e}")))?;
+    if raw.is_empty() || !raw.len().is_multiple_of(16) {
+        return Err(HexError::Parse("invalid encrypted message block size".into()));
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&key[..16]);
+    Aes256CbcDec::new(&key.into(), &iv.into())
+        .decrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut raw)
+        .map_err(|_| HexError::Auth("WeChat Work AES-256-CBC decrypt failed".into()))?;
+
+    let unpadded = pkcs7_unpad_block(&raw, WECOM_PKCS7_BLOCK_SIZE)?;
+    if unpadded.len() < 20 {
+        return Err(HexError::Parse("decrypted WeChat Work payload too short".into()));
+    }
+    let msg_len = u32::from_be_bytes([unpadded[16], unpadded[17], unpadded[18], unpadded[19]])
+        as usize;
+    if 20 + msg_len > unpadded.len() {
+        return Err(HexError::Parse(
+            "invalid decrypted WeChat Work message length".into(),
+        ));
+    }
+    String::from_utf8(unpadded[20..20 + msg_len].to_vec())
+        .map_err(|e| HexError::Parse(format!("invalid utf-8 in WeChat Work message: {e}")))
+}
+
+/// Encrypt a WeChat Work callback message (helper for tests & XML reply signing).
+pub fn encrypt_wechat_work_callback(
+    token: &str,
+    encoding_aes_key: &str,
+    corp_id: &str,
+    timestamp: &str,
+    nonce: &str,
+    plaintext: &str,
+) -> Result<(String, String)> {
+    let key = decode_wechat_work_aes_key(encoding_aes_key)?;
+    let mut buf = Vec::with_capacity(20 + plaintext.len() + corp_id.len() + WECOM_PKCS7_BLOCK_SIZE);
+    buf.extend_from_slice(&[0x41u8; 16]); // 16-byte random prefix
+    buf.extend_from_slice(&(plaintext.len() as u32).to_be_bytes());
+    buf.extend_from_slice(plaintext.as_bytes());
+    buf.extend_from_slice(corp_id.as_bytes());
+
+    let pad_len = WECOM_PKCS7_BLOCK_SIZE - (buf.len() % WECOM_PKCS7_BLOCK_SIZE);
+    buf.extend(std::iter::repeat_n(pad_len as u8, pad_len));
+
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&key[..16]);
+    let buf_len = buf.len();
+    Aes256CbcEnc::new(&key.into(), &iv.into())
+        .encrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut buf, buf_len)
+        .map_err(|_| HexError::Other("WeChat Work AES-256-CBC encrypt failed".into()))?;
+    let encrypted = base64::engine::general_purpose::STANDARD.encode(&buf);
+
+    let mut parts = [token.trim(), timestamp.trim(), nonce.trim(), encrypted.as_str()];
+    parts.sort_unstable();
+    let sig = hex::encode(Sha1::digest(parts.concat().as_bytes()));
+    Ok((encrypted, sig))
+}
+
+fn decode_wechat_work_aes_key(encoding_aes_key: &str) -> Result<[u8; 32]> {
+    let key = encoding_aes_key.trim();
+    if key.len() != 43 {
+        return Err(HexError::Config(
+            "EncodingAESKey must be exactly 43 characters".into(),
+        ));
+    }
+    let lenient_b64 = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let decoded = lenient_b64
+        .decode(format!("{key}="))
+        .map_err(|e| HexError::Config(format!("invalid EncodingAESKey base64: {e}")))?;
+    if decoded.len() != 32 {
+        return Err(HexError::Config(
+            "decoded EncodingAESKey must be 32 bytes".into(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+fn pkcs7_unpad_block(data: &[u8], block_size: usize) -> Result<&[u8]> {
+    if data.is_empty() || !data.len().is_multiple_of(block_size) {
+        return Err(HexError::Parse("invalid PKCS#7 padded length".into()));
+    }
+    let pad = *data.last().unwrap() as usize;
+    if pad == 0 || pad > block_size || pad > data.len() {
+        return Err(HexError::Parse("invalid PKCS#7 pad byte".into()));
+    }
+    if !data[data.len() - pad..].iter().all(|&b| b as usize == pad) {
+        return Err(HexError::Parse("corrupted PKCS#7 padding".into()));
+    }
+    Ok(&data[..data.len() - pad])
+}
+
+fn sanitize_rich_message(msg: &RichNotificationMessage) -> RichNotificationMessage {
+    RichNotificationMessage {
+        title: redact_sensitive_share_secrets(msg.title.trim()),
+        content: redact_sensitive_share_secrets(msg.content.trim()),
+        image: msg.image.trim().to_owned(),
+        icon: msg.icon.trim().to_owned(),
+        link: msg.link.trim().to_owned(),
+    }
+}
+
+fn wechat_work_api_base(cfg: &WeChatWorkAppNotificationConfig) -> String {
+    let base = cfg.proxy_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        DEFAULT_WECOM_API_BASE.to_owned()
+    } else {
+        base.to_owned()
+    }
+}
+
+pub fn wechat_work_to_user(users: &str) -> String {
+    users
+        .split([',', '，', ';', '；', '\n', '\r', '\t', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn json_string_content(value: &str) -> String {
+    let encoded = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    if encoded.len() >= 2 {
+        encoded[1..encoded.len() - 1].to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn label_or<'a>(name: &'a str, fallback: &'a str) -> &'a str {
+    let t = name.trim();
+    if t.is_empty() { fallback } else { t }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serverchan3_url_and_redaction_and_wecom_callback_crypto() {
+        assert_eq!(
+            serverchan3_endpoint("12345", "sctp12345tabc"),
+            "https://12345.push.ft07.com/send/sctp12345tabc.send"
+        );
+        assert_eq!(
+            extract_serverchan3_uid("sctp98765tXYZ").as_deref(),
+            Some("98765")
+        );
+
+        let desc = safe_wechat_work_card_description("Line 1 <script>\nLine 2 & ok");
+        assert!(desc.len() <= 512);
+        assert!(desc.contains("&lt;script&gt;"));
+        assert!(desc.contains("&amp; ok"));
+
+        let aes_key = base64::engine::general_purpose::STANDARD_NO_PAD.encode([0x2bu8; 32]);
+        assert_eq!(aes_key.len(), 43);
+        let (enc, sig) = encrypt_wechat_work_callback(
+            "myToken",
+            &aes_key,
+            "ww123456",
+            "1700000000",
+            "nonce99",
+            "<xml><Content>hello</Content></xml>",
+        )
+        .unwrap();
+        let xml = format!("<xml><Encrypt><![CDATA[{enc}]]></Encrypt></xml>");
+        let extracted = extract_wechat_work_xml_encrypt(&xml).unwrap();
+        let plain = decrypt_wechat_work_callback(
+            "myToken",
+            &aes_key,
+            &sig,
+            "1700000000",
+            "nonce99",
+            &extracted,
+        )
+        .unwrap();
+        assert_eq!(plain, "<xml><Content>hello</Content></xml>");
     }
 }

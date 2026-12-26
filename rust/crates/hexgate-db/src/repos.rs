@@ -1,16 +1,20 @@
 //! High-performance async SQLite repositories with batch transactions.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
+
 use chrono::Utc;
 use hexgate_core::{HexError, Result};
 use sqlx::SqlitePool;
 
 use crate::models::*;
+use crate::repos_organizer::{normalize_organizer_correction_title, BINDING_GENERATION_GLOBAL_SCOPE};
 
-fn db_err(e: sqlx::Error) -> HexError {
+pub(crate) fn db_err(e: sqlx::Error) -> HexError {
     HexError::Other(format!("sqlite error: {e}"))
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
@@ -18,11 +22,33 @@ fn now_iso() -> String {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    log_flusher: Arc<RwLock<Option<crate::LogFlusher>>>,
 }
 
 impl Store {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            log_flusher: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub(crate) fn attach_log_flusher(&self, flusher: crate::LogFlusher) {
+        if let Ok(mut guard) = self.log_flusher.write() {
+            *guard = Some(flusher);
+        }
+    }
+
+    /// Flush any attached async `LogBatcher` before querying or cleaning log tables.
+    pub async fn flush_logs(&self) {
+        let flusher = self
+            .log_flusher
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(f) = flusher {
+            f.flush().await;
+        }
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -85,7 +111,16 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        let next = current.map(|(g,)| g + 1).unwrap_or(1);
+        let global: Option<(i64,)> = sqlx::query_as(
+            "SELECT generation FROM binding_generation_states WHERE scope_key = ?",
+        )
+        .bind(BINDING_GENERATION_GLOBAL_SCOPE)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let next = current
+            .map(|(g,)| g.max(global.map(|(gg,)| gg).unwrap_or(0)) + 1)
+            .unwrap_or_else(|| global.map(|(gg,)| gg.max(1)).unwrap_or(1));
         sqlx::query(
             r#"INSERT INTO binding_generation_states
                (scope_key, generation, account_fingerprint, root_path, last_bump_reason, updated_at)
@@ -106,6 +141,26 @@ impl Store {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if scope_key != BINDING_GENERATION_GLOBAL_SCOPE {
+            let global_next = global.map(|(gg,)| gg).unwrap_or(1).max(next);
+            let global_reason = format!("{scope_key}:{reason}");
+            sqlx::query(
+                r#"INSERT INTO binding_generation_states
+                   (scope_key, generation, account_fingerprint, root_path, last_bump_reason, updated_at)
+                   VALUES (?, ?, '', '', ?, ?)
+                   ON CONFLICT(scope_key) DO UPDATE SET
+                     generation = MAX(binding_generation_states.generation, excluded.generation),
+                     last_bump_reason = excluded.last_bump_reason,
+                     updated_at = excluded.updated_at"#,
+            )
+            .bind(BINDING_GENERATION_GLOBAL_SCOPE)
+            .bind(global_next)
+            .bind(&global_reason)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(next)
     }
@@ -146,15 +201,36 @@ impl Store {
         path: &str,
         min_generation: i64,
     ) -> Result<Option<String>> {
+        // Allow legacy Go rows (`binding_generation = 0`) or rows matching `>= min_generation`.
         let row: Option<(String,)> = sqlx::query_as(
-            "SELECT pick_code FROM path_pickcode WHERE path = ? AND binding_generation >= ?",
+            r#"SELECT pick_code FROM path_pickcode
+               WHERE path = ? AND pick_code <> ''
+                 AND (binding_generation = 0 OR binding_generation >= ?)
+               LIMIT 1"#,
         )
         .bind(path)
         .bind(min_generation)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(row.map(|(pc,)| pc))
+        if let Some((pc,)) = row {
+            return Ok(Some(pc));
+        }
+        // Fallback to `files` table (Go Store.GetPickCodeByPath semantics) and backfill cache.
+        let file_row: Option<(String,)> = sqlx::query_as(
+            "SELECT pick_code FROM files WHERE path = ? AND pick_code <> '' LIMIT 1",
+        )
+        .bind(path)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if let Some((pc,)) = file_row {
+            let _ = self
+                .upsert_path_pickcodes_batch(&[(path.to_string(), pc.clone())], min_generation.max(0))
+                .await;
+            return Ok(Some(pc));
+        }
+        Ok(None)
     }
 
     pub async fn get_path_by_pickcode(&self, pick_code: &str) -> Result<Option<String>> {
@@ -282,7 +358,7 @@ impl Store {
             .map_err(db_err)
     }
 
-    /// Fully reset incremental life-event cursor AND processed event dedupe log for an account.
+    /// Fully reset incremental life-event cursor, processed event dedupe log, and baselines for an account.
     pub async fn reset_life_event_state(&self, account_key: &str) -> Result<()> {
         let mut tx = self.begin_immediate().await?;
         sqlx::query("DELETE FROM strm_life_event_state WHERE account_key = ?")
@@ -291,6 +367,11 @@ impl Store {
             .await
             .map_err(db_err)?;
         sqlx::query("DELETE FROM strm_life_event_processed WHERE account_key = ?")
+            .bind(account_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query("DELETE FROM strm_incremental_baselines WHERE account_key = ?")
             .bind(account_key)
             .execute(&mut *tx)
             .await
@@ -487,7 +568,8 @@ impl Store {
     ) -> Result<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as(
             r#"SELECT sha1 FROM upload_records
-               WHERE driver_name = ? AND remote_path = ? AND file_size = ? AND status = 'completed'
+               WHERE driver_name = ? AND remote_path = ? AND file_size = ? AND sha1 <> ''
+                 AND status IN ('uploaded', 'completed', 'skipped')
                ORDER BY id DESC LIMIT 1"#,
         )
         .bind(driver_name)
@@ -597,7 +679,8 @@ impl Store {
     ) -> Result<Vec<String>> {
         let rows: Vec<(String,)> = sqlx::query_as(
             r#"SELECT current_path FROM organizer_records
-               WHERE pipeline_job_id = ? AND status = 'succeeded' AND current_path <> ''
+               WHERE pipeline_job_id = ? AND status IN ('success', 'succeeded')
+                 AND message <> 'dry-run' AND current_path <> ''
                ORDER BY id ASC"#,
         )
         .bind(pipeline_job_id)
@@ -613,17 +696,11 @@ impl Store {
         media_year: i64,
         media_type: &str,
     ) -> Result<Option<OrganizerCorrectionRow>> {
-        sqlx::query_as(
-            r#"SELECT * FROM organizer_corrections
-               WHERE normalized_title = ? AND media_year = ? AND media_type = ?
-               ORDER BY id DESC LIMIT 1"#,
-        )
-        .bind(normalized_title)
-        .bind(media_year)
-        .bind(media_type)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)
+        Ok(self
+            .find_organizer_corrections(normalized_title, media_year, media_type)
+            .await?
+            .into_iter()
+            .next())
     }
 
     // -------------------------------------------------------------------------
@@ -966,13 +1043,22 @@ impl Store {
                      file_name = excluded.file_name,
                      file_path = excluded.file_path,
                      pick_code = excluded.pick_code,
+                     media_type = CASE WHEN excluded.tmdb_id <> 0 OR excluded.media_type <> '' THEN excluded.media_type ELSE hexpool_published_files.media_type END,
                      tmdb_id = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_id ELSE hexpool_published_files.tmdb_id END,
                      tmdb_title = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_title ELSE hexpool_published_files.tmdb_title END,
                      tmdb_year = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_year ELSE hexpool_published_files.tmdb_year END,
-                     enabled = CASE WHEN hexpool_published_files.user_disabled = 1 THEN 0 ELSE excluded.enabled END,
+                     season = excluded.season,
+                     episode = excluded.episode,
+                     quality = excluded.quality,
+                     source = excluded.source,
+                     video_codec = excluded.video_codec,
+                     publish_origin = CASE WHEN excluded.publish_origin <> '' THEN excluded.publish_origin ELSE hexpool_published_files.publish_origin END,
+                     published_at = excluded.published_at,
+                     user_disabled = CASE WHEN hexpool_published_files.user_disabled = 1 THEN 1 ELSE excluded.user_disabled END,
+                     enabled = CASE WHEN hexpool_published_files.user_disabled = 1 OR excluded.user_disabled = 1 THEN 0 ELSE excluded.enabled END,
                      updated_at = excluded.updated_at"#,
             )
-            .bind(&item.driver_name)
+            .bind(item.driver_name.trim())
             .bind(&sha1)
             .bind(item.file_size)
             .bind(&item.file_name)
@@ -987,9 +1073,9 @@ impl Store {
             .bind(&item.quality)
             .bind(&item.source)
             .bind(&item.video_codec)
-            .bind(&item.publish_origin)
+            .bind(item.publish_origin.trim().to_ascii_lowercase())
             .bind(&now)
-            .bind(item.enabled)
+            .bind(item.enabled && !item.user_disabled)
             .bind(item.user_disabled)
             .bind(&now)
             .bind(&now)
@@ -1150,8 +1236,9 @@ impl Store {
     }
 
     pub async fn list_system_logs(&self, limit: i64) -> Result<Vec<(i64, String, String, String, String)>> {
+        self.flush_logs().await;
         sqlx::query_as(
-            "SELECT id, level, category, message, created_at FROM system_logs ORDER BY id DESC LIMIT ?",
+            "SELECT id, level, category, message, created_at FROM system_logs WHERE category <> 'playback_route' ORDER BY created_at DESC, id DESC LIMIT ?",
         )
         .bind(limit.clamp(1, 500))
         .fetch_all(&self.pool)
@@ -1160,16 +1247,25 @@ impl Store {
     }
 
     pub async fn list_log_categories(&self) -> Result<Vec<String>> {
+        self.flush_logs().await;
         let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT category FROM system_logs WHERE category <> '' ORDER BY category ASC",
+            "SELECT DISTINCT category FROM system_logs WHERE category <> '' AND category <> 'playback_route' ORDER BY category ASC",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(rows.into_iter().map(|(c,)| c).collect())
+        let mut normalized = BTreeSet::new();
+        for (c,) in rows {
+            let norm = c.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "playback_route" {
+                normalized.insert(norm);
+            }
+        }
+        Ok(normalized.into_iter().collect())
     }
 
     pub async fn clear_system_logs(&self) -> Result<u64> {
+        self.flush_logs().await;
         let res = sqlx::query("DELETE FROM system_logs")
             .execute(&self.pool)
             .await
@@ -1282,34 +1378,58 @@ impl Store {
         corrected_tmdb_id: i64,
         corrected_title: &str,
     ) -> Result<i64> {
+        let norm = normalize_organizer_correction_title(normalized_title);
+        if norm.is_empty() || corrected_tmdb_id <= 0 {
+            return Ok(0);
+        }
         let now = now_iso();
-        let norm = normalized_title.trim().to_ascii_lowercase();
-        sqlx::query(
-            "DELETE FROM organizer_corrections WHERE normalized_title = ? AND media_year = ? AND media_type = ?",
-        )
-        .bind(&norm)
-        .bind(media_year)
-        .bind(media_type)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        let res = sqlx::query(
-            r#"INSERT INTO organizer_corrections
-               (normalized_title, media_year, media_type, bad_tmdb_id, corrected_tmdb_id, corrected_title, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+        let mut tx = self.begin_immediate().await?;
+        let existing: Option<(i64,)> = sqlx::query_as(
+            r#"SELECT id FROM organizer_corrections
+               WHERE normalized_title = ? AND media_year = ? AND media_type = ? AND bad_tmdb_id = ?
+               ORDER BY id DESC LIMIT 1"#,
         )
         .bind(&norm)
         .bind(media_year)
         .bind(media_type)
         .bind(bad_tmdb_id)
-        .bind(corrected_tmdb_id)
-        .bind(corrected_title)
-        .bind(&now)
-        .bind(&now)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(res.last_insert_rowid())
+
+        let id = if let Some((existing_id,)) = existing {
+            sqlx::query(
+                "UPDATE organizer_corrections SET corrected_tmdb_id = ?, corrected_title = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(corrected_tmdb_id)
+            .bind(corrected_title)
+            .bind(&now)
+            .bind(existing_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            existing_id
+        } else {
+            let res = sqlx::query(
+                r#"INSERT INTO organizer_corrections
+                   (normalized_title, media_year, media_type, bad_tmdb_id, corrected_tmdb_id, corrected_title, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+            )
+            .bind(&norm)
+            .bind(media_year)
+            .bind(media_type)
+            .bind(bad_tmdb_id)
+            .bind(corrected_tmdb_id)
+            .bind(corrected_title)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            res.last_insert_rowid()
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1636,7 +1756,28 @@ impl Store {
 
     pub async fn save_subscription_rule_set(&self, rule: &SubscriptionRuleSetRow) -> Result<i64> {
         let now = now_iso();
-        if rule.id > 0 {
+        let mut tx = self.begin_immediate().await?;
+        if rule.is_default {
+            if rule.id > 0 {
+                sqlx::query(
+                    "UPDATE subscription_rule_sets SET is_default = 0, updated_at = ? WHERE is_default = 1 AND id <> ?",
+                )
+                .bind(&now)
+                .bind(rule.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            } else {
+                sqlx::query(
+                    "UPDATE subscription_rule_sets SET is_default = 0, updated_at = ? WHERE is_default = 1",
+                )
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        let saved_id = if rule.id > 0 {
             sqlx::query(
                 r#"UPDATE subscription_rule_sets
                    SET name = ?, is_default = ?, priority = ?, match_rules_json = ?, spec_json = ?,
@@ -1653,41 +1794,44 @@ impl Store {
             .bind(&rule.cutoff_json)
             .bind(&now)
             .bind(rule.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-            return Ok(rule.id);
-        }
-        let (id,): (i64,) = sqlx::query_as(
-            r#"INSERT INTO subscription_rule_sets
-               (name, is_default, priority, match_rules_json, spec_json, upgrade_enabled,
-                upgrade_ladder_json, cutoff_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(name) DO UPDATE SET
-                 is_default = excluded.is_default,
-                 priority = excluded.priority,
-                 match_rules_json = excluded.match_rules_json,
-                 spec_json = excluded.spec_json,
-                 upgrade_enabled = excluded.upgrade_enabled,
-                 upgrade_ladder_json = excluded.upgrade_ladder_json,
-                 cutoff_json = excluded.cutoff_json,
-                 updated_at = excluded.updated_at
-               RETURNING id"#,
-        )
-        .bind(&rule.name)
-        .bind(rule.is_default)
-        .bind(rule.priority)
-        .bind(&rule.match_rules_json)
-        .bind(&rule.spec_json)
-        .bind(rule.upgrade_enabled)
-        .bind(&rule.upgrade_ladder_json)
-        .bind(&rule.cutoff_json)
-        .bind(&now)
-        .bind(&now)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(id)
+            rule.id
+        } else {
+            let (id,): (i64,) = sqlx::query_as(
+                r#"INSERT INTO subscription_rule_sets
+                   (name, is_default, priority, match_rules_json, spec_json, upgrade_enabled,
+                    upgrade_ladder_json, cutoff_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(name) DO UPDATE SET
+                     is_default = excluded.is_default,
+                     priority = excluded.priority,
+                     match_rules_json = excluded.match_rules_json,
+                     spec_json = excluded.spec_json,
+                     upgrade_enabled = excluded.upgrade_enabled,
+                     upgrade_ladder_json = excluded.upgrade_ladder_json,
+                     cutoff_json = excluded.cutoff_json,
+                     updated_at = excluded.updated_at
+                   RETURNING id"#,
+            )
+            .bind(&rule.name)
+            .bind(rule.is_default)
+            .bind(rule.priority)
+            .bind(&rule.match_rules_json)
+            .bind(&rule.spec_json)
+            .bind(rule.upgrade_enabled)
+            .bind(&rule.upgrade_ladder_json)
+            .bind(&rule.cutoff_json)
+            .bind(&now)
+            .bind(&now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            id
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok(saved_id)
     }
 
     pub async fn delete_subscription_rule_set(&self, id: i64) -> Result<u64> {
@@ -1847,31 +1991,37 @@ impl Store {
 
     pub async fn upsert_custom_pt_adapter(&self, row: &CustomPtAdapterRow) -> Result<()> {
         let now = now_iso();
+        let norm_id = row.id.trim().to_ascii_lowercase();
+        let settings = if row.settings_json.trim().is_empty() {
+            "{}"
+        } else {
+            row.settings_json.as_str()
+        };
+        // Security parity with Go ImportOrReplace: lowercase ID, force enabled=0 on import/replace,
+        // snapshot previous package/version, and preserve existing user settings_json on conflict.
         sqlx::query(
             r#"INSERT INTO custom_pt_site_adapters
                (id, name, version, description, enabled, package_json, previous_package_json,
                 previous_version, settings_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  previous_package_json = custom_pt_site_adapters.package_json,
                  previous_version = custom_pt_site_adapters.version,
                  name = excluded.name,
                  version = excluded.version,
                  description = excluded.description,
-                 enabled = excluded.enabled,
+                 enabled = 0,
                  package_json = excluded.package_json,
-                 settings_json = excluded.settings_json,
                  updated_at = excluded.updated_at"#,
         )
-        .bind(&row.id)
-        .bind(&row.name)
-        .bind(&row.version)
-        .bind(&row.description)
-        .bind(row.enabled)
+        .bind(&norm_id)
+        .bind(row.name.trim())
+        .bind(row.version.trim())
+        .bind(row.description.trim())
         .bind(&row.package_json)
         .bind(&row.previous_package_json)
         .bind(&row.previous_version)
-        .bind(&row.settings_json)
+        .bind(settings)
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -1885,7 +2035,7 @@ impl Store {
         sqlx::query("UPDATE custom_pt_site_adapters SET enabled = ?, updated_at = ? WHERE id = ?")
             .bind(enabled)
             .bind(&now)
-            .bind(id)
+            .bind(id.trim().to_ascii_lowercase())
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -1893,9 +2043,10 @@ impl Store {
     }
 
     pub async fn rollback_custom_pt_adapter(&self, id: &str) -> Result<bool> {
+        let norm_id = id.trim().to_ascii_lowercase();
         let row: Option<CustomPtAdapterRow> =
             sqlx::query_as("SELECT * FROM custom_pt_site_adapters WHERE id = ?")
-                .bind(id)
+                .bind(&norm_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(db_err)?;
@@ -1906,14 +2057,20 @@ impl Store {
             return Ok(false);
         }
         let now = now_iso();
+        // Swap package_json <-> previous_package_json and version <-> previous_version, and force enabled=0.
         sqlx::query(
             r#"UPDATE custom_pt_site_adapters
-               SET package_json = previous_package_json, version = previous_version,
-                   previous_package_json = '', previous_version = '', updated_at = ?
+               SET package_json = ?, version = ?,
+                   previous_package_json = ?, previous_version = ?,
+                   enabled = 0, updated_at = ?
                WHERE id = ?"#,
         )
+        .bind(&r.previous_package_json)
+        .bind(&r.previous_version)
+        .bind(&r.package_json)
+        .bind(&r.version)
         .bind(&now)
-        .bind(id)
+        .bind(&norm_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1922,7 +2079,7 @@ impl Store {
 
     pub async fn delete_custom_pt_adapter(&self, id: &str) -> Result<u64> {
         let res = sqlx::query("DELETE FROM custom_pt_site_adapters WHERE id = ?")
-            .bind(id)
+            .bind(id.trim().to_ascii_lowercase())
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
